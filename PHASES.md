@@ -318,7 +318,20 @@ Everything we work on stays documented in the repo — see the phase log
   assertion was the only failing test on main.
 - Tests: `cargo test` — 40 passing, 1 ignored (live opencode smoke).
 
-## Phase 18 — Chats panel: auto-detect chats (local + SSH), switch between them
+## Phase 18 — Alternate screen (no stale shell content)
+
+**Done.**
+
+- `src/tui.rs`: enter crossterm's alternate screen on startup and clear it
+  before the first draw; leave it and disable raw mode on exit. Shell output
+  from before rally started is no longer visible behind the TUI (the user's
+  screenshot showed old `cargo build`/`ls` lines bleeding through).
+- `tests/alt_screen_tests.rs`: pty regression test — seeds a vt100 screen with
+  a stale-content marker, launches the real binary, and asserts the marker is
+  gone and the alternate screen is active.
+- Tests: `cargo test` — 41 passing, 1 ignored (live opencode smoke).
+
+## Phase 19 — Chats panel: auto-detect chats (local + SSH), switch between them
 
 **Done.**
 
@@ -342,7 +355,7 @@ Everything we work on stays documented in the repo — see the phase log
 - Live check: `opencode session list --format json` in `~/work/personal/rally`
   returned 2 chats (`ses_e07a78671ffeHPR88XMAatWdIu`, `ses_e11fc8611ffeEY777pMBgnW3qw`).
 
-## Phase 19 — Next (planned, not started)
+## Phase 20 — Next (planned, not started)
 Pick the next item when you continue — in priority order:
 
 1. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input
