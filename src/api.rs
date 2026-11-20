@@ -1,7 +1,8 @@
 //! OpenAI-compatible API backend: chat completions with SSE streaming.
 
-use std::io::{BufRead, BufReader};
-use std::sync::mpsc::Sender;
+use std::io::{BufRead, BufReader, Read, Write};
+
+use anyhow::Result;
 
 use crate::models::*;
 
@@ -11,8 +12,12 @@ pub fn api_key(provider: &Provider) -> Option<String> {
     std::env::var(&api.api_key_env).ok().filter(|v| !v.is_empty())
 }
 
-/// Send messages through an OpenAI-compatible endpoint, streaming tokens via `tx`.
-pub fn stream_chat(provider: &Provider, messages: &[ApiMsg], tx: &Sender<ApiChunk>) -> Result<(), String> {
+/// Send messages through an OpenAI-compatible endpoint, streaming chunks to `emit`.
+pub fn stream_chat(
+    provider: &Provider,
+    messages: Vec<ApiMsg>,
+    mut emit: impl FnMut(ApiChunk) + Send + 'static,
+) -> Result<(), String> {
     let api = provider
         .api
         .as_ref()
@@ -21,7 +26,7 @@ pub fn stream_chat(provider: &Provider, messages: &[ApiMsg], tx: &Sender<ApiChun
         Some(k) => k,
         None => {
             let m = format!("environment variable {} is not set", api.api_key_env);
-            let _ = tx.send(ApiChunk::Failed(m.clone()));
+            emit(ApiChunk::Failed(m.clone()));
             return Err(m);
         }
     };
@@ -48,7 +53,7 @@ pub fn stream_chat(provider: &Provider, messages: &[ApiMsg], tx: &Sender<ApiChun
         Ok(r) => r,
         Err(e) => {
             let m = e.to_string();
-            let _ = tx.send(ApiChunk::Failed(m.clone()));
+            emit(ApiChunk::Failed(m.clone()));
             return Err(m);
         }
     };
@@ -56,7 +61,7 @@ pub fn stream_chat(provider: &Provider, messages: &[ApiMsg], tx: &Sender<ApiChun
     if !status.is_success() {
         let text = resp.into_body().read_to_string().unwrap_or_default();
         let m = format!("HTTP {}: {}", status, text);
-        let _ = tx.send(ApiChunk::Failed(m.clone()));
+        emit(ApiChunk::Failed(m.clone()));
         return Err(m);
     }
 
@@ -84,17 +89,15 @@ pub fn stream_chat(provider: &Provider, messages: &[ApiMsg], tx: &Sender<ApiChun
                     break;
                 }
                 if let Some(tok) = parse_sse_token(data) {
-                    if tx.send(ApiChunk::Token(tok)).is_err() {
-                        return Ok(());
-                    }
+                    emit(ApiChunk::Token(tok));
                 } else if let Some(err) = parse_sse_error(data) {
-                    let _ = tx.send(ApiChunk::Failed(err.clone()));
+                    emit(ApiChunk::Failed(err.clone()));
                     return Err(err);
                 }
             }
             Err(e) => {
                 let m = e.to_string();
-                let _ = tx.send(ApiChunk::Failed(m.clone()));
+                emit(ApiChunk::Failed(m.clone()));
                 return Err(m);
             }
         }
@@ -103,10 +106,83 @@ pub fn stream_chat(provider: &Provider, messages: &[ApiMsg], tx: &Sender<ApiChun
         // Non-SSE fallback: some servers ignore `stream` and return a plain
         // chat-completion JSON object.
         if let Some(tok) = parse_chat_message(&fallback) {
-            let _ = tx.send(ApiChunk::Token(tok));
+            emit(ApiChunk::Token(tok));
         }
     }
-    let _ = tx.send(ApiChunk::Done);
+    emit(ApiChunk::Done);
+    Ok(())
+}
+
+/// The relay used on remote machines: `rally api-relay --base-url <url>
+/// --model <model> --key-env <VAR>`.
+///
+/// Reads one message per line from stdin, runs the chat on this machine
+/// (the HTTP call happens here), and prints streamed tokens to stdout.
+pub fn run_api_relay(base_url: String, model: String, key_env: String) -> Result<()> {
+    let provider = Provider {
+        id: "api-relay".to_string(),
+        name: "API Relay".to_string(),
+        kind: ProviderKind::Api,
+        command: None,
+        env: Vec::new(),
+        api: Some(ApiConfig {
+            base_url,
+            model,
+            api_key_env: key_env,
+            extra_headers: Vec::new(),
+        }),
+    };
+    let name = provider.api.as_ref().map(|a| a.api_key_env.clone()).unwrap_or_default();
+    if api_key(&provider).is_none() {
+        println!("error: environment variable {name} is not set on this machine");
+        return Ok(());
+    }
+    let mut stdin = std::io::stdin();
+    loop {
+        // Read one message: bytes until '\n' or '\r' or EOF.
+        let mut line = String::new();
+        let mut ch = [0u8; 1];
+        let mut got_any = false;
+        loop {
+            match stdin.read(&mut ch) {
+                Ok(0) => break,
+                Ok(_) => {
+                    got_any = true;
+                    let c = ch[0] as char;
+                    if c == '\n' || c == '\r' {
+                        break;
+                    }
+                    line.push(c);
+                }
+                Err(_) => break,
+            }
+        }
+        if !got_any {
+            break; // EOF
+        }
+        let msg = line.trim();
+        if msg.is_empty() {
+            continue;
+        }
+        let messages = vec![ApiMsg::User(msg.to_string())];
+        let _ = stream_chat(&provider, messages, |chunk| match chunk {
+            ApiChunk::Token(t) => {
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(t.as_bytes());
+                let _ = out.flush();
+            }
+            ApiChunk::Done => {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out);
+                let _ = out.flush();
+            }
+            ApiChunk::Failed(m) => {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "\nerror: {m}");
+                let _ = out.flush();
+            }
+        });
+    }
     Ok(())
 }
 

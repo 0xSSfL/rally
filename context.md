@@ -35,13 +35,18 @@ fast, one app that connects all your agents — locally and on your servers.
   (`› text` + Enter).
 - **Remote sessions:** rally spawns `ssh -tt host 'cd <cwd>; exec <cmd>'`
   — the agent runs on the server.
+- **Remote API sessions:** the chat runs on the machine — rally spawns
+  `ssh -T host rally api-relay --base-url <base_url> --model <model>
+  --key-env <api_key_env>` (the HTTP call + generation happen on the
+  machine). `rally api-relay` reads one message per line from stdin and
+  prints streamed tokens to stdout.
 - **rally.json** is updated when sessions are created/closed.
 
 ## Status
 
-- Done: Phases 0–7 (see PHASES.md).
-- Phase 8 in progress: `context.md` — this file.
-- Next: Phase 9 — the roadmap in PHASES.md ("Next (planned)").
+- Done: Phases 0–8 (see PHASES.md).
+- Phase 9 in progress: remote API sessions.
+- Phase 10 (Next): the roadmap in PHASES.md ("Next (planned)").
 
 ## Key files
 
