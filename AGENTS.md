@@ -8,7 +8,7 @@ Guidelines for agents (and humans) working on the rally project.
 current status, key files, roadmap. Read it before starting.
 
 **Repo:** https://github.com/0xSSfL/rally (private, account `0xSSfL`).
-**Main checkout:** `~/Work/rally`.
+**Main checkout:** `~/work/personal/rally`.
 
 ## Setup / how to continue
 
@@ -16,7 +16,7 @@ current status, key files, roadmap. Read it before starting.
 cd rally
 cat AGENTS.md                  # these rules
 git pull                       # get latest remote state
-cargo test                     # run tests (currently 22, all passing)
+cargo test                     # run tests (currently 24, all passing)
 cargo build --release && ./target/release/rally
 ```
 
