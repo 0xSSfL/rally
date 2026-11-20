@@ -30,6 +30,13 @@ pub struct App {
     pub active_provider: Option<String>,
     /// Login/startup flow state — environment, then provider.
     pub startup: Startup,
+    /// Background poll of encrypted frames for mirror chats.
+    pub mirror_rx: Option<mpsc::Receiver<(String, crate::connect::protocol::TaskFrame)>>,
+}
+
+pub struct DevicePicker {
+    pub index: usize,
+    pub devices: Vec<crate::connect::protocol::Device>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +73,8 @@ pub enum Mode {
     MachinePicker(MachinePicker),
     /// Login screen: pick environment, then provider.
     Startup,
+    /// Connect device picker — launch a task on another computer.
+    DevicePicker(DevicePicker),
 }
 
 pub struct MachinePicker {
@@ -159,6 +168,99 @@ impl App {
         }
     }
 
+    /// Drain encrypted task frames from the Connect relay and append them to
+    /// the matching mirror chat (matched by `connect_task` id).
+    fn update_mirrors(&mut self) {
+        let Some(rx) = self.mirror_rx.as_ref() else { return };
+        let mut events = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(e) => events.push(e),
+                Err(_) => break,
+            }
+        }
+        for (task_id, event) in events {
+            use crate::connect::protocol::TaskFrame;
+            let Some(i) = self
+                .sessions
+                .iter()
+                .position(|s| s.spec.connect_task.as_deref() == Some(task_id.as_str()))
+            else {
+                continue;
+            };
+            let msg = match event {
+                TaskFrame::Chunk { text, .. } => Some(crate::models::ChatMsg::Assistant(text)),
+                TaskFrame::Done { ok, .. } => Some(crate::models::ChatMsg::System(
+                    if ok { "remote task done".to_string() } else { "remote task failed".to_string() },
+                )),
+                TaskFrame::Start { .. } => None,
+            };
+            if let (Some(msg), Some(c)) = (msg, self.sessions[i].chat_mut()) {
+                c.messages.push(msg);
+                c.busy = false;
+            }
+        }
+    }
+
+    /// Open the Connect device picker (ctrl+shift+c) to launch on a computer.
+    pub fn open_device_picker(&mut self) {
+        use crate::connect::client;
+        use crate::connect::config::ConnectConfig;
+        let devices = match ConnectConfig::load().ok().flatten() {
+            Some(cfg) => client::devices(&cfg.relay, &cfg.token).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if devices.is_empty() {
+            return;
+        }
+        self.mode = Mode::DevicePicker(DevicePicker { index: 0, devices });
+    }
+
+    fn device_picker_key(&mut self, key: Key) {
+        let mut p = match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::DevicePicker(p) => p,
+            _ => return,
+        };
+        match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up | KeyCode::Char('k') => p.index = p.index.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                p.index = (p.index + 1).min(p.devices.len().saturating_sub(1))
+            }
+            KeyCode::Enter => {
+                if let Some(device) = p.devices.get(p.index) {
+                    let prompt = std::mem::take(&mut self.composer);
+                    if !prompt.trim().is_empty() {
+                        if let Ok(task_id) = crate::connect::mirror::launch(&device.id, &prompt, None) {
+                            let spec = SessionSpec {
+                                id: util::new_id(),
+                                name: format!("{} · {}", device.name, &prompt[..prompt.len().min(24)]),
+                                kind: SessionKind::Chat,
+                                provider_id: "connect".to_string(),
+                                machine_id: "local".to_string(),
+                                cwd: None,
+                                model: None,
+                                connect_task: Some(task_id),
+                                created_at: util::now_secs(),
+                            };
+                            self.sessions.push(Session {
+                                spec,
+                                status: SessionStatus::Running,
+                                runtime: SessionRuntime::Chat(crate::models::ChatState {
+                                    messages: vec![crate::models::ChatMsg::User(prompt)],
+                                    busy: true,
+                                    ..Default::default()
+                                }),
+                            });
+                            self.focus = Some(self.sessions.len() - 1);
+                        }
+                    }
+                }
+            }
+            _ => { self.mode = Mode::DevicePicker(p); return; }
+        }
+    }
+
     pub fn new_at(dir: &Path) -> Result<App> {
         let rally = Rally::load_at(dir)?;
         let mut app = App {
@@ -182,6 +284,7 @@ impl App {
                 notice: None,
                 rx: None,
             },
+            mirror_rx: crate::connect::mirror::spawn_poll().ok().map(|p| p.rx),
         };
         // Drop chats persisted by older versions: they belong to opencode and
         // go stale the moment a chat is deleted there. Do this *before*
@@ -270,6 +373,7 @@ impl App {
                     machine_id,
                     cwd: d.directory,
                     model: None,
+                    connect_task: None,
                     created_at: d.created,
                 },
                 status: SessionStatus::Idle,
@@ -476,6 +580,7 @@ impl App {
 
     pub fn update(&mut self) -> Result<()> {
         self.update_login();
+        self.update_mirrors();
         self.resize_sessions();
         for i in 0..self.sessions.len() {
             let session = &mut self.sessions[i];
@@ -555,6 +660,8 @@ impl App {
             self.machine_picker_key(key);
         } else if matches!(self.mode, Mode::Startup) {
             self.startup_key(key);
+        } else if matches!(self.mode, Mode::DevicePicker(_)) {
+            self.device_picker_key(key);
         } else {
             self.normal_key(key);
         }
@@ -627,6 +734,13 @@ impl App {
                     self.reset_scrollback();
                 }
             }
+        }
+        // ctrl+shift+c — launch a task on another computer via Connect.
+        if key.code == KeyCode::Char('C')
+            && key.modifiers.contains(ratatui::crossterm::event::KeyModifiers::CONTROL)
+        {
+            self.open_device_picker();
+            return;
         }
         if is_ctrl(&key, 's') {
             self.open_machine_picker();
@@ -995,6 +1109,7 @@ impl App {
             machine_id: machine.id.clone(),
             cwd,
             model: model.filter(|m| m != "default"),
+            connect_task: None,
             created_at: util::now_secs(),
         };
         let (runtime, status) = match provider.kind {

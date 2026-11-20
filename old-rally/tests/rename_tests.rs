@@ -35,6 +35,7 @@ fn setup_app(name: &str) -> (App, PathBuf) {
             machine_id: "local".into(),
             cwd: None,
             model: None,
+            connect_task: None,
             created_at: 0,
         },
         status: SessionStatus::Idle,

@@ -120,6 +120,7 @@ fn enter_goes_to_cli_pane_and_api_composer() {
             machine_id: "local".into(),
             cwd: None,
             model: None,
+            connect_task: None,
             created_at: 0,
         },
         status: SessionStatus::Idle,

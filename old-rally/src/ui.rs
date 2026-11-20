@@ -35,6 +35,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Mode::Rename(r) => draw_rename(f, area, r),
         Mode::ModelPicker(p) => draw_model_picker(f, area, p),
         Mode::MachinePicker(p) => draw_machine_picker(f, area, p),
+        Mode::DevicePicker(p) => draw_device_picker(f, area, p),
         Mode::Startup => {}
     }
 }
@@ -83,7 +84,14 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
             let style = session_style(i, app, p);
             let mut spans = vec![
                 Span::styled(format!("{} ", s.status.icon()), status_style(&s.status, p)),
-                Span::styled(s.spec.name.clone(), style),
+                Span::styled(
+                    if s.spec.connect_task.is_some() {
+                        format!("↗ {}", s.spec.name)
+                    } else {
+                        s.spec.name.clone()
+                    },
+                    style,
+                ),
             ];
             if let Some(model) = &s.spec.model {
                 spans.push(Span::styled(
@@ -99,7 +107,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     // so a single long line would wrap mid-word.
     for hint in [
         "ctrl+n new · ctrl+r rename",
-        "ctrl+p model · ctrl+s server",
+        "ctrl+shift+c connect · ctrl+s",
         "ctrl+j/k next · ctrl+q",
     ] {
         lines.push(Line::from(Span::styled(
@@ -663,6 +671,50 @@ fn draw_login(f: &mut Frame, area: Rect, s: &crate::app::Startup) {
     let y = area.y + area.height.saturating_sub(h) / 2;
     let box_area = Rect::new(x, y, w, h);
     f.render_widget(Paragraph::new(Text::from(lines)), box_area);
+}
+
+// ---------- connect device picker ----------
+
+fn draw_device_picker(f: &mut Frame, area: Rect, p: &crate::app::DevicePicker) {
+    let palette = palette();
+    let width = (area.width.saturating_sub(4)).min(60);
+    let height = (p.devices.len() + 4).min(area.height.saturating_sub(2).max(4) as usize) as u16;
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let block_area = Rect::new(x, y, width, height);
+    let inner = Rect::new(
+        block_area.x + 1,
+        block_area.y + 1,
+        block_area.width.saturating_sub(2),
+        block_area.height.saturating_sub(2),
+    );
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "run on — type a prompt, enter to launch on the selected computer",
+        Style::default().fg(palette.muted),
+    )));
+    for (i, d) in p.devices.iter().enumerate() {
+        let selected = i == p.index;
+        lines.push(Line::from(vec![
+            Span::styled(
+                if selected { "› " } else { "  " },
+                Style::default().fg(palette.accent),
+            ),
+            Span::styled(
+                format!("{:<20} {}", d.name, d.id),
+                if selected {
+                    Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(palette.text)
+                },
+            ),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        "j/k navigate · enter launch · esc cancel",
+        Style::default().fg(palette.muted),
+    )));
+    draw_modal(f, area, block_area, inner, " connect ", lines);
 }
 
 // ---------- machine picker overlay ----------
