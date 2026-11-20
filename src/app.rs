@@ -24,6 +24,8 @@ pub struct App {
     pub term_size: (u16, u16),
     pub last_resized: (u16, u16),
     pub quit: bool,
+    /// When set, only this machine's sessions are shown/focused.
+    pub active_machine: Option<String>,
 }
 
 pub enum Mode {
@@ -32,6 +34,20 @@ pub enum Mode {
     Rename(RenameState),
     /// rally-style model picker: one list for every provider's models.
     ModelPicker(ModelPicker),
+    /// Server/machine switcher (ctrl+s).
+    MachinePicker(MachinePicker),
+}
+
+pub struct MachinePicker {
+    /// Index 0 is "All servers"; the rest are rally.machines in order.
+    pub index: usize,
+    pub options: Vec<Option<String>>,
+}
+
+impl MachinePicker {
+    pub fn selected(&self) -> Option<&str> {
+        self.options.get(self.index).and_then(|o| o.as_deref())
+    }
 }
 
 pub struct RenameState {
@@ -78,6 +94,7 @@ impl App {
             term_size: (80, 24),
             last_resized: (0, 0),
             quit: false,
+            active_machine: None,
         };
         app.load_runtime_sessions();
         // Chats panel: detect opencode chats on local + SSH machines.
@@ -235,6 +252,54 @@ impl App {
             .unwrap_or_else(|| id.to_string())
     }
 
+    /// Session indices visible with the current machine filter.
+    pub fn visible_indices(&self) -> Vec<usize> {
+        self.sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                self.active_machine
+                    .as_deref()
+                    .is_none_or(|m| s.spec.machine_id == m)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    // ---------- machine switcher ----------
+
+    pub fn open_machine_picker(&mut self) {
+        let mut options = vec![None]; // "All servers"
+        options.extend(self.rally.machines.iter().map(|m| Some(m.id.clone())));
+        let index = options
+            .iter()
+            .position(|o| o.as_deref() == self.active_machine.as_deref())
+            .unwrap_or(0);
+        self.mode = Mode::MachinePicker(MachinePicker { index, options });
+    }
+
+    fn machine_picker_key(&mut self, key: Key) {
+        let mut p = match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::MachinePicker(p) => p,
+            _ => return,
+        };
+        let mut done = false;
+        match key.code {
+            KeyCode::Esc => done = true,
+            KeyCode::Up => p.index = p.index.saturating_sub(1),
+            KeyCode::Down => p.index = (p.index + 1).min(p.options.len().saturating_sub(1)),
+            KeyCode::Enter => {
+                self.active_machine = p.selected().map(str::to_string);
+                self.focus = self.visible_indices().first().copied();
+                done = true;
+            }
+            _ => {}
+        }
+        if !done {
+            self.mode = Mode::MachinePicker(p);
+        }
+    }
+
     // ---------- sizes ----------
 
     pub fn set_size(&mut self, w: u16, h: u16) {
@@ -346,6 +411,8 @@ impl App {
             self.wizard_key(key);
         } else if matches!(self.mode, Mode::ModelPicker(_)) {
             self.model_picker_key(key);
+        } else if matches!(self.mode, Mode::MachinePicker(_)) {
+            self.machine_picker_key(key);
         } else {
             self.normal_key(key);
         }
@@ -367,6 +434,10 @@ impl App {
                     self.reset_scrollback();
                 }
             }
+        }
+        if is_ctrl(&key, 's') {
+            self.open_machine_picker();
+            return;
         }
         if is_ctrl(&key, 'n') {
             self.mode = Mode::NewSession(new_wizard(&self.rally));
@@ -864,12 +935,17 @@ impl App {
     }
 
     fn focus_cycle(&mut self, delta: isize) {
-        let n = self.sessions.len() as isize;
-        if n == 0 {
+        let visible = self.visible_indices();
+        if visible.is_empty() {
+            self.focus = None;
             return;
         }
-        let cur = self.focus.map(|f| f as isize).unwrap_or(0);
-        self.focus = Some(((cur + delta).rem_euclid(n)) as usize);
+        let pos = self
+            .focus
+            .and_then(|f| visible.iter().position(|i| *i == f))
+            .unwrap_or(0) as isize;
+        let next = (pos + delta).rem_euclid(visible.len() as isize) as usize;
+        self.focus = Some(visible[next]);
     }
 
     // ---------- scrollback ----------
