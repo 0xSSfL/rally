@@ -7,6 +7,9 @@ custom one — into a single, tmux-like terminal UI. Sessions run in panes on
 your machine or on any SSH server you have (it reads `~/.ssh/config`), and
 "API" sessions chat with OpenAI-compatible endpoints right inside the app.
 
+See `PHASES.md` for the phase log: what's built, what's next, and how to
+continue.
+
 It's written in Rust (ratatui + portable-pty), starts in well under a second,
 and works entirely with your existing tools and config files.
 
