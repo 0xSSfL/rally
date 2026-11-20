@@ -1,0 +1,23 @@
+[package]
+name = "rally-agent"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+rally-core = { path = "../rally-core" }
+rally-provider = { path = "../rally-provider" }
+rally-permission = { path = "../rally-permission" }
+rally-tool = { path = "../rally-tool" }
+rally-config = { path = "../rally-config" }
+rally-plugin = { path = "../rally-plugin" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+uuid = { workspace = true }
