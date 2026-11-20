@@ -206,6 +206,7 @@ Everything we work on stays documented in the repo — see the phase log
 - Verified on `scraping` inside a real pty: `codex --version` and
   `opencode --version` both work through the exact command rally builds.
 
+
 ## Phase 12 — Session rename
 
 **Done.**
@@ -282,8 +283,31 @@ Everything we work on stays documented in the repo — see the phase log
 - Live check: `opencode run` exits 0/1 as expected; `opencode models` returned
   17 models earlier (catalog smoke).
 
-## Phase 16 — Next (planned, not started)
 
+## Phase 16 — Fix error rendering (short errors, no PATH dump)
+
+**Done.**
+
+- `src/pty_session.rs`: a missing executable no longer dumps the whole
+  PATH into the error (`No viable candidates found in PATH "…"`). Spawn
+  failures now say `command not found in PATH`; other spawn errors keep
+  only their first line.
+- `src/ui.rs`: failed-session errors are collapsed to one line and
+  truncated to the pane width, so they cannot wrap across the screen;
+  the sidebar hint is split into two short lines that fit the 30-column
+  sidebar instead of wrapping mid-word.
+- `src/models.rs`: the status bar shows a short `failed` label instead of
+  the full error message (the full message stays in the pane).
+- Added `tests/ui_tests.rs` — 3 rendering regression tests using ratatui's
+  `TestBackend` to render the app at a fixed size (spawn error is short,
+  long error stays on one line, sidebar hints do not wrap).
+- Tests: `cargo test` — 28 passing (9 unit + 4 app + 5 config + 3 pty +
+  4 ssh_config + 3 ui).
+- Reproduced with a missing-command provider: before the fix the error
+  wrapped across 9 lines and overflowed the status bar; after it is one
+  short line.
+
+## Phase 17 — Next (planned, not started)
 Pick the next item when you continue — in priority order:
 
 1. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input
@@ -299,9 +323,9 @@ Pick the next item when you continue — in priority order:
 
 ### How we validated
 
-- `cargo test` — 24 tests (unit: api parser, ssh args, shell quoting;
+- `cargo test` — 28 tests (unit: api parser, ssh args, shell quoting;
   integration: ssh config parse, config roundtrips, pty spawn + screen
-  readback, app session lifecycle, key routing).
+  readback, app session lifecycle, key routing, UI rendering).
 - TUI smoke via a Python pty driver: draws UI, live OpenCode pane, ctrl+q exit,
   children killed on shutdown.
 - Release build clean (`cargo build --release`).
