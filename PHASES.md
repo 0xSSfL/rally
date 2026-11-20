@@ -460,7 +460,22 @@ Everything we work on stays documented in the repo — see the phase log
 - Tests: `cargo test` passing; `tests/relay_tests.rs` (register/devices/encrypted
   roundtrip) and `tests/pipeline_tests.rs` (full launch → remote run → stream).
 
-## Phase 25 — Next (planned, not started)
+## Phase 25 — Login environments come from Connect devices
+
+**Done (local, awaiting validation).**
+
+- Login environment list now uses **Connect relay devices** as the source of
+  truth instead of SSH hosts: `rally connect setup` reports installed agent
+  CLIs (`harnesses`), the relay tracks presence (`last_seen`, refreshed on
+  poll), and devices seen in the last 15 s show as online with agent counts.
+- SSH machines are only a fallback when Connect is not configured.
+- Mirror chats are tagged with the target device so they stay visible when
+  that environment is selected; chat reconciliation never prunes mirrors.
+- Test: `tests/connect_env_tests.rs` (devices are the env source, presence
+  tracks `serve`). Full suite passing.
+- NOT committed/pushed — pending human validation.
+
+## Phase 26 — Next (planned, not started)
 Pick the next item when you continue — in priority order:
 
 1. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input

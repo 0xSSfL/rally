@@ -7,6 +7,12 @@ pub struct Device {
     pub id: String,
     pub name: String,
     pub public_key: String,
+    /// Provider ids installed on the device ( reported by `connect setup` ).
+    #[serde(default)]
+    pub harnesses: Vec<String>,
+    /// Last time the device was seen by the relay (epoch millis).
+    #[serde(default)]
+    pub last_seen: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

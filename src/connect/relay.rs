@@ -18,6 +18,13 @@ struct RelayState {
     frames: HashMap<String, Vec<Frame>>,
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 fn make_token() -> String {
     use rand::RngCore;
     let mut b = [0u8; 24];
@@ -97,7 +104,9 @@ fn handle(stream: &mut TcpStream, state: &Arc<Mutex<RelayState>>) -> anyhow::Res
             s.tokens.insert(token.clone(), req.account.clone());
             let list = s.devices.entry(req.account.clone()).or_default();
             list.retain(|d| d.id != req.device.id);
-            list.push(req.device);
+            let mut device = req.device;
+            device.last_seen = now_ms();
+            list.push(device);
             let res = RegisterResponse { token };
             respond(stream, "200 OK", &serde_json::to_string(&res)?)?;
         }
@@ -119,10 +128,16 @@ fn handle(stream: &mut TcpStream, state: &Arc<Mutex<RelayState>>) -> anyhow::Res
             let device = query_param(&req, "device").unwrap_or_default();
             let mut s = state.lock().unwrap();
             // Verify token belongs to the account that owns this device.
-            let account = s.tokens.get(&token).ok_or_else(|| anyhow::anyhow!("unauthorized"))?;
-            let owns = s.devices.get(account).map(|d| d.iter().any(|x| x.id == device)).unwrap_or(false);
+            let account = s.tokens.get(&token).cloned().ok_or_else(|| anyhow::anyhow!("unauthorized"))?;
+            let owns = s.devices.get(&account).map(|d| d.iter().any(|x| x.id == device)).unwrap_or(false);
             if !owns {
                 anyhow::bail!("device not in account");
+            }
+            // Refresh presence: this device is actively polling the relay.
+            if let Some(list) = s.devices.get_mut(&account) {
+                if let Some(d) = list.iter_mut().find(|d| d.id == device) {
+                    d.last_seen = now_ms();
+                }
             }
             let frames = s.frames.remove(&device).unwrap_or_default();
             respond(stream, "200 OK", &serde_json::to_string(&frames)?)?;
