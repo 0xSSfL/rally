@@ -25,6 +25,7 @@ fn setup_app(name: &str) -> (App, PathBuf) {
     )
     .unwrap();
     let mut app = App::new_at(&dir).unwrap();
+    app.sessions.retain(|s| s.spec.kind != rally::models::SessionKind::Chat);
     app.sessions.push(Session {
         spec: SessionSpec {
             id: "fake-api".into(),

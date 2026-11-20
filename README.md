@@ -34,6 +34,9 @@ and works entirely with your existing tools and config files.
   (`opencode models`, cached for 5 minutes with stale-while-revalidate); `ctrl+p`
   shows them all in one list, `Default` means "use the CLI's configured model",
   and a chosen model is applied per chat without editing your config files.
+- **Chats panel.** Rally detects opencode chats on your machine and on every
+  SSH server it connects to (`opencode session list --format json`). New
+  chats are added automatically; switch between them with `tab`.
 - **Local + remote sessions.** Machines come from `~/.ssh/config` (hosts like
   `scrap`, `zsync`, `AI`...). When you pick a machine for a session, the agent
   runs there: rally spawns `ssh` and the provider's command in a login shell

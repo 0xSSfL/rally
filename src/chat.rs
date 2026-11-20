@@ -1,8 +1,8 @@
-//! Chat orchestration — ported from PandaCode's per-turn process model.
+//! Chat orchestration — ported from rally's per-turn process model.
 //!
 //! A "turn" spawns `opencode run -s <session> -m <model> <message>`, streams
 //! the reply out, then exits. The session id is reused next turn so the
-//! conversation resumes in opencode. This is how PandaCode's `architect` +
+//! conversation resumes in opencode. This is how rally's `architect` +
 //! workers, and its work from users, run: process-per-turn, no long-lived
 //! agents, chat persisted by the agent.
 
@@ -77,7 +77,7 @@ pub fn start_turn(spec: &SessionSpec, message: String) -> Result<ChatState> {
     })
 }
 
-/// Kill a running turn (PandaCode has stop/cancel).
+/// Kill a running turn.
 pub fn stop_turn(state: &mut ChatState) {
     if let Some(child) = state.child.as_mut() {
         let _ = child.kill();

@@ -1,10 +1,8 @@
-//! Model catalog — ported from PandaCode's `src/model-catalogs.ts` and
-//! `src-tauri/src/providers/acp_catalog.rs` (kept in `docs/reference/pandacode/`).
-//!
-//! Same rules as PandaCode: metadata-only discovery (never a prompt), a
-//! cached list with a 5-minute TTL, stale-while-revalidate, and a 30-second
-//! retry after a failed refresh. The only difference is the runtime: rally is
-//! Rust, so refreshing is synchronous instead of a frontend promise.
+//! Model catalog — cached, metadata-only discovery of every provider's
+//! models, with a 5-minute TTL, stale-while-revalidate, and a 30-second
+//! retry after a failed refresh. The only difference from other tools is the
+//! runtime: rally is Rust, so refreshing is synchronous instead of a
+//! frontend promise.
 
 use std::collections::HashMap;
 use std::process::Command;
@@ -15,7 +13,7 @@ pub const CATALOG_TTL: Duration = Duration::from_secs(5 * 60);
 pub const CATALOG_RETRY: Duration = Duration::from_secs(30);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Mirrors PandaCode's `ProviderModel` / `ModelInfo` picker fields.
+/// Mirrors rally's `ProviderModel` / `ModelInfo` picker fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelInfo {
     /// `provider/model`, or `default` to let the CLI use its own config.
@@ -26,7 +24,7 @@ pub struct ModelInfo {
 }
 
 impl ModelInfo {
-    /// Same as PandaCode's `ModelInfo::default_choice()`.
+    /// Same as rally's `ModelInfo::default_choice()`.
     pub fn default_choice(provider: &str) -> Self {
         Self {
             id: "default".to_string(),
@@ -76,7 +74,7 @@ pub fn parse_opencode_models(text: &str) -> Vec<ModelInfo> {
 }
 
 /// Static fallbacks for CLIs that are not installed (or cannot be queried).
-/// PandaCode keeps the same idea in `providers/<id>.rs::models()`.
+/// Adapters in other tools use the same idea (`providers/<id>.rs::models()`).
 fn static_models(provider: &str) -> Vec<ModelInfo> {
     let ids: &[&str] = match provider {
         "codex" => &[
@@ -119,7 +117,7 @@ fn discover_opencode() -> Option<Vec<ModelInfo>> {
 }
 
 /// Refresh one provider's list. Failures keep the previous list for
-/// `CATALOG_RETRY` (PandaCode's stale-while-revalidate behavior).
+/// `CATALOG_RETRY` (rally's stale-while-revalidate behavior).
 fn refresh(provider: &str, previous: Option<&Entry>) -> Entry {
     let discovered = match provider {
         "opencode" => discover_opencode(),
@@ -130,8 +128,8 @@ fn refresh(provider: &str, previous: Option<&Entry>) -> Entry {
                 .map(|o| o.status.success())
                 .unwrap_or(false);
             if available {
-                // A per-CLI discovery command would go here (PandaCode has one
-                // adapter file per harness). Until then, use the static list.
+                // A per-CLI discovery command would go here (other tools have
+                // one adapter file per harness). Until then, use the static list.
                 None
             } else {
                 None
@@ -162,7 +160,7 @@ fn refresh(provider: &str, previous: Option<&Entry>) -> Entry {
 }
 
 /// Cached model list for a provider, including the `Default` choice first
-/// (exactly like PandaCode's picker).
+/// (exactly like rally's picker).
 pub fn models_for(provider: &str) -> Vec<ModelInfo> {
     let now = Instant::now();
     let mut cache = cache().lock().unwrap();
@@ -211,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn default_choice_matches_pandacode() {
+    fn default_choice_matches_the_documented_default() {
         let d = ModelInfo::default_choice("opencode");
         assert_eq!(d.id, "default");
         assert_eq!(d.description, "Use the model configured in the CLI");
