@@ -301,11 +301,12 @@ Everything we work on stays documented in the repo — see the phase log
 - Added `tests/ui_tests.rs` — 3 rendering regression tests using ratatui's
   `TestBackend` to render the app at a fixed size (spawn error is short,
   long error stays on one line, sidebar hints do not wrap).
-- Tests: `cargo test` — 28 passing (9 unit + 4 app + 5 config + 3 pty +
-  4 ssh_config + 3 ui).
+- Tests: `cargo test` — 39 passing, 1 ignored (live opencode smoke).
 - Reproduced with a missing-command provider: before the fix the error
   wrapped across 9 lines and overflowed the status bar; after it is one
   short line.
+- Rebased onto main through Phase 15; sidebar hints now include the `ctrl+r`
+  rename and `ctrl+p` model hints from those phases.
 
 ## Phase 17 — Next (planned, not started)
 Pick the next item when you continue — in priority order:
