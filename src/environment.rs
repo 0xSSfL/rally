@@ -80,6 +80,21 @@ fn check_inner(machine: &Machine, providers: &[Provider]) -> MachineStatus {
     }
 }
 
+/// Provider ids whose CLI is installed on this machine (for Connect devices).
+pub fn local_provider_ids(providers: &[Provider]) -> Vec<String> {
+    providers
+        .iter()
+        .filter(|p| p.is_cli())
+        .filter(|p| {
+            p.command
+                .as_ref()
+                .and_then(|c| c.first())
+                .is_some_and(|exe| command_exists(exe))
+        })
+        .map(|p| p.id.clone())
+        .collect()
+}
+
 /// Fast, non-interactive ssh args for environment checks.
 fn fast_ssh_args(ssh: &crate::models::SshTarget) -> Vec<String> {
     let mut argv = ssh_args(ssh); // ["ssh", "-p", …, "user@host"]
