@@ -118,6 +118,7 @@ fn enter_goes_to_cli_pane_and_api_composer() {
             provider_id: "fakeapi".into(),
             machine_id: "local".into(),
             cwd: None,
+            model: None,
             created_at: 0,
         },
         status: SessionStatus::Idle,

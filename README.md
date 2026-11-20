@@ -30,6 +30,10 @@ and works entirely with your existing tools and config files.
 - **All agents in one app.** Built-in providers for `opencode`, `codex` and
   `claude`. Any CLI on your box can join: add it to `providers.json` with its
   `command` (and `env` vars), or as an API provider.
+- **One model picker for every agent.** Models are discovered from each CLI
+  (`opencode models`, cached for 5 minutes with stale-while-revalidate); `ctrl+p`
+  shows them all in one list, `Default` means "use the CLI's configured model",
+  and a chosen model is applied per chat without editing your config files.
 - **Local + remote sessions.** Machines come from `~/.ssh/config` (hosts like
   `scrap`, `zsync`, `AI`...). When you pick a machine for a session, the agent
   runs there: rally spawns `ssh` and the provider's command in a login shell
@@ -53,8 +57,9 @@ and works entirely with your existing tools and config files.
 | `pgup` / `pgdn` | scroll the focused CLI pane up/down into scrollback |
 | typing | goes to the focused coding CLI (returns to live view) |
 | `ctrl+r` | rename the focused session |
+| `ctrl+p` | pick a model/provider for the focused chat (one list for all agents) |
 | `ctrl+w` | close the focused session |
-| `ctrl+n` | new session: machine → agent → cwd |
+| `ctrl+n` | new session: machine → agent → model → cwd |
 | `ctrl+q` | quit rally (kills running sessions) |
 
 ## Configuration (`~/.config/rally/`)

@@ -26,7 +26,13 @@ pub fn spawn_cli_session(
         return Err(anyhow!("provider {} has no command", provider.id));
     }
     if machine.is_local() {
-        spawn_in_pty(cmd, spec.cwd.as_deref(), &provider.env, &spec.id)
+        spawn_in_pty(
+            cmd,
+            spec.cwd.as_deref(),
+            &provider.env,
+            &spec.id,
+            spec.model.as_deref(),
+        )
     } else {
         let ssh = machine
             .ssh
@@ -34,7 +40,7 @@ pub fn spawn_cli_session(
             .ok_or_else(|| anyhow!("machine {} has no ssh target", machine.id))?;
         let mut argv = ssh_args(ssh);
         argv.push(remote_command(&cmd, spec.cwd.as_deref()));
-        spawn_in_pty(argv, None, &[], &spec.id)
+        spawn_in_pty(argv, None, &[], &spec.id, None)
     }
 }
 
@@ -50,7 +56,7 @@ pub fn spawn_remote_api_session(ssh: &SshTarget, api: &ApiConfig) -> Result<CliS
     argv.push(api.model.clone());
     argv.push("--key-env".to_string());
     argv.push(api.api_key_env.clone());
-    spawn_in_pty(argv, None, &[], "api-relay")
+    spawn_in_pty(argv, None, &[], "api-relay", None)
 }
 
 /// Spawn `argv` in a new pty. `cwd` and `env` are honored when set and valid
@@ -60,6 +66,7 @@ fn spawn_in_pty(
     cwd: Option<&str>,
     env: &[String],
     label: &str,
+    model: Option<&str>,
 ) -> Result<CliState> {
     let system = native_pty_system();
     let size = PtySize {
@@ -80,6 +87,19 @@ fn spawn_in_pty(
     for var in env {
         if let Ok(v) = std::env::var(var) {
             builder.env(var, v);
+        }
+    }
+    // PandaCode-style per-run model override: never edit the user's config.
+    if let Some(model) = model.filter(|m| !m.is_empty() && *m != "default") {
+        if argv[0] == "opencode" {
+            // opencode accepts a config override through this env var.
+            builder.env(
+                "OPENCODE_CONFIG_CONTENT",
+                format!(r#"{{"model":"{}"}}"#, model.replace('"', "")),
+            );
+        } else if argv[0] == "codex" || argv[0] == "claude" {
+            builder.arg("--model");
+            builder.arg(model);
         }
     }
 
