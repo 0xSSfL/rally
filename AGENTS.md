@@ -47,16 +47,23 @@ cd wt/<feature-name>
 
 ## Rule: when you finish a functionality
 
+**Keep development local until the human validates.** Do NOT commit, push,
+create a PR, or merge before the human has tested and approved the result.
+
 1. Run `cargo test` — all tests pass.
 2. Add a new completed phase entry to `PHASES.md`: the next free phase
    number, the functionality name, what was done, files changed, and the
    tests run + their results.
-3. Commit everything in the worktree.
-4. Push the branch: `git push -u origin feat/<feature-name>`.
-5. Create a PR: `gh pr create -R 0xSSfL/rally --title "..." --body "..."`
-   (one PR per feature).
-6. Remove the worktree when done: `git worktree remove wt/<feature-name>`
-   (after the PR is merged).
+3. **Build the release binary**: `cargo build --release`. Tell the human the
+   exact path (`wt/<feature-name>/target/release/rally`) and wait for them
+   to test it. Do not push anything at this point.
+4. **Only after the human says it's good**: commit everything in the
+   worktree, then push the branch
+   (`git push -u origin feat/<feature-name>`).
+5. Create the PR: `gh pr create -R 0xSSfL/rally --title "..." --body "..."`
+   (one PR per feature) — still only after validation.
+6. Merge the PR (after it passes review/CI), then remove the worktree:
+   `git worktree remove wt/<feature-name>`.
 
 ## Project overview
 

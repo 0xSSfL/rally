@@ -14,6 +14,13 @@ const SIDEBAR_WIDTH: u16 = 30;
 
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
+    // The login screen owns the whole terminal — no sidebar/chats visible
+    // until an environment (or local fallback) is selected.
+    if matches!(app.mode, Mode::Startup) {
+        f.render_widget(ratatui::widgets::Clear, area);
+        draw_login(f, area, &app.startup);
+        return;
+    }
     let chunks = Layout::new(
         Direction::Horizontal,
         [Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(1)],
@@ -28,7 +35,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Mode::Rename(r) => draw_rename(f, area, r),
         Mode::ModelPicker(p) => draw_model_picker(f, area, p),
         Mode::MachinePicker(p) => draw_machine_picker(f, area, p),
-        Mode::Startup => draw_login(f, area, &app.startup),
+        Mode::Startup => {}
     }
 }
 
@@ -45,6 +52,12 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     if let Some(machine) = &app.active_machine {
         lines.push(Line::from(Span::styled(
             format!(" {} · ctrl+s all", app.machine_name(machine)),
+            Style::default().fg(p.accent),
+        )));
+    }
+    if let Some(notice) = &app.startup.notice {
+        lines.push(Line::from(Span::styled(
+            format!("! {notice}"),
             Style::default().fg(p.accent),
         )));
     }
@@ -87,7 +100,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     for hint in [
         "ctrl+n new · ctrl+r rename",
         "ctrl+p model · ctrl+s server",
-        "tab next · ctrl+q quit",
+        "ctrl+j/k next · ctrl+q",
     ] {
         lines.push(Line::from(Span::styled(
             hint,
@@ -526,107 +539,119 @@ const LOGO: &str = include_str!("../assets/0xSSfL.txt");
 fn draw_login(f: &mut Frame, area: Rect, s: &crate::app::Startup) {
     use crate::app::StartupStep;
     let palette = palette();
-    let width = (area.width.saturating_sub(4)).min(64);
-    let height = (area.height.saturating_sub(4)).min(24);
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    let block_area = Rect::new(x, y, width, height);
-    let inner = Rect::new(
-        block_area.x + 1,
-        block_area.y + 1,
-        block_area.width.saturating_sub(2),
-        block_area.height.saturating_sub(2),
-    );
 
-    let mut lines: Vec<Line> = Vec::new();
-    for logo_line in LOGO.lines() {
-        lines.push(Line::from(Span::styled(
-            format!("  {logo_line}"),
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD),
-        )));
+    // Scale the banner to the terminal: each source character becomes `scale`
+    // characters wide. The art is ~56 columns; cap so it fits with room.
+    let art: Vec<&str> = LOGO.lines().collect();
+    let art_w = art.iter().map(|l| l.chars().count()).max().unwrap_or(1);
+    let scale = ((area.width as usize * 85 / 100) / art_w.max(1)).clamp(1, 3);
+
+    let mut blocks: Vec<Vec<Span<'static>>> = Vec::new();
+    for line in &art {
+        let mut text = String::new();
+        for ch in line.chars() {
+            for _ in 0..scale {
+                text.push(ch);
+            }
+        }
+        let width = text.chars().count();
+        blocks.push(vec![Span::styled(
+            text,
+            Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
+        )]);
+        let _ = width;
     }
-    lines.push(Line::from(""));
+    // Blank line between logo and the picker.
+    blocks.push(vec![Span::raw("")]);
 
-    if s.step == StartupStep::Environment {
-        lines.push(Line::from(Span::styled(
-            " select environment ",
+    if s.step == StartupStep::Checking {
+        let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let spinner = frames[(s.frame as usize) % frames.len()];
+        blocks.push(vec![Span::styled(
+            format!("{spinner}  checking environments…"),
+            Style::default().fg(palette.accent),
+        )]);
+        let dots = ".".repeat((s.frame as usize / 3) % 4);
+        blocks.push(vec![Span::styled(
+            format!("   connecting{dots}"),
+            Style::default().fg(palette.muted),
+        )]);
+    } else if s.step == StartupStep::Environment {
+        blocks.push(vec![Span::styled(
+            "select environment",
             Style::default().fg(palette.text).add_modifier(Modifier::BOLD),
-        )));
+        )]);
         for (i, m) in s.machines.iter().enumerate() {
-            let status = if m.available {
-                format!("{} agent(s)", m.providers.len())
-            } else {
-                "offline".to_string()
-            };
-            lines.push(Line::from(vec![
+            let status = format!("{} agent(s)", m.providers.len());
+            let selected = i == s.env_index;
+            blocks.push(vec![
                 Span::styled(
-                    if i == s.env_index { "› " } else { "  " },
+                    if selected { "› " } else { "  " },
                     Style::default().fg(palette.accent),
                 ),
                 Span::styled(
                     format!("{:<20} {}", m.name, status),
-                    if i == s.env_index {
-                        Style::default()
-                            .fg(palette.accent)
-                            .add_modifier(Modifier::BOLD)
-                    } else if m.available {
-                        Style::default().fg(palette.text)
+                    if selected {
+                        Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default().fg(palette.muted)
+                        Style::default().fg(palette.text)
                     },
                 ),
-            ]));
+            ]);
         }
-        lines.push(Line::from(Span::styled(
-            "↑/↓ navigate · enter connect · esc skip",
+        blocks.push(vec![Span::raw("")]);
+        blocks.push(vec![Span::styled(
+            "j/k navigate · enter connect · esc skip",
             Style::default().fg(palette.muted),
-        )));
+        )]);
     } else {
-        lines.push(Line::from(Span::styled(
-            " select provider ",
+        blocks.push(vec![Span::styled(
+            "select provider",
             Style::default().fg(palette.text).add_modifier(Modifier::BOLD),
-        )));
+        )]);
         if s.providers.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "  no agents on this environment",
+            blocks.push(vec![Span::styled(
+                "no agents on this environment",
                 Style::default().fg(palette.muted),
-            )));
+            )]);
         }
-        for (i, p) in s.providers.iter().enumerate() {
-            lines.push(Line::from(vec![
+        for (i, prov) in s.providers.iter().enumerate() {
+            let selected = i == s.provider_index;
+            blocks.push(vec![
                 Span::styled(
-                    if i == s.provider_index { "› " } else { "  " },
+                    if selected { "› " } else { "  " },
                     Style::default().fg(palette.accent),
                 ),
                 Span::styled(
-                    p.clone(),
-                    if i == s.provider_index {
-                        Style::default()
-                            .fg(palette.accent)
-                            .add_modifier(Modifier::BOLD)
+                    prov.clone(),
+                    if selected {
+                        Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(palette.text)
                     },
                 ),
-            ]));
+            ]);
         }
-        lines.push(Line::from(Span::styled(
-            "↑/↓ navigate · enter open chats · esc skip",
+        blocks.push(vec![Span::raw("")]);
+        blocks.push(vec![Span::styled(
+            "j/k navigate · enter open chats · esc skip",
             Style::default().fg(palette.muted),
-        )));
+        )]);
     }
 
-    f.render_widget(Clear, block_area);
-    f.render_widget(
-        Block::default()
-            .title(" rally ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(palette.accent)),
-        block_area,
-    );
-    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+    let lines: Vec<Line> = blocks.into_iter().map(Line::from).collect();
+    // Center the whole block (logo + picker) horizontally and vertically.
+    let w = lines
+        .iter()
+        .map(|l| l.width() as u16)
+        .max()
+        .unwrap_or(1)
+        .min(area.width);
+    let h = (lines.len() as u16).min(area.height);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let box_area = Rect::new(x, y, w, h);
+    f.render_widget(Paragraph::new(Text::from(lines)), box_area);
 }
 
 // ---------- machine picker overlay ----------

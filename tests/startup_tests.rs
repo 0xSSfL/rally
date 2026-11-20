@@ -79,6 +79,31 @@ fn provider_filter_hides_other_providers_chats() {
 }
 
 #[test]
+fn vim_jk_navigate_the_login_pickers() {
+    let d = dir("vim");
+    fs::write(d.join("rally.json"), r#"{"version":1,"sessions":[]}"#).unwrap();
+    let mut app = App::new_at(&d).unwrap();
+    app.startup.machines = vec![
+        MachineStatus { machine_id: "a".into(), name: "a".into(), available: true, providers: vec!["opencode".into(), "codex".into()] },
+        MachineStatus { machine_id: "b".into(), name: "b".into(), available: true, providers: vec![] },
+    ];
+    app.startup.step = StartupStep::Environment;
+    app.mode = Mode::Startup;
+
+    // j moves down the environment list, k back up.
+    app.handle_key(key(KeyCode::Char('j')));
+    assert_eq!(app.startup.env_index, 1);
+    app.handle_key(key(KeyCode::Char('k')));
+    assert_eq!(app.startup.env_index, 0);
+
+    // Enter → provider step; j/k move there too.
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.startup.step, StartupStep::Provider);
+    app.handle_key(key(KeyCode::Char('j')));
+    assert_eq!(app.startup.provider_index, 1);
+}
+
+#[test]
 fn login_screen_renders_logo_and_environments() {
     let d = dir("render");
     fs::write(d.join("rally.json"), r#"{"version":1,"sessions":[]}"#).unwrap();
