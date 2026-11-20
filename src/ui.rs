@@ -3,11 +3,12 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::app::{App, Mode, ModelPicker, NewSession, RenameState, Step};
 use crate::models::{ApiMsg, ChatMsg, Provider, SessionRuntime, SessionStatus};
+use crate::theme::palette;
 
 const SIDEBAR_WIDTH: u16 = 30;
 
@@ -32,33 +33,45 @@ pub fn draw(f: &mut Frame, app: &App) {
 // ---------- sidebar ----------
 
 fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
+    let p = palette();
     let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        " sessions ",
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+    )));
     if app.sessions.is_empty() {
         lines.push(Line::from(Span::styled(
             "No sessions yet.\nCtrl+N to create one.",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(p.muted),
         )));
     } else {
+        // Group sessions by machine, like Herdr groups agents by workspace.
+        let mut group: Option<&str> = None;
         for (i, s) in app.sessions.iter().enumerate() {
+            let machine = s.spec.machine_id.as_str();
+            if group != Some(machine) {
+                let label = app.machine_name(machine);
+                lines.push(Line::from(Span::styled(
+                    format!("▸ {label}"),
+                    Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
+                )));
+                group = Some(machine);
+            }
+            let style = session_style(i, app, p);
             let mut spans = vec![
-                Span::styled(format!("{} ", s.status.icon()), session_style(i, app)),
-                Span::from(s.spec.name.clone()),
+                Span::styled(format!("{} ", s.status.icon()), status_style(&s.status, p)),
+                Span::styled(s.spec.name.clone(), style),
             ];
             if let Some(model) = &s.spec.model {
                 spans.push(Span::styled(
                     format!(" · {}", short_model(model)),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(p.muted),
                 ));
-            }
-            if !s.spec.machine_id.is_empty() && s.spec.machine_id != "local" {
-                spans.push(Span::from(format!(
-                    " · {}",
-                    app.machine_name(&s.spec.machine_id)
-                )));
             }
             lines.push(Line::from(spans));
         }
     }
+    lines.push(Line::from(Span::styled("─".repeat(28), Style::default().fg(p.muted))));
     // Keep each hint on its own line: the sidebar is only 30 columns wide,
     // so a single long line would wrap mid-word.
     for hint in [
@@ -68,7 +81,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     ] {
         lines.push(Line::from(Span::styled(
             hint,
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(p.muted),
         )));
     }
     f.render_widget(
@@ -77,24 +90,41 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn session_style(i: usize, app: &App) -> Style {
-    let mut style = Style::default();
+fn session_style(i: usize, app: &App, p: &crate::theme::Palette) -> Style {
+    let style = Style::default().fg(p.text);
     if app.focus == Some(i) {
-        style = style.add_modifier(Modifier::REVERSED);
+        style.add_modifier(Modifier::REVERSED).fg(p.accent)
+    } else {
+        style
     }
-    if let Some(s) = app.sessions.get(i) {
-        match s.status {
-            SessionStatus::Running => style = style.fg(Color::Green),
-            SessionStatus::Failed(_) => style = style.fg(Color::Red),
-            _ => {}
-        }
+}
+
+/// Status icons use the pywal semantic colors (green/red/yellow).
+fn status_style(status: &SessionStatus, p: &crate::theme::Palette) -> Style {
+    match status {
+        SessionStatus::Running => Style::default().fg(p.green),
+        SessionStatus::Failed(_) => Style::default().fg(p.red),
+        SessionStatus::Disconnected => Style::default().fg(p.yellow),
+        SessionStatus::Idle => Style::default().fg(p.text),
     }
-    style
 }
 
 // ---------- main pane ----------
 
 fn draw_main(f: &mut Frame, app: &App, area: Rect) {
+    let p = palette();
+    let title = match app.focused_session() {
+        Some(s) => format!(" {} · {} ", s.spec.name, s.spec.provider_id),
+        None => " rally ".to_string(),
+    };
+    let border = Style::default().fg(if app.focus.is_some() { p.accent } else { p.muted });
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border)
+        .title(title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
     let mut lines: Vec<Line> = Vec::new();
     let mut focused_api = false;
     if let Some(i) = app.focus {
@@ -107,22 +137,22 @@ fn draw_main(f: &mut Frame, app: &App, area: Rect) {
                         .as_ref()
                         .map(|p| p.lock().unwrap().screen().contents())
                         .unwrap_or_else(|| {
-                            placeholder_text(&s.status, &s.spec.name, area.width as usize)
+                            placeholder_text(&s.status, &s.spec.name, inner.width as usize)
                         });
                     lines = bottom(
                         text.lines()
                             .map(|l| Line::from(l.trim_end_matches('\r').to_string()))
                             .collect(),
-                        area.height,
+                        inner.height,
                     );
                 }
                 SessionRuntime::Cli(None) => lines = bottom(
                     vec![Line::from(placeholder_text(
                         &s.status,
                         &s.spec.name,
-                        area.width as usize,
+                        inner.width as usize,
                     ))],
-                    area.height,
+                    inner.height,
                 ),
                 SessionRuntime::Chat(c) => {
                     lines = bottom(
@@ -140,7 +170,7 @@ fn draw_main(f: &mut Frame, app: &App, area: Rect) {
                                 )),
                             })
                             .collect(),
-                        area.height.saturating_sub(1).max(1),
+                        inner.height.saturating_sub(1).max(1),
                     );
                     if !c.busy && !c.reply.is_empty() {
                         lines.push(Line::from(c.reply.clone()));
@@ -165,23 +195,23 @@ fn draw_main(f: &mut Frame, app: &App, area: Rect) {
                     if !ap.reply.is_empty() {
                         lines.push(Line::from(ap.reply.clone()));
                     }
-                    lines = bottom(lines, area.height.saturating_sub(1).max(1));
+                    lines = bottom(lines, inner.height.saturating_sub(1).max(1));
                 }
             }
         }
     }
     if focused_api {
-        while lines.len() >= area.height as usize {
+        while lines.len() >= inner.height as usize {
             lines.remove(0);
         }
         lines.push(Line::from(Span::styled(
             format!("› {}", app.composer),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(p.muted),
         )));
     }
     f.render_widget(
         Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
-        area,
+        inner,
     );
 }
 
@@ -214,48 +244,60 @@ fn bottom<T>(items: Vec<T>, height: u16) -> Vec<T> {
 // ---------- status bar ----------
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
-    let spans = match app.focused_session() {
+    let p = palette();
+    let sep = Span::styled(" · ", Style::default().fg(p.muted));
+    let spans: Vec<Span> = match app.focused_session() {
         Some(s) => {
             let mut v = vec![Span::styled(
                 s.status.label(),
-                Style::default().fg(status_color(&s.status)).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(status_color(&s.status, p))
+                    .add_modifier(Modifier::BOLD),
             )];
-            v.push(Span::from("  ·  "));
-            v.push(Span::from(s.spec.name.clone()));
-            v.push(Span::from(format!("  ·  {}", s.spec.provider_id)));
+            v.push(sep.clone());
+            v.push(Span::styled(s.spec.name.clone(), Style::default().fg(p.text)));
+            v.push(sep.clone());
+            v.push(Span::styled(
+                s.spec.provider_id.clone(),
+                Style::default().fg(p.muted),
+            ));
             if !s.spec.machine_id.is_empty() && s.spec.machine_id != "local" {
-                v.push(Span::from(format!("  ·  {}", app.machine_name(&s.spec.machine_id))));
-            }
-            if let Some(cwd) = &s.spec.cwd {
-                v.push(Span::from(format!("  ·  {cwd}")));
+                v.push(sep.clone());
+                v.push(Span::from(app.machine_name(&s.spec.machine_id)));
             }
             if let Some(cs) = s.runtime_cli() {
                 if cs.scrollback > 0 {
-                    v.push(Span::from("  ·  "));
+                    v.push(sep.clone());
                     v.push(Span::styled(
                         format!("scrollback +{}", cs.scrollback),
-                        Style::default().fg(Color::Yellow),
+                        Style::default().fg(p.yellow),
                     ));
                 }
             }
-            v.push(Span::from("      ctrl+q: quit · ctrl+n: new"));
+            v.push(Span::styled(
+                "  ctrl+q: quit · ctrl+n: new",
+                Style::default().fg(p.muted),
+            ));
             v
         }
-        None => vec![Span::from("no sessions — ctrl+n to create one · ctrl+q: quit")],
+        None => vec![Span::styled(
+            "no sessions — ctrl+n to create one · ctrl+q: quit",
+            Style::default().fg(p.muted),
+        )],
     };
-    let bar = Line::from(spans);
+    let bar = Line::from(spans).style(Style::default().bg(p.panel));
     f.render_widget(
         Paragraph::new(bar),
         Rect::new(area.x, area.bottom() - 1, area.width, 1),
     );
 }
 
-fn status_color(status: &SessionStatus) -> Color {
+fn status_color(status: &SessionStatus, p: &crate::theme::Palette) -> Color {
     match status {
-        SessionStatus::Running => Color::Green,
-        SessionStatus::Idle => Color::Cyan,
-        SessionStatus::Failed(_) => Color::Red,
-        SessionStatus::Disconnected => Color::Yellow,
+        SessionStatus::Running => p.green,
+        SessionStatus::Idle => p.text,
+        SessionStatus::Failed(_) => p.red,
+        SessionStatus::Disconnected => p.yellow,
     }
 }
 
@@ -385,13 +427,7 @@ fn draw_wizard(f: &mut Frame, app: &App, area: Rect, w: &NewSession) {
         footer,
         Style::default().fg(Color::DarkGray),
     )));
-    f.render_widget(
-        Block::default()
-            .title(" new session ")
-            .borders(Borders::ALL),
-        block_area,
-    );
-    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+    draw_modal(f, area, block_area, inner, " new session ", lines);
 }
 
 // ---------- rename overlay ----------
@@ -422,13 +458,7 @@ fn draw_rename(f: &mut Frame, area: Rect, r: &RenameState) {
             Style::default().fg(Color::DarkGray),
         )),
     ];
-    f.render_widget(
-        Block::default()
-            .title(" rename session ")
-            .borders(Borders::ALL),
-        block_area,
-    );
-    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+    draw_modal(f, area, block_area, inner, " rename session ", lines);
 }
 
 // ---------- model picker overlay ----------
@@ -476,10 +506,27 @@ fn draw_model_picker(f: &mut Frame, area: Rect, p: &ModelPicker) {
         "↑/↓ navigate · enter use model · esc cancel",
         Style::default().fg(Color::DarkGray),
     )));
-    f.render_widget(
-        Block::default().title(" model ").borders(Borders::ALL),
-        block_area,
-    );
+    draw_modal(f, area, block_area, inner, " model ", lines);
+}
+
+/// Modal chrome: clear the area behind it, then draw an accent-bordered panel.
+fn draw_modal(
+    f: &mut Frame,
+    area: Rect,
+    block_area: Rect,
+    inner: Rect,
+    title: &str,
+    lines: Vec<Line>,
+) {
+    let p = palette();
+    let _ = area; // the caller already clamped the popup to the screen
+    f.render_widget(Clear, block_area);
+    let block = Block::default()
+        .title(Span::styled(title, Style::default().fg(p.accent).add_modifier(Modifier::BOLD)))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.accent))
+        .style(Style::default().bg(p.panel));
+    f.render_widget(block, block_area);
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
