@@ -222,19 +222,33 @@ Everything we work on stays documented in the repo — see the phase log
   `Rally::load_at`, esc cancels, empty name rejected).
 - Tests: `cargo test` — 28 passing (25 + 3).
 
-## Phase 13 — Next (planned, not started)
+## Phase 13 — Scrollback navigation
+
+**Done.**
+
+- `src/models.rs`: `CliState.scrollback` — the vt100 scrollback offset; 0 =
+  live view.
+- `src/app.rs`: `pgup`/`pgdn` in `normal_key` (page = term height − 2, min 1);
+  any other key returns to the live view when scrolled; `pub fn clamp_scrollback`;
+  `scroll_focused`, `reset_scrollback`.
+- `src/pty_session.rs`: new `CliState` literals initialize `scrollback: 0`.
+- `src/ui.rs`: status bar shows `scrollback +N` in yellow when scrolled.
+- `README.md`: `pgup`/`pgdn` keys row.
+- `tests/scrollback_tests.rs`: 2 tests (clamp math; PageUp scrolls, typing resets).
+- Tests: `cargo test` — 30 passing (28 + 2).
+
+## Phase 14 — Next (planned, not started)
 
 Pick the next item when you continue — in priority order:
 
-1. **Scrollback navigation** — page up/down in CLI panes (vt100 scrollback).
-2. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input
+1. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input
    tests in the pty.
-3. **Attach to running agents (tmux)** — notice agents running inside tmux on
+2. **Attach to running agents (tmux)** — notice agents running inside tmux on
    local/SSH machines and attach instead of spawning new ones.
-4. **Teams/architect** — spawn several agents (mixed machines) from a team
+3. **Teams/architect** — spawn several agents (mixed machines) from a team
    definition to work in parallel on one project.
-5. **Status refresh polish** — heartbeat/`Disconnected` handling for remote panes.
-6. **Docs polish** — README improvements.
+4. **Status refresh polish** — heartbeat/`Disconnected` handling for remote panes.
+5. **Docs polish** — README improvements.
 
 ---
 

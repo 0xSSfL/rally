@@ -167,6 +167,15 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             if let Some(cwd) = &s.spec.cwd {
                 v.push(Span::from(format!("  ·  {cwd}")));
             }
+            if let Some(cs) = s.runtime_cli() {
+                if cs.scrollback > 0 {
+                    v.push(Span::from("  ·  "));
+                    v.push(Span::styled(
+                        format!("scrollback +{}", cs.scrollback),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+            }
             v.push(Span::from("      ctrl+q: quit · ctrl+n: new"));
             v
         }

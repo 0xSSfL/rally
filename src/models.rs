@@ -168,6 +168,8 @@ pub struct CliState {
     pub writer: Option<Box<dyn Write + Send>>,
     pub master: Option<Box<dyn portable_pty::MasterPty + Send>>,
     pub child: Option<Box<dyn portable_pty::Child + Send>>,
+    /// Current vt100 scrollback offset; 0 = live view.
+    pub scrollback: usize,
 }
 
 /// Runtime state of an API session: the chat log and the reply being streamed.
