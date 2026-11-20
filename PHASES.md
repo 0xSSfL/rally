@@ -8,12 +8,18 @@ session can pick up exactly where we left off.
 ## How to continue
 
 1. `cd rally` (repo: https://github.com/0xSSfL/rally, branch `main`)
-2. `git pull` (if there are remote changes)
-3. Pick a phase from `PHASES.md`
-4. Run tests: `cargo test`
-5. Build and run: `cargo build --release && ./target/release/rally`
+2. `cat AGENTS.md` — rules for working on this project (worktrees,
+   phase-per-functionality, one PR per feature)
+3. `git pull` (if there are remote changes)
+4. Pick a phase from `PHASES.md`
+5. Run tests: `cargo test`
+6. Build and run: `cargo build --release && ./target/release/rally`
 
 Config lives in `~/.config/rally/` (not in the repo).
+
+Everything we work on stays documented in the repo — see the phase log
+(`PHASES.md`), the workflow rules (`AGENTS.md`) and the user docs
+(`README.md`) — so the project can be continued from any machine or place.
 
 ---
 
@@ -92,7 +98,27 @@ Config lives in `~/.config/rally/` (not in the repo).
 - `cargo test`: 22 passing (6 unit + 16 integration).
 - Pushed to https://github.com/0xSSfL/rally (private, branch `main`).
 
-## Phase 6 — Next (planned, not started)
+## Phase 6 — Agent workflow: AGENTS.md (rules + this work)
+
+**Done.**
+
+- Added `AGENTS.md` — project overview, setup, and the workflow rules:
+  - **Worktree rule:** before making changes, create a worktree inside the
+    project (`git worktree add wt/<feature> -b feat/<feature>`) and work in
+    `wt/<feature>`; `wt/` dirs are ignored (`.gitignore`).
+  - **Phase rule:** when a functionality is finished — `cargo test` all
+    pass → add a full completed phase entry to `PHASES.md` (next free phase
+    number, name, what was done, files changed, tests done) → commit → push
+    → `gh pr create` (one PR per feature).
+  - **Continuity rule:** everything that matters stays documented in the
+    repo — the phase log (`PHASES.md`), workflow rules (`AGENTS.md`), user
+    docs (`README.md`) — so the project continues from any machine or place.
+- Updated "How to continue" in `PHASES.md` to mention `AGENTS.md` first.
+- Added `/wt/` to `.gitignore`.
+- Tests: `cargo test` — 22 passing (same as Phase 5: 6 unit + 4 app + 5
+  config + 3 pty + 4 ssh_config).
+
+## Phase 7 — Next (planned, not started)
 
 Pick the next item when you continue — in priority order:
 
