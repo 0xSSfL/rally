@@ -68,6 +68,27 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some("api-relay") => {
+            let mut base_url = None;
+            let mut model = None;
+            let mut key_env = None;
+            let mut it = args.iter().skip(1);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--base-url" => base_url = it.next().cloned(),
+                    "--model" => model = it.next().cloned(),
+                    "--key-env" => key_env = it.next().cloned(),
+                    _ => {}
+                }
+            }
+            match (base_url, model, key_env) {
+                (Some(b), Some(m), Some(k)) => rally::api::run_api_relay(b, m, k),
+                _ => {
+                    eprintln!("usage: rally api-relay --base-url <url> --model <model> --key-env <VAR>");
+                    Ok(())
+                }
+            }
+        }
         _ => rally::tui::run(App::new()?),
     }
 }

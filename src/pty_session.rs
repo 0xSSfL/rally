@@ -25,7 +25,42 @@ pub fn spawn_cli_session(
     if cmd.is_empty() {
         return Err(anyhow!("provider {} has no command", provider.id));
     }
+    if machine.is_local() {
+        spawn_in_pty(cmd, spec.cwd.as_deref(), &provider.env, &spec.id)
+    } else {
+        let ssh = machine
+            .ssh
+            .as_ref()
+            .ok_or_else(|| anyhow!("machine {} has no ssh target", machine.id))?;
+        let mut argv = ssh_args(ssh);
+        argv.push(remote_command(&cmd, spec.cwd.as_deref()));
+        spawn_in_pty(argv, None, &[], &spec.id)
+    }
+}
 
+/// Spawn a remote API session: an ssh pane that runs `rally api-relay`
+/// on the machine — the chat and the HTTP call happen on the machine.
+pub fn spawn_remote_api_session(ssh: &SshTarget, api: &ApiConfig) -> Result<CliState> {
+    let mut argv = ssh_args(ssh);
+    argv.push("rally".to_string());
+    argv.push("api-relay".to_string());
+    argv.push("--base-url".to_string());
+    argv.push(api.base_url.clone());
+    argv.push("--model".to_string());
+    argv.push(api.model.clone());
+    argv.push("--key-env".to_string());
+    argv.push(api.api_key_env.clone());
+    spawn_in_pty(argv, None, &[], "api-relay")
+}
+
+/// Spawn `argv` in a new pty. `cwd` and `env` are honored when set and valid
+/// (env names read from the current process environment).
+fn spawn_in_pty(
+    argv: Vec<String>,
+    cwd: Option<&str>,
+    env: &[String],
+    label: &str,
+) -> Result<CliState> {
     let system = native_pty_system();
     let size = PtySize {
         rows: SCREEN_ROWS_DEFAULT,
@@ -37,33 +72,21 @@ pub fn spawn_cli_session(
         .openpty(size)
         .map_err(|e| anyhow!("opening pty: {e}"))?;
 
-    let mut builder = CommandBuilder::new(&cmd[0]);
-    if cmd.len() > 1 {
-        builder.args(&cmd[1..]);
+    let mut builder = CommandBuilder::new(&argv[0]);
+    builder.args(&argv[1..]);
+    if let Some(cwd) = cwd.filter(|c| Path::new(c).is_dir()) {
+        builder.cwd(cwd);
     }
-    for var in &provider.env {
+    for var in env {
         if let Ok(v) = std::env::var(var) {
             builder.env(var, v);
         }
     }
 
-    if machine.is_local() {
-        if let Some(cwd) = spec.cwd.as_deref() {
-            if Path::new(cwd).is_dir() {
-                builder.cwd(cwd);
-            }
-        }
-    } else if let Some(ssh) = machine.ssh.as_ref() {
-        let mut argv = ssh_args(ssh);
-        argv.push(remote_command(&cmd, spec.cwd.as_deref()));
-        builder = CommandBuilder::new(&argv[0]);
-        builder.args(&argv[1..]);
-    }
-
     let child = pair
         .slave
         .spawn_command(builder)
-        .map_err(|e| anyhow!("spawning {}: {e}", cmd[0]))?;
+        .map_err(|e| anyhow!("spawning {}: {e}", argv[0]))?;
     let master = pair.master;
 
     let reader = master
@@ -80,7 +103,7 @@ pub fn spawn_cli_session(
     )));
 
     std::thread::Builder::new()
-        .name(format!("pty-{}", spec.id))
+        .name(format!("pty-{label}"))
         .spawn({
             let screen = Arc::clone(&screen);
             move || {

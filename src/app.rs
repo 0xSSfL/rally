@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::mpsc;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use ratatui::crossterm::event::{KeyEvent as Key, KeyCode};
 use portable_pty::PtySize;
 use std::num::NonZeroU16;
@@ -85,7 +85,7 @@ impl App {
                 .find(|p| p.id == spec.provider_id)
                 .cloned();
             let (runtime, status) = match (provider, machine) {
-                (Some(provider), _) if provider.is_api() => (
+                (Some(provider), Some(machine)) if provider.is_api() && machine.is_local() => (
                     SessionRuntime::Api(ApiState {
                         log: Vec::new(),
                         reply: String::new(),
@@ -93,6 +93,28 @@ impl App {
                     }),
                     SessionStatus::Idle,
                 ),
+                (Some(provider), Some(machine)) if provider.is_api() => {
+                    // Remote API session: the chat runs on the machine.
+                    let result = match machine.ssh.as_ref() {
+                        None => Err(anyhow!("machine {} has no ssh target", machine.id)),
+                        Some(ssh) => match provider.api.as_ref() {
+                            Some(api) => pty_session::spawn_remote_api_session(ssh, api),
+                            None => Err(anyhow!("provider {} has no api config", provider.id)),
+                        },
+                    };
+                    match result {
+                        Ok(cs) => (SessionRuntime::Cli(Some(cs)), SessionStatus::Running),
+                        Err(e) => (
+                            SessionRuntime::Cli(Some(CliState {
+                                screen: None,
+                                writer: None,
+                                master: None,
+                                child: None,
+                            })),
+                            SessionStatus::Failed(format!("{}: {e:#}", provider.id)),
+                        ),
+                    }
+                }
                 (Some(provider), Some(machine)) => {
                     match pty_session::spawn_cli_session(&spec, &provider, &machine) {
                         Ok(cs) => (SessionRuntime::Cli(Some(cs)), SessionStatus::Running),
@@ -403,7 +425,7 @@ impl App {
             created_at: util::now_secs(),
         };
         let (runtime, status) = match provider.kind {
-            ProviderKind::Api => (
+            ProviderKind::Api if machine.is_local() => (
                 SessionRuntime::Api(ApiState {
                     log: Vec::new(),
                     reply: String::new(),
@@ -411,6 +433,29 @@ impl App {
                 }),
                 SessionStatus::Idle,
             ),
+            ProviderKind::Api => {
+                // Remote API session: the chat runs on the machine — rally
+                // spawns `ssh <host> rally api-relay ...`.
+                let result = match machine.ssh.as_ref() {
+                    None => Err(anyhow!("machine {} has no ssh target", machine.id)),
+                    Some(ssh) => match provider.api.as_ref() {
+                        Some(api) => pty_session::spawn_remote_api_session(ssh, api),
+                        None => Err(anyhow!("provider {} has no api config", provider.id)),
+                    },
+                };
+                match result {
+                    Ok(cs) => (SessionRuntime::Cli(Some(cs)), SessionStatus::Running),
+                    Err(e) => (
+                        SessionRuntime::Cli(Some(CliState {
+                            screen: None,
+                            writer: None,
+                            master: None,
+                            child: None,
+                        })),
+                        SessionStatus::Failed(format!("{}: {e:#}", provider.id)),
+                    ),
+                }
+            }
             ProviderKind::Cli => match pty_session::spawn_cli_session(&spec, &provider, &machine) {
                 Ok(cs) => (SessionRuntime::Cli(Some(cs)), SessionStatus::Running),
                 Err(e) => (
@@ -524,7 +569,9 @@ impl App {
             state.rx = Some(rx);
         }
         std::thread::spawn(move || {
-            let _ = api::stream_chat(&provider, &messages, &tx);
+            let _ = api::stream_chat(&provider, messages, move |chunk| {
+                let _ = tx.send(chunk);
+            });
         });
     }
 }

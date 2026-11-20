@@ -33,6 +33,9 @@ and works entirely with your existing tools and config files.
 - **Local + remote sessions.** Machines come from `~/.ssh/config` (hosts like
   `scrap`, `zsync`, `AI`...). When you pick a machine for a session, the agent
   runs there: rally spawns `ssh` and the provider's command on the server.
+- **Remote API sessions.** Your OpenAI-compatible agents run on your servers:
+  rally spawns `ssh <host> rally api-relay ...` (rally must be installed on
+  the machine; the key env var must exist there).
 - **API agents, natively.** Providers of type `api` chat via OpenAI-compatible
   `/chat/completions` with SSE streaming — same shape of config as opencode.
 - **tmux-like navigation.** Tab cycles focus between sessions, typing goes to
