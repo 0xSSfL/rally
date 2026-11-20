@@ -84,6 +84,12 @@ fn run_opencode_session_list(machine: &Machine) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// A readable fallback when opencode returns an untitled chat.
+pub fn fallback_title(id: &str) -> String {
+    let short = id.strip_prefix("ses_").unwrap_or(id);
+    format!("Chat {}", short.chars().take(8).collect::<String>())
+}
+
 pub fn sort_by_updated_desc(chats: &mut [DetectedChat]) {
     chats.sort_by(|a, b| b.updated.cmp(&a.updated));
 }
