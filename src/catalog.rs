@@ -1,8 +1,10 @@
-//! Model catalog — cached, metadata-only discovery of every provider's
-//! models, with a 5-minute TTL, stale-while-revalidate, and a 30-second
-//! retry after a failed refresh. The only difference from other tools is the
-//! runtime: rally is Rust, so refreshing is synchronous instead of a
-//! frontend promise.
+//! Model catalog — PandaCode-style discovery, implemented for rally.
+//!
+//! Cached, metadata-only discovery of every provider's models, with a
+//! 5-minute TTL, stale-while-revalidate, and a 30-second retry after a
+//! failed refresh. The only difference from other tools is the runtime:
+//! rally is Rust, so refreshing is synchronous instead of a frontend
+//! promise.
 
 use std::collections::HashMap;
 use std::process::Command;
