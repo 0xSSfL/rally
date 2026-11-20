@@ -113,6 +113,7 @@ fn sidebar_hint_does_not_wrap_mid_word() {
         .iter()
         .position(|r| r.contains("ctrl+n new"))
         .expect("hint row missing");
-    assert_eq!(rows[i].trim_end(), "ctrl+n new · ctrl+w close");
-    assert_eq!(rows[i + 1].trim_end(), "tab next · ctrl+q quit");
+    assert_eq!(rows[i].trim_end(), "ctrl+n new · ctrl+r rename");
+    assert_eq!(rows[i + 1].trim_end(), "ctrl+p model · ctrl+w close");
+    assert_eq!(rows[i + 2].trim_end(), "tab next · ctrl+q quit");
 }

@@ -308,7 +308,21 @@ Everything we work on stays documented in the repo — see the phase log
 - Rebased onto main through Phase 15; sidebar hints now include the `ctrl+r`
   rename and `ctrl+p` model hints from those phases.
 
-## Phase 17 — Next (planned, not started)
+## Phase 17 — Rendering verification (test expectation sync)
+
+**Done.**
+
+- Verified with the real release binary driven in a project-local pty example
+  (at 24x100 and 24x80): a missing-command provider renders one short error
+  line in the main pane, the status bar shows `failed`, and the sidebar hints
+  are three short lines — no wrapping or PATH dump.
+- `tests/ui_tests.rs`: updated `sidebar_hint_does_not_wrap_mid_word` to expect
+  the current three hints (`ctrl+r` rename, `ctrl+p` model, `tab next`), which
+  were added by Phases 12 and 14 after the test was written. The stale two-line
+  assertion was the only failing test on main.
+- Tests: `cargo test` — 40 passing, 1 ignored (live opencode smoke).
+
+## Phase 18 — Next (planned, not started)
 Pick the next item when you continue — in priority order:
 
 1. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input
