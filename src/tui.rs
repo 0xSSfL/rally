@@ -43,6 +43,24 @@ pub fn run(mut app: App) -> Result<()> {
         }
     }
     app.shutdown();
+    // Show a goodbye screen inside the TUI, then leave the alternate screen.
+    terminal.draw(|f| {
+        use ratatui::layout::Alignment;
+        use ratatui::style::{Modifier, Style};
+        use ratatui::widgets::{Block, Paragraph};
+        let area = f.area();
+        let bye = Paragraph::new("bye")
+            .alignment(Alignment::Center)
+            .style(
+                Style::default()
+                    .fg(ratatui::style::Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .block(Block::default());
+        let y = area.y + area.height / 2;
+        f.render_widget(bye, ratatui::layout::Rect::new(area.x, y, area.width, 1));
+    })?;
+    std::thread::sleep(Duration::from_millis(900));
     terminal.clear()?;
     execute!(stdout(), LeaveAlternateScreen)?;
     disable_raw_mode()?;
