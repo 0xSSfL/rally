@@ -2,7 +2,10 @@
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event};
-use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode, size};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, size, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use std::io::stdout;
@@ -12,8 +15,13 @@ use crate::app::App;
 use crate::ui;
 
 pub fn run(mut app: App) -> Result<()> {
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     enable_raw_mode()?;
+    let mut out = stdout();
+    // Use a private screen so shell output from before rally started is not
+    // visible behind the UI, and clear it before the first draw.
+    execute!(out, EnterAlternateScreen)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
+    terminal.clear()?;
     if let Ok((w, h)) = size() {
         app.set_size(w, h);
     }
@@ -35,6 +43,8 @@ pub fn run(mut app: App) -> Result<()> {
         }
     }
     app.shutdown();
+    terminal.clear()?;
+    execute!(stdout(), LeaveAlternateScreen)?;
     disable_raw_mode()?;
     Ok(())
 }
