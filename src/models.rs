@@ -114,6 +114,9 @@ pub struct SessionSpec {
     pub machine_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Model override (`provider/model`), or `None` to use the CLI's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default)]
     pub created_at: u64,
 }
@@ -182,6 +185,35 @@ pub struct ApiState {
 pub enum SessionRuntime {
     Cli(Option<CliState>),
     Api(ApiState),
+    Chat(ChatState),
+}
+
+/// One chat message in a session's transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatMsg {
+    User(String),
+    Assistant(String),
+    System(String),
+}
+
+/// Events streamed from a running `opencode run` turn.
+#[derive(Clone, Debug)]
+pub enum ChatChunk {
+    Token(String),
+    Done,
+    Failed(String),
+}
+
+/// State for a chat: the transcript plus a turn the agent is running.
+#[derive(Default)]
+pub struct ChatState {
+    pub messages: Vec<ChatMsg>,
+    pub reply: String,
+    /// The opencode session id — the conversation resumes across turns.
+    pub session_id: String,
+    pub busy: bool,
+    pub rx: Option<mpsc::Receiver<ChatChunk>>,
+    pub child: Option<std::process::Child>,
 }
 
 pub struct Session {
@@ -196,6 +228,21 @@ impl Session {
     }
     pub fn is_api(&self) -> bool {
         matches!(self.runtime, SessionRuntime::Api(_))
+    }
+    pub fn is_chat(&self) -> bool {
+        matches!(self.runtime, SessionRuntime::Chat(_))
+    }
+    pub fn chat(&self) -> Option<&ChatState> {
+        match &self.runtime {
+            SessionRuntime::Chat(c) => Some(c),
+            _ => None,
+        }
+    }
+    pub fn chat_mut(&mut self) -> Option<&mut ChatState> {
+        match &mut self.runtime {
+            SessionRuntime::Chat(c) => Some(c),
+            _ => None,
+        }
     }
     pub fn runtime_cli(&self) -> Option<&CliState> {
         match &self.runtime {

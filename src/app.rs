@@ -30,6 +30,8 @@ pub enum Mode {
     Normal,
     NewSession(NewSession),
     Rename(RenameState),
+    /// PandaCode-style model picker: one list for every provider's models.
+    ModelPicker(ModelPicker),
 }
 
 pub struct RenameState {
@@ -37,16 +39,25 @@ pub struct RenameState {
     pub buffer: String,
 }
 
+pub struct ModelPicker {
+    pub chat_idx: usize,
+    pub items: Vec<crate::catalog::ModelInfo>,
+    pub index: usize,
+}
+
 pub struct NewSession {
     pub step: Step,
     pub machine_idx: usize,
     pub provider_idx: usize,
+    pub model_idx: usize,
+    pub models: Vec<crate::catalog::ModelInfo>,
     pub cwd: String,
 }
 
 pub enum Step {
     Machine,
     Provider,
+    Model,
     Cwd,
     Confirm,
 }
@@ -229,6 +240,28 @@ impl App {
                         let _ = cs.writer.take();
                     }
                 }
+                SessionRuntime::Chat(c) => {
+                    loop {
+                        let chunk = c.rx.as_mut().and_then(|rx| rx.try_recv().ok());
+                        match chunk {
+                            Some(ChatChunk::Token(t)) => c.reply.push_str(&t),
+                            Some(ChatChunk::Done) => {
+                                let reply = std::mem::take(&mut c.reply);
+                                c.messages.push(ChatMsg::Assistant(reply));
+                                c.busy = false;
+                                session.status = SessionStatus::Idle;
+                            }
+                            Some(ChatChunk::Failed(m)) => {
+                                c.reply = String::new();
+                                c.messages
+                                    .push(ChatMsg::System(format!("error: {m}")));
+                                c.busy = false;
+                                session.status = SessionStatus::Failed(m);
+                            }
+                            None => break,
+                        }
+                    }
+                }
                 SessionRuntime::Api(ap) => {
                     loop {
                         let chunk = match ap.rx.as_mut() {
@@ -264,6 +297,8 @@ impl App {
             self.rename_key(key);
         } else if matches!(self.mode, Mode::NewSession(_)) {
             self.wizard_key(key);
+        } else if matches!(self.mode, Mode::ModelPicker(_)) {
+            self.model_picker_key(key);
         } else {
             self.normal_key(key);
         }
@@ -298,6 +333,19 @@ impl App {
             self.quit = true;
             return;
         }
+        // Model picker (PandaCode-style) runs before keys reach the CLI pane.
+        if is_ctrl(&key, 'p') {
+            if let Some(i) = self.focus {
+                let providers: Vec<String> =
+                    self.rally.providers.iter().map(|p| p.id.clone()).collect();
+                self.mode = Mode::ModelPicker(ModelPicker {
+                    chat_idx: i,
+                    items: crate::catalog::all_models(&providers),
+                    index: 0,
+                });
+            }
+            return;
+        }
         // Rename must run before keys are routed to the focused CLI pane.
         if is_ctrl(&key, 'r') {
             if let Some(i) = self.focus {
@@ -319,9 +367,20 @@ impl App {
             return;
         }
         if key.code == KeyCode::Enter {
-            // Enter submits the composer on API sessions; on CLI sessions it
-            // goes to the pane via the generic routing below.
             if let Some(i) = self.focus {
+                // Chat sessions: Enter sends the composer as a new turn via
+                // `opencode run -s <session>` (resumes the conversation).
+                if self.sessions[i].is_chat() {
+                    let busy = self.sessions[i].chat().is_some_and(|c| c.busy);
+                    if !busy {
+                        let msg = std::mem::take(&mut self.composer);
+                        if !msg.trim().is_empty() {
+                            self.send_chat_message(i, msg);
+                        }
+                    }
+                    return;
+                }
+                // API sessions: same composer path.
                 if self.sessions[i].is_api() {
                     if !self.sessions[i].api_busy() {
                         let msg = std::mem::take(&mut self.composer);
@@ -329,6 +388,23 @@ impl App {
                             self.send_api_message(i, msg);
                         }
                     }
+                    return;
+                }
+            }
+        }
+        // Composer typing goes to chat sessions while a turn runs.
+        if let KeyCode::Char(c) = key.code {
+            if let Some(i) = self.focus {
+                if self.sessions[i].is_chat() {
+                    self.composer.push(c);
+                    return;
+                }
+            }
+        }
+        if key.code == KeyCode::Backspace {
+            if let Some(i) = self.focus {
+                if self.sessions[i].is_chat() {
+                    self.composer.pop();
                     return;
                 }
             }
@@ -376,6 +452,8 @@ impl App {
                     w.machine_idx = w.machine_idx.saturating_sub(1);
                 } else if matches!(w.step, Step::Provider) {
                     w.provider_idx = w.provider_idx.saturating_sub(1);
+                } else if matches!(w.step, Step::Model) && w.model_idx > 0 {
+                    w.model_idx -= 1;
                 }
             }
             KeyCode::Down => {
@@ -385,15 +463,35 @@ impl App {
                 } else if matches!(w.step, Step::Provider) {
                     let n = self.rally.providers.len().max(1);
                     w.provider_idx = (w.provider_idx + 1) % n;
+                } else if matches!(w.step, Step::Model) {
+                    let n = w.models.len().max(1);
+                    w.model_idx = (w.model_idx + 1) % n;
                 }
             }
             KeyCode::Enter => match w.step {
                 Step::Machine => w.step = Step::Provider,
-                Step::Provider => w.step = Step::Cwd,
+                Step::Provider => {
+                    let id = self
+                        .rally
+                        .providers
+                        .get(w.provider_idx)
+                        .map(|p| p.id.clone())
+                        .unwrap_or_else(|| "opencode".to_string());
+                    w.models = crate::catalog::models_for(&id);
+                    w.model_idx = 0;
+                    w.step = Step::Model;
+                }
+                Step::Model => w.step = Step::Cwd,
                 Step::Cwd => w.step = Step::Confirm,
                 Step::Confirm => {
                     let cwd = w.cwd.trim().to_string();
-                    let idx = self.create_session(w.machine_idx, w.provider_idx, Some(cwd));
+                    let model = w.models.get(w.model_idx).map(|m| m.id.clone());
+                    let idx = self.create_session_with_model(
+                        w.machine_idx,
+                        w.provider_idx,
+                        Some(cwd),
+                        model,
+                    );
                     self.focus = Some(idx);
                     end = true;
                 }
@@ -445,9 +543,106 @@ impl App {
         }
     }
 
+    fn model_picker_key(&mut self, key: Key) {
+        let mut p = match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::ModelPicker(p) => p,
+            _ => return,
+        };
+        match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up => {
+                p.index = p.index.saturating_sub(1);
+                self.mode = Mode::ModelPicker(p);
+                return;
+            }
+            KeyCode::Down => {
+                let n = p.items.len().max(1);
+                p.index = (p.index + 1) % n;
+                self.mode = Mode::ModelPicker(p);
+                return;
+            }
+            KeyCode::Enter => {
+                if let Some(item) = p.items.get(p.index).cloned() {
+                    self.apply_model(p.chat_idx, &item);
+                }
+            }
+            _ => {
+                self.mode = Mode::ModelPicker(p);
+                return;
+            }
+        }
+    }
+
+    /// Apply a picked model/provider to a chat (PandaCode's live switch,
+    /// simplified: the session is respawned so the override takes effect).
+    fn apply_model(&mut self, idx: usize, item: &crate::catalog::ModelInfo) {
+        if idx >= self.sessions.len() {
+            return;
+        }
+        let is_default = item.id == "default";
+        self.sessions[idx].spec.model = (!is_default).then(|| item.id.clone());
+        self.sessions[idx].spec.provider_id = item.provider.clone();
+        // Keep the persisted session list in sync too (tests and restored
+        // sessions can be attached directly instead of via create_session).
+        let spec = self.sessions[idx].spec.clone();
+        if let Some(saved) = self.rally.sessions.iter_mut().find(|s| s.id == spec.id) {
+            *saved = spec;
+        } else {
+            self.rally.sessions.push(spec);
+        }
+        let _ = self.rally.save_sessions();
+        if self.sessions[idx].is_cli() {
+            self.restart_session(idx);
+        }
+    }
+
+    fn restart_session(&mut self, idx: usize) {
+        let spec = self.sessions[idx].spec.clone();
+        let Some(provider) = self
+            .rally
+            .providers
+            .iter()
+            .find(|p| p.id == spec.provider_id)
+            .cloned()
+        else {
+            return;
+        };
+        let machine = self
+            .rally
+            .machines
+            .iter()
+            .find(|m| m.id == spec.machine_id)
+            .cloned()
+            .unwrap_or_else(|| Machine {
+                id: LOCAL_MACHINE.to_string(),
+                name: "Local".to_string(),
+                ssh: None,
+            });
+        match pty_session::spawn_cli_session(&spec, &provider, &machine) {
+            Ok(cs) => {
+                self.sessions[idx].runtime = SessionRuntime::Cli(Some(cs));
+                self.sessions[idx].status = SessionStatus::Running;
+            }
+            Err(e) => {
+                self.sessions[idx].status =
+                    SessionStatus::Failed(format!("{}: {e:#}", provider.id));
+            }
+        }
+    }
+
     // ---------- sessions ----------
 
     pub fn create_session(&mut self, machine_idx: usize, provider_idx: usize, cwd: Option<String>) -> usize {
+        self.create_session_with_model(machine_idx, provider_idx, cwd, None)
+    }
+
+    pub fn create_session_with_model(
+        &mut self,
+        machine_idx: usize,
+        provider_idx: usize,
+        cwd: Option<String>,
+        model: Option<String>,
+    ) -> usize {
         let machine = self
             .rally
             .machines
@@ -473,7 +668,7 @@ impl App {
             .filter(|c| !c.trim().is_empty())
             .or_else(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()));
         let spec = SessionSpec {
-            id: util::new_id(),
+            id: format!("ses_{}", util::new_id()),
             name: provider.name.clone(),
             kind: match provider.kind {
                 ProviderKind::Api => SessionKind::Api,
@@ -482,6 +677,7 @@ impl App {
             provider_id: provider.id.clone(),
             machine_id: machine.id.clone(),
             cwd,
+            model: model.filter(|m| m != "default"),
             created_at: util::now_secs(),
         };
         let (runtime, status) = match provider.kind {
@@ -677,6 +873,25 @@ impl App {
 
     // ---------- API send ----------
 
+    pub fn send_chat_message(&mut self, i: usize, msg: String) {
+        let spec = self.sessions[i].spec.clone();
+        match crate::chat::start_turn(&spec, msg) {
+            Ok(state) => {
+                self.sessions[i].status = SessionStatus::Running;
+                if let SessionRuntime::Chat(c) = &mut self.sessions[i].runtime {
+                    *c = state;
+                }
+            }
+            Err(e) => {
+                if let SessionRuntime::Chat(c) = &mut self.sessions[i].runtime {
+                    c.messages.push(ChatMsg::System(format!("turn failed: {e:#}")));
+                    c.busy = false;
+                }
+                self.sessions[i].status = SessionStatus::Failed(format!("{e:#}"));
+            }
+        }
+    }
+
     fn send_api_message(&mut self, i: usize, msg: String) {
         let provider = self.provider(&self.sessions[i].spec.provider_id).cloned();
         let messages = match self.sessions[i].runtime_api_mut() {
@@ -717,6 +932,8 @@ fn new_wizard(_rally: &Rally) -> NewSession {
         step: Step::Machine,
         machine_idx: 0,
         provider_idx: 0,
+        model_idx: 0,
+        models: Vec::new(),
         cwd: String::new(),
     }
 }

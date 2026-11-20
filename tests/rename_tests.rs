@@ -33,6 +33,7 @@ fn setup_app(name: &str) -> (App, PathBuf) {
             provider_id: "fakeapi".into(),
             machine_id: "local".into(),
             cwd: None,
+            model: None,
             created_at: 0,
         },
         status: SessionStatus::Idle,

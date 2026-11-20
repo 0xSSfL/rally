@@ -6,8 +6,8 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::{App, Mode, NewSession, RenameState, Step};
-use crate::models::{ApiMsg, Provider, SessionRuntime, SessionStatus};
+use crate::app::{App, Mode, ModelPicker, NewSession, RenameState, Step};
+use crate::models::{ApiMsg, ChatMsg, Provider, SessionRuntime, SessionStatus};
 
 const SIDEBAR_WIDTH: u16 = 30;
 
@@ -25,6 +25,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Mode::Normal => {}
         Mode::NewSession(w) => draw_wizard(f, app, area, w),
         Mode::Rename(r) => draw_rename(f, area, r),
+        Mode::ModelPicker(p) => draw_model_picker(f, area, p),
     }
 }
 
@@ -43,6 +44,12 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
                 Span::styled(format!("{} ", s.status.icon()), session_style(i, app)),
                 Span::from(s.spec.name.clone()),
             ];
+            if let Some(model) = &s.spec.model {
+                spans.push(Span::styled(
+                    format!(" · {}", short_model(model)),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
             if !s.spec.machine_id.is_empty() && s.spec.machine_id != "local" {
                 spans.push(Span::from(format!(
                     " · {}",
@@ -52,10 +59,16 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::from(spans));
         }
     }
-    lines.push(Line::from(Span::styled(
-        "ctrl+n new · ctrl+r rename · ctrl+w close · tab next",
-        Style::default().fg(Color::DarkGray),
-    )));
+    for hint in [
+        "ctrl+n new · ctrl+r rename",
+        "ctrl+p model · ctrl+w close",
+        "tab next · ctrl+q quit",
+    ] {
+        lines.push(Line::from(Span::styled(
+            hint,
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
     f.render_widget(
         Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
         area,
@@ -103,6 +116,34 @@ fn draw_main(f: &mut Frame, app: &App, area: Rect) {
                     vec![Line::from(placeholder_text(&s.status, &s.spec.name))],
                     area.height,
                 ),
+                SessionRuntime::Chat(c) => {
+                    lines = bottom(
+                        c.messages
+                            .iter()
+                            .map(|m| match m {
+                                ChatMsg::User(t) => Line::from(Span::styled(
+                                    format!("› {t}"),
+                                    Style::default().fg(Color::Cyan),
+                                )),
+                                ChatMsg::Assistant(t) => Line::from(t.clone()),
+                                ChatMsg::System(t) => Line::from(Span::styled(
+                                    format!("* {t}"),
+                                    Style::default().fg(Color::DarkGray),
+                                )),
+                            })
+                            .collect(),
+                        area.height.saturating_sub(1).max(1),
+                    );
+                    if !c.busy && !c.reply.is_empty() {
+                        lines.push(Line::from(c.reply.clone()));
+                    }
+                    if !app.composer.is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            format!("› {}", app.composer),
+                            Style::default().fg(Color::Cyan),
+                        )));
+                    }
+                }
                 SessionRuntime::Api(ap) => {
                     for msg in &ap.log {
                         match msg {
@@ -247,6 +288,30 @@ fn draw_wizard(f: &mut Frame, app: &App, area: Rect, w: &NewSession) {
                 .collect(),
             "↑/↓ navigate · enter select · esc cancel".into(),
         ),
+        Step::Model => (
+            "New session — model".into(),
+            w.models
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    Line::from(vec![
+                        Span::styled(
+                            m.id.clone(),
+                            if i == w.model_idx {
+                                Style::default().add_modifier(Modifier::REVERSED)
+                            } else {
+                                Style::default()
+                            },
+                        ),
+                        Span::styled(
+                            format!("  {}", m.name),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ])
+                })
+                .collect(),
+            "↑/↓ navigate · enter select · esc cancel".into(),
+        ),
         Step::Cwd => (
             "New session — cwd".into(),
             vec![Line::from(vec![Span::styled(
@@ -343,6 +408,66 @@ fn draw_rename(f: &mut Frame, area: Rect, r: &RenameState) {
         block_area,
     );
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+// ---------- model picker overlay (PandaCode-style) ----------
+
+fn draw_model_picker(f: &mut Frame, area: Rect, p: &ModelPicker) {
+    let width = (area.width.saturating_sub(4)).min(70);
+    let inner_h = area.height.saturating_sub(4).max(1);
+    let visible = p.items.len().min(inner_h as usize).max(1);
+    let height = (visible + 4) as u16;
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let block_area = Rect::new(x, y, width.min(area.width), height.min(area.height));
+    let inner = Rect::new(
+        block_area.x + 1,
+        block_area.y + 1,
+        block_area.width.saturating_sub(2),
+        block_area.height.saturating_sub(2),
+    );
+    let start = p
+        .index
+        .saturating_sub(visible / 2)
+        .min(p.items.len().saturating_sub(visible));
+    let mut lines = Vec::new();
+    for (i, m) in p.items.iter().enumerate().skip(start).take(visible) {
+        lines.push(Line::from(vec![
+            Span::styled(
+                if i == p.index { "› " } else { "  " },
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(
+                m.id.clone(),
+                if i == p.index {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default()
+                },
+            ),
+            Span::styled(
+                format!("  {}", m.name),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        "↑/↓ navigate · enter use model · esc cancel",
+        Style::default().fg(Color::DarkGray),
+    )));
+    f.render_widget(
+        Block::default().title(" model ").borders(Borders::ALL),
+        block_area,
+    );
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+/// Short model label for the narrow sidebar.
+fn short_model(model: &str) -> String {
+    match model.rsplit_once('/') {
+        Some((_, last)) => last.to_string(),
+        None => model.to_string(),
+    }
 }
 
 fn provider_target(p: &Provider) -> String {

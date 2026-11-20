@@ -27,6 +27,7 @@ fn spec() -> SessionSpec {
         provider_id: "testsh".to_string(),
         machine_id: "local".to_string(),
         cwd: None,
+        model: None,
         created_at: 0,
     }
 }
