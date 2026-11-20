@@ -119,6 +119,9 @@ pub struct SessionSpec {
     /// Model override (`provider/model`), or `None` to use the CLI's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Connect task id — set when this chat is a remote mirror.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_task: Option<String>,
     #[serde(default)]
     pub created_at: u64,
 }

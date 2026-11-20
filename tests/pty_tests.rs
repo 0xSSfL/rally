@@ -28,6 +28,7 @@ fn spec() -> SessionSpec {
         machine_id: "local".to_string(),
         cwd: None,
         model: None,
+        connect_task: None,
         created_at: 0,
     }
 }

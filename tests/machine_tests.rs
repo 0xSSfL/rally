@@ -33,6 +33,7 @@ fn chat_session(id: &str, name: &str, machine: &str) -> Session {
             machine_id: machine.into(),
             cwd: None,
             model: None,
+            connect_task: None,
             created_at: 0,
         },
         status: SessionStatus::Idle,

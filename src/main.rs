@@ -68,6 +68,59 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some("relay") => {
+            let port = args
+                .iter()
+                .position(|a| a == "--port")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(7788);
+            rally::connect::relay::run(port)
+        }
+        Some("connect-identity") => {
+            let id = rally::connect::identity::github_identity()?;
+            println!("{} {}", id.login, id.account());
+            Ok(())
+        }
+        Some("serve") => {
+            let relay = args
+                .iter()
+                .position(|a| a == "--relay")
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str)
+                .unwrap_or("http://127.0.0.1:7788");
+            let name = args
+                .iter()
+                .position(|a| a == "--name")
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str)
+                .unwrap_or("server");
+            rally::connect::serve::run(relay, name)
+        }
+        Some("connect") => {
+            use rally::connect::cli;
+            let sub = args.get(1).map(String::as_str).unwrap_or("");
+            let flag = |k: &str| -> Option<&str> {
+                args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(String::as_str)
+            };
+            match sub {
+                "setup" => cli::setup(
+                    flag("--relay").unwrap_or("http://127.0.0.1:7788"),
+                    flag("--name").unwrap_or("laptop"),
+                ),
+                "devices" => cli::list_devices(),
+                "launch" => {
+                    let target = args.get(2).ok_or_else(|| anyhow::anyhow!("usage: rally connect launch <device> <prompt>"))?;
+                    let prompt = args.get(3).ok_or_else(|| anyhow::anyhow!("missing prompt"))?;
+                    cli::launch(target, prompt, flag("--model"))
+                }
+                "poll" => cli::poll(),
+                _ => {
+                    eprintln!("usage: rally connect setup|devices|launch|poll");
+                    Ok(())
+                }
+            }
+        }
         Some("api-relay") => {
             let mut base_url = None;
             let mut model = None;
