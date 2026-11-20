@@ -263,7 +263,26 @@ Everything we work on stays documented in the repo — see the phase log
 - Tests: `cargo test` — 35 passing (30 + 5).
 - Live check: `opencode models` discovery returned 17 models.
 
-## Phase 15 — Next (planned, not started)
+## Phase 15 — Chat orchestration loop (opencode turns)
+
+**Done.**
+
+- `src/chat.rs` — PandaCode-style process-per-turn: `opencode run -s <ses-id>
+  -m <model> <message>`, streamed chunks, session id for resume.
+- `SessionRuntime::Chat` + `ChatState` (transcript, `reply`, `busy`, `rx`);
+  `Session::is_chat()` / `chat()` / `chat_mut()`.
+- `App::send_chat_message(i, msg)`; Enter in a chat composer sends a turn
+  (busy flag gates repeats); Backspace/Char composer edits only chat sessions.
+- `App::update()` drains the turn channel: token → `reply`, `Done` → push
+  assistant message + status Idle, `Failed` → system error + status Failed.
+- New session ids are `ses_*` so they can be passed to `opencode run -s`.
+- `tests/chat_tests.rs` — 1 live turn test (verified: turn runs and drains;
+  model may be unavailable in this environment, the loop is what is asserted).
+- Tests: `cargo test` — 36 passing, 1 ignored (real opencode smoke).
+- Live check: `opencode run` exits 0/1 as expected; `opencode models` returned
+  17 models earlier (catalog smoke).
+
+## Phase 16 — Next (planned, not started)
 
 Pick the next item when you continue — in priority order:
 

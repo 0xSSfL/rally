@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::app::{App, Mode, ModelPicker, NewSession, RenameState, Step};
-use crate::models::{ApiMsg, Provider, SessionRuntime, SessionStatus};
+use crate::models::{ApiMsg, ChatMsg, Provider, SessionRuntime, SessionStatus};
 
 const SIDEBAR_WIDTH: u16 = 30;
 
@@ -116,6 +116,34 @@ fn draw_main(f: &mut Frame, app: &App, area: Rect) {
                     vec![Line::from(placeholder_text(&s.status, &s.spec.name))],
                     area.height,
                 ),
+                SessionRuntime::Chat(c) => {
+                    lines = bottom(
+                        c.messages
+                            .iter()
+                            .map(|m| match m {
+                                ChatMsg::User(t) => Line::from(Span::styled(
+                                    format!("› {t}"),
+                                    Style::default().fg(Color::Cyan),
+                                )),
+                                ChatMsg::Assistant(t) => Line::from(t.clone()),
+                                ChatMsg::System(t) => Line::from(Span::styled(
+                                    format!("* {t}"),
+                                    Style::default().fg(Color::DarkGray),
+                                )),
+                            })
+                            .collect(),
+                        area.height.saturating_sub(1).max(1),
+                    );
+                    if !c.busy && !c.reply.is_empty() {
+                        lines.push(Line::from(c.reply.clone()));
+                    }
+                    if !app.composer.is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            format!("› {}", app.composer),
+                            Style::default().fg(Color::Cyan),
+                        )));
+                    }
+                }
                 SessionRuntime::Api(ap) => {
                     for msg in &ap.log {
                         match msg {

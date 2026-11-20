@@ -240,6 +240,28 @@ impl App {
                         let _ = cs.writer.take();
                     }
                 }
+                SessionRuntime::Chat(c) => {
+                    loop {
+                        let chunk = c.rx.as_mut().and_then(|rx| rx.try_recv().ok());
+                        match chunk {
+                            Some(ChatChunk::Token(t)) => c.reply.push_str(&t),
+                            Some(ChatChunk::Done) => {
+                                let reply = std::mem::take(&mut c.reply);
+                                c.messages.push(ChatMsg::Assistant(reply));
+                                c.busy = false;
+                                session.status = SessionStatus::Idle;
+                            }
+                            Some(ChatChunk::Failed(m)) => {
+                                c.reply = String::new();
+                                c.messages
+                                    .push(ChatMsg::System(format!("error: {m}")));
+                                c.busy = false;
+                                session.status = SessionStatus::Failed(m);
+                            }
+                            None => break,
+                        }
+                    }
+                }
                 SessionRuntime::Api(ap) => {
                     loop {
                         let chunk = match ap.rx.as_mut() {
@@ -345,9 +367,20 @@ impl App {
             return;
         }
         if key.code == KeyCode::Enter {
-            // Enter submits the composer on API sessions; on CLI sessions it
-            // goes to the pane via the generic routing below.
             if let Some(i) = self.focus {
+                // Chat sessions: Enter sends the composer as a new turn via
+                // `opencode run -s <session>` (resumes the conversation).
+                if self.sessions[i].is_chat() {
+                    let busy = self.sessions[i].chat().is_some_and(|c| c.busy);
+                    if !busy {
+                        let msg = std::mem::take(&mut self.composer);
+                        if !msg.trim().is_empty() {
+                            self.send_chat_message(i, msg);
+                        }
+                    }
+                    return;
+                }
+                // API sessions: same composer path.
                 if self.sessions[i].is_api() {
                     if !self.sessions[i].api_busy() {
                         let msg = std::mem::take(&mut self.composer);
@@ -355,6 +388,23 @@ impl App {
                             self.send_api_message(i, msg);
                         }
                     }
+                    return;
+                }
+            }
+        }
+        // Composer typing goes to chat sessions while a turn runs.
+        if let KeyCode::Char(c) = key.code {
+            if let Some(i) = self.focus {
+                if self.sessions[i].is_chat() {
+                    self.composer.push(c);
+                    return;
+                }
+            }
+        }
+        if key.code == KeyCode::Backspace {
+            if let Some(i) = self.focus {
+                if self.sessions[i].is_chat() {
+                    self.composer.pop();
                     return;
                 }
             }
@@ -618,7 +668,7 @@ impl App {
             .filter(|c| !c.trim().is_empty())
             .or_else(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()));
         let spec = SessionSpec {
-            id: util::new_id(),
+            id: format!("ses_{}", util::new_id()),
             name: provider.name.clone(),
             kind: match provider.kind {
                 ProviderKind::Api => SessionKind::Api,
@@ -822,6 +872,25 @@ impl App {
     }
 
     // ---------- API send ----------
+
+    pub fn send_chat_message(&mut self, i: usize, msg: String) {
+        let spec = self.sessions[i].spec.clone();
+        match crate::chat::start_turn(&spec, msg) {
+            Ok(state) => {
+                self.sessions[i].status = SessionStatus::Running;
+                if let SessionRuntime::Chat(c) = &mut self.sessions[i].runtime {
+                    *c = state;
+                }
+            }
+            Err(e) => {
+                if let SessionRuntime::Chat(c) = &mut self.sessions[i].runtime {
+                    c.messages.push(ChatMsg::System(format!("turn failed: {e:#}")));
+                    c.busy = false;
+                }
+                self.sessions[i].status = SessionStatus::Failed(format!("{e:#}"));
+            }
+        }
+    }
 
     fn send_api_message(&mut self, i: usize, msg: String) {
         let provider = self.provider(&self.sessions[i].spec.provider_id).cloned();
