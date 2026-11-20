@@ -175,29 +175,40 @@ Everything we work on stays documented in the repo — see the phase log
 - Note: rally must be installed on the machine (it runs there); the key
   env var must exist on the machine (the HTTP call happens there).
 
-## Phase 10 — Next (planned, not started)
+## Phase 10 — Docs sync
+
+**Done.**
+
+- Corrected stale docs: test count 22 → 24 in `AGENTS.md`, main checkout
+  path `~/Work/rally` → `~/work/personal/rally`, and `context.md` status
+  (Phases 0–10 done).
+- Pruned the roadmap: removed "Remote API sessions" (Phase 9) and
+  "Import opencode.json providers" (Phase 7), which were already shipped.
+- Added `docs/superpowers/plans/2026-11-20-rally-phases-10-16.md` — the
+  implementation plan for the remaining phases.
+- Tests: `cargo test` — 24 passing (8 unit + 4 app + 5 config + 3 pty +
+  4 ssh_config).
+
+## Phase 11 — Next (planned, not started)
 
 Pick the next item when you continue — in priority order:
 
-1. **Remote API sessions** — API chats could run on SSH machines, not just local.
-2. **Session rename** (`ctrl+r`) — rename a session in the sidebar.
-3. **Attach to running agents** — on servers, rally could notice an existing
-   agent process instead of always spawning new ones.
-4. **Teams/architect** — spawn several agents (mixed machines) to work in
-   parallel on one project.
-5. **Scrollback navigation** — page up/down in CLI panes (vt100 scrollback).
-6. **Import opencode.json providers** — read `~/.config/opencode/opencode.json`
-   and offer its API providers in the provider picker.
-7. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input
+1. **Session rename** (`ctrl+r`) — rename a session in the sidebar.
+2. **Scrollback navigation** — page up/down in CLI panes (vt100 scrollback).
+3. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input
    tests in the pty.
-8. **Docs polish** — README improvements.
-9. **Status refresh polish** — heartbeat/`Disconnected` handling for remote panes.
+4. **Attach to running agents (tmux)** — notice agents running inside tmux on
+   local/SSH machines and attach instead of spawning new ones.
+5. **Teams/architect** — spawn several agents (mixed machines) from a team
+   definition to work in parallel on one project.
+6. **Status refresh polish** — heartbeat/`Disconnected` handling for remote panes.
+7. **Docs polish** — README improvements.
 
 ---
 
 ### How we validated
 
-- `cargo test` — 22 tests (unit: api parser, ssh args, shell quoting;
+- `cargo test` — 24 tests (unit: api parser, ssh args, shell quoting;
   integration: ssh config parse, config roundtrips, pty spawn + screen
   readback, app session lifecycle, key routing).
 - TUI smoke via a Python pty driver: draws UI, live OpenCode pane, ctrl+q exit,

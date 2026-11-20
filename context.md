@@ -44,9 +44,9 @@ fast, one app that connects all your agents — locally and on your servers.
 
 ## Status
 
-- Done: Phases 0–8 (see PHASES.md).
-- Phase 9 in progress: remote API sessions.
-- Phase 10 (Next): the roadmap in PHASES.md ("Next (planned)").
+- Done: Phases 0–10 (see PHASES.md).
+- Phase 11 (Next): session rename (`ctrl+r`); the full roadmap is in
+  PHASES.md ("Next (planned)").
 
 ## Key files
 
