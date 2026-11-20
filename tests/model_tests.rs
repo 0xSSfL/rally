@@ -1,4 +1,4 @@
-//! Model catalog + picker tests (ported from PandaCode's model system).
+//! Model catalog + picker tests (ported from RallyCode's model system).
 
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
