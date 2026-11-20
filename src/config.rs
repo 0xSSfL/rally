@@ -48,7 +48,10 @@ impl Rally {
         }
 
         let providers = providers::merge_providers(
-            providers::built_in_providers(),
+            providers::merge_providers(
+                providers::built_in_providers(),
+                providers::import_opencode_providers(),
+            ),
             providers::load_user_providers(&dir.join("providers.json")),
         );
 
