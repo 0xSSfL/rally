@@ -459,12 +459,15 @@ Everything we work on stays documented in the repo — see the phase log
 - Design: `docs/superpowers/specs/2026-11-20-rally-connect-design.md`.
 - Tests: `cargo test` passing; `tests/relay_tests.rs` (register/devices/encrypted
   roundtrip) and `tests/pipeline_tests.rs` (full launch → remote run → stream).
+- After the engine swap in Phase 25, this code is preserved under
+  `old-rally/src/connect/` as a porting reference; it is not part of the new
+  engine binary yet.
 
 ## Phase 25 — Login environments come from Connect devices
 
-**Done (local, awaiting validation).**
+**Done.** Merged into `main` via PR #26.
 
-- Login environment list now uses **Connect relay devices** as the source of
+- Login environment list uses **Connect relay devices** as the source of
   truth instead of SSH hosts: `rally connect setup` reports installed agent
   CLIs (`harnesses`), the relay tracks presence (`last_seen`, refreshed on
   poll), and devices seen in the last 15 s show as online with agent counts.
@@ -473,9 +476,60 @@ Everything we work on stays documented in the repo — see the phase log
   that environment is selected; chat reconciliation never prunes mirrors.
 - Test: `tests/connect_env_tests.rs` (devices are the env source, presence
   tracks `serve`). Full suite passing.
-- NOT committed/pushed — pending human validation.
+- After the engine swap, this code is preserved under `old-rally/` as a
+  porting reference; the new engine still seeds environments from
+  `~/.ssh/config`.
 
-## Phase 26 — Next (planned, not started)
+## Phase 26 — Persistent left panel + prefix keys (feat/rally-ui)
+
+Retrofitted the TUI with a persistent left panel and leader-key navigation.
+This replaces the old floating/right sidebar overlay.
+
+- **Environment model** — `crates/rally-tui/src/context/environment.rs`:
+  local machine + machines parsed from `~/.ssh/config` (wildcards skipped),
+  exposed on `AppContext` with `active_machine()` / `set_active_machine()`.
+- **Sidebar sections** — Environments + Sessions (active rows marked) added
+  above the existing Session/Context/MCP/LSP/Diff sections in `sidebar.rs`.
+- **Left layout** — `panel_layout()` splits the terminal into a fixed 42-col
+  left panel + main pane; used by both `SessionView` and `HomeView`, so the
+  panel is visible from launch (the earlier build only had it in sessions).
+- **Click routing** — clicking an environment switches it; clicking a session
+  opens it (`app.rs` matches on `SidebarRow`).
+- **Prefix keys** — `ctrl+b` added as a second leader trigger (alongside the
+  existing `ctrl+x`); `?` opens help. Reused the existing leader system rather
+  than adding duplicate state.
+- **Docs** — README "Left panel & prefix keys"; design + plan in
+  `docs/superpowers/`.
+- Files changed: `context/environment.rs` (new), `context/mod.rs`,
+  `context/app_context.rs`, `components/sidebar.rs`, `components/session.rs`,
+  `components/home.rs`, `components/mod.rs`, `app/app.rs`, `README.md`.
+- Tests: `cargo test --workspace` — all pass except a pre-existing parallel
+  env-var race in prompt tests (single-threaded: 16/16 pass). New tests:
+  environment parsing, sidebar sections, panel layout/click routing, home
+  panel, prefix helpers.
+- Release build clean (`cargo build --release`); startup ~8 ms.
+- Validated by the human, then committed and pushed as PR #25.
+
+## Phase 27 — Current environment in panel + switch command (feat/rally-ui)
+
+- **Current env only** — the left panel no longer lists every machine. The
+  `Environment` section at the top shows a single row: the machine Rally was
+  entered with. Inactive machines are not rendered.
+- **Switch command** — `/env` (aliases `/environment`, `/machine`) and the
+  `ctrl+b` → `e` leader key open a new `EnvironmentSelectDialog`. Up/Down move,
+  Enter applies via `AppContext::set_active_machine`, Esc cancels. Pickers are
+  built from the same `EnvironmentContext` machines as before, so no new config
+  source was introduced.
+- Files changed: `components/sidebar.rs`, `components/dialogs/environment_select.rs`
+  (new), `components/dialogs/mod.rs`, `components/mod.rs`, `command.rs`,
+  `app/app.rs`, `README.md`, plus tests.
+- Tests: new `sidebar_shows_only_current_environment`, `environment_switch_tests`
+  (3 tests) — all pass. Full suite passes except the pre-existing timing-flaky
+  prompt autocomplete test `tab_autocomplete_uses_first_candidate`, which also
+  poisons the test mutex and cascades into two more failures.
+- Build: release build verified by the human; committed and pushed as PR #25.
+
+## Phase 28 — Next (planned, not started)
 Pick the next item when you continue — in priority order:
 
 1. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input

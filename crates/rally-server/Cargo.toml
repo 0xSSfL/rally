@@ -1,0 +1,36 @@
+[package]
+name = "rally-server"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+rally-core = { path = "../rally-core" }
+rally-agent = { path = "../rally-agent" }
+rally-provider = { path = "../rally-provider" }
+rally-session = { path = "../rally-session" }
+rally-storage = { path = "../rally-storage" }
+rally-types = { path = "../rally-types" }
+rally-config = { path = "../rally-config" }
+rally-mcp = { path = "../rally-mcp" }
+rally-plugin = { path = "../rally-plugin" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+axum = { version = "0.8", features = ["ws"] }
+axum-extra = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+tokio-stream = { workspace = true, features = ["sync"] }
+tokio-tungstenite = "0.26"
+dirs = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+once_cell = { workspace = true }
+portable-pty = { workspace = true }

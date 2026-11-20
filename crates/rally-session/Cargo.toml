@@ -1,0 +1,37 @@
+[package]
+name = "rally-session"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+rally-core = { path = "../rally-core" }
+rally-types = { path = "../rally-types" }
+rally-storage = { path = "../rally-storage" }
+rally-provider = { path = "../rally-provider" }
+rally-tool = { path = "../rally-tool" }
+rally-mcp = { path = "../rally-mcp" }
+rally-lsp = { path = "../rally-lsp" }
+rally-plugin = { path = "../rally-plugin" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+futures = { workspace = true }
+regex = { workspace = true }
+dirs = { workspace = true }
+glob = { workspace = true }
+reqwest = { workspace = true }
+sqlx = { workspace = true }
+url = { workspace = true }
+base64 = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+async-trait = { workspace = true }
