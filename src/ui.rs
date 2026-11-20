@@ -28,6 +28,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Mode::Rename(r) => draw_rename(f, area, r),
         Mode::ModelPicker(p) => draw_model_picker(f, area, p),
         Mode::MachinePicker(p) => draw_machine_picker(f, area, p),
+        Mode::Startup => draw_login(f, area, &app.startup),
     }
 }
 
@@ -516,6 +517,116 @@ fn draw_model_picker(f: &mut Frame, area: Rect, p: &ModelPicker) {
         Style::default().fg(Color::DarkGray),
     )));
     draw_modal(f, area, block_area, inner, " model ", lines);
+}
+
+// ---------- login / startup screen ----------
+
+const LOGO: &str = include_str!("../assets/0xSSfL.txt");
+
+fn draw_login(f: &mut Frame, area: Rect, s: &crate::app::Startup) {
+    use crate::app::StartupStep;
+    let palette = palette();
+    let width = (area.width.saturating_sub(4)).min(64);
+    let height = (area.height.saturating_sub(4)).min(24);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let block_area = Rect::new(x, y, width, height);
+    let inner = Rect::new(
+        block_area.x + 1,
+        block_area.y + 1,
+        block_area.width.saturating_sub(2),
+        block_area.height.saturating_sub(2),
+    );
+
+    let mut lines: Vec<Line> = Vec::new();
+    for logo_line in LOGO.lines() {
+        lines.push(Line::from(Span::styled(
+            format!("  {logo_line}"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(""));
+
+    if s.step == StartupStep::Environment {
+        lines.push(Line::from(Span::styled(
+            " select environment ",
+            Style::default().fg(palette.text).add_modifier(Modifier::BOLD),
+        )));
+        for (i, m) in s.machines.iter().enumerate() {
+            let status = if m.available {
+                format!("{} agent(s)", m.providers.len())
+            } else {
+                "offline".to_string()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if i == s.env_index { "› " } else { "  " },
+                    Style::default().fg(palette.accent),
+                ),
+                Span::styled(
+                    format!("{:<20} {}", m.name, status),
+                    if i == s.env_index {
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else if m.available {
+                        Style::default().fg(palette.text)
+                    } else {
+                        Style::default().fg(palette.muted)
+                    },
+                ),
+            ]));
+        }
+        lines.push(Line::from(Span::styled(
+            "↑/↓ navigate · enter connect · esc skip",
+            Style::default().fg(palette.muted),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            " select provider ",
+            Style::default().fg(palette.text).add_modifier(Modifier::BOLD),
+        )));
+        if s.providers.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  no agents on this environment",
+                Style::default().fg(palette.muted),
+            )));
+        }
+        for (i, p) in s.providers.iter().enumerate() {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if i == s.provider_index { "› " } else { "  " },
+                    Style::default().fg(palette.accent),
+                ),
+                Span::styled(
+                    p.clone(),
+                    if i == s.provider_index {
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(palette.text)
+                    },
+                ),
+            ]));
+        }
+        lines.push(Line::from(Span::styled(
+            "↑/↓ navigate · enter open chats · esc skip",
+            Style::default().fg(palette.muted),
+        )));
+    }
+
+    f.render_widget(Clear, block_area);
+    f.render_widget(
+        Block::default()
+            .title(" rally ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(palette.accent)),
+        block_area,
+    );
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
 // ---------- machine picker overlay ----------

@@ -23,6 +23,7 @@ pub mod catalog;
 pub mod chat;
 pub mod chat_detect;
 pub mod config;
+pub mod environment;
 pub mod models;
 pub mod pty_session;
 pub mod providers;

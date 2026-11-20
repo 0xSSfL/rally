@@ -26,6 +26,25 @@ pub struct App {
     pub quit: bool,
     /// When set, only this machine's sessions are shown/focused.
     pub active_machine: Option<String>,
+    /// When set, only this provider's chats/sessions are shown.
+    pub active_provider: Option<String>,
+    /// Login/startup flow state — environment, then provider.
+    pub startup: Startup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupStep {
+    Environment,
+    Provider,
+    Done,
+}
+
+pub struct Startup {
+    pub step: StartupStep,
+    pub env_index: usize,
+    pub provider_index: usize,
+    pub machines: Vec<crate::environment::MachineStatus>,
+    pub providers: Vec<String>,
 }
 
 pub enum Mode {
@@ -36,6 +55,8 @@ pub enum Mode {
     ModelPicker(ModelPicker),
     /// Server/machine switcher (ctrl+s).
     MachinePicker(MachinePicker),
+    /// Login screen: pick environment, then provider.
+    Startup,
 }
 
 pub struct MachinePicker {
@@ -83,6 +104,22 @@ impl App {
         App::new_at(&Rally::dir_for())
     }
 
+    /// Enter the login flow: check which environments and agents are
+    /// reachable, then show the logo banner and let the user pick.
+    pub fn begin_login(&mut self) {
+        self.startup.machines =
+            crate::environment::check_all(&self.rally.machines, &self.rally.providers);
+        // Default to the first available environment.
+        self.startup.env_index = self
+            .startup
+            .machines
+            .iter()
+            .position(|m| m.available)
+            .unwrap_or(0);
+        self.startup.step = StartupStep::Environment;
+        self.mode = Mode::Startup;
+    }
+
     pub fn new_at(dir: &Path) -> Result<App> {
         let rally = Rally::load_at(dir)?;
         let mut app = App {
@@ -95,6 +132,14 @@ impl App {
             last_resized: (0, 0),
             quit: false,
             active_machine: None,
+            active_provider: None,
+            startup: Startup {
+                step: StartupStep::Environment,
+                env_index: 0,
+                provider_index: 0,
+                machines: Vec::new(),
+                providers: Vec::new(),
+            },
         };
         // Drop chats persisted by older versions: they belong to opencode and
         // go stale the moment a chat is deleted there. Do this *before*
@@ -283,15 +328,21 @@ impl App {
             .unwrap_or_else(|| id.to_string())
     }
 
-    /// Session indices visible with the current machine filter.
+    /// Session indices visible with the current environment/provider filters.
     pub fn visible_indices(&self) -> Vec<usize> {
         self.sessions
             .iter()
             .enumerate()
             .filter(|(_, s)| {
-                self.active_machine
+                let machine_ok = self
+                    .active_machine
                     .as_deref()
-                    .is_none_or(|m| s.spec.machine_id == m)
+                    .is_none_or(|m| s.spec.machine_id == m);
+                let provider_ok = self
+                    .active_provider
+                    .as_deref()
+                    .is_none_or(|p| s.spec.provider_id == p);
+                machine_ok && provider_ok
             })
             .map(|(i, _)| i)
             .collect()
@@ -444,8 +495,61 @@ impl App {
             self.model_picker_key(key);
         } else if matches!(self.mode, Mode::MachinePicker(_)) {
             self.machine_picker_key(key);
+        } else if matches!(self.mode, Mode::Startup) {
+            self.startup_key(key);
         } else {
             self.normal_key(key);
+        }
+    }
+
+    fn startup_key(&mut self, key: Key) {
+        match key.code {
+            KeyCode::Up => {
+                if self.startup.step == StartupStep::Environment {
+                    if self.startup.env_index > 0 {
+                        self.startup.env_index -= 1;
+                    }
+                } else if self.startup.provider_index > 0 {
+                    self.startup.provider_index -= 1;
+                }
+            }
+            KeyCode::Down => {
+                if self.startup.step == StartupStep::Environment {
+                    let n = self.startup.machines.len().max(1);
+                    self.startup.env_index = (self.startup.env_index + 1) % n;
+                } else {
+                    let n = self.startup.providers.len().max(1);
+                    self.startup.provider_index = (self.startup.provider_index + 1) % n;
+                }
+            }
+            KeyCode::Enter => {
+                if self.startup.step == StartupStep::Environment {
+                    // "Connect" — select the environment and show its agents.
+                    if let Some(m) = self.startup.machines.get(self.startup.env_index) {
+                        if !m.available {
+                            return;
+                        }
+                        self.active_machine = Some(m.machine_id.clone());
+                        self.startup.providers = m.providers.clone();
+                        self.startup.provider_index = 0;
+                        self.startup.step = StartupStep::Provider;
+                    }
+                } else {
+                    // Pick the provider, then show its chats.
+                    if let Some(id) = self.startup.providers.get(self.startup.provider_index) {
+                        self.active_provider = Some(id.clone());
+                    }
+                    self.startup.step = StartupStep::Done;
+                    self.mode = Mode::Normal;
+                    self.focus = self.visible_indices().first().copied();
+                }
+            }
+            KeyCode::Esc => {
+                self.startup.step = StartupStep::Done;
+                self.mode = Mode::Normal;
+                self.focus = self.visible_indices().first().copied();
+            }
+            _ => {}
         }
     }
 
