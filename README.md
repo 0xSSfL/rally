@@ -32,7 +32,9 @@ and works entirely with your existing tools and config files.
   `command` (and `env` vars), or as an API provider.
 - **Local + remote sessions.** Machines come from `~/.ssh/config` (hosts like
   `scrap`, `zsync`, `AI`...). When you pick a machine for a session, the agent
-  runs there: rally spawns `ssh` and the provider's command on the server.
+  runs there: rally spawns `ssh` and the provider's command in a login shell
+  (`bash -lc`), so the server's `~/.profile` PATH applies — agents installed
+  in `~/.local/bin`, `~/.opencode/bin`, etc. are found.
 - **Remote API sessions.** Your OpenAI-compatible agents run on your servers:
   rally spawns `ssh <host> rally api-relay ...` (rally must be installed on
   the machine; the key env var must exist there).

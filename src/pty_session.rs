@@ -146,6 +146,14 @@ pub fn ssh_args(ssh: &SshTarget) -> Vec<String> {
 }
 
 /// Build the shell command run on the remote side of ssh.
+///
+/// `ssh host '<cmd>'` runs the command in a non-interactive, non-login
+/// shell, so the user's profile is not sourced and PATH entries such as
+/// `~/.local/bin` or `~/.opencode/bin` are missing. Run the command in a
+/// login shell so `~/.profile` (and therefore the user's PATH) applies.
+///
+/// Note: shell functions/aliases from `.bashrc` are not loaded; providers
+/// that need extra flags should put them in `command` explicitly.
 fn remote_command(cmd: &[String], cwd: Option<&str>) -> String {
     let mut s = String::new();
     if let Some(c) = cwd.filter(|c| !c.trim().is_empty()) {
@@ -156,7 +164,7 @@ fn remote_command(cmd: &[String], cwd: Option<&str>) -> String {
         s.push_str(&shell_quote(part));
         s.push(' ');
     }
-    s.trim_end().to_string()
+    format!("bash -lc {}", shell_quote(s.trim_end()))
 }
 
 fn shell_quote(s: &str) -> String {
@@ -175,13 +183,28 @@ mod tests {
     }
 
     #[test]
-    fn remote_command_cd_and_exec() {
+    fn remote_command_runs_in_login_shell() {
         let cmd = vec!["claude".to_string()];
+        // `ssh host 'cmd'` runs a non-interactive, non-login shell, so the
+        // user's PATH (~/.local/bin, ~/.opencode/bin, …) is missing.
+        // Wrap the command in a login bash.
         assert_eq!(
             remote_command(&cmd, Some("/srv/app")),
-            "cd '/srv/app'; exec 'claude'"
+            "bash -lc 'cd '\\''/srv/app'\\''; exec '\\''claude'\\'''"
         );
-        assert_eq!(remote_command(&cmd, None), "exec 'claude'");
+        assert_eq!(
+            remote_command(&cmd, None),
+            "bash -lc 'exec '\\''claude'\\'''"
+        );
+    }
+
+    #[test]
+    fn remote_command_quotes_paths_with_spaces() {
+        let cmd = vec!["codex".to_string()];
+        assert_eq!(
+            remote_command(&cmd, Some("/path/with space")),
+            "bash -lc 'cd '\\''/path/with space'\\''; exec '\\''codex'\\'''"
+        );
     }
 
     #[test]
