@@ -1,0 +1,541 @@
+//! Application state: sessions, focus, key handling.
+
+use std::io::Write;
+use std::path::Path;
+use std::sync::mpsc;
+
+use anyhow::Result;
+use ratatui::crossterm::event::{KeyEvent as Key, KeyCode};
+use portable_pty::PtySize;
+use std::num::NonZeroU16;
+
+use crate::api;
+use crate::config::Rally;
+use crate::models::*;
+use crate::pty_session;
+use crate::util;
+
+pub struct App {
+    pub rally: Rally,
+    pub sessions: Vec<Session>,
+    pub focus: Option<usize>,
+    pub mode: Mode,
+    pub composer: String,
+    pub term_size: (u16, u16),
+    pub last_resized: (u16, u16),
+    pub quit: bool,
+}
+
+pub enum Mode {
+    Normal,
+    NewSession(NewSession),
+}
+
+pub struct NewSession {
+    pub step: Step,
+    pub machine_idx: usize,
+    pub provider_idx: usize,
+    pub cwd: String,
+}
+
+pub enum Step {
+    Machine,
+    Provider,
+    Cwd,
+    Confirm,
+}
+
+impl App {
+    pub fn new() -> Result<App> {
+        App::new_at(&Rally::dir_for())
+    }
+
+    pub fn new_at(dir: &Path) -> Result<App> {
+        let rally = Rally::load_at(dir)?;
+        let mut app = App {
+            rally,
+            sessions: Vec::new(),
+            focus: None,
+            mode: Mode::Normal,
+            composer: String::new(),
+            term_size: (80, 24),
+            last_resized: (0, 0),
+            quit: false,
+        };
+        app.load_runtime_sessions();
+        if !app.sessions.is_empty() {
+            app.focus = Some(0);
+        }
+        Ok(app)
+    }
+
+    /// Spawn runtime state for every persisted session.
+    fn load_runtime_sessions(&mut self) {
+        for spec in self.rally.sessions.clone() {
+            let machine = self
+                .rally
+                .machines
+                .iter()
+                .find(|m| m.id == spec.machine_id)
+                .cloned();
+            let provider = self
+                .rally
+                .providers
+                .iter()
+                .find(|p| p.id == spec.provider_id)
+                .cloned();
+            let (runtime, status) = match (provider, machine) {
+                (Some(provider), _) if provider.is_api() => (
+                    SessionRuntime::Api(ApiState {
+                        log: Vec::new(),
+                        reply: String::new(),
+                        rx: None,
+                    }),
+                    SessionStatus::Idle,
+                ),
+                (Some(provider), Some(machine)) => {
+                    match pty_session::spawn_cli_session(&spec, &provider, &machine) {
+                        Ok(cs) => (SessionRuntime::Cli(Some(cs)), SessionStatus::Running),
+                        Err(e) => (
+                            SessionRuntime::Cli(Some(CliState {
+                                screen: None,
+                                writer: None,
+                                master: None,
+                                child: None,
+                            })),
+                            SessionStatus::Failed(format!("{}: {e:#}", provider.id)),
+                        ),
+                    }
+                }
+                (Some(_), None) => (
+                    SessionRuntime::Cli(None),
+                    SessionStatus::Disconnected,
+                ),
+                (None, _) => (
+                    SessionRuntime::Cli(None),
+                    SessionStatus::Failed(format!(
+                        "missing provider: {}",
+                        spec.provider_id
+                    )),
+                ),
+            };
+            self.sessions.push(Session {
+                spec,
+                status,
+                runtime,
+            });
+        }
+    }
+
+    // ---------- lookups ----------
+
+    pub fn provider(&self, id: &str) -> Option<&Provider> {
+        self.rally.providers.iter().find(|p| p.id == id)
+    }
+
+    pub fn machine(&self, id: &str) -> Option<&Machine> {
+        self.rally.machines.iter().find(|m| m.id == id)
+    }
+
+    pub fn focused_session(&self) -> Option<&Session> {
+        self.focus.and_then(|i| self.sessions.get(i))
+    }
+
+    pub fn machine_name(&self, id: &str) -> String {
+        self.machine(id)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    // ---------- sizes ----------
+
+    pub fn set_size(&mut self, w: u16, h: u16) {
+        self.term_size = (w, h);
+        self.resize_sessions();
+    }
+
+    fn resize_sessions(&mut self) {
+        let (w, h) = self.term_size;
+        let (rows, cols) = (h.saturating_sub(2).max(1), w.saturating_sub(30).max(1));
+        if self.last_resized == (rows, cols) {
+            return;
+        }
+        self.last_resized = (rows, cols);
+        let Some(rows_nz) = NonZeroU16::new(rows) else { return };
+        let Some(cols_nz) = NonZeroU16::new(cols) else { return };
+        for session in &mut self.sessions {
+            if let Some(cs) = session.runtime_cli_mut() {
+                if let Some(m) = cs.master.as_ref() {
+                    let _ = m.resize(PtySize {
+                        rows: rows_nz.get(),
+                        cols: cols_nz.get(),
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+                }
+                if let Some(p) = cs.screen.as_ref() {
+                    p.lock().unwrap().set_size(rows_nz, cols_nz);
+                }
+            }
+        }
+    }
+
+    // ---------- update ----------
+
+    pub fn update(&mut self) -> Result<()> {
+        self.resize_sessions();
+        for i in 0..self.sessions.len() {
+            let session = &mut self.sessions[i];
+            match &mut session.runtime {
+                SessionRuntime::Cli(Some(cs)) => {
+                    let exited = cs.child.as_mut().and_then(|c| c.try_wait().ok().flatten());
+                    if let Some(status) = exited {
+                        let code = status.exit_code().to_string();
+                        session.status = if status.success() {
+                            SessionStatus::Idle
+                        } else {
+                            SessionStatus::Failed(format!("exited with status {code}"))
+                        };
+                        let _ = cs.writer.take();
+                    }
+                }
+                SessionRuntime::Api(ap) => {
+                    loop {
+                        let chunk = match ap.rx.as_mut() {
+                            Some(rx) => rx.try_recv().ok(),
+                            None => None,
+                        };
+                        match chunk {
+                            Some(ApiChunk::Token(t)) => ap.reply.push_str(&t),
+                            Some(ApiChunk::Done) => {
+                                let reply = std::mem::take(&mut ap.reply);
+                                ap.log.push(ApiMsg::Assistant(reply));
+                                session.status = SessionStatus::Idle;
+                            }
+                            Some(ApiChunk::Failed(m)) => {
+                                ap.reply = String::new();
+                                ap.log.push(ApiMsg::Assistant(format!("error: {m}")));
+                                session.status = SessionStatus::Failed(m);
+                            }
+                            None => break,
+                        }
+                    }
+                }
+                SessionRuntime::Cli(None) => {}
+            }
+        }
+        Ok(())
+    }
+
+    // ---------- key handling ----------
+
+    pub fn handle_key(&mut self, key: Key) {
+        if matches!(self.mode, Mode::NewSession(_)) {
+            self.wizard_key(key);
+        } else {
+            self.normal_key(key);
+        }
+    }
+
+    fn normal_key(&mut self, key: Key) {
+        if is_ctrl(&key, 'n') {
+            self.mode = Mode::NewSession(new_wizard(&self.rally));
+            return;
+        }
+        if is_ctrl(&key, 'w') {
+            self.close_focused();
+            return;
+        }
+        if is_ctrl(&key, 'q') {
+            self.quit = true;
+            return;
+        }
+        // `q` quits only when nothing is focused; otherwise it goes to the pane.
+        if key.code == KeyCode::Char('q') && self.focus.is_none() {
+            self.quit = true;
+            return;
+        }
+        if key.code == KeyCode::Tab {
+            self.focus_cycle(1);
+            return;
+        }
+        if key.code == KeyCode::BackTab {
+            self.focus_cycle(-1);
+            return;
+        }
+        if key.code == KeyCode::Enter {
+            // Enter submits the composer on API sessions; on CLI sessions it
+            // goes to the pane via the generic routing below.
+            if let Some(i) = self.focus {
+                if self.sessions[i].is_api() {
+                    if !self.sessions[i].api_busy() {
+                        let msg = std::mem::take(&mut self.composer);
+                        if !msg.trim().is_empty() {
+                            self.send_api_message(i, msg);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        // Route to the focused session.
+        if let Some(i) = self.focus {
+            if i >= self.sessions.len() {
+                return;
+            }
+            let session = &mut self.sessions[i];
+            if session.is_cli() {
+                let bytes = cli_key_bytes(&key);
+                if !bytes.is_empty() {
+                    if let Some(cs) = session.runtime_cli_mut() {
+                        if let Some(w) = cs.writer.as_mut() {
+                            let _ = w.write_all(&bytes);
+                            let _ = w.flush();
+                        }
+                    }
+                }
+            } else if session.is_api() {
+                match key.code {
+                    KeyCode::Backspace => {
+                        self.composer.pop();
+                    }
+                    KeyCode::Char(c) => {
+                        self.composer.push(c);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn wizard_key(&mut self, key: Key) {
+        let mut w = match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::NewSession(w) => w,
+            Mode::Normal => return,
+        };
+        let mut end = false;
+        match key.code {
+            KeyCode::Esc => end = true,
+            KeyCode::Up => {
+                if matches!(w.step, Step::Machine) {
+                    w.machine_idx = w.machine_idx.saturating_sub(1);
+                } else if matches!(w.step, Step::Provider) {
+                    w.provider_idx = w.provider_idx.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                if matches!(w.step, Step::Machine) {
+                    let n = self.rally.machines.len().max(1);
+                    w.machine_idx = (w.machine_idx + 1) % n;
+                } else if matches!(w.step, Step::Provider) {
+                    let n = self.rally.providers.len().max(1);
+                    w.provider_idx = (w.provider_idx + 1) % n;
+                }
+            }
+            KeyCode::Enter => match w.step {
+                Step::Machine => w.step = Step::Provider,
+                Step::Provider => w.step = Step::Cwd,
+                Step::Cwd => w.step = Step::Confirm,
+                Step::Confirm => {
+                    let cwd = w.cwd.trim().to_string();
+                    let idx = self.create_session(w.machine_idx, w.provider_idx, Some(cwd));
+                    self.focus = Some(idx);
+                    end = true;
+                }
+            },
+            KeyCode::Char(c) => {
+                if matches!(w.step, Step::Cwd) {
+                    w.cwd.push(c);
+                    while w.cwd.len() > 200 {
+                        w.cwd.pop();
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                if matches!(w.step, Step::Cwd) {
+                    w.cwd.pop();
+                }
+            }
+            _ => {}
+        }
+        if !end {
+            self.mode = Mode::NewSession(w);
+        }
+    }
+
+    // ---------- sessions ----------
+
+    pub fn create_session(&mut self, machine_idx: usize, provider_idx: usize, cwd: Option<String>) -> usize {
+        let machine = self
+            .rally
+            .machines
+            .get(machine_idx)
+            .cloned()
+            .unwrap_or_else(|| Machine {
+                id: LOCAL_MACHINE.to_string(),
+                name: "Local".to_string(),
+                ssh: None,
+            });
+        let provider = self
+            .rally
+            .providers
+            .get(provider_idx)
+            .cloned()
+            .unwrap_or_else(|| {
+                providers::built_in_providers()
+                    .into_iter()
+                    .next()
+                    .unwrap()
+            });
+        let cwd = cwd
+            .filter(|c| !c.trim().is_empty())
+            .or_else(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()));
+        let spec = SessionSpec {
+            id: util::new_id(),
+            name: provider.name.clone(),
+            kind: match provider.kind {
+                ProviderKind::Api => SessionKind::Api,
+                ProviderKind::Cli => SessionKind::Cli,
+            },
+            provider_id: provider.id.clone(),
+            machine_id: machine.id.clone(),
+            cwd,
+            created_at: util::now_secs(),
+        };
+        let (runtime, status) = match provider.kind {
+            ProviderKind::Api => (
+                SessionRuntime::Api(ApiState {
+                    log: Vec::new(),
+                    reply: String::new(),
+                    rx: None,
+                }),
+                SessionStatus::Idle,
+            ),
+            ProviderKind::Cli => match pty_session::spawn_cli_session(&spec, &provider, &machine) {
+                Ok(cs) => (SessionRuntime::Cli(Some(cs)), SessionStatus::Running),
+                Err(e) => (
+                    SessionRuntime::Cli(Some(CliState {
+                        screen: None,
+                        writer: None,
+                        master: None,
+                        child: None,
+                    })),
+                    SessionStatus::Failed(format!("{}: {e:#}", provider.id)),
+                ),
+            },
+        };
+        self.sessions.push(Session {
+            spec,
+            status,
+            runtime,
+        });
+        self.rally.sessions = self.sessions.iter().map(|s| s.spec.clone()).collect();
+        let idx = self.sessions.len() - 1;
+        let _ = self.rally.save_sessions();
+        self.focus = Some(idx);
+        idx
+    }
+
+    pub fn close_session(&mut self, i: usize) {
+        if i >= self.sessions.len() {
+            return;
+        }
+        if let Some(cs) = self.sessions[i].runtime_cli_mut() {
+            if let Some(mut child) = cs.child.take() {
+                let _ = child.kill();
+            }
+            cs.writer.take();
+            cs.master.take();
+            cs.screen.take();
+        }
+        self.sessions.remove(i);
+        if let Some(f) = self.focus.as_mut() {
+            if *f >= self.sessions.len() {
+                *f = if self.sessions.is_empty() {
+                    0
+                } else {
+                    self.sessions.len() - 1
+                };
+                if self.sessions.is_empty() {
+                    self.focus = None;
+                }
+            }
+        }
+        self.rally.sessions = self.sessions.iter().map(|s| s.spec.clone()).collect();
+        let _ = self.rally.save_sessions();
+    }
+
+    pub fn close_focused(&mut self) {
+        if let Some(i) = self.focus {
+            self.close_session(i);
+        }
+    }
+
+    /// Kill every running CLI child (called on quit).
+    pub fn shutdown(&mut self) {
+        for session in &mut self.sessions {
+            if let Some(cs) = session.runtime_cli_mut() {
+                if let Some(mut child) = cs.child.take() {
+                    let _ = child.kill();
+                }
+                cs.writer.take();
+                cs.master.take();
+                cs.screen.take();
+            }
+        }
+    }
+
+    fn focus_cycle(&mut self, delta: isize) {
+        let n = self.sessions.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let cur = self.focus.map(|f| f as isize).unwrap_or(0);
+        self.focus = Some(((cur + delta).rem_euclid(n)) as usize);
+    }
+
+    // ---------- API send ----------
+
+    fn send_api_message(&mut self, i: usize, msg: String) {
+        let provider = self.provider(&self.sessions[i].spec.provider_id).cloned();
+        let messages = match self.sessions[i].runtime_api_mut() {
+            Some(state) => {
+                state.log.push(ApiMsg::User(msg));
+                state.rx = None;
+                state.log.clone()
+            }
+            None => return,
+        };
+        let Some(provider) = provider else {
+            self.sessions[i].status = SessionStatus::Failed(format!(
+                "missing provider: {}",
+                self.sessions[i].spec.provider_id
+            ));
+            return;
+        };
+        if !provider.is_api() {
+            self.sessions[i].status =
+                SessionStatus::Failed(format!("provider {} is not an API provider", provider.id));
+            return;
+        }
+        self.sessions[i].status = SessionStatus::Running;
+        let (tx, rx) = mpsc::channel();
+        if let Some(state) = self.sessions[i].runtime_api_mut() {
+            state.rx = Some(rx);
+        }
+        std::thread::spawn(move || {
+            let _ = api::stream_chat(&provider, &messages, &tx);
+        });
+    }
+}
+
+fn new_wizard(_rally: &Rally) -> NewSession {
+    NewSession {
+        step: Step::Machine,
+        machine_idx: 0,
+        provider_idx: 0,
+        cwd: String::new(),
+    }
+}
+
+use crate::providers;

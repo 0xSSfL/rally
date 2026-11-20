@@ -1,0 +1,309 @@
+//! Rendering: sidebar of sessions, main pane, status bar, wizard.
+
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::Frame;
+
+use crate::app::{App, Mode, NewSession, Step};
+use crate::models::{ApiMsg, Provider, SessionRuntime, SessionStatus};
+
+const SIDEBAR_WIDTH: u16 = 30;
+
+pub fn draw(f: &mut Frame, app: &App) {
+    let area = f.area();
+    let chunks = Layout::new(
+        Direction::Horizontal,
+        [Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(1)],
+    )
+    .split(area);
+    draw_sidebar(f, app, chunks[0]);
+    draw_main(f, app, chunks[1]);
+    draw_status(f, app, area);
+    if let Mode::NewSession(w) = &app.mode {
+        draw_wizard(f, app, area, w);
+    }
+}
+
+// ---------- sidebar ----------
+
+fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
+    let mut lines: Vec<Line> = Vec::new();
+    if app.sessions.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No sessions yet.\nCtrl+N to create one.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for (i, s) in app.sessions.iter().enumerate() {
+            let mut spans = vec![
+                Span::styled(format!("{} ", s.status.icon()), session_style(i, app)),
+                Span::from(s.spec.name.clone()),
+            ];
+            if !s.spec.machine_id.is_empty() && s.spec.machine_id != "local" {
+                spans.push(Span::from(format!(
+                    " · {}",
+                    app.machine_name(&s.spec.machine_id)
+                )));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        "ctrl+n new · ctrl+w close · tab next",
+        Style::default().fg(Color::DarkGray),
+    )));
+    f.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn session_style(i: usize, app: &App) -> Style {
+    let mut style = Style::default();
+    if app.focus == Some(i) {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    if let Some(s) = app.sessions.get(i) {
+        match s.status {
+            SessionStatus::Running => style = style.fg(Color::Green),
+            SessionStatus::Failed(_) => style = style.fg(Color::Red),
+            _ => {}
+        }
+    }
+    style
+}
+
+// ---------- main pane ----------
+
+fn draw_main(f: &mut Frame, app: &App, area: Rect) {
+    let mut lines: Vec<Line> = Vec::new();
+    let mut focused_api = false;
+    if let Some(i) = app.focus {
+        if let Some(s) = app.sessions.get(i) {
+            focused_api = s.is_api();
+            match &s.runtime {
+                SessionRuntime::Cli(Some(cs)) => {
+                    let text = cs
+                        .screen
+                        .as_ref()
+                        .map(|p| p.lock().unwrap().screen().contents())
+                        .unwrap_or_else(|| placeholder_text(&s.status, &s.spec.name));
+                    lines = bottom(
+                        text.lines()
+                            .map(|l| Line::from(l.trim_end_matches('\r').to_string()))
+                            .collect(),
+                        area.height,
+                    );
+                }
+                SessionRuntime::Cli(None) => lines = bottom(
+                    vec![Line::from(placeholder_text(&s.status, &s.spec.name))],
+                    area.height,
+                ),
+                SessionRuntime::Api(ap) => {
+                    for msg in &ap.log {
+                        match msg {
+                            ApiMsg::User(t) => lines.push(Line::from(Span::styled(
+                                format!("› {t}"),
+                                Style::default().fg(Color::Cyan),
+                            ))),
+                            ApiMsg::Assistant(t) => lines.push(Line::from(t.clone())),
+                        }
+                    }
+                    if !ap.reply.is_empty() {
+                        lines.push(Line::from(ap.reply.clone()));
+                    }
+                    lines = bottom(lines, area.height.saturating_sub(1).max(1));
+                }
+            }
+        }
+    }
+    if focused_api {
+        while lines.len() >= area.height as usize {
+            lines.remove(0);
+        }
+        lines.push(Line::from(Span::styled(
+            format!("› {}", app.composer),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    f.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn placeholder_text(status: &SessionStatus, name: &str) -> String {
+    match status {
+        SessionStatus::Failed(m) => m.clone(),
+        _ => format!("starting {name}…"),
+    }
+}
+
+fn bottom<T>(items: Vec<T>, height: u16) -> Vec<T> {
+    let h = height.max(1) as usize;
+    let start = items.len().saturating_sub(h);
+    items.into_iter().skip(start).collect()
+}
+
+// ---------- status bar ----------
+
+fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+    let spans = match app.focused_session() {
+        Some(s) => {
+            let mut v = vec![Span::styled(
+                s.status.label(),
+                Style::default().fg(status_color(&s.status)).add_modifier(Modifier::BOLD),
+            )];
+            v.push(Span::from("  ·  "));
+            v.push(Span::from(s.spec.name.clone()));
+            v.push(Span::from(format!("  ·  {}", s.spec.provider_id)));
+            if !s.spec.machine_id.is_empty() && s.spec.machine_id != "local" {
+                v.push(Span::from(format!("  ·  {}", app.machine_name(&s.spec.machine_id))));
+            }
+            if let Some(cwd) = &s.spec.cwd {
+                v.push(Span::from(format!("  ·  {cwd}")));
+            }
+            v.push(Span::from("      ctrl+q: quit · ctrl+n: new"));
+            v
+        }
+        None => vec![Span::from("no sessions — ctrl+n to create one · ctrl+q: quit")],
+    };
+    let bar = Line::from(spans);
+    f.render_widget(
+        Paragraph::new(bar),
+        Rect::new(area.x, area.bottom() - 1, area.width, 1),
+    );
+}
+
+fn status_color(status: &SessionStatus) -> Color {
+    match status {
+        SessionStatus::Running => Color::Green,
+        SessionStatus::Idle => Color::Cyan,
+        SessionStatus::Failed(_) => Color::Red,
+        SessionStatus::Disconnected => Color::Yellow,
+    }
+}
+
+// ---------- new session wizard ----------
+
+fn draw_wizard(f: &mut Frame, app: &App, area: Rect, w: &NewSession) {
+    let (title, body, footer): (String, Vec<Line>, String) = match w.step {
+        Step::Machine => (
+            "New session — machine".into(),
+            app.rally
+                .machines
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let mut spans = vec![Span::styled(
+                        m.name.clone(),
+                        if i == w.machine_idx {
+                            Style::default().add_modifier(Modifier::REVERSED)
+                        } else {
+                            Style::default()
+                        },
+                    )];
+                    if let Some(ssh) = &m.ssh {
+                        spans.push(Span::from(format!("  [{}:{}]", ssh.host, ssh.port)));
+                    }
+                    Line::from(spans)
+                })
+                .collect(),
+            "↑/↓ navigate · enter select · esc cancel".into(),
+        ),
+        Step::Provider => (
+            "New session — agent".into(),
+            app.rally
+                .providers
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    Line::from(vec![
+                        Span::styled(
+                            p.name.clone(),
+                            if i == w.provider_idx {
+                                Style::default().add_modifier(Modifier::REVERSED)
+                            } else {
+                                Style::default()
+                            },
+                        ),
+                        Span::from("   "),
+                        Span::styled(provider_target(p), Style::default().fg(Color::DarkGray)),
+                    ])
+                })
+                .collect(),
+            "↑/↓ navigate · enter select · esc cancel".into(),
+        ),
+        Step::Cwd => (
+            "New session — cwd".into(),
+            vec![Line::from(vec![Span::styled(
+                format!("{}█", w.cwd),
+                Style::default().fg(Color::Cyan),
+            )])],
+            "type a path · enter create · esc back".into(),
+        ),
+        Step::Confirm => {
+            let machine = app
+                .rally
+                .machines
+                .get(w.machine_idx)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
+            let provider = app
+                .rally
+                .providers
+                .get(w.provider_idx)
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            let cwd = if w.cwd.trim().is_empty() {
+                "(current dir)".to_string()
+            } else {
+                w.cwd.clone()
+            };
+            (
+                "Create session".into(),
+                vec![
+                    Line::from(format!("machine: {machine}")),
+                    Line::from(format!("agent:   {provider}")),
+                    Line::from(format!("cwd:     {cwd}")),
+                ],
+                "enter create · esc cancel".into(),
+            )
+        }
+    };
+    let width = (area.width.saturating_sub(4)).min(70);
+    let height = (body.len() + 4) as u16;
+    let x = area.x + (area.width - width) / 2;
+    let y = area.y + (area.height - height) / 2;
+    let block_area = Rect::new(x, y, width, height);
+    let inner = Rect::new(x + 1, y + 1, width.saturating_sub(2), height.saturating_sub(2));
+    let mut lines: Vec<Line> = vec![Line::from(Span::styled(
+        title,
+        Style::default().add_modifier(Modifier::BOLD),
+    ))];
+    lines.extend(body);
+    lines.push(Line::from(Span::styled(
+        footer,
+        Style::default().fg(Color::DarkGray),
+    )));
+    f.render_widget(
+        Block::default()
+            .title(" new session ")
+            .borders(Borders::ALL),
+        block_area,
+    );
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+fn provider_target(p: &Provider) -> String {
+    if p.is_api() {
+        match &p.api {
+            Some(api) => format!("{}/{}", api.base_url, api.model),
+            None => p.id.clone(),
+        }
+    } else {
+        p.command_or_empty().join(" ")
+    }
+}
