@@ -77,6 +77,55 @@ pub fn start_turn(spec: &SessionSpec, message: String) -> Result<ChatState> {
     })
 }
 
+/// Load an existing opencode session's transcript so opening a detected chat
+/// shows its messages instead of a blank pane.
+pub fn load_transcript(session_id: &str) -> Vec<crate::models::ChatMsg> {
+    use crate::models::ChatMsg;
+    let out = match std::process::Command::new("opencode")
+        .args(["session", "export", session_id])
+        .output()
+    {
+        Ok(o) if o.status.success() => o.stdout,
+        _ => return Vec::new(),
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&out) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let mut messages = Vec::new();
+    if let Some(msgs) = value.get("messages").and_then(|m| m.as_array()) {
+        for msg in msgs {
+            let role = msg.get("info").and_then(|i| i.get("role")).and_then(|r| r.as_str());
+            let text = msg
+                .get("parts")
+                .and_then(|p| p.as_array())
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|p| {
+                            if p.get("type").and_then(|t| t.as_str()) == Some("text") {
+                                p.get("text").and_then(|t| t.as_str()).map(str::to_string)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                continue;
+            }
+            match role {
+                Some("user") => messages.push(ChatMsg::User(text)),
+                Some("assistant") => messages.push(ChatMsg::Assistant(text)),
+                _ => {}
+            }
+        }
+    }
+    messages
+}
+
 /// Kill a running turn.
 pub fn stop_turn(state: &mut ChatState) {
     if let Some(child) = state.child.as_mut() {

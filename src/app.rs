@@ -34,6 +34,8 @@ pub struct App {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupStep {
+    /// Animated logo while environment checks run in the background.
+    Checking,
     Environment,
     Provider,
     Done,
@@ -45,6 +47,13 @@ pub struct Startup {
     pub provider_index: usize,
     pub machines: Vec<crate::environment::MachineStatus>,
     pub providers: Vec<String>,
+    /// Animation frame for the splash.
+    pub frame: u64,
+    /// Notice shown when no environment is online (work locally).
+    pub notice: Option<String>,
+    /// Receives the result of the background environment check.
+    #[allow(clippy::type_complexity)]
+    pub rx: Option<mpsc::Receiver<Vec<crate::environment::MachineStatus>>>,
 }
 
 pub enum Mode {
@@ -107,17 +116,47 @@ impl App {
     /// Enter the login flow: check which environments and agents are
     /// reachable, then show the logo banner and let the user pick.
     pub fn begin_login(&mut self) {
-        self.startup.machines =
-            crate::environment::check_all(&self.rally.machines, &self.rally.providers);
-        // Default to the first available environment.
-        self.startup.env_index = self
-            .startup
-            .machines
-            .iter()
-            .position(|m| m.available)
-            .unwrap_or(0);
-        self.startup.step = StartupStep::Environment;
+        // Spawn the environment check in the background so the TUI draws
+        // instantly with an animated logo. Results arrive via update().
+        let machines = self.rally.machines.clone();
+        let providers = self.rally.providers.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::environment::check_all(&machines, &providers));
+        });
+        self.startup.rx = Some(rx);
+        self.startup.step = StartupStep::Checking;
+        self.startup.frame = 0;
+        self.startup.notice = None;
         self.mode = Mode::Startup;
+    }
+
+    /// Called each frame: drain the background check result and advance the
+    /// login flow (or fall back to local-only with a notice).
+    fn update_login(&mut self) {
+        self.startup.frame = self.startup.frame.wrapping_add(1);
+        if self.startup.step != StartupStep::Checking {
+            return;
+        }
+        let result = self.startup.rx.as_mut().and_then(|rx| rx.try_recv().ok());
+        let Some(statuses) = result else { return };
+        self.startup.rx = None;
+        let online: Vec<_> = statuses.into_iter().filter(|m| m.available).collect();
+        if online.is_empty() {
+            self.startup.notice = Some("no online environments — working locally".to_string());
+            self.active_machine = Some(crate::models::LOCAL_MACHINE.to_string());
+            self.active_provider = None;
+            self.startup.step = StartupStep::Done;
+            self.mode = Mode::Normal;
+            self.focus = self.visible_indices().first().copied();
+        } else {
+            self.startup.machines = online;
+            self.startup.env_index = 0;
+            self.startup.step = StartupStep::Environment;
+            // Chats are detected only for the hosts that are online. Still
+            // background work, but bounded now that we know who is reachable.
+            self.detect_chats();
+        }
     }
 
     pub fn new_at(dir: &Path) -> Result<App> {
@@ -139,6 +178,9 @@ impl App {
                 provider_index: 0,
                 machines: Vec::new(),
                 providers: Vec::new(),
+                frame: 0,
+                notice: None,
+                rx: None,
             },
         };
         // Drop chats persisted by older versions: they belong to opencode and
@@ -146,8 +188,8 @@ impl App {
         // spawning runtimes so deleted chats are not reopened as panes.
         app.drop_persisted_chats();
         app.load_runtime_sessions();
-        // Chats panel: detect the live opencode chats (never persisted).
-        app.detect_chats();
+        // Chat detection is deferred to the background login check so the
+        // TUI draws instantly (detect_chats runs from update_login).
         if !app.sessions.is_empty() {
             app.focus = Some(0);
         }
@@ -173,7 +215,25 @@ impl App {
     /// opencode and are never persisted to `rally.json`, so deleting one in
     /// opencode makes it disappear from rally on the next refresh.
     pub fn detect_chats(&mut self) {
-        let machines = self.rally.machines.clone();
+        // Only query hosts known to be online (from the background check).
+        let online: Vec<String> = if self.startup.machines.is_empty() {
+            // No check has run yet (e.g. from the wizard): use all machines.
+            self.rally.machines.iter().map(|m| m.id.clone()).collect()
+        } else {
+            self.startup
+                .machines
+                .iter()
+                .filter(|m| m.available)
+                .map(|m| m.machine_id.clone())
+                .collect()
+        };
+        let machines: Vec<crate::models::Machine> = self
+            .rally
+            .machines
+            .iter()
+            .filter(|m| online.contains(&m.id))
+            .cloned()
+            .collect();
         let mut detected: Vec<(crate::chat_detect::DetectedChat, String)> = Vec::new();
         for machine in &machines {
             if let Ok(chats) = crate::chat_detect::detect_opencode_chats(machine) {
@@ -182,13 +242,8 @@ impl App {
         }
         detected.sort_by(|a, b| b.0.updated.cmp(&a.0.updated));
 
-        // Reconcile: drop chat sessions that no longer exist in opencode.
-        // Machines we couldn't reach are left untouched.
-        let reachable: Vec<String> = machines
-            .iter()
-            .filter(|m| crate::chat_detect::detect_opencode_chats(m).is_ok())
-            .map(|m| m.id.clone())
-            .collect();
+        // Reconcile: drop chat sessions that no longer exist on online hosts.
+        let reachable: Vec<String> = machines.iter().map(|m| m.id.clone()).collect();
         self.sessions.retain(|s| {
             s.spec.kind != SessionKind::Chat
                 || !reachable.contains(&s.spec.machine_id)
@@ -368,8 +423,10 @@ impl App {
         let mut done = false;
         match key.code {
             KeyCode::Esc => done = true,
-            KeyCode::Up => p.index = p.index.saturating_sub(1),
-            KeyCode::Down => p.index = (p.index + 1).min(p.options.len().saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') => p.index = p.index.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                p.index = (p.index + 1).min(p.options.len().saturating_sub(1))
+            }
             KeyCode::Enter => {
                 self.active_machine = p.selected().map(str::to_string);
                 self.focus = self.visible_indices().first().copied();
@@ -418,6 +475,7 @@ impl App {
     // ---------- update ----------
 
     pub fn update(&mut self) -> Result<()> {
+        self.update_login();
         self.resize_sessions();
         for i in 0..self.sessions.len() {
             let session = &mut self.sessions[i];
@@ -504,7 +562,7 @@ impl App {
 
     fn startup_key(&mut self, key: Key) {
         match key.code {
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 if self.startup.step == StartupStep::Environment {
                     if self.startup.env_index > 0 {
                         self.startup.env_index -= 1;
@@ -513,7 +571,7 @@ impl App {
                     self.startup.provider_index -= 1;
                 }
             }
-            KeyCode::Down => {
+            KeyCode::Down | KeyCode::Char('j') => {
                 if self.startup.step == StartupStep::Environment {
                     let n = self.startup.machines.len().max(1);
                     self.startup.env_index = (self.startup.env_index + 1) % n;
@@ -542,6 +600,7 @@ impl App {
                     self.startup.step = StartupStep::Done;
                     self.mode = Mode::Normal;
                     self.focus = self.visible_indices().first().copied();
+                    self.load_focused_chat_transcript();
                 }
             }
             KeyCode::Esc => {
@@ -611,11 +670,15 @@ impl App {
             self.quit = true;
             return;
         }
-        if key.code == KeyCode::Tab {
+        if key.code == KeyCode::Tab
+            || key.code == KeyCode::Char('j') && key.modifiers.contains(ratatui::crossterm::event::KeyModifiers::CONTROL)
+        {
             self.focus_cycle(1);
             return;
         }
-        if key.code == KeyCode::BackTab {
+        if key.code == KeyCode::BackTab
+            || key.code == KeyCode::Char('k') && key.modifiers.contains(ratatui::crossterm::event::KeyModifiers::CONTROL)
+        {
             self.focus_cycle(-1);
             return;
         }
@@ -700,7 +763,7 @@ impl App {
         let mut end = false;
         match key.code {
             KeyCode::Esc => end = true,
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 if matches!(w.step, Step::Machine) {
                     w.machine_idx = w.machine_idx.saturating_sub(1);
                 } else if matches!(w.step, Step::Provider) {
@@ -709,7 +772,7 @@ impl App {
                     w.model_idx -= 1;
                 }
             }
-            KeyCode::Down => {
+            KeyCode::Down | KeyCode::Char('j') => {
                 if matches!(w.step, Step::Machine) {
                     let n = self.rally.machines.len().max(1);
                     w.machine_idx = (w.machine_idx + 1) % n;
@@ -805,12 +868,12 @@ impl App {
         };
         match key.code {
             KeyCode::Esc => {}
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 p.index = p.index.saturating_sub(1);
                 self.mode = Mode::ModelPicker(p);
                 return;
             }
-            KeyCode::Down => {
+            KeyCode::Down | KeyCode::Char('j') => {
                 let n = p.items.len().max(1);
                 p.index = (p.index + 1) % n;
                 self.mode = Mode::ModelPicker(p);
@@ -1081,6 +1144,27 @@ impl App {
             .unwrap_or(0) as isize;
         let next = (pos + delta).rem_euclid(visible.len() as isize) as usize;
         self.focus = Some(visible[next]);
+        self.load_focused_chat_transcript();
+    }
+
+    /// Load a chat's messages the first time it is focused, so detected chats
+    /// open with their real transcript instead of a blank pane.
+    fn load_focused_chat_transcript(&mut self) {
+        let Some(i) = self.focus else { return };
+        if !self.sessions[i].is_chat() {
+            return;
+        }
+        let already_loaded = self.sessions[i]
+            .chat()
+            .is_some_and(|c| c.busy || !c.messages.is_empty());
+        if already_loaded {
+            return;
+        }
+        let id = self.sessions[i].spec.id.clone();
+        let messages = crate::chat::load_transcript(&id);
+        if let Some(c) = self.sessions[i].chat_mut() {
+            c.messages = messages;
+        }
     }
 
     // ---------- scrollback ----------

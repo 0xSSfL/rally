@@ -163,7 +163,10 @@ fn spawn_in_pty(
 
 /// ssh arguments for a target.
 pub fn ssh_args(ssh: &SshTarget) -> Vec<String> {
-    let mut args = Vec::new();
+    // The first element is the program — every caller passes this vector to
+    // Command/CommandBuilder directly (environment checks, remote chats,
+    // remote sessions). Without it, "-p" is executed as the command.
+    let mut args = vec!["ssh".to_string()];
     if let Some(id) = &ssh.identity {
         args.push("-i".to_string());
         args.push(id.clone());
@@ -250,6 +253,9 @@ mod tests {
             user: Some("sstadg".to_string()),
             identity: None,
         };
-        assert_eq!(ssh_args(&ssh), vec!["-p", "7264", "sstadg@h"]);
+        assert_eq!(
+            ssh_args(&ssh),
+            vec!["ssh", "-p", "7264", "sstadg@h"]
+        );
     }
 }
