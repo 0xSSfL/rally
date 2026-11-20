@@ -81,6 +81,7 @@ fn sorted_newest_first_by_created_at() {
             machine_id: "local".into(),
             cwd: None,
             model: None,
+            connect_task: None,
             created_at: 1,
         },
         status: SessionStatus::Idle,

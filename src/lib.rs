@@ -21,6 +21,7 @@ pub mod api;
 pub mod app;
 pub mod catalog;
 pub mod chat;
+pub mod connect;
 pub mod chat_detect;
 pub mod config;
 pub mod environment;

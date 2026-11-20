@@ -118,6 +118,7 @@ fn default_sessions(providers: &[Provider]) -> Vec<SessionSpec> {
             machine_id: LOCAL_MACHINE.to_string(),
             cwd: if cwd.is_empty() { None } else { Some(cwd.clone()) },
             model: None,
+            connect_task: None,
             created_at: util::now_secs(),
         })
         .collect()
