@@ -53,10 +53,14 @@ fn rows(app: &App, width: u16, height: u16) -> Vec<String> {
 }
 
 fn main_text(rows: &[String]) -> String {
-    // Skip the status bar (last row) — it spans the whole width.
+    // Skip the status bar (last row) and read inside the pane's borders.
     rows[..rows.len() - 1]
         .iter()
-        .map(|r| r.chars().skip(SIDEBAR).collect::<String>())
+        .map(|r| {
+            let inner: String = r.chars().skip(SIDEBAR + 1).collect();
+            inner.trim_end_matches('│').to_string()
+        })
+        .filter(|r| !r.contains('─'))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -105,7 +109,12 @@ fn sidebar_hint_does_not_wrap_mid_word() {
     let (mut app, _dir) = app_with_provider("definitely-not-a-real-command-xyz");
     let provider = app.rally.providers.iter().position(|p| p.id == "p").unwrap();
     let idx = app.create_session(0, provider, None);
-    if let SessionStatus::Failed(m) = &mut app.sessions[idx].status {
+    // Keep only this session: chat detection on this machine can add many
+    // real chats, which would push the hints off a 20-row test terminal.
+    let session = app.sessions.swap_remove(idx);
+    app.sessions = vec![session];
+    app.focus = Some(0);
+    if let SessionStatus::Failed(m) = &mut app.sessions[0].status {
         *m = "short error".to_string();
     }
     let rows = rows(&app, 100, 20);
@@ -113,7 +122,8 @@ fn sidebar_hint_does_not_wrap_mid_word() {
         .iter()
         .position(|r| r.contains("ctrl+n new"))
         .expect("hint row missing");
-    assert_eq!(rows[i].trim_end(), "ctrl+n new · ctrl+r rename");
-    assert_eq!(rows[i + 1].trim_end(), "ctrl+p model · ctrl+w close");
-    assert_eq!(rows[i + 2].trim_end(), "tab next · ctrl+q quit");
+    let sidebar = |row: &str| row.chars().take(SIDEBAR).collect::<String>();
+    assert_eq!(sidebar(&rows[i]).trim_end(), "ctrl+n new · ctrl+r rename");
+    assert_eq!(sidebar(&rows[i + 1]).trim_end(), "ctrl+p model · ctrl+w close");
+    assert_eq!(sidebar(&rows[i + 2]).trim_end(), "tab next · ctrl+q quit");
 }

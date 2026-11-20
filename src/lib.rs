@@ -27,6 +27,7 @@ pub mod models;
 pub mod pty_session;
 pub mod providers;
 pub mod ssh_config;
+pub mod theme;
 pub mod tui;
 pub mod ui;
 pub mod util;
