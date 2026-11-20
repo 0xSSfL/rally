@@ -1,4 +1,4 @@
-//! Sidebar renders environments and sessions sections.
+//! Sidebar shows only the current environment, plus sessions.
 
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ fn sample_session(id: &str, title: &str) -> Session {
 }
 
 #[test]
-fn sidebar_renders_environments_and_sessions() {
+fn sidebar_shows_only_current_environment() {
     let ctx = Arc::new(AppContext::new());
     {
         let mut env = ctx.environments.write();
@@ -56,9 +56,10 @@ fn sidebar_renders_environments_and_sessions() {
         .flat_map(|y| (0..buf.area.width).map(move |x| Buffer::get(buf, x, y).symbol().to_string()))
         .collect::<Vec<_>>()
         .join("");
-    assert!(text.contains("Environments"), "environments section missing: {text:?}");
-    assert!(text.contains("Local"), "local machine missing: {text:?}");
-    assert!(text.contains("scrap"), "scrap machine missing: {text:?}");
+    assert!(text.contains("Environment"), "current environment section missing: {text:?}");
+    assert!(!text.contains("Environments"), "full environment list should not be shown: {text:?}");
+    assert!(text.contains("Local"), "active machine missing: {text:?}");
+    assert!(!text.contains("scrap"), "inactive machine should not be listed: {text:?}");
     assert!(text.contains("Sessions"), "sessions section missing: {text:?}");
     assert!(text.contains("Fix auth bug"), "session title missing: {text:?}");
     assert!(text.contains("Refactor API"), "second session missing: {text:?}");

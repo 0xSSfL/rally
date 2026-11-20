@@ -16,8 +16,9 @@ use crate::app::state::AppState;
 use crate::app::terminal;
 use crate::command::CommandAction;
 use crate::components::{
-    Agent, AgentSelectDialog, AlertDialog, CommandPalette, ForkDialog, ForkEntry, HelpDialog,
-    HomeView, McpDialog, McpItem, Model, ModelSelectDialog, PermissionAction, PermissionPrompt,
+    Agent, AgentSelectDialog, AlertDialog, CommandPalette, EnvironmentSelectDialog, ForkDialog,
+    ForkEntry, HelpDialog, HomeView, McpDialog, McpItem, Model, ModelSelectDialog, PermissionAction,
+    PermissionPrompt,
     Prompt, PromptStashDialog, ProviderDialog, QuestionPrompt,
     SessionDeleteState, SessionExportDialog, SessionItem, SessionListDialog, SessionRenameDialog,
     SessionView, SkillListDialog, SlashCommandPopup, StashItem, StatusDialog, StatusLine,
@@ -59,6 +60,7 @@ pub struct App {
     prompt_stash_dialog: PromptStashDialog,
     skill_list_dialog: SkillListDialog,
     theme_list_dialog: ThemeListDialog,
+    environment_dialog: EnvironmentSelectDialog,
     status_dialog: StatusDialog,
     mcp_dialog: McpDialog,
     timeline_dialog: TimelineDialog,
@@ -105,6 +107,7 @@ impl App {
         match code {
             KeyCode::Char('n') => Some(CommandAction::NewSession),
             KeyCode::Char('l') => Some(CommandAction::SwitchSession),
+            KeyCode::Char('e') => Some(CommandAction::SwitchEnvironment),
             KeyCode::Char('m') => Some(CommandAction::SwitchModel),
             KeyCode::Char('a') => Some(CommandAction::SwitchAgent),
             KeyCode::Char('t') => Some(CommandAction::SwitchTheme),
@@ -234,6 +237,7 @@ impl App {
             prompt_stash_dialog: PromptStashDialog::new(),
             skill_list_dialog: SkillListDialog::new(),
             theme_list_dialog: ThemeListDialog::new(),
+            environment_dialog: EnvironmentSelectDialog::new(),
             status_dialog: StatusDialog::new(),
             mcp_dialog: McpDialog::new(),
             timeline_dialog: TimelineDialog::new(),
@@ -804,6 +808,7 @@ impl App {
             || self.agent_select.is_open()
             || self.session_list_dialog.is_open()
             || self.theme_list_dialog.is_open()
+            || self.environment_dialog.is_open()
             || self.mcp_dialog.is_open()
             || self.timeline_dialog.is_open()
             || self.fork_dialog.is_open()
@@ -1429,6 +1434,22 @@ impl App {
             return Ok(true);
         }
 
+        if self.environment_dialog.is_open() {
+            match key.code {
+                KeyCode::Esc => self.environment_dialog.close(),
+                KeyCode::Up => self.environment_dialog.move_up(),
+                KeyCode::Down => self.environment_dialog.move_down(),
+                KeyCode::Enter => {
+                    if let Some(id) = self.environment_dialog.selected_id() {
+                        self.context.set_active_machine(Some(id));
+                    }
+                    self.environment_dialog.close();
+                }
+                _ => {}
+            }
+            return Ok(true);
+        }
+
         if self.theme_list_dialog.is_open() {
             match key.code {
                 KeyCode::Esc => {
@@ -1684,6 +1705,9 @@ impl App {
             }
             CommandAction::PromptSkillList => {
                 self.open_skill_list_dialog();
+            }
+            CommandAction::SwitchEnvironment => {
+                self.open_environment_dialog();
             }
             CommandAction::SwitchTheme => {
                 self.refresh_theme_list_dialog();
@@ -2647,6 +2671,18 @@ impl App {
         self.theme_list_dialog.set_options(options);
     }
 
+    fn open_environment_dialog(&mut self) {
+        let env = self.context.environments.read();
+        let options: Vec<(String, String)> = env
+            .machines
+            .iter()
+            .map(|m| (m.id.clone(), m.name.clone()))
+            .collect();
+        let current = env.active.clone();
+        drop(env);
+        self.environment_dialog.open(&options, current.as_deref());
+    }
+
     fn refresh_skill_list_dialog(&mut self) -> anyhow::Result<()> {
         let Some(client) = self.context.get_api_client() else {
             return Ok(());
@@ -3210,6 +3246,7 @@ impl App {
         let agent_select = &self.agent_select;
         let session_list_dialog = &self.session_list_dialog;
         let theme_list_dialog = &self.theme_list_dialog;
+        let environment_dialog = &self.environment_dialog;
         let status_dialog = &self.status_dialog;
         let mcp_dialog = &self.mcp_dialog;
         let help_dialog = &self.help_dialog;
@@ -3268,6 +3305,7 @@ impl App {
             agent_select.render(frame, area, &theme);
             session_list_dialog.render(frame, area, &theme);
             theme_list_dialog.render(frame, area, &theme);
+            environment_dialog.render(frame, area, &theme);
             status_dialog.render(frame, area, &theme);
             mcp_dialog.render(frame, area, &theme);
             help_dialog.render(frame, area, &theme);

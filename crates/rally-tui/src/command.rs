@@ -82,6 +82,7 @@ pub enum CommandAction {
     // Navigation
     OpenSessionList,
     SwitchSession,
+    SwitchEnvironment,
     OpenModelList,
     OpenAgentList,
     OpenMcpList,
@@ -153,6 +154,17 @@ impl CommandRegistry {
             keybind: Some("ctrl_s".to_string()),
             suggested: true,
             action: CommandAction::OpenSessionList,
+        });
+
+        self.register(SlashCommand {
+            name: "/env".to_string(),
+            aliases: vec!["/environment".to_string(), "/machine".to_string()],
+            title: "Switch Environment".to_string(),
+            description: "Switch to another machine/environment".to_string(),
+            category: CommandCategory::Session,
+            keybind: Some("ctrl_b_e".to_string()),
+            suggested: true,
+            action: CommandAction::SwitchEnvironment,
         });
 
         self.register(SlashCommand {

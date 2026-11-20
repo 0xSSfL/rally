@@ -27,7 +27,8 @@ mod tool_views;
 pub use dialog::Dialog;
 pub use dialogs::{
     Agent, AgentSelectDialog, AlertDialog, CommandPalette, ConfirmDialog, ForkDialog, ForkEntry,
-    HelpDialog, McpDialog, McpItem, Model, ModelSelectDialog, PromptStashDialog, Provider,
+    EnvironmentSelectDialog, HelpDialog, McpDialog, McpItem, Model, ModelSelectDialog,
+    PromptStashDialog, Provider,
     ProviderDialog, ProviderStatus, SessionDeleteState, SessionExportDialog, SessionItem,
     SessionListDialog, SessionRenameDialog, SkillListDialog, StashItem, StatusDialog, StatusLine,
     SubagentDialog, SubagentInfo, SubagentMessage, Tag, TagDialog, ThemeListDialog, ThemeOption,

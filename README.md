@@ -2,11 +2,13 @@
 
 Rally opens with a persistent left panel:
 
-- **Environments** — machines from `~/.ssh/config` and local; select one to switch.
+- **Environment** — the machine you're currently in (local or an SSH host), shown once at the top. The full list isn't displayed.
 - **Sessions** — your Rally chats, with the active one marked.
 
+Switch environments with `/env` (also `/environment` or `/machine`), or the prefix key `ctrl+b` then `e`. This opens a picker; use Up/Down and Enter.
+
 Prefix keys (leader): `ctrl+b` (or `ctrl+x`) then:
-- `n` new session · `l` switch session · `m` model · `a` agent
+- `n` new session · `l` switch session · `e` switch environment · `m` model · `a` agent
 - `b` toggle panel · `s` status · `?` help · `q` quit
 
 # RallyRust

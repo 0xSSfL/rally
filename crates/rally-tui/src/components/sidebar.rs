@@ -241,26 +241,25 @@ impl Sidebar {
             .cloned()
             .unwrap_or_default();
 
-        // Environments section (machines from ~/.ssh/config + local).
+        // Current environment only — the environment is chosen before entering
+        // Rally, so the panel shows where we are, not a switcher.
         let env = self.context.environments.read();
-        let mut env_rows = Vec::new();
-        let env_lines: Vec<Line<'static>> = env
-            .machines
-            .iter()
+        let current = env
+            .active
+            .as_deref()
+            .and_then(|id| env.machines.iter().find(|m| m.id == id))
+            .or_else(|| env.machines.first());
+        let env_rows = current
+            .map(|m| vec![SidebarRow::Environment(m.id.clone())])
+            .unwrap_or_default();
+        let env_lines: Vec<Line<'static>> = current
             .map(|m| {
-                let active = env.active.as_deref() == Some(m.id.as_str());
-                let mark = if active { "● " } else { "○ " };
-                let color = if active {
-                    theme.primary
-                } else {
-                    theme.text_muted
-                };
-                env_rows.push(SidebarRow::Environment(m.id.clone()));
                 Line::from(Span::styled(
-                    format!("{}{}", mark, m.name),
-                    Style::default().fg(color),
+                    format!("● {}", m.name),
+                    Style::default().fg(theme.primary),
                 ))
             })
+            .into_iter()
             .collect();
         drop(env);
 
@@ -291,8 +290,8 @@ impl Sidebar {
             .unwrap_or_else(|| "New Session".to_string());
         let mut sections: Vec<SidebarSection> = vec![
             SidebarSection {
-                key: "environments",
-                title: "Environments",
+                key: "environment",
+                title: "Environment",
                 lines: env_lines,
                 rows: env_rows,
                 summary: None,
