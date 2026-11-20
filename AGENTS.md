@@ -16,7 +16,7 @@ current status, key files, roadmap. Read it before starting.
 cd rally
 cat AGENTS.md                  # these rules
 git pull                       # get latest remote state
-cargo test                     # run tests (currently 40 passing, 1 ignored)
+cargo test                     # run tests (currently 41 passing, 1 ignored)
 cargo build --release && ./target/release/rally
 ```
 
