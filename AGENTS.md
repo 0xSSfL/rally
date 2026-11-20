@@ -2,6 +2,11 @@
 
 Guidelines for agents (and humans) working on the rally project.
 
+## Read first (project context)
+
+`context.md` — the full picture: the original vision, design decisions,
+current status, key files, roadmap. Read it before starting.
+
 **Repo:** https://github.com/0xSSfL/rally (private, account `0xSSfL`).
 **Main checkout:** `~/Work/rally`.
 
