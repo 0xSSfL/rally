@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::{App, Mode, ModelPicker, NewSession, RenameState, Step};
+use crate::app::{App, MachinePicker, Mode, ModelPicker, NewSession, RenameState, Step};
 use crate::models::{ApiMsg, ChatMsg, Provider, SessionRuntime, SessionStatus};
 use crate::theme::palette;
 
@@ -27,6 +27,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Mode::NewSession(w) => draw_wizard(f, app, area, w),
         Mode::Rename(r) => draw_rename(f, area, r),
         Mode::ModelPicker(p) => draw_model_picker(f, area, p),
+        Mode::MachinePicker(p) => draw_machine_picker(f, area, p),
     }
 }
 
@@ -39,7 +40,14 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
         " sessions ",
         Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
     )));
-    if app.sessions.is_empty() {
+    let visible = app.visible_indices();
+    if let Some(machine) = &app.active_machine {
+        lines.push(Line::from(Span::styled(
+            format!(" {} · ctrl+s all", app.machine_name(machine)),
+            Style::default().fg(p.accent),
+        )));
+    }
+    if visible.is_empty() {
         lines.push(Line::from(Span::styled(
             "No sessions yet.\nCtrl+N to create one.",
             Style::default().fg(p.muted),
@@ -47,7 +55,8 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     } else {
         // Group sessions by machine, like Herdr groups agents by workspace.
         let mut group: Option<&str> = None;
-        for (i, s) in app.sessions.iter().enumerate() {
+        for &i in &visible {
+            let Some(s) = app.sessions.get(i) else { continue };
             let machine = s.spec.machine_id.as_str();
             if group != Some(machine) {
                 let label = app.machine_name(machine);
@@ -76,7 +85,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     // so a single long line would wrap mid-word.
     for hint in [
         "ctrl+n new · ctrl+r rename",
-        "ctrl+p model · ctrl+w close",
+        "ctrl+p model · ctrl+s server",
         "tab next · ctrl+q quit",
     ] {
         lines.push(Line::from(Span::styled(
@@ -507,6 +516,60 @@ fn draw_model_picker(f: &mut Frame, area: Rect, p: &ModelPicker) {
         Style::default().fg(Color::DarkGray),
     )));
     draw_modal(f, area, block_area, inner, " model ", lines);
+}
+
+// ---------- machine picker overlay ----------
+
+fn draw_machine_picker(f: &mut Frame, area: Rect, p: &MachinePicker) {
+    let palette = palette();
+    let width = (area.width.saturating_sub(4)).min(60);
+    let height = (p.options.len() + 4).min(area.height.saturating_sub(2).max(4) as usize) as u16;
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let block_area = Rect::new(x, y, width, height);
+    let inner = Rect::new(
+        block_area.x + 1,
+        block_area.y + 1,
+        block_area.width.saturating_sub(2),
+        block_area.height.saturating_sub(2),
+    );
+    let lines: Vec<Line> = p
+        .options
+        .iter()
+        .enumerate()
+        .map(|(i, option)| {
+            let label = match option {
+                None => "All servers".to_string(),
+                Some(id) => {
+                    let count = 0usize; // filled below via closure is not possible; UI only
+                    let _ = count;
+                    id.clone()
+                }
+            };
+            let selected = i == p.index;
+            Line::from(vec![
+                Span::styled(
+                    if selected { "› " } else { "  " },
+                    Style::default().fg(palette.accent),
+                ),
+                Span::styled(
+                    label,
+                    if selected {
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(palette.text)
+                    },
+                ),
+            ])
+        })
+        .chain(std::iter::once(Line::from(Span::styled(
+            "↑/↓ navigate · enter switch · esc cancel",
+            Style::default().fg(palette.muted),
+        ))))
+        .collect();
+    draw_modal(f, area, block_area, inner, " server ", lines);
 }
 
 /// Modal chrome: clear the area behind it, then draw an accent-bordered panel.

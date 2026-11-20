@@ -55,15 +55,16 @@ fn tui_uses_alternate_screen_and_clears_stale_content() {
     cmd.env("HOME", &home);
     let mut child = pair.slave.spawn_command(cmd).unwrap();
 
-    std::thread::sleep(Duration::from_millis(500));
+    // Wait until the alternate screen is active instead of a fixed sleep.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !parser.lock().unwrap().screen().alternate_screen() {
+        assert!(std::time::Instant::now() < deadline, "TUI did not enter the alternate screen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let screen = parser.lock().unwrap().screen().contents();
     assert!(
         !screen.contains(MARKER),
         "stale shell content still visible:\n{screen}"
-    );
-    assert!(
-        parser.lock().unwrap().screen().alternate_screen(),
-        "TUI did not enter the alternate screen"
     );
 
     let _ = child.kill();

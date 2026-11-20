@@ -60,6 +60,7 @@ and works entirely with your existing tools and config files.
 | `pgup` / `pgdn` | scroll the focused CLI pane up/down into scrollback |
 | typing | goes to the focused coding CLI (returns to live view) |
 | `ctrl+r` | rename the focused session |
+| `ctrl+s` | switch server — filter sessions/chats to one machine |
 | `ctrl+p` | pick a model/provider for the focused chat (one list for all agents) |
 | `ctrl+w` | close the focused session |
 | `ctrl+n` | new session: machine → agent → model → cwd |
