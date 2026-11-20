@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::{App, Mode, NewSession, Step};
+use crate::app::{App, Mode, NewSession, RenameState, Step};
 use crate::models::{ApiMsg, Provider, SessionRuntime, SessionStatus};
 
 const SIDEBAR_WIDTH: u16 = 30;
@@ -21,8 +21,10 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_sidebar(f, app, chunks[0]);
     draw_main(f, app, chunks[1]);
     draw_status(f, app, area);
-    if let Mode::NewSession(w) = &app.mode {
-        draw_wizard(f, app, area, w);
+    match &app.mode {
+        Mode::Normal => {}
+        Mode::NewSession(w) => draw_wizard(f, app, area, w),
+        Mode::Rename(r) => draw_rename(f, area, r),
     }
 }
 
@@ -51,7 +53,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
         }
     }
     lines.push(Line::from(Span::styled(
-        "ctrl+n new · ctrl+w close · tab next",
+        "ctrl+n new · ctrl+r rename · ctrl+w close · tab next",
         Style::default().fg(Color::DarkGray),
     )));
     f.render_widget(
@@ -291,6 +293,43 @@ fn draw_wizard(f: &mut Frame, app: &App, area: Rect, w: &NewSession) {
     f.render_widget(
         Block::default()
             .title(" new session ")
+            .borders(Borders::ALL),
+        block_area,
+    );
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+// ---------- rename overlay ----------
+
+fn draw_rename(f: &mut Frame, area: Rect, r: &RenameState) {
+    let width = (area.width.saturating_sub(4)).min(60);
+    let height = 5u16;
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let block_area = Rect::new(x, y, width.min(area.width), height.min(area.height));
+    let inner = Rect::new(
+        block_area.x + 1,
+        block_area.y + 1,
+        block_area.width.saturating_sub(2),
+        block_area.height.saturating_sub(2),
+    );
+    let lines = vec![
+        Line::from(Span::styled(
+            "rename session",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!("{}█", r.buffer),
+            Style::default().fg(Color::Cyan),
+        )),
+        Line::from(Span::styled(
+            "enter save · esc cancel",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    f.render_widget(
+        Block::default()
+            .title(" rename session ")
             .borders(Borders::ALL),
         block_area,
     );

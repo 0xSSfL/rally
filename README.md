@@ -41,8 +41,9 @@ and works entirely with your existing tools and config files.
 - **API agents, natively.** Providers of type `api` chat via OpenAI-compatible
   `/chat/completions` with SSE streaming — same shape of config as opencode.
 - **tmux-like navigation.** Tab cycles focus between sessions, typing goes to
-  the focused CLI pane, `ctrl+w` closes it. Quit with `ctrl+q` (or `q` when
-  nothing is focused); rally kills running sessions on exit.
+  the focused CLI pane, `ctrl+r` renames the focused session, `ctrl+w` closes
+  it. Quit with `ctrl+q` (or `q` when nothing is focused); rally kills running
+  sessions on exit.
 
 ## Keys
 
@@ -50,6 +51,7 @@ and works entirely with your existing tools and config files.
 | --- | --- |
 | `tab` / `shift+tab` | cycle focus between sessions |
 | typing | goes to the focused coding CLI |
+| `ctrl+r` | rename the focused session |
 | `ctrl+w` | close the focused session |
 | `ctrl+n` | new session: machine → agent → cwd |
 | `ctrl+q` | quit rally (kills running sessions) |

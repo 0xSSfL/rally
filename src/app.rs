@@ -29,6 +29,12 @@ pub struct App {
 pub enum Mode {
     Normal,
     NewSession(NewSession),
+    Rename(RenameState),
+}
+
+pub struct RenameState {
+    pub index: usize,
+    pub buffer: String,
 }
 
 pub struct NewSession {
@@ -252,7 +258,9 @@ impl App {
     // ---------- key handling ----------
 
     pub fn handle_key(&mut self, key: Key) {
-        if matches!(self.mode, Mode::NewSession(_)) {
+        if matches!(self.mode, Mode::Rename(_)) {
+            self.rename_key(key);
+        } else if matches!(self.mode, Mode::NewSession(_)) {
             self.wizard_key(key);
         } else {
             self.normal_key(key);
@@ -270,6 +278,13 @@ impl App {
         }
         if is_ctrl(&key, 'q') {
             self.quit = true;
+            return;
+        }
+        // Rename must run before keys are routed to the focused CLI pane.
+        if is_ctrl(&key, 'r') {
+            if let Some(i) = self.focus {
+                self.begin_rename(i);
+            }
             return;
         }
         // `q` quits only when nothing is focused; otherwise it goes to the pane.
@@ -333,7 +348,7 @@ impl App {
     fn wizard_key(&mut self, key: Key) {
         let mut w = match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::NewSession(w) => w,
-            Mode::Normal => return,
+            _ => return,
         };
         let mut end = false;
         match key.code {
@@ -382,6 +397,33 @@ impl App {
         }
         if !end {
             self.mode = Mode::NewSession(w);
+        }
+    }
+
+    fn rename_key(&mut self, key: Key) {
+        let mut r = match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Rename(r) => r,
+            _ => return,
+        };
+        let mut end = false;
+        match key.code {
+            KeyCode::Esc => end = true,
+            KeyCode::Enter => {
+                self.commit_rename(r.index, &r.buffer);
+                end = true;
+            }
+            KeyCode::Backspace => {
+                r.buffer.pop();
+            }
+            KeyCode::Char(c) => {
+                if r.buffer.chars().count() < 60 {
+                    r.buffer.push(c);
+                }
+            }
+            _ => {}
+        }
+        if !end {
+            self.mode = Mode::Rename(r);
         }
     }
 
@@ -514,6 +556,32 @@ impl App {
         if let Some(i) = self.focus {
             self.close_session(i);
         }
+    }
+
+    /// Enter rename mode for the session at `index`, prefilled with its name.
+    pub fn begin_rename(&mut self, index: usize) {
+        let Some(session) = self.sessions.get(index) else {
+            return;
+        };
+        self.mode = Mode::Rename(RenameState {
+            index,
+            buffer: session.spec.name.clone(),
+        });
+    }
+
+    /// Rename the session at `index`; empty names (after trim) are rejected.
+    pub fn commit_rename(&mut self, index: usize, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let Some(session) = self.sessions.get_mut(index) else {
+            return false;
+        };
+        session.spec.name = name.to_string();
+        self.rally.sessions = self.sessions.iter().map(|s| s.spec.clone()).collect();
+        let _ = self.rally.save_sessions();
+        true
     }
 
     /// Kill every running CLI child (called on quit).

@@ -206,20 +206,35 @@ Everything we work on stays documented in the repo — see the phase log
 - Verified on `scraping` inside a real pty: `codex --version` and
   `opencode --version` both work through the exact command rally builds.
 
-## Phase 12 — Next (planned, not started)
+## Phase 12 — Session rename
+
+**Done.**
+
+- `src/app.rs`: `Mode::Rename(RenameState { index, buffer })`; `ctrl+r` opens
+  rename for the focused session (prefills with the current name); typing
+  appends (max 60 chars), backspace deletes, Enter commits, Esc cancels.
+  `commit_rename` trims the name, rejects empty, updates `spec.name`,
+  rebuilds `rally.sessions`, and saves `rally.json`.
+- `src/ui.rs`: centered rename overlay ("rename session — enter save ·
+  esc cancel"); sidebar footer adds `ctrl+r rename`.
+- `README.md`: keys table + feature line mention `ctrl+r`.
+- `tests/rename_tests.rs`: 3 tests (prefill+commit persists via
+  `Rally::load_at`, esc cancels, empty name rejected).
+- Tests: `cargo test` — 28 passing (25 + 3).
+
+## Phase 13 — Next (planned, not started)
 
 Pick the next item when you continue — in priority order:
 
-1. **Session rename** (`ctrl+r`) — rename a session in the sidebar.
-2. **Scrollback navigation** — page up/down in CLI panes (vt100 scrollback).
-3. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input
+1. **Scrollback navigation** — page up/down in CLI panes (vt100 scrollback).
+2. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input
    tests in the pty.
-4. **Attach to running agents (tmux)** — notice agents running inside tmux on
+3. **Attach to running agents (tmux)** — notice agents running inside tmux on
    local/SSH machines and attach instead of spawning new ones.
-5. **Teams/architect** — spawn several agents (mixed machines) from a team
+4. **Teams/architect** — spawn several agents (mixed machines) from a team
    definition to work in parallel on one project.
-6. **Status refresh polish** — heartbeat/`Disconnected` handling for remote panes.
-7. **Docs polish** — README improvements.
+5. **Status refresh polish** — heartbeat/`Disconnected` handling for remote panes.
+6. **Docs polish** — README improvements.
 
 ---
 
