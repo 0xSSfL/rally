@@ -59,6 +59,8 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::from(spans));
         }
     }
+    // Keep each hint on its own line: the sidebar is only 30 columns wide,
+    // so a single long line would wrap mid-word.
     for hint in [
         "ctrl+n new · ctrl+r rename",
         "ctrl+p model · ctrl+w close",
@@ -104,7 +106,9 @@ fn draw_main(f: &mut Frame, app: &App, area: Rect) {
                         .screen
                         .as_ref()
                         .map(|p| p.lock().unwrap().screen().contents())
-                        .unwrap_or_else(|| placeholder_text(&s.status, &s.spec.name));
+                        .unwrap_or_else(|| {
+                            placeholder_text(&s.status, &s.spec.name, area.width as usize)
+                        });
                     lines = bottom(
                         text.lines()
                             .map(|l| Line::from(l.trim_end_matches('\r').to_string()))
@@ -113,7 +117,11 @@ fn draw_main(f: &mut Frame, app: &App, area: Rect) {
                     );
                 }
                 SessionRuntime::Cli(None) => lines = bottom(
-                    vec![Line::from(placeholder_text(&s.status, &s.spec.name))],
+                    vec![Line::from(placeholder_text(
+                        &s.status,
+                        &s.spec.name,
+                        area.width as usize,
+                    ))],
                     area.height,
                 ),
                 SessionRuntime::Chat(c) => {
@@ -177,10 +185,23 @@ fn draw_main(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn placeholder_text(status: &SessionStatus, name: &str) -> String {
+fn placeholder_text(status: &SessionStatus, name: &str, max: usize) -> String {
     match status {
-        SessionStatus::Failed(m) => m.clone(),
+        SessionStatus::Failed(m) => one_line(m, max),
         _ => format!("starting {name}…"),
+    }
+}
+
+/// Collapse a possibly multi-line, unbounded error into one short line so it
+/// cannot wrap across the pane or overflow the status bar.
+fn one_line(msg: &str, max: usize) -> String {
+    let collapsed = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max {
+        collapsed
+    } else {
+        let mut short: String = collapsed.chars().take(max.saturating_sub(1)).collect();
+        short.push('…');
+        short
     }
 }
 

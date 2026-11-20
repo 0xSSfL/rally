@@ -44,8 +44,8 @@ fast, one app that connects all your agents — locally and on your servers.
 
 ## Status
 
-- Done: Phases 0–13 (see PHASES.md).
-- Phase 14 (Next): UI-interaction tests; the full roadmap is in
+- Done: Phases 0–17 (see PHASES.md).
+- Phase 18 (Next): UI-interaction tests; the full roadmap is in
   PHASES.md ("Next (planned)").
 
 ## Key files

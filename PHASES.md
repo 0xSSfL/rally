@@ -206,6 +206,7 @@ Everything we work on stays documented in the repo — see the phase log
 - Verified on `scraping` inside a real pty: `codex --version` and
   `opencode --version` both work through the exact command rally builds.
 
+
 ## Phase 12 — Session rename
 
 **Done.**
@@ -279,7 +280,45 @@ Everything we work on stays documented in the repo — see the phase log
 - Live check: `opencode run` exits 0/1 as expected; `opencode models` returned
   17 models earlier (catalog smoke).
 
-## Phase 16 — Chats panel: auto-detect chats (local + SSH), switch between them
+## Phase 16 — Fix error rendering (short errors, no PATH dump)
+
+**Done.**
+
+- `src/pty_session.rs`: a missing executable no longer dumps the whole
+  PATH into the error (`No viable candidates found in PATH "…"`). Spawn
+  failures now say `command not found in PATH`; other spawn errors keep
+  only their first line.
+- `src/ui.rs`: failed-session errors are collapsed to one line and
+  truncated to the pane width, so they cannot wrap across the screen;
+  the sidebar hint is split into two short lines that fit the 30-column
+  sidebar instead of wrapping mid-word.
+- `src/models.rs`: the status bar shows a short `failed` label instead of
+  the full error message (the full message stays in the pane).
+- Added `tests/ui_tests.rs` — 3 rendering regression tests using ratatui's
+  `TestBackend` to render the app at a fixed size (spawn error is short,
+  long error stays on one line, sidebar hints do not wrap).
+- Tests: `cargo test` — 39 passing, 1 ignored (live opencode smoke).
+- Reproduced with a missing-command provider: before the fix the error
+  wrapped across 9 lines and overflowed the status bar; after it is one
+  short line.
+- Rebased onto main through Phase 15; sidebar hints now include the `ctrl+r`
+  rename and `ctrl+p` model hints from those phases.
+
+## Phase 17 — Rendering verification (test expectation sync)
+
+**Done.**
+
+- Verified with the real release binary driven in a project-local pty example
+  (at 24x100 and 24x80): a missing-command provider renders one short error
+  line in the main pane, the status bar shows `failed`, and the sidebar hints
+  are three short lines — no wrapping or PATH dump.
+- `tests/ui_tests.rs`: updated `sidebar_hint_does_not_wrap_mid_word` to expect
+  the current three hints (`ctrl+r` rename, `ctrl+p` model, `tab next`), which
+  were added by Phases 12 and 14 after the test was written. The stale two-line
+  assertion was the only failing test on main.
+- Tests: `cargo test` — 40 passing, 1 ignored (live opencode smoke).
+
+## Phase 18 — Chats panel: auto-detect chats (local + SSH), switch between them
 
 **Done.**
 
@@ -303,33 +342,24 @@ Everything we work on stays documented in the repo — see the phase log
 - Live check: `opencode session list --format json` in `~/work/personal/rally`
   returned 2 chats (`ses_e07a78671ffeHPR88XMAatWdIu`, `ses_e11fc8611ffeEY777pMBgnW3qw`).
 
-## Phase 17 — Next (planned, not started)
+## Phase 19 — Next (planned, not started)
+Pick the next item when you continue — in priority order:
 
-Pick the next item when you continue — in priority order. The longer-term
-rally orchestration plan (multi-agent conversations, approvals, etc.) is
-tracked in issue
-[#11](https://github.com/0xSSfL/rally/issues/11) — this repo stays free of
-vendored external sources.
-
-1. **Multi-agent conversations — agents talk to each other** (issue #11,
-   phase 2): sub-agent spawning across harnesses, orchestrator chats, and
-   rally-as-broker between codex/opencode/claude.
-2. **Teams/architect** (issue #11, phase 3): spawn several agents from a team
-   definition to work in parallel on one project.
-3. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input
+1. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input
    tests in the pty.
-4. **Attach to running agents (tmux)** — notice agents running inside tmux on
+2. **Attach to running agents (tmux)** — notice agents running inside tmux on
    local/SSH machines and attach instead of spawning new ones.
-5. **Status refresh polish** — heartbeat/`Disconnected` handling for remote panes.
-6. **Docs polish** — README improvements.
+3. **Teams/architect** — spawn several agents (mixed machines) from a team
+   definition to work in parallel on one project.
+4. **Status refresh polish** — heartbeat/`Disconnected` handling for remote panes.
+5. **Docs polish** — README improvements.
 
 ---
-
 ### How we validated
 
-- `cargo test` — 24 tests (unit: api parser, ssh args, shell quoting;
+- `cargo test` — 28 tests (unit: api parser, ssh args, shell quoting;
   integration: ssh config parse, config roundtrips, pty spawn + screen
-  readback, app session lifecycle, key routing).
+  readback, app session lifecycle, key routing, UI rendering).
 - TUI smoke via a Python pty driver: draws UI, live OpenCode pane, ctrl+q exit,
   children killed on shutdown.
 - Release build clean (`cargo build --release`).
