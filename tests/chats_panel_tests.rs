@@ -17,6 +17,36 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
+fn stale_persisted_chats_are_dropped_on_load() {
+    let dir = temp_dir("drop-stale");
+    fs::write(
+        dir.join("rally.json"),
+        r#"{"version":1,"sessions":[{"id":"ses_stale","name":"Deleted chat","type":"chat","provider_id":"opencode","machine_id":"local","created_at":1}]}"#,
+    )
+    .unwrap();
+    let app = App::new_at(&dir).unwrap();
+    assert!(
+        app.sessions.iter().all(|s| s.spec.id != "ses_stale"),
+        "stale chat still in sidebar"
+    );
+    let saved = fs::read_to_string(dir.join("rally.json")).unwrap();
+    assert!(!saved.contains("ses_stale"), "stale chat still persisted: {saved}");
+}
+
+#[test]
+fn detected_chats_are_not_persisted_to_rally_json() {
+    let dir = temp_dir("no-persist");
+    fs::write(dir.join("rally.json"), r#"{"version":1,"sessions":[]}"#).unwrap();
+    let mut app = App::new_at(&dir).unwrap();
+    app.detect_chats();
+    let saved = fs::read_to_string(dir.join("rally.json")).unwrap();
+    assert!(
+        !saved.contains("ses_"),
+        "detected chats were persisted: {saved}"
+    );
+}
+
+#[test]
 fn detect_chats_is_idempotent_and_registers_chats() {
     let dir = temp_dir("detect");
     fs::write(dir.join("rally.json"), r#"{"version":1,"sessions":[]}"#).unwrap();
@@ -31,11 +61,9 @@ fn detect_chats_is_idempotent_and_registers_chats() {
             assert_eq!(s.spec.provider_id, "opencode");
         }
     }
-    // rally.json also tracks them, so restarts keep them (when there are any).
-    if !app.sessions.is_empty() {
-        let saved = fs::read_to_string(dir.join("rally.json")).unwrap();
-        assert!(saved.contains("ses_"), "detected chats not persisted: {saved}");
-    }
+    // Detected chats are ephemeral: never written to rally.json.
+    let saved = fs::read_to_string(dir.join("rally.json")).unwrap();
+    assert!(!saved.contains("ses_"), "detected chats persisted: {saved}");
 }
 
 #[test]

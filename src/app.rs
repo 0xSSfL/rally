@@ -96,8 +96,12 @@ impl App {
             quit: false,
             active_machine: None,
         };
+        // Drop chats persisted by older versions: they belong to opencode and
+        // go stale the moment a chat is deleted there. Do this *before*
+        // spawning runtimes so deleted chats are not reopened as panes.
+        app.drop_persisted_chats();
         app.load_runtime_sessions();
-        // Chats panel: detect opencode chats on local + SSH machines.
+        // Chats panel: detect the live opencode chats (never persisted).
         app.detect_chats();
         if !app.sessions.is_empty() {
             app.focus = Some(0);
@@ -105,49 +109,76 @@ impl App {
         Ok(app)
     }
 
-    /// Detect opencode chats on every known machine (local or SSH) and add
-    /// rally sessions for the ones we don't have yet.
+    /// Remove chat sessions persisted by older versions. Chats belong to
+    /// opencode, so keeping a copy in `rally.json` shows deleted chats forever.
+    fn drop_persisted_chats(&mut self) {
+        let had = self
+            .rally
+            .sessions
+            .iter()
+            .any(|s| s.kind == SessionKind::Chat);
+        self.rally.sessions.retain(|s| s.kind != SessionKind::Chat);
+        if had {
+            let _ = self.rally.save_sessions();
+        }
+    }
+
+    /// Detect opencode chats on every known machine (local or SSH) and show
+    /// them in the sidebar. These chats are ephemeral: they are owned by
+    /// opencode and are never persisted to `rally.json`, so deleting one in
+    /// opencode makes it disappear from rally on the next refresh.
     pub fn detect_chats(&mut self) {
         let machines = self.rally.machines.clone();
         let mut detected: Vec<(crate::chat_detect::DetectedChat, String)> = Vec::new();
-        for machine in machines {
-            if let Ok(chats) = crate::chat_detect::detect_opencode_chats(&machine) {
+        for machine in &machines {
+            if let Ok(chats) = crate::chat_detect::detect_opencode_chats(machine) {
                 detected.extend(chats.into_iter().map(|c| (c, machine.id.clone())));
             }
         }
         detected.sort_by(|a, b| b.0.updated.cmp(&a.0.updated));
-        let mut changed = false;
+
+        // Reconcile: drop chat sessions that no longer exist in opencode.
+        // Machines we couldn't reach are left untouched.
+        let reachable: Vec<String> = machines
+            .iter()
+            .filter(|m| crate::chat_detect::detect_opencode_chats(m).is_ok())
+            .map(|m| m.id.clone())
+            .collect();
+        self.sessions.retain(|s| {
+            s.spec.kind != SessionKind::Chat
+                || !reachable.contains(&s.spec.machine_id)
+                || detected.iter().any(|(d, m)| {
+                    d.id == s.spec.id && *m == s.spec.machine_id
+                })
+        });
+
         for (d, machine_id) in detected {
-            if self.rally.sessions.iter().any(|s| s.id == d.id)
-                || self.sessions.iter().any(|s| s.spec.id == d.id)
-            {
+            if self.sessions.iter().any(|s| s.spec.id == d.id) {
                 continue;
             }
-            let spec = SessionSpec {
-                id: d.id,
-                name: d.title,
-                kind: SessionKind::Chat,
-                provider_id: "opencode".to_string(),
-                machine_id,
-                cwd: d.directory,
-                model: None,
-                created_at: d.created,
+            let name = if d.title.trim().is_empty() {
+                crate::chat_detect::fallback_title(&d.id)
+            } else {
+                d.title
             };
-            if !self.rally.sessions.iter().any(|s| s.id == spec.id) {
-                self.rally.sessions.push(spec.clone());
-            }
             self.sessions.push(Session {
-                spec,
+                spec: SessionSpec {
+                    id: d.id,
+                    name,
+                    kind: SessionKind::Chat,
+                    provider_id: "opencode".to_string(),
+                    machine_id,
+                    cwd: d.directory,
+                    model: None,
+                    created_at: d.created,
+                },
                 status: SessionStatus::Idle,
                 runtime: SessionRuntime::Chat(Default::default()),
             });
-            changed = true;
         }
         // Newest first, like opencode's own list.
         self.sessions.sort_by(|a, b| b.spec.created_at.cmp(&a.spec.created_at));
-        if changed {
-            let _ = self.rally.save_sessions();
-        }
+        // No save: detected chats are refreshed from opencode on every start.
     }
 
     /// Spawn runtime state for every persisted session.
