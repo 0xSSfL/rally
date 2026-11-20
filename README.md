@@ -50,7 +50,8 @@ and works entirely with your existing tools and config files.
 | Key | Action |
 | --- | --- |
 | `tab` / `shift+tab` | cycle focus between sessions |
-| typing | goes to the focused coding CLI |
+| `pgup` / `pgdn` | scroll the focused CLI pane up/down into scrollback |
+| typing | goes to the focused coding CLI (returns to live view) |
 | `ctrl+r` | rename the focused session |
 | `ctrl+w` | close the focused session |
 | `ctrl+n` | new session: machine → agent → cwd |

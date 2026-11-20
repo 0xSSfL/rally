@@ -116,6 +116,7 @@ impl App {
                                 writer: None,
                                 master: None,
                                 child: None,
+                                scrollback: 0,
                             })),
                             SessionStatus::Failed(format!("{}: {e:#}", provider.id)),
                         ),
@@ -130,6 +131,7 @@ impl App {
                                 writer: None,
                                 master: None,
                                 child: None,
+                                scrollback: 0,
                             })),
                             SessionStatus::Failed(format!("{}: {e:#}", provider.id)),
                         ),
@@ -268,6 +270,22 @@ impl App {
     }
 
     fn normal_key(&mut self, key: Key) {
+        match key.code {
+            KeyCode::PageUp => {
+                self.scroll_focused(self.scroll_page());
+                return;
+            }
+            KeyCode::PageDown => {
+                self.scroll_focused(-self.scroll_page());
+                return;
+            }
+            _ => {
+                // Any other key returns to the live view when scrolled.
+                if self.focused_cli_scrollback() > 0 {
+                    self.reset_scrollback();
+                }
+            }
+        }
         if is_ctrl(&key, 'n') {
             self.mode = Mode::NewSession(new_wizard(&self.rally));
             return;
@@ -493,6 +511,7 @@ impl App {
                             writer: None,
                             master: None,
                             child: None,
+                            scrollback: 0,
                         })),
                         SessionStatus::Failed(format!("{}: {e:#}", provider.id)),
                     ),
@@ -506,6 +525,7 @@ impl App {
                         writer: None,
                         master: None,
                         child: None,
+                        scrollback: 0,
                     })),
                     SessionStatus::Failed(format!("{}: {e:#}", provider.id)),
                 ),
@@ -607,6 +627,54 @@ impl App {
         self.focus = Some(((cur + delta).rem_euclid(n)) as usize);
     }
 
+    // ---------- scrollback ----------
+
+    fn scroll_page(&self) -> isize {
+        self.term_size.1.saturating_sub(2).max(1) as isize
+    }
+
+    fn focused_cli_scrollback(&self) -> usize {
+        self.focus
+            .and_then(|i| self.sessions.get(i))
+            .and_then(|s| s.runtime_cli())
+            .map(|cs| cs.scrollback)
+            .unwrap_or(0)
+    }
+
+    /// Scroll the focused CLI session's view by `delta` (rows).
+    pub fn scroll_focused(&mut self, delta: isize) -> bool {
+        let Some(i) = self.focus else {
+            return false;
+        };
+        let Some(cs) = self.sessions.get_mut(i).and_then(|s| s.runtime_cli_mut())
+        else {
+            return false;
+        };
+        let Some(screen) = cs.screen.as_ref() else {
+            return false;
+        };
+        let max = screen.lock().unwrap().screen().scrollback_len();
+        let next = clamp_scrollback(cs.scrollback, delta, max);
+        cs.scrollback = next;
+        screen.lock().unwrap().screen_mut().set_scrollback(next);
+        true
+    }
+
+    /// Return the focused CLI session to the live view.
+    pub fn reset_scrollback(&mut self) {
+        let Some(i) = self.focus else {
+            return;
+        };
+        if let Some(cs) = self.sessions.get_mut(i).and_then(|s| s.runtime_cli_mut()) {
+            if cs.scrollback != 0 {
+                cs.scrollback = 0;
+                if let Some(screen) = cs.screen.as_ref() {
+                    screen.lock().unwrap().screen_mut().set_scrollback(0);
+                }
+            }
+        }
+    }
+
     // ---------- API send ----------
 
     fn send_api_message(&mut self, i: usize, msg: String) {
@@ -651,6 +719,12 @@ fn new_wizard(_rally: &Rally) -> NewSession {
         provider_idx: 0,
         cwd: String::new(),
     }
+}
+
+/// Clamp a scroll offset to `[0, max]`.
+pub fn clamp_scrollback(current: usize, delta: isize, max: usize) -> usize {
+    let next = current as isize + delta;
+    next.clamp(0, max as isize) as usize
 }
 
 use crate::providers;

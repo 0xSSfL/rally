@@ -123,6 +123,7 @@ fn spawn_in_pty(
         writer: Some(writer),
         master: Some(master),
         child: Some(child),
+        scrollback: 0,
     })
 }
 
