@@ -604,9 +604,8 @@ impl App {
                 }
             }
             KeyCode::Esc => {
-                self.startup.step = StartupStep::Done;
-                self.mode = Mode::Normal;
-                self.focus = self.visible_indices().first().copied();
+                // Esc on the login screen logs out — quits rally.
+                self.quit = true;
             }
             _ => {}
         }

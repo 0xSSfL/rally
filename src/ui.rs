@@ -540,51 +540,61 @@ fn draw_login(f: &mut Frame, area: Rect, s: &crate::app::Startup) {
     use crate::app::StartupStep;
     let palette = palette();
 
-    // Scale the banner to the terminal: each source character becomes `scale`
-    // characters wide. The art is ~56 columns; cap so it fits with room.
+    // Your original banner. Trim the leading padding so the visible logo
+    // starts at column 0 — then the separator + menu align to its left edge.
     let art: Vec<&str> = LOGO.lines().collect();
-    let art_w = art.iter().map(|l| l.chars().count()).max().unwrap_or(1);
-    let scale = ((area.width as usize * 85 / 100) / art_w.max(1)).clamp(1, 3);
-
+    let min_lead = art
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
     let mut blocks: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut logo_w = 0usize;
     for line in &art {
-        let mut text = String::new();
-        for ch in line.chars() {
-            for _ in 0..scale {
-                text.push(ch);
-            }
-        }
-        let width = text.chars().count();
+        let trimmed: String = line.chars().skip(min_lead).collect();
+        logo_w = logo_w.max(trimmed.chars().count());
         blocks.push(vec![Span::styled(
-            text,
+            trimmed,
             Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
         )]);
-        let _ = width;
     }
-    // Blank line between logo and the picker.
+    // A little breathing room between the logo and the line.
     blocks.push(vec![Span::raw("")]);
-
+    // Separator line below the banner — starts at the logo's left edge,
+    // exactly like dot-pkg-update (no extra indent), same width as the logo.
+    let indent = 0usize;
+    blocks.push(vec![Span::styled(
+        format!("{}{}", " ".repeat(indent), "─".repeat(logo_w)),
+        Style::default().fg(palette.muted),
+    )]);
+    let pad = " ".repeat(indent);
     if s.step == StartupStep::Checking {
         let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let spinner = frames[(s.frame as usize) % frames.len()];
         blocks.push(vec![Span::styled(
-            format!("{spinner}  checking environments…"),
+            format!("{pad}{spinner}  checking environments…"),
             Style::default().fg(palette.accent),
         )]);
         let dots = ".".repeat((s.frame as usize / 3) % 4);
         blocks.push(vec![Span::styled(
-            format!("   connecting{dots}"),
+            format!("{pad}   connecting{dots}"),
             Style::default().fg(palette.muted),
         )]);
     } else if s.step == StartupStep::Environment {
-        blocks.push(vec![Span::styled(
-            "select environment",
-            Style::default().fg(palette.text).add_modifier(Modifier::BOLD),
-        )]);
+        blocks.push(vec![
+            Span::raw(pad.clone()),
+            Span::styled(
+                "select environment",
+                Style::default().fg(palette.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ·  choose a machine", Style::default().fg(palette.muted)),
+        ]);
         for (i, m) in s.machines.iter().enumerate() {
             let status = format!("{} agent(s)", m.providers.len());
             let selected = i == s.env_index;
             blocks.push(vec![
+                Span::raw(pad.clone()),
                 Span::styled(
                     if selected { "› " } else { "  " },
                     Style::default().fg(palette.accent),
@@ -601,23 +611,24 @@ fn draw_login(f: &mut Frame, area: Rect, s: &crate::app::Startup) {
         }
         blocks.push(vec![Span::raw("")]);
         blocks.push(vec![Span::styled(
-            "j/k navigate · enter connect · esc skip",
+            format!("{pad}j/k navigate · enter connect · esc skip"),
             Style::default().fg(palette.muted),
         )]);
     } else {
         blocks.push(vec![Span::styled(
-            "select provider",
+            format!("{pad}select provider"),
             Style::default().fg(palette.text).add_modifier(Modifier::BOLD),
         )]);
         if s.providers.is_empty() {
             blocks.push(vec![Span::styled(
-                "no agents on this environment",
+                format!("{pad}no agents on this environment"),
                 Style::default().fg(palette.muted),
             )]);
         }
         for (i, prov) in s.providers.iter().enumerate() {
             let selected = i == s.provider_index;
             blocks.push(vec![
+                Span::raw(pad.clone()),
                 Span::styled(
                     if selected { "› " } else { "  " },
                     Style::default().fg(palette.accent),
@@ -634,7 +645,7 @@ fn draw_login(f: &mut Frame, area: Rect, s: &crate::app::Startup) {
         }
         blocks.push(vec![Span::raw("")]);
         blocks.push(vec![Span::styled(
-            "j/k navigate · enter open chats · esc skip",
+            format!("{pad}j/k navigate · enter open chats · esc skip"),
             Style::default().fg(palette.muted),
         )]);
     }
