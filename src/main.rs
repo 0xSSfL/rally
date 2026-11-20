@@ -89,6 +89,10 @@ fn main() -> Result<()> {
                 }
             }
         }
-        _ => rally::tui::run(App::new()?),
+        _ => {
+            let mut app = App::new()?;
+            app.begin_login();
+            rally::tui::run(app)
+        }
     }
 }

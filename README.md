@@ -52,6 +52,14 @@ and works entirely with your existing tools and config files.
   it. Quit with `ctrl+q` (or `q` when nothing is focused); rally kills running
   sessions on exit.
 
+## Startup
+
+Rally opens with your `0xSSfL` logo banner and an **environment checker**: it
+checks every machine in `~/.ssh/config` (plus local) and shows only the ones
+that are reachable, with the agents installed on each. Pick an environment
+(e.g. `scraping`, `vocallremote-dev`), then pick a provider available there
+(`opencode`, `codex`, …) — rally then shows that provider's chats.
+
 ## Keys
 
 | Key | Action |
