@@ -86,7 +86,21 @@ fn spawn_in_pty(
     let child = pair
         .slave
         .spawn_command(builder)
-        .map_err(|e| anyhow!("spawning {}: {e}", argv[0]))?;
+        .map_err(|e| {
+            // portable-pty reports a missing executable with a debug dump of
+            // the entire PATH ("No viable candidates found in PATH \"...\"").
+            // Keep errors short and readable in the TUI.
+            let msg = e.to_string();
+            if msg.contains("No viable candidates found in PATH") {
+                anyhow!("spawning {}: command not found in PATH", argv[0])
+            } else {
+                anyhow!(
+                    "spawning {}: {}",
+                    argv[0],
+                    msg.lines().next().unwrap_or(&msg)
+                )
+            }
+        })?;
     let master = pair.master;
 
     let reader = master

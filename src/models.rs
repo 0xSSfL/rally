@@ -143,7 +143,8 @@ impl SessionStatus {
         match self {
             SessionStatus::Running => "running".to_string(),
             SessionStatus::Idle => "idle".to_string(),
-            SessionStatus::Failed(m) => format!("failed: {m}"),
+            // The full error lives in the pane; the status bar stays short.
+            SessionStatus::Failed(_) => "failed".to_string(),
             SessionStatus::Disconnected => "disconnected".to_string(),
         }
     }
