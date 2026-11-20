@@ -49,6 +49,8 @@ fn relay_forwards_encrypted_frames_in_one_account() {
             id: "alice".into(),
             name: "laptop".into(),
             public_key: alice_key.public_b64(),
+            harnesses: vec![],
+            last_seen: 0,
         },
     }).unwrap();
     let res = http("POST", "/v1/register", Some(&reg_alice), port);
@@ -61,6 +63,8 @@ fn relay_forwards_encrypted_frames_in_one_account() {
             id: "bob".into(),
             name: "server".into(),
             public_key: bob_key.public_b64(),
+            harnesses: vec![],
+            last_seen: 0,
         },
     }).unwrap();
     http("POST", "/v1/register", Some(&reg_bob), port);

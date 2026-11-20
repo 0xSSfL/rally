@@ -131,7 +131,15 @@ impl App {
         let providers = self.rally.providers.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(crate::environment::check_all(&machines, &providers));
+            // Prefer Connect relay devices as the environment source; fall
+            // back to SSH machines only when Connect is not configured.
+            let connect = crate::connect::environment::check_connect_environments();
+            let statuses = if connect.is_empty() {
+                crate::environment::check_all(&machines, &providers)
+            } else {
+                connect
+            };
+            let _ = tx.send(statuses);
         });
         self.startup.rx = Some(rx);
         self.startup.step = StartupStep::Checking;
@@ -237,7 +245,9 @@ impl App {
                                 name: format!("{} · {}", device.name, &prompt[..prompt.len().min(24)]),
                                 kind: SessionKind::Chat,
                                 provider_id: "connect".to_string(),
-                                machine_id: "local".to_string(),
+                                // Tag with the target device so it shows when
+                                // that environment is selected at login.
+                                machine_id: device.id.clone(),
                                 cwd: None,
                                 model: None,
                                 connect_task: Some(task_id),
@@ -348,7 +358,10 @@ impl App {
         // Reconcile: drop chat sessions that no longer exist on online hosts.
         let reachable: Vec<String> = machines.iter().map(|m| m.id.clone()).collect();
         self.sessions.retain(|s| {
-            s.spec.kind != SessionKind::Chat
+            // Mirror chats (remote tasks) are owned by the relay, not opencode
+            // chat detection — never prune them here.
+            s.spec.connect_task.is_some()
+                || s.spec.kind != SessionKind::Chat
                 || !reachable.contains(&s.spec.machine_id)
                 || detected.iter().any(|(d, m)| {
                     d.id == s.spec.id && *m == s.spec.machine_id

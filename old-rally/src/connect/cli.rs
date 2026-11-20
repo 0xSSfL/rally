@@ -14,10 +14,14 @@ pub fn setup(relay: &str, name: &str) -> Result<()> {
     let keypair = Keypair::generate();
     let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "host".to_string());
     let nonce = rand::random::<u32>();
+    // Report which agent CLIs are installed here so other devices can see.
+    let harnesses = crate::environment::local_provider_ids(&crate::config::Rally::load()?.providers);
     let device = Device {
         id: format!("{}-{}-{:08x}", id.account().replace(':', "-"), host, nonce),
         name: name.to_string(),
         public_key: keypair.public_b64(),
+        harnesses,
+        last_seen: 0,
     };
     let token = client::register(relay, &id.account(), device.clone())?;
     let config = ConnectConfig {

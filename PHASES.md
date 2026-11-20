@@ -463,7 +463,24 @@ Everything we work on stays documented in the repo — see the phase log
   `old-rally/src/connect/` as a porting reference; it is not part of the new
   engine binary yet.
 
-## Phase 25 — Persistent left panel + prefix keys (feat/rally-ui)
+## Phase 25 — Login environments come from Connect devices
+
+**Done.** Merged into `main` via PR #26.
+
+- Login environment list uses **Connect relay devices** as the source of
+  truth instead of SSH hosts: `rally connect setup` reports installed agent
+  CLIs (`harnesses`), the relay tracks presence (`last_seen`, refreshed on
+  poll), and devices seen in the last 15 s show as online with agent counts.
+- SSH machines are only a fallback when Connect is not configured.
+- Mirror chats are tagged with the target device so they stay visible when
+  that environment is selected; chat reconciliation never prunes mirrors.
+- Test: `tests/connect_env_tests.rs` (devices are the env source, presence
+  tracks `serve`). Full suite passing.
+- After the engine swap, this code is preserved under `old-rally/` as a
+  porting reference; the new engine still seeds environments from
+  `~/.ssh/config`.
+
+## Phase 26 — Persistent left panel + prefix keys (feat/rally-ui)
 
 Retrofitted the TUI with a persistent left panel and leader-key navigation.
 This replaces the old floating/right sidebar overlay.
@@ -493,8 +510,7 @@ This replaces the old floating/right sidebar overlay.
 - Release build clean (`cargo build --release`); startup ~8 ms.
 - Validated by the human, then committed and pushed as PR #25.
 
-
-## Phase 26 — Current environment in panel + switch command (feat/rally-ui)
+## Phase 27 — Current environment in panel + switch command (feat/rally-ui)
 
 - **Current env only** — the left panel no longer lists every machine. The
   `Environment` section at the top shows a single row: the machine Rally was
@@ -511,9 +527,9 @@ This replaces the old floating/right sidebar overlay.
   (3 tests) — all pass. Full suite passes except the pre-existing timing-flaky
   prompt autocomplete test `tab_autocomplete_uses_first_candidate`, which also
   poisons the test mutex and cascades into two more failures.
-- Build: pending release build / human validation; keep local until validated.
+- Build: release build verified by the human; committed and pushed as PR #25.
 
-## Phase 27 — Next (planned, not started)
+## Phase 28 — Next (planned, not started)
 Pick the next item when you continue — in priority order:
 
 1. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input
