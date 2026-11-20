@@ -44,8 +44,8 @@ fast, one app that connects all your agents — locally and on your servers.
 
 ## Status
 
-- Done: Phases 0–10 (see PHASES.md).
-- Phase 11 (Next): session rename (`ctrl+r`); the full roadmap is in
+- Done: Phases 0–11 (see PHASES.md).
+- Phase 12 (Next): session rename (`ctrl+r`); the full roadmap is in
   PHASES.md ("Next (planned)").
 
 ## Key files
