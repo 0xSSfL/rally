@@ -431,7 +431,7 @@ fn draw_rename(f: &mut Frame, area: Rect, r: &RenameState) {
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
-// ---------- model picker overlay (PandaCode-style) ----------
+// ---------- model picker overlay ----------
 
 fn draw_model_picker(f: &mut Frame, area: Rect, p: &ModelPicker) {
     let width = (area.width.saturating_sub(4)).min(70);

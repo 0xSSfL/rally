@@ -1,7 +1,7 @@
 //! App-level tests: create/close sessions in a temp rally dir.
 
 use rally::app::App;
-use rally::models::SessionStatus;
+use rally::models::{SessionKind, SessionStatus};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -32,6 +32,7 @@ fn setup_app_with_test_provider() -> (App, PathBuf) {
 #[test]
 fn create_close_sessions() {
     let (mut app, dir) = setup_app_with_test_provider();
+    app.sessions.retain(|s| s.spec.kind != SessionKind::Chat);
     assert!(app.sessions.is_empty());
 
     let provider_idx = app
@@ -155,7 +156,8 @@ fn sessions_load_from_rally_json_on_startup() {
         r#"{"version":1,"sessions":[{"id":"sabc","name":"Named","type":"cli","provider_id":"missing","machine_id":"local","cwd":"/tmp","created_at":1}]}"#,
     )
     .unwrap();
-    let app = App::new_at(&dir).unwrap();
+    let mut app = App::new_at(&dir).unwrap();
+    app.sessions.retain(|s| s.spec.kind != SessionKind::Chat);
     assert_eq!(app.sessions.len(), 1);
     assert_eq!(app.sessions[0].spec.name, "Named");
     assert_eq!(app.focus, Some(0));

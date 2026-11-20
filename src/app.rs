@@ -30,7 +30,7 @@ pub enum Mode {
     Normal,
     NewSession(NewSession),
     Rename(RenameState),
-    /// PandaCode-style model picker: one list for every provider's models.
+    /// rally-style model picker: one list for every provider's models.
     ModelPicker(ModelPicker),
 }
 
@@ -80,10 +80,57 @@ impl App {
             quit: false,
         };
         app.load_runtime_sessions();
+        // Chats panel: detect opencode chats on local + SSH machines.
+        app.detect_chats();
         if !app.sessions.is_empty() {
             app.focus = Some(0);
         }
         Ok(app)
+    }
+
+    /// Detect opencode chats on every known machine (local or SSH) and add
+    /// rally sessions for the ones we don't have yet.
+    pub fn detect_chats(&mut self) {
+        let machines = self.rally.machines.clone();
+        let mut detected: Vec<(crate::chat_detect::DetectedChat, String)> = Vec::new();
+        for machine in machines {
+            if let Ok(chats) = crate::chat_detect::detect_opencode_chats(&machine) {
+                detected.extend(chats.into_iter().map(|c| (c, machine.id.clone())));
+            }
+        }
+        detected.sort_by(|a, b| b.0.updated.cmp(&a.0.updated));
+        let mut changed = false;
+        for (d, machine_id) in detected {
+            if self.rally.sessions.iter().any(|s| s.id == d.id)
+                || self.sessions.iter().any(|s| s.spec.id == d.id)
+            {
+                continue;
+            }
+            let spec = SessionSpec {
+                id: d.id,
+                name: d.title,
+                kind: SessionKind::Chat,
+                provider_id: "opencode".to_string(),
+                machine_id,
+                cwd: d.directory,
+                model: None,
+                created_at: d.created,
+            };
+            if !self.rally.sessions.iter().any(|s| s.id == spec.id) {
+                self.rally.sessions.push(spec.clone());
+            }
+            self.sessions.push(Session {
+                spec,
+                status: SessionStatus::Idle,
+                runtime: SessionRuntime::Chat(Default::default()),
+            });
+            changed = true;
+        }
+        // Newest first, like opencode's own list.
+        self.sessions.sort_by(|a, b| b.spec.created_at.cmp(&a.spec.created_at));
+        if changed {
+            let _ = self.rally.save_sessions();
+        }
     }
 
     /// Spawn runtime state for every persisted session.
@@ -333,7 +380,7 @@ impl App {
             self.quit = true;
             return;
         }
-        // Model picker (PandaCode-style) runs before keys reach the CLI pane.
+        // Model picker (rally-style) runs before keys reach the CLI pane.
         if is_ctrl(&key, 'p') {
             if let Some(i) = self.focus {
                 let providers: Vec<String> =
@@ -493,6 +540,8 @@ impl App {
                         model,
                     );
                     self.focus = Some(idx);
+                    // "Connecting" — refresh the chats panel for this machine.
+                    self.detect_chats();
                     end = true;
                 }
             },
@@ -573,7 +622,7 @@ impl App {
         }
     }
 
-    /// Apply a picked model/provider to a chat (PandaCode's live switch,
+    /// Apply a picked model/provider to a chat (rally's live switch,
     /// simplified: the session is respawned so the override takes effect).
     fn apply_model(&mut self, idx: usize, item: &crate::catalog::ModelInfo) {
         if idx >= self.sessions.len() {

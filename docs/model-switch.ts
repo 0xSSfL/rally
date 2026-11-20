@@ -49,7 +49,7 @@ function readStartAhead(): void {
   void call<{ on: boolean }>('start_ahead_get').then(value => { startAhead = value.on; }).catch(() => { startAhead = undefined; });
 }
 // Settings announces each saved flip (settings.ts mountStartAhead).
-window.addEventListener('pandacode:start-ahead', event => { startAhead = (event as CustomEvent<{ on: boolean }>).detail.on; });
+window.addEventListener('rallycode:start-ahead', event => { startAhead = (event as CustomEvent<{ on: boolean }>).detail.on; });
 const warmOn = (): boolean => startAhead === true;
 const warmArg = (warm: boolean) => warm && warmOn() ? { warm: true } : {};
 

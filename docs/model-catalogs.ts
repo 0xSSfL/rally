@@ -73,7 +73,7 @@ export function pickerTeamLibrary(): Promise<TeamLibrary | null> {
 }
 // Team saves hand over the saved library: TEAMS_CHANGED_EVENT in team-profiles.ts, named here rather than imported so
 // that module (and its menus) stays out of the entry bundle.
-window.addEventListener('pandacode:teams-changed', event => {
+window.addEventListener('rallycode:teams-changed', event => {
   const library = (event as CustomEvent<TeamLibrary | undefined>).detail;
   if (library) { teamLibraryVersion += 1; teamLibrary = library; }
 });

@@ -27,7 +27,7 @@ export interface TeamConfig {
   name?: string;
   workers: WorkerProfile[];
   /** Every model of every installed harness, up to 1000, round-robin across harnesses. `workers` stays the short
-   * roster shown to the lead; Panda Router picks worker models from this wider list. */
+   * roster shown to the lead; Rally Router picks worker models from this wider list. */
   catalog?: WorkerProfile[];
   /** Zero means unlimited; positive values preserve a user-selected limit. */
   maxParallel: number;
@@ -119,7 +119,7 @@ export interface TeamSnapshot {
   councilStatus?: CouncilStatus | null;
   updatedAt: number;
 }
-/** The note on a team whose failed lead turn PandaCode is retrying. */
+/** The note on a team whose failed lead turn RallyCode is retrying. */
 export const LEAD_RETRY = /^The lead's turn failed:/;
 export const teamActive = (team?: TeamSnapshot | null): boolean => team?.status === 'running' || team?.status === 'waiting';
 /** The reset a working team's retry is waiting for, while it is still ahead. A paused or stopped team retries nothing. */

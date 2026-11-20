@@ -21,6 +21,7 @@ pub mod api;
 pub mod app;
 pub mod catalog;
 pub mod chat;
+pub mod chat_detect;
 pub mod config;
 pub mod models;
 pub mod pty_session;

@@ -101,6 +101,8 @@ impl Machine {
 pub enum SessionKind {
     Cli,
     Api,
+    /// Detected opencode chat (or one rally starts with `opencode run`).
+    Chat,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

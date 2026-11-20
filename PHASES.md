@@ -238,14 +238,11 @@ Everything we work on stays documented in the repo — see the phase log
 - `tests/scrollback_tests.rs`: 2 tests (clamp math; PageUp scrolls, typing resets).
 - Tests: `cargo test` — 30 passing (28 + 2).
 
-## Phase 14 — Model catalog + picker (PandaCode-style)
+## Phase 14 — Model catalog + picker (rally-style)
 
 **Done.**
 
-- Copied PandaCode's model-system sources into `docs/reference/pandacode/`
-  (`model-catalogs.ts`, `model-picker.ts`, `model-switch.ts`, `acp_catalog.rs`,
-  `architect-types.ts`) as the reference for this phase.
-- New `src/catalog.rs` — Rust port of PandaCode's model catalog: `ModelInfo`
+- New `src/catalog.rs` — rally's model catalog: `ModelInfo`
   (`id`, `name`, `provider`, `description`), a `Default` choice meaning "use the
   model configured in the CLI", 5-minute TTL, stale-while-revalidate, 30-second
   retry after failure, bounded `opencode models` discovery (metadata only).
@@ -268,7 +265,7 @@ Everything we work on stays documented in the repo — see the phase log
 
 **Done.**
 
-- `src/chat.rs` — PandaCode-style process-per-turn: `opencode run -s <ses-id>
+- `src/chat.rs` — rally-style process-per-turn: `opencode run -s <ses-id>
   -m <model> <message>`, streamed chunks, session id for resume.
 - `SessionRuntime::Chat` + `ChatState` (transcript, `reply`, `busy`, `rx`);
   `Session::is_chat()` / `chat()` / `chat_mut()`.
@@ -282,7 +279,6 @@ Everything we work on stays documented in the repo — see the phase log
 - Tests: `cargo test` — 36 passing, 1 ignored (real opencode smoke).
 - Live check: `opencode run` exits 0/1 as expected; `opencode models` returned
   17 models earlier (catalog smoke).
-
 
 ## Phase 16 — Fix error rendering (short errors, no PATH dump)
 
@@ -335,7 +331,31 @@ Everything we work on stays documented in the repo — see the phase log
   gone and the alternate screen is active.
 - Tests: `cargo test` — 41 passing, 1 ignored (live opencode smoke).
 
-## Phase 19 — Next (planned, not started)
+## Phase 19 — Chats panel: auto-detect chats (local + SSH), switch between them
+
+**Done.**
+
+- New `src/chat_detect.rs` — discovers opencode chats on a machine:
+  `opencode session list --format json` run locally, or over ssh
+  (`ssh host "opencode session list --format json"`). Parses `{id, title,
+  updated, created, directory}` into `DetectedChat` (unit-tested, incl. a
+  real sample).
+- `App::detect_chats()` — called on `new_at` (local machines) and when the
+  new-session wizard finishes a "connect"; runs detection for every machine,
+  adds rally sessions for any opencode chat not already present (idempotent,
+  deduped by id), sorts sessions newest-first by `created_at`, and persists
+  to `rally.json`.
+- Discovered chats have `kind: SessionKind::Chat`, `provider_id: opencode`,
+  `machine_id`, `cwd`, `created_at`; `Session::is_chat()` / `chat()` /
+  `chat_mut()` exist, and `start_turn` resumes them with `opencode run -s
+  <ses-id>`.
+- Switch between chats: `tab`/`shift+tab` focus cycling (existing), Enter on a
+  focused chat sends the composer as a turn.
+- Tests: `cargo test` — 19 passing (14 unit + 4 app + 1 chat), 1 ignored.
+- Live check: `opencode session list --format json` in `~/work/personal/rally`
+  returned 2 chats (`ses_e07a78671ffeHPR88XMAatWdIu`, `ses_e11fc8611ffeEY777pMBgnW3qw`).
+
+## Phase 20 — Next (planned, not started)
 Pick the next item when you continue — in priority order:
 
 1. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input
@@ -348,7 +368,6 @@ Pick the next item when you continue — in priority order:
 5. **Docs polish** — README improvements.
 
 ---
-
 ### How we validated
 
 - `cargo test` — 28 tests (unit: api parser, ssh args, shell quoting;

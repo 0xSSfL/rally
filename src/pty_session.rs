@@ -89,7 +89,7 @@ fn spawn_in_pty(
             builder.env(var, v);
         }
     }
-    // PandaCode-style per-run model override: never edit the user's config.
+    // Rally-style per-run model override: never edit the user's config.
     if let Some(model) = model.filter(|m| !m.is_empty() && *m != "default") {
         if argv[0] == "opencode" {
             // opencode accepts a config override through this env var.

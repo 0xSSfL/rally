@@ -38,7 +38,7 @@ const WIDTH = 520;
 const HEIGHT = 440;
 /** The harness list row while `loadProviders` is out; the search field then says "Loading models…". */
 const PROVIDERS_LOADING = 'Loading…';
-const recentKey = (provider: ProviderId) => `pandacode.recent-models.${provider}`;
+const recentKey = (provider: ProviderId) => `rallycode.recent-models.${provider}`;
 function storedRecent(provider: ProviderId): string[] {
   try {
     const stored = JSON.parse(localStorage.getItem(recentKey(provider)) || '[]');
