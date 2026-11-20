@@ -10,10 +10,12 @@ session can pick up exactly where we left off.
 1. `cd rally` (repo: https://github.com/0xSSfL/rally, branch `main`)
 2. `cat AGENTS.md` — rules for working on this project (worktrees,
    phase-per-functionality, one PR per feature)
-3. `git pull` (if there are remote changes)
-4. Pick a phase from `PHASES.md`
-5. Run tests: `cargo test`
-6. Build and run: `cargo build --release && ./target/release/rally`
+3. `cat context.md` — full project context: original vision, design
+   decisions, status, key files, roadmap
+4. `git pull` (if there are remote changes)
+5. Pick a phase from `PHASES.md`
+6. Run tests: `cargo test`
+7. Build and run: `cargo build --release && ./target/release/rally`
 
 Config lives in `~/.config/rally/` (not in the repo).
 
@@ -136,6 +138,17 @@ Everything we work on stays documented in the repo — see the phase log
   4 ssh_config).
 - Note: rally calls `<base_url>/chat/completions`; opencode's baseURLs are
   OpenAI-compatible, so they work as-is.
+
+## Phase 8 — context.md — Full context doc, linked from AGENTS.md
+
+**Done.**
+
+- Added `context.md` — the full picture: original vision (user's words),
+  design decisions, current status (per PHASES.md), key files, and how to
+  continue.
+- `AGENTS.md` links to it first: "read `context.md` — full context,
+  read it before starting."
+- `PHASES.md` "How to continue" mentions `context.md` (step 3).
 
 ## Phase 9 — Next (planned, not started)
 
