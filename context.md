@@ -1,84 +1,201 @@
 # context.md — rally project context
 
-Full context for anyone starting work on rally. Read this first:
-`AGENTS.md` has the workflow rules, `PHASES.md` is the phase log.
+Read this first. `AGENTS.md` has the workflow rules, `PHASES.md` is the phase log.
 
 ## What rally is
 
-One fast TUI for all your coding agents (Rust + ratatui). Goal: tmux-like,
-fast, one app that connects all your agents — locally and on your servers.
+**One agent, in one place, over all your models.** rally is its own agent — its own
+sessions, its own database, its own config — that can drive any provider you have
+access to and switch between them freely:
 
-## Original vision (the request that started this project)
+- **opencode** (Zen free models included), **opencode-go**, **opencode console**
+- **ChatGPT / Codex** (the OpenAI account you already pay for)
+- **Claude** (Anthropic API and Claude Code)
+- **your own** OpenAI-compatible endpoints, local runtimes, and anything models.dev lists
 
-> "I want to build a project: a TUI or GUI, fast, that has all my agents:
-> opencode, codex, claude code and others — connect all my agents in one
-> platform. My agents don't exist locally; I have different servers, and
-> every server has their own agents. I want to add agents/providers via
-> API, like we did with opencode."
+It runs as a TUI, a server, and a CLI, and it connects every machine you own into one
+list so you can work on any of them from any of them.
 
-## Design decisions
+## The rule that shapes everything
 
-- **TUI, not GUI.** Ratatui + portable-pty + vt100. The release build
-  starts fast.
-- **Providers:**
-  - `cli` — runs a coding CLI in a terminal pane (local or over SSH).
-  - `api` — OpenAI-compatible HTTP chat (`<base_url>/chat/completions`,
-    SSE streaming) — same shape as opencode.json API providers.
-- **Machines:** seeded from `~/.ssh/config` (scrap, scraping, AI,
-  vocallremote-*, ...). Extra machines in `~/.config/rally/machines.json`.
-- **Config:** `~/.config/rally/{providers.json, machines.json, rally.json}`.
-  Config lives outside the repo (not in the GitHub repo).
-- **Built-in CLI providers:** opencode, codex, claude. opencode.json
-  API providers are imported automatically (Phase 7).
-- **Sessions:** sidebar of agents; `tab`/`shift+tab` cycles focus; typing
-  goes to the focused CLI pane; API sessions chat in-app via the composer
-  (`› text` + Enter).
-- **Remote sessions:** rally spawns `ssh -tt host 'cd <cwd>; exec <cmd>'`
-  — the agent runs on the server.
-- **Remote API sessions:** the chat runs on the machine — rally spawns
-  `ssh -T host rally api-relay --base-url <base_url> --model <model>
-  --key-env <api_key_env>` (the HTTP call + generation happen on the
-  machine). `rally api-relay` reads one message per line from stdin and
-  prints streamed tokens to stdout.
-- **rally.json** is updated when sessions are created/closed.
+> rally owns its data. It **reads** from other tools; it never shares their storage.
 
-## Status
+- Own config: `~/.config/rally/`
+- Own data: `~/.local/share/rally/`
+- Own state: `~/.local/state/rally/`
+- Own cache: `~/.cache/rally/`
 
-- Done: Phases 0–21 (see PHASES.md).
-- Phase 22 (Next): UI-interaction tests; the full roadmap is in
-  PHASES.md ("Next (planned)").
+`crates/rally-util/src/global.rs` (`APP = "rally"`) resolves all of these. Every path is
+XDG-derived and overridable (`XDG_*`), so nothing is hard-coded to a home directory.
 
-## Key files
+**Never** read or write another tool's data directory. Concretely: rally does not open
+opencode's database, does not write into `~/.config/opencode/`, and does not touch
+`~/.local/share/opencode/`. This is a hard requirement, not a preference.
 
-- `src/app.rs` — state, wizard, key routing, session create/close
-- `src/pty_session.rs` — spawn CLI sessions (portable-pty + vt100 emulator)
-- `src/api.rs` — OpenAI-compatible API backend (SSE streaming)
-- `src/ui.rs` — sidebar, main pane, status bar, wizard overlay
-- `src/config.rs` — rally.json / providers.json / machines.json + opencode.json import
-- `src/providers.rs` — provider registry + opencode.json import
-- `src/ssh_config.rs` — parse `~/.ssh/config`
-- `src/models.rs`, `src/util.rs`, `src/tui.rs`
-- `tests/` — 24 tests (unit + integration)
+### What is deliberately shared (upstream compatibility)
 
-## How to continue
+These are file *formats* and *names*, not another tool's storage:
+
+| Surface | Why it stays |
+|---|---|
+| `rally.json` / `rally.jsonc` | rally's own provider/model config; it reads and writes these |
+| `opencode.json` / `opencode.jsonc` | read-only fallback names, so an upstream-format config still loads |
+| `.opencode/` project dir | rally's own project-level config directory |
+| `opencode.db` | the **filename inside** `~/.local/share/rally/`; the schema is v1/v2 compatible so sessions round-trip |
+| `OPENCODE_*` env vars | so scripts and CI written for upstream keep working |
+| `@opencode/ai/providers/*` package ids | the provider catalog keys |
+| `opencode` in the version line, HTTP headers, `OpenCode Zen` provider name | the wire protocol is upstream's |
+
+The database file *name* being `opencode.db` while living under `.../rally/` is the one
+place this is easy to misread. It is rally's own file, in rally's own directory.
+
+## Layers
 
 ```
-cd rally
-cat AGENTS.md      # workflow rules
-cat context.md     # full context (vision, decisions, status, files, roadmap)
-cat PHASES.md      # phase log + roadmap ("Next")
-git pull
+crates/rally-tui      ratatui UI: sessions, transcripts, dialogs, the mini client
+crates/rally          binary: CLI spec, commands, wizard
+crates/rally-server   HTTP server, SSE, session lifecycle
+crates/rally-core     sessions, messages, prompts, v1 import, claude agent bridge
+crates/rally-ai       provider catalog, protocols, credentials, model resolution
+crates/rally-tools    the agent's tools (read, write, shell, subagent, mcp, …)
+crates/rally-storage  SQLite
+crates/rally-connect  relay: presence, multi-account, encrypted file sync
 ```
 
-Per AGENTS.md: before making changes, create a worktree inside the project
-(`git worktree add wt/<feature> -b feat/<feature>`), work there, and when a
-functionality is finished: full phase entry in PHASES.md → commit → push →
-`gh pr create` (one PR per feature), then clean up the worktree.
+18 crates total. `crates/rally-ai/src/catalog/` is where providers and models live;
+`crates/rally-tools/src/tools/subagent.rs` is where one model can dispatch another.
 
-## Notes
+## Providers and integrations
 
-- rally calls `<base_url>/chat/completions` for API providers; opencode
-  providers are OpenAI-compatible, so their baseURLs work as-is.
-- Built-in sessions are created for opencode/codex/claude on local startup
-  (`App::new_at` / `Rally::load_at`).
-- Repo: https://github.com/0xSSfL/rally
+The catalog is built from **models.dev** (`https://models.opencode.ai` by default,
+`crates/rally-ai/src/catalog/models_dev.rs`). rally never asks another CLI what models
+exist — it fetches the catalog itself.
+
+Provider families present:
+
+- `opencode`, `opencode-go` — Zen models. Signed out, the **free** models stay enabled
+  and lead the list (`PREFERRED_FREE` in `catalog/registry.rs`). This is how "use
+  opencode's free models through rally" works: no opencode install required.
+  "opencode console" is one of the `opencode` integration's sign-in methods
+  (`credentials/flows/console.rs`, `INTEGRATION_ID = "opencode"`), not a separate
+  provider id.
+- `openai` / `chatgpt` / `codex` — ChatGPT and Codex account logins
+  (`credentials/flows/{chatgpt,codex}.rs`), plus API keys.
+- `anthropic`, `google`, `github-copilot`, and the long tail in
+  `catalog/native.rs` (`host_table`) — deepseek, moonshot, zai, minimax, bedrock,
+  vertex, cloudflare, fireworks, baseten, cohere, and so on.
+- Local runtimes: LM Studio, Ollama, vLLM (`catalog/local.rs`).
+- **Your own**: any OpenAI-compatible `baseURL` declared as a provider in
+  `~/.config/rally/rally.json`.
+
+### Adding an integration
+
+In the TUI, `/connect` opens the integration dialog
+(`crates/rally-tui/src/app/integration.rs`): the popular list first (`PRIORITY`:
+opencode, opencode-go, openai, github-copilot, anthropic, google), then every other
+provider from the catalog. Each one offers its methods — API key, browser OAuth,
+device code, pasted code, external credential source, or a login command — plus an
+**"Add account"** row to keep several accounts per provider and switch between them.
+
+For a provider the catalog does not know, declare it in config:
+
+```jsonc
+// ~/.config/rally/rally.json
+{ "provider": { "my-endpoint": { "npm": "@ai-sdk/openai-compatible",
+    "options": { "baseURL": "https://api.example.com/v1", "apiKey": "{env:MY_KEY}" },
+    "models": { "my-model": { "name": "My Model" } } } } }
+```
+
+### Switching models
+
+`set_model` (`crates/rally-tui/src/app/mod.rs`) swaps the model for the current
+session; `switch_model` persists it through the server. Any model from any provider is
+one selection away — that is the point of the product.
+
+### Several accounts on one provider
+
+A provider (integration) can hold any number of stored accounts, each with a `label`
+(`credential` rows in rally's own DB). `rally auth login <id> --label work` adds a row
+rather than overwriting; labels are unique per integration. The selected account is the
+store's `active` row and is resolved by `Integrations::active` → `Models::credential()`,
+so switching affects every session using that provider. It is deliberately **per
+integration, not per session**: `session_v2` / `session_message` / `SessionInfo` carry no
+credential field, so per-session pinning would need a schema migration.
+
+### Provider router (failover)
+
+`crates/rally-core/src/router.rs`, opt-in through the `router` key in `cli.json`
+(`enabled`, `chain`, `on`). It is a **reactive** router: the runner intercepts both
+failure paths (`Outcome::Retry` and the non-retryable `StepError::Failed`) and, when the
+classified reason is in `on` (`rate_limit`/quota, `auth`, `overloaded`, `unreachable`,
+`timeout` — never `other`), re-runs the step on the next chain entry in the same turn.
+The user's model is tried first, each entry at most once per turn, the retry budget
+resets, and the switch is announced in the transcript as a synthetic event. It does not
+poll providers for remaining quota: most expose no such endpoint, and the only real
+source today is OpenCode Console via `usage_limits.rs`.
+
+### Usage
+
+`crates/rally-core/src/provider_usage.rs` is the single aggregation — provider → model →
+credential label, plus one bucket per local day (empty days included) for the chart.
+Shared by `rally usage` (reads rally's SQLite directly, so it works offline) and the
+TUI's `/usage` dashboard (`crates/rally-tui/src/ui/usage_view.rs`, chart in
+`ui/chart.rs`). Live remaining quota is a `QuotaSource` implemented only for OpenCode
+Console; anything else shows recorded totals and says it reports no quota.
+
+### Cross-provider subagents
+
+`subagent.rs` takes `model: "providerID/modelID"` (optionally `#variant`) and resolves
+it against the live catalog, so a Claude session can dispatch a GPT subagent, or an
+opencode free model can dispatch one on your own endpoint. Agent definitions are
+markdown under `{agent,agents}/**/*.md` in a config root
+(`crates/rally-config/src/sources.rs`), i.e. `~/.config/rally/agent/*.md` or
+`.opencode/agent/*.md` in a project.
+
+## Sessions and storage
+
+- One SQLite database per machine: `~/.local/share/rally/opencode.db`.
+- `rally session export` / `rally session import <file|url>` move a session as JSON.
+- `v1_import.rs` migrates an older rally v1 database in place, resumably.
+- Everything is scoped to a project directory; the TUI's session list is per project.
+
+## Agents and CLIs on the machine
+
+`crates/rally/src/commands/connect.rs` knows the agent CLIs
+(`KNOWN = ["opencode", "codex", "claude", "rally"]`) and resolves them with `which`,
+so each device advertises what it can actually run to the other devices in the relay.
+
+Claude Code transcripts are read through the plugin host
+(`crates/rally-core/src/claude_agent/`), which is a read of that tool's own files for
+display — never a write.
+
+## Connect: many machines, one list
+
+`crates/rally-connect/` — **relay, never SSH.**
+
+- Devices register with an X25519 identity and appear in one list, even across
+  different GitHub accounts on different machines (multi-account:
+  `--account`, `RALLY_CONNECT_ACCOUNT`).
+- `rally connect setup | devices | launch | poll | share` and `rally relay`.
+- `rally login` lists relay devices; picking one runs the TUI against that machine's
+  `rally serve`.
+- File sharing is one-way encrypted frames through the relay (`sync.rs`, `receive.rs`),
+  landing in `~/.local/share/rally/share/<project>`.
+
+## Known gaps (wanted, not built)
+
+1. **No startup check for missing CLIs.** A device advertises its CLIs to the relay,
+   but rally does not tell *you* when `opencode`, `codex` or `claude` is missing on the
+   machine you are on. Wanted: a startup notice — especially on servers — saying which
+   agent CLI is absent and how to install it.
+2. **No importer for other CLIs' chats.** Only rally's own session JSON and its own v1
+   database import today. Wanted: import Codex sessions and Claude Code transcripts
+   into rally sessions so history follows you in.
+3. **No importer for opencode's provider config.** If `~/.config/opencode/opencode.json`
+   already declares providers and keys, rally does not read it; you re-add them through
+   `/connect`. Wanted: an explicit, opt-in "import providers from opencode's config"
+   that reads that file once — still without touching its data directory.
+
+## Repo
+
+https://github.com/0xSSfL/rally (private).

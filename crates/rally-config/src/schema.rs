@@ -1,419 +1,239 @@
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+//! Typed v2 location configuration schema (`packages/schema/src/config.ts` + `config/**`).
+//!
+//! Field order matches the original schema declaration order, so `serde_json::to_value`
+//! produces the same canonical (encoded) JSON as `Schema.encode` in the original. Decoding is
+//! implemented by [`Decode`] (Effect Schema semantics: excess properties ignored, optional keys
+//! may be absent but not `null`, malformed values fail the containing value).
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct Config {
-    #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
-    pub schema: Option<String>,
+use std::path::PathBuf;
 
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub theme: Option<String>,
+use indexmap::IndexMap;
+use rally_schema::types::{Effect as PermissionEffect, PermissionRule};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Number, Value};
 
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keybinds: Option<KeybindsConfig>,
+use crate::decode::{
+    Decode, finite, int, literal, non_negative_int, opt, opt_with, positive_int, record, req, req_with,
+};
 
-    #[serde(
-        rename = "logLevel",
-        alias = "log_level",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub log_level: Option<String>,
+pub type Ruleset = Vec<PermissionRule>;
+pub type JsonRecord = IndexMap<String, Value>;
+pub type StringRecord = IndexMap<String, String>;
 
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tui: Option<TuiConfig>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub server: Option<ServerConfig>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub command: Option<HashMap<String, CommandConfig>>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skills: Option<SkillsConfig>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub watcher: Option<WatcherConfig>,
-
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub plugin: Vec<String>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<bool>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub share: Option<ShareMode>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub autoshare: Option<bool>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub autoupdate: Option<AutoUpdateMode>,
-
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub disabled_providers: Vec<String>,
-
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub enabled_providers: Vec<String>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub small_model: Option<String>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_agent: Option<String>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub username: Option<String>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<AgentConfigs>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent: Option<AgentConfigs>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<HashMap<String, ProviderConfig>>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mcp: Option<HashMap<String, McpServerConfig>>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub formatter: Option<FormatterConfig>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lsp: Option<LspConfig>,
-
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub instructions: Vec<String>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub layout: Option<LayoutMode>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub permission: Option<PermissionConfig>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<HashMap<String, bool>>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enterprise: Option<EnterpriseConfig>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub compaction: Option<CompactionConfig>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub experimental: Option<ExperimentalConfig>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub env: Option<HashMap<String, String>>,
+macro_rules! literal_enum {
+    ($(#[$m:meta])* $name:ident { $($variant:ident = $text:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name { $($variant),+ }
+        impl $name {
+            pub const ALL: &'static [&'static str] = &[$($text),+];
+            pub fn as_str(&self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+            pub fn parse(text: &str) -> Option<Self> {
+                match text { $($text => Some(Self::$variant),)+ _ => None }
+            }
+        }
+        impl Decode for $name {
+            fn decode(value: &Value) -> Option<Self> {
+                Self::parse(value.as_str()?)
+            }
+        }
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ShareMode {
-    Manual,
-    Auto,
-    Disabled,
+/// Implement serde `Deserialize` through [`Decode`] so consumers can use serde directly.
+macro_rules! deserialize_via_decode {
+    ($($name:ty),+ $(,)?) => {$(
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let value = Value::deserialize(d)?;
+                <$name as Decode>::decode(&value)
+                    .ok_or_else(|| serde::de::Error::custom(concat!("invalid ", stringify!($name))))
+            }
+        }
+    )+};
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum AutoUpdateMode {
-    Boolean(bool),
-    Notify(String),
+literal_enum!(
+    /// `update`: "Disable updates, notify when one is available, or install updates automatically"
+    UpdatePolicy { Disable = "disable", Notify = "notify", Auto = "auto" }
+);
+literal_enum!(
+    /// `share`
+    Share { Manual = "manual", Auto = "auto", Disabled = "disabled" }
+);
+literal_enum!(AgentMode { Subagent = "subagent", Primary = "primary", All = "all" });
+literal_enum!(McpProtocol { Legacy = "legacy", Auto = "auto", V20260728 = "2026-07-28" });
+literal_enum!(Transport { Http = "http", Websocket = "websocket" });
+literal_enum!(MaxTokensField { MaxCompletionTokens = "max_completion_tokens", MaxTokens = "max_tokens" });
+literal_enum!(
+    /// `Provider.Encoding`: HTTP request body compression; only endpoints known to decode it should enable it.
+    Encoding { Zstd = "zstd", Gzip = "gzip", None = "none" }
+);
+literal_enum!(
+    /// `Tool.FreeformFormat`: a freeform tool input format (`text`, `regex` or `lark`).
+    FreeformFormat { Text = "text", Regex = "regex", Lark = "lark" }
+);
+literal_enum!(
+    /// `Model.CacheFormat`: prompt-cache marker syntax the endpoint accepts.
+    CacheFormat { Anthropic = "anthropic", Alibaba = "alibaba" }
+);
+literal_enum!(
+    /// `ConfigPolicy.Action`: `provider.use` (a provider ID), `tool.use` (`<tool>:<input>`), `integration.connect`
+    /// (an integration ID: which integrations are listed and connectable), `integration.use`
+    /// (`<integration>#<account>`, or the bare integration ID for connectionless use), and `mcp.use`, `skill.use`,
+    /// `plugin.use` (an MCP server name, skill ID or plugin target), and `websearch.use` (a web search provider ID,
+    /// 2.2.7).
+    PolicyAction {
+        ProviderUse = "provider.use",
+        ToolUse = "tool.use",
+        IntegrationConnect = "integration.connect",
+        IntegrationUse = "integration.use",
+        McpUse = "mcp.use",
+        SkillUse = "skill.use",
+        PluginUse = "plugin.use",
+        WebsearchUse = "websearch.use",
+    }
+);
+literal_enum!(PolicyEffect { Allow = "allow", Deny = "deny" });
+
+// ---------------------------------------------------------------------------------------------
+// Permission rules (`packages/schema/src/permission.ts`)
+// ---------------------------------------------------------------------------------------------
+
+pub fn decode_effect(value: &Value) -> Option<PermissionEffect> {
+    match value.as_str()? {
+        "allow" => Some(PermissionEffect::Allow),
+        "deny" => Some(PermissionEffect::Deny),
+        "ask" => Some(PermissionEffect::Ask),
+        _ => None,
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct KeybindsConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub leader: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub app_exit: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub editor_open: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub theme_list: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sidebar_toggle: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scrollbar_toggle: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub username_toggle: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status_view: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_export: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_new: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_list: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_timeline: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_fork: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_rename: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_delete: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stash_delete: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_provider_list: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_favorite_toggle: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_share: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_unshare: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_interrupt: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_compact: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_page_up: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_page_down: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_line_up: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_line_down: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_half_page_up: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_half_page_down: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_first: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_last: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_next: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_previous: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_last_user: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_copy: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_undo: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_redo: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages_toggle_conceal: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_details: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_list: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_cycle_recent: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_cycle_recent_reverse: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_cycle_favorite: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_cycle_favorite_reverse: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub command_list: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent_list: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent_cycle: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent_cycle_reverse: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub variant_cycle: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_clear: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_paste: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_submit: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_newline: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_move_left: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_move_right: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_move_up: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_move_down: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_select_left: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_select_right: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_select_up: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_select_down: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_line_home: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_line_end: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_select_line_home: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_select_line_end: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_visual_line_home: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_visual_line_end: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_select_visual_line_home: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_select_visual_line_end: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_buffer_home: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_buffer_end: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_select_buffer_home: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_select_buffer_end: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_delete_line: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_delete_to_line_end: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_delete_to_line_start: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_backspace: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_delete: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_undo: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_redo: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_word_forward: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_word_backward: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_select_word_forward: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_select_word_backward: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_delete_word_forward: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_delete_word_backward: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub history_previous: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub history_next: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_child_cycle: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_child_cycle_reverse: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_parent: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub terminal_suspend: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub terminal_title_toggle: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tips_toggle: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub display_thinking: Option<String>,
-
-    // Legacy fields kept for backward compatibility
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub submit: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cancel: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub interrupt: Option<String>,
+impl Decode for PermissionRule {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(PermissionRule {
+            action: req(o, "action")?,
+            resource: req(o, "resource")?,
+            effect: req_with(o, "effect", decode_effect)?,
+        })
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct TuiConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sidebar: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scroll_speed: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scroll_acceleration: Option<ScrollAccelerationConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub diff_style: Option<String>,
-}
+// ---------------------------------------------------------------------------------------------
+// Model selection (`config/model.ts`)
+// ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ScrollAccelerationConfig {
-    pub enabled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ServerConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hostname: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mdns: Option<bool>,
-    #[serde(
-        rename = "mdnsDomain",
-        alias = "mdns_domain",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub mdns_domain: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cors: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct CommandConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub template: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subtask: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct SkillsConfig {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub urls: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct WatcherConfig {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ignore: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct AgentConfigs {
-    #[serde(flatten)]
-    pub entries: HashMap<String, AgentConfig>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct AgentConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
+/// `Config.ModelSelection`: `provider/model[#variant]` string or explicit object; always encoded
+/// as the object form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelSelection {
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+    pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
+}
+
+fn no_hash(s: &str) -> bool {
+    !s.is_empty() && !s.contains('#')
+}
+
+impl ModelSelection {
+    /// Short form `/^[^/#]+\/[^#]+(?:#[^#]+)?$/u` parsed like `Model.Ref.parse`.
+    pub fn parse(input: &str) -> Option<Self> {
+        let slash = input.find('/')?;
+        let provider = &input[..slash];
+        if provider.is_empty() || provider.contains('#') {
+            return None;
+        }
+        let rest = &input[slash + 1..];
+        let (model, variant) = match rest.find('#') {
+            Some(i) => (&rest[..i], Some(&rest[i + 1..])),
+            None => (rest, None),
+        };
+        if model.is_empty() {
+            return None;
+        }
+        if let Some(v) = variant
+            && !no_hash(v)
+        {
+            return None;
+        }
+        Some(ModelSelection {
+            provider_id: provider.to_string(),
+            model: model.to_string(),
+            variant: variant.map(str::to_string),
+        })
+    }
+}
+
+impl Decode for ModelSelection {
+    fn decode(value: &Value) -> Option<Self> {
+        if let Some(s) = value.as_str() {
+            return Self::parse(s);
+        }
+        let o = record(value)?;
+        let provider_id: String = req(o, "providerID")?;
+        let model: String = req(o, "model")?;
+        let variant: Option<String> = opt(o, "variant")?;
+        if !no_hash(&provider_id) || provider_id.contains('/') || !no_hash(&model) {
+            return None;
+        }
+        if let Some(v) = &variant
+            && !no_hash(v)
+        {
+            return None;
+        }
+        Some(ModelSelection { provider_id, model, variant })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Agent (`config/agent.ts`)
+// ---------------------------------------------------------------------------------------------
+
+/// `Config.Provider.Request`
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f32>,
+    pub headers: Option<StringRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_p: Option<f32>,
+    pub body: Option<JsonRecord>,
+}
+
+impl Decode for Request {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Request { headers: opt(o, "headers")?, body: opt(o, "body")? })
+    }
+}
+
+/// `/^#[0-9a-fA-F]{6}$/u`
+pub fn is_hex_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Agent {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
+    pub model: Option<ModelSelection>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub disable: Option<bool>,
+    pub request: Option<Request>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -421,1014 +241,1927 @@ pub struct AgentConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub options: Option<HashMap<String, serde_json::Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub steps: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none", alias = "maxSteps")]
-    pub max_steps: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub permission: Option<PermissionConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<HashMap<String, bool>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentMode {
-    Primary,
-    Subagent,
-    All,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ProviderConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub models: Option<HashMap<String, ModelConfig>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub options: Option<HashMap<String, serde_json::Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub npm: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub whitelist: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub blacklist: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ModelConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub variants: Option<HashMap<String, ModelVariantConfig>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ModelVariantConfig {
+    pub steps: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
-    #[serde(flatten)]
-    pub extra: HashMap<String, serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Ruleset>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum McpServerConfig {
-    Enabled { enabled: bool },
-    Full(McpServer),
+/// Field names of `ConfigAgent.Info` (used by Markdown v1 detection).
+pub const AGENT_FIELDS: &[&str] =
+    &["model", "request", "system", "description", "mode", "hidden", "color", "steps", "disabled", "permissions"];
+
+impl Decode for Agent {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        // An unsupported color, such as a V1 theme name, should not drop the whole agent.
+        let color = o.get("color").and_then(Value::as_str).filter(|c| is_hex_color(c)).map(String::from);
+        Some(Agent {
+            model: opt(o, "model")?,
+            request: opt(o, "request")?,
+            system: opt(o, "system")?,
+            description: opt(o, "description")?,
+            mode: opt(o, "mode")?,
+            hidden: opt(o, "hidden")?,
+            color,
+            steps: opt_with(o, "steps", positive_int)?,
+            disabled: opt(o, "disabled")?,
+            permissions: opt(o, "permissions")?,
+        })
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct McpServer {
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub server_type: Option<String>,
+// ---------------------------------------------------------------------------------------------
+// Formatter / LSP
+// ---------------------------------------------------------------------------------------------
 
-    /// For local: command array; for remote: unused
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub command: Vec<String>,
-
-    /// For local: environment variables
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment: Option<HashMap<String, String>>,
-
-    /// For remote: URL of the MCP server
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timeout: Option<u64>,
-
-    /// For remote: headers to send
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub headers: Option<HashMap<String, String>>,
-
-    /// For remote: OAuth config (or false to disable)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub oauth: Option<McpOAuthConfig>,
-
-    // Legacy fields kept for backward compatibility
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub args: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub env: Option<HashMap<String, String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub authorization_url: Option<String>,
-}
-
-/// OAuth configuration for remote MCP servers.
-/// Can be a full config object or `false` to disable OAuth auto-detection.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum McpOAuthConfig {
-    Disabled(bool),
-    Config(McpOAuth),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct McpOAuth {
-    #[serde(
-        rename = "clientId",
-        alias = "client_id",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub client_id: Option<String>,
-    #[serde(
-        rename = "clientSecret",
-        alias = "client_secret",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub client_secret: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum FormatterConfig {
-    Disabled(bool),
-    Enabled(HashMap<String, FormatterEntry>),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct FormatterEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment: Option<StringRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Vec<String>>,
+}
+
+impl Decode for FormatterEntry {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(FormatterEntry {
+            disabled: opt(o, "disabled")?,
+            command: opt(o, "command")?,
+            environment: opt(o, "environment")?,
+            extensions: opt(o, "extensions")?,
+        })
+    }
+}
+
+/// `boolean | Record<string, FormatterEntry>`
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Formatter {
+    Enabled(bool),
+    Entries(IndexMap<String, FormatterEntry>),
+}
+
+impl Decode for Formatter {
+    fn decode(value: &Value) -> Option<Self> {
+        if let Some(b) = value.as_bool() {
+            return Some(Formatter::Enabled(b));
+        }
+        Decode::decode(value).map(Formatter::Entries)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LspServer {
     pub command: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment: Option<HashMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extensions: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum LspConfig {
-    Disabled(bool),
-    Enabled(HashMap<String, LspServerConfig>),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct LspServerConfig {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub command: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extensions: Vec<String>,
+    pub extensions: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub env: Option<HashMap<String, String>>,
+    pub env: Option<StringRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub initialization: Option<HashMap<String, serde_json::Value>>,
+    pub initialization: Option<JsonRecord>,
 }
 
-/// Layout mode: "auto" or "stretch" (TS: z.enum(["auto", "stretch"]))
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LayoutMode {
-    Auto,
-    Stretch,
+/// `{ disabled: true } | Server`
+#[derive(Debug, Clone, PartialEq)]
+pub enum LspEntry {
+    Disabled,
+    Server(LspServer),
 }
 
-/// Permission config: a record of tool name -> permission rule.
-/// Each rule can be a simple action string ("ask"/"allow"/"deny") or
-/// a record of sub-keys to actions.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct PermissionConfig {
-    #[serde(flatten)]
-    pub rules: HashMap<String, PermissionRule>,
+impl Serialize for LspEntry {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            LspEntry::Disabled => serde_json::json!({ "disabled": true }).serialize(s),
+            LspEntry::Server(server) => server.serialize(s),
+        }
+    }
 }
 
-/// A permission rule: either a simple action or a map of sub-keys to actions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl Decode for LspEntry {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        if o.get("disabled") == Some(&Value::Bool(true)) {
+            return Some(LspEntry::Disabled);
+        }
+        Some(LspEntry::Server(LspServer {
+            command: req(o, "command")?,
+            extensions: opt(o, "extensions")?,
+            disabled: opt(o, "disabled")?,
+            env: opt(o, "env")?,
+            initialization: opt(o, "initialization")?,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
-pub enum PermissionRule {
-    Action(PermissionAction),
-    Object(HashMap<String, PermissionAction>),
+pub enum Lsp {
+    Enabled(bool),
+    Entries(IndexMap<String, LspEntry>),
 }
 
-/// Permission action: "ask", "allow", or "deny".
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum PermissionAction {
-    Ask,
-    Allow,
-    Deny,
+impl Decode for Lsp {
+    fn decode(value: &Value) -> Option<Self> {
+        if let Some(b) = value.as_bool() {
+            return Some(Lsp::Enabled(b));
+        }
+        Decode::decode(value).map(Lsp::Entries)
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct EnterpriseConfig {
+// ---------------------------------------------------------------------------------------------
+// Media / tool output / watcher / enterprise / worktree / websearch
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct MediaImage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_resize: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_base64_bytes: Option<u64>,
+}
+
+impl Decode for MediaImage {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(MediaImage {
+            auto_resize: opt(o, "auto_resize")?,
+            max_width: opt_with(o, "max_width", positive_int)?,
+            max_height: opt_with(o, "max_height", positive_int)?,
+            max_base64_bytes: opt_with(o, "max_base64_bytes", positive_int)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Media {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<MediaImage>,
+}
+
+impl Decode for Media {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Media { image: opt(o, "image")? })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct ToolOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_lines: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+impl Decode for ToolOutput {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(ToolOutput {
+            max_lines: opt_with(o, "max_lines", positive_int)?,
+            max_bytes: opt_with(o, "max_bytes", positive_int)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Watcher {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignore: Option<Vec<String>>,
+}
+
+impl Decode for Watcher {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Watcher { ignore: opt(o, "ignore")? })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Enterprise {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub managed_config_dir: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct CompactionConfig {
+impl Decode for Enterprise {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Enterprise { url: opt(o, "url")? })
+    }
+}
+
+/// `{ directory }` where directory is `Schema.Trim` + non-empty (decoded value is trimmed).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Worktree {
+    pub directory: String,
+}
+
+/// JavaScript `String.prototype.trim` whitespace set.
+pub fn js_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+impl Decode for Worktree {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        let directory: String = req(o, "directory")?;
+        let trimmed = js_trim(&directory);
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(Worktree { directory: trimmed.to_string() })
+    }
+}
+
+/// `false | { provider: "random" | string }`
+#[derive(Debug, Clone, PartialEq)]
+pub enum WebSearch {
+    Disabled,
+    Provider(String),
+}
+
+impl Serialize for WebSearch {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            WebSearch::Disabled => s.serialize_bool(false),
+            WebSearch::Provider(p) => serde_json::json!({ "provider": p }).serialize(s),
+        }
+    }
+}
+
+impl Decode for WebSearch {
+    fn decode(value: &Value) -> Option<Self> {
+        if value == &Value::Bool(false) {
+            return Some(WebSearch::Disabled);
+        }
+        let o = record(value)?;
+        Some(WebSearch::Provider(req(o, "provider")?))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Warming (`config/warming.ts`) with Effect `DurationFromString`
+// ---------------------------------------------------------------------------------------------
+
+/// Effect `Duration` value as produced by `Duration.fromInput(string)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Duration {
+    /// Integral millisecond value (`0` is the zero duration).
+    Millis(f64),
+    Nanos(i128),
+    Infinity,
+    NegativeInfinity,
+}
+
+impl Duration {
+    fn make_millis(input: f64) -> Duration {
+        if input.is_nan() || input == 0.0 {
+            return Duration::Millis(0.0);
+        }
+        if !input.is_finite() {
+            return if input > 0.0 { Duration::Infinity } else { Duration::NegativeInfinity };
+        }
+        if input.fract() != 0.0 {
+            return Duration::make_nanos(round_ties_away(input * 1_000_000.0));
+        }
+        Duration::Millis(input)
+    }
+
+    fn make_nanos(nanos: i128) -> Duration {
+        if nanos == 0 { Duration::Millis(0.0) } else { Duration::Nanos(nanos) }
+    }
+
+    /// `Duration.fromInput` for strings.
+    pub fn parse(input: &str) -> Option<Duration> {
+        if input == "Infinity" {
+            return Some(Duration::Infinity);
+        }
+        if input == "-Infinity" {
+            return Some(Duration::NegativeInfinity);
+        }
+        static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"^(-?[0-9]+(?:\.[0-9]+)?)\s+(nanos?|micros?|millis?|seconds?|minutes?|hours?|days?|weeks?)$",
+            )
+            .unwrap()
+        });
+        let caps = RE.captures(input)?;
+        let value_str = caps.get(1)?.as_str();
+        let unit = caps.get(2)?.as_str();
+        let parse_nanos = |scale: i128| -> Option<i128> {
+            if value_str.contains('.') {
+                Some(round_ties_away(value_str.parse::<f64>().ok()? * scale as f64))
+            } else {
+                Some(value_str.parse::<i128>().ok()? * scale)
+            }
+        };
+        let value: f64 = value_str.parse().ok()?;
+        Some(match unit {
+            "nano" | "nanos" => Duration::make_nanos(parse_nanos(1)?),
+            "micro" | "micros" => Duration::make_nanos(parse_nanos(1_000)?),
+            "milli" | "millis" => Duration::make_millis(value),
+            "second" | "seconds" => Duration::make_millis(value * 1_000.0),
+            "minute" | "minutes" => Duration::make_millis(value * 60_000.0),
+            "hour" | "hours" => Duration::make_millis(value * 3_600_000.0),
+            "day" | "days" => Duration::make_millis(value * 86_400_000.0),
+            "week" | "weeks" => Duration::make_millis(value * 604_800_000.0),
+            _ => return None,
+        })
+    }
+
+    pub fn minutes(n: f64) -> Duration {
+        Duration::make_millis(n * 60_000.0)
+    }
+
+    /// `Duration.toMillis`
+    pub fn to_millis(&self) -> f64 {
+        match self {
+            Duration::Millis(m) => *m,
+            Duration::Nanos(n) => *n as f64 / 1_000_000.0,
+            Duration::Infinity => f64::INFINITY,
+            Duration::NegativeInfinity => f64::NEG_INFINITY,
+        }
+    }
+
+    /// `String(duration)`
+    pub fn encode(&self) -> String {
+        match self {
+            Duration::Infinity => "Infinity".into(),
+            Duration::NegativeInfinity => "-Infinity".into(),
+            Duration::Nanos(n) => format!("{n} nanos"),
+            Duration::Millis(m) => format!("{} millis", crate::decode::js_number_string(*m)),
+        }
+    }
+}
+
+fn round_ties_away(input: f64) -> i128 {
+    if input < 0.0 { (input - 0.5).ceil() as i128 } else { (input + 0.5).floor() as i128 }
+}
+
+impl Serialize for Duration {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.encode())
+    }
+}
+
+impl Decode for Duration {
+    fn decode(value: &Value) -> Option<Self> {
+        Duration::parse(value.as_str()?)
+    }
+}
+
+/// `Config.Warming.interval`: `"auto"` (the default: 90% of the model's `cache.ttl`, or 4 minutes when it has none)
+/// or a duration (2.2.7).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum WarmingInterval {
+    #[serde(serialize_with = "serialize_auto")]
+    Auto,
+    Duration(Duration),
+}
+
+fn serialize_auto<S: serde::Serializer>(s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str("auto")
+}
+
+impl Decode for WarmingInterval {
+    fn decode(value: &Value) -> Option<Self> {
+        if value.as_str() == Some("auto") {
+            return Some(WarmingInterval::Auto);
+        }
+        Duration::decode(value).map(WarmingInterval::Duration)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct WarmingInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval: Option<WarmingInterval>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<Duration>,
+}
+
+impl Decode for WarmingInfo {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(WarmingInfo { prompt: opt(o, "prompt")?, interval: opt(o, "interval")?, duration: opt(o, "duration")? })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Warming {
+    Enabled(bool),
+    Settings(WarmingInfo),
+}
+
+impl Decode for Warming {
+    fn decode(value: &Value) -> Option<Self> {
+        if let Some(b) = value.as_bool() {
+            return Some(Warming::Enabled(b));
+        }
+        WarmingInfo::decode(value).map(Warming::Settings)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MCP (`packages/schema/src/mcp.ts`)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct McpTimeout {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution: Option<u64>,
+}
+
+pub const MCP_TIMEOUT_FIELDS: &[&str] = &["startup", "catalog", "execution"];
+
+impl Decode for McpTimeout {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(McpTimeout {
+            startup: opt_with(o, "startup", positive_int)?,
+            catalog: opt_with(o, "catalog", positive_int)?,
+            execution: opt_with(o, "execution", positive_int)?,
+        })
+    }
+}
+
+impl McpTimeout {
+    /// `Object.assign(self, other)` for defined leaves.
+    pub fn assign(&mut self, other: &McpTimeout) {
+        if other.startup.is_some() {
+            self.startup = other.startup;
+        }
+        if other.catalog.is_some() {
+            self.catalog = other.catalog;
+        }
+        if other.execution.is_some() {
+            self.execution = other.execution;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct McpOAuth {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_server_metadata_url: Option<String>,
+}
+
+pub fn port(value: &Value) -> Option<u16> {
+    let i = int(value)?;
+    (1..=65535).contains(&i).then_some(i as u16)
+}
+
+impl Decode for McpOAuth {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(McpOAuth {
+            client_id: opt(o, "client_id")?,
+            client_secret: opt(o, "client_secret")?,
+            scope: opt(o, "scope")?,
+            callback_port: opt_with(o, "callback_port", port)?,
+            redirect_uri: opt(o, "redirect_uri")?,
+            auth_server_metadata_url: opt(o, "auth_server_metadata_url")?,
+        })
+    }
+}
+
+/// `OAuthConfig | false`
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpOAuthSetting {
+    Disabled,
+    Config(McpOAuth),
+}
+
+impl Serialize for McpOAuthSetting {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            McpOAuthSetting::Disabled => s.serialize_bool(false),
+            McpOAuthSetting::Config(c) => c.serialize(s),
+        }
+    }
+}
+
+impl Decode for McpOAuthSetting {
+    fn decode(value: &Value) -> Option<Self> {
+        if value == &Value::Bool(false) {
+            return Some(McpOAuthSetting::Disabled);
+        }
+        McpOAuth::decode(value).map(McpOAuthSetting::Config)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct McpLocal {
+    pub command: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment: Option<StringRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codemode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<McpTimeout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<McpProtocol>,
+    /// Share one connection between locations with the same server settings (2.2.7 opt-in; accepted, rally connects
+    /// per location).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct McpRemote {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<StringRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<McpOAuthSetting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codemode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<McpTimeout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<McpProtocol>,
+    /// Share one connection between locations with the same server settings (2.2.7 opt-in; accepted, rally connects
+    /// per location).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool: Option<bool>,
+}
+
+/// `Mcp.ServerConfig`, discriminated by `type`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum McpServer {
+    Local(McpLocal),
+    Remote(McpRemote),
+}
+
+impl McpServer {
+    pub fn timeout(&self) -> Option<&McpTimeout> {
+        match self {
+            McpServer::Local(l) => l.timeout.as_ref(),
+            McpServer::Remote(r) => r.timeout.as_ref(),
+        }
+    }
+    pub fn set_timeout(&mut self, timeout: Option<McpTimeout>) {
+        match self {
+            McpServer::Local(l) => l.timeout = timeout,
+            McpServer::Remote(r) => r.timeout = timeout,
+        }
+    }
+    pub fn disabled(&self) -> Option<bool> {
+        match self {
+            McpServer::Local(l) => l.disabled,
+            McpServer::Remote(r) => r.disabled,
+        }
+    }
+}
+
+impl Decode for McpServer {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        match o.get("type")?.as_str()? {
+            "local" => Some(McpServer::Local(McpLocal {
+                command: req(o, "command")?,
+                cwd: opt(o, "cwd")?,
+                environment: opt(o, "environment")?,
+                disabled: opt(o, "disabled")?,
+                codemode: opt(o, "codemode")?,
+                timeout: opt(o, "timeout")?,
+                protocol: opt(o, "protocol")?,
+                pool: opt(o, "pool")?,
+            })),
+            "remote" => Some(McpServer::Remote(McpRemote {
+                url: req(o, "url")?,
+                headers: opt(o, "headers")?,
+                oauth: opt(o, "oauth")?,
+                disabled: opt(o, "disabled")?,
+                codemode: opt(o, "codemode")?,
+                timeout: opt(o, "timeout")?,
+                protocol: opt(o, "protocol")?,
+                pool: opt(o, "pool")?,
+            })),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Mcp {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<McpTimeout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub servers: Option<IndexMap<String, McpServer>>,
+}
+
+impl Decode for Mcp {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Mcp { timeout: opt(o, "timeout")?, servers: opt(o, "servers")? })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compaction / Command / Reference / Plugin
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct CompactionKeep {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+}
+
+impl Decode for CompactionKeep {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(CompactionKeep { tokens: opt_with(o, "tokens", non_negative_int)? })
+    }
+}
+
+/// `compaction.buffer`: "Room kept free below the model's context window before automatic compaction, as a share of
+/// the window from "1%" to "99%", such as "20%" to compact at 80% full. A token count is also accepted."
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(untagged)]
+pub enum CompactionBuffer {
+    /// `Config.Compaction.Percent`: `^([1-9]\d?(\.\d+)?)%$`, kept as written.
+    Percent(String),
+    Tokens(u64),
+}
+
+impl CompactionBuffer {
+    /// `Schema.Union([Percent, NonNegativeInt])`.
+    pub fn decode(value: &Value) -> Option<Self> {
+        static PERCENT: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"^([1-9][0-9]?(\.[0-9]+)?)%$").expect("valid pattern"));
+        match value {
+            Value::String(s) if PERCENT.is_match(s) => Some(CompactionBuffer::Percent(s.clone())),
+            _ => non_negative_int(value).map(CompactionBuffer::Tokens),
+        }
+    }
+
+    /// The tokens kept free in a window of `window` tokens: a percentage is `Math.round(window * pct / 100)`.
+    pub fn tokens(&self, window: i64) -> i64 {
+        match self {
+            CompactionBuffer::Tokens(t) => *t as i64,
+            CompactionBuffer::Percent(p) => {
+                let pct: f64 = p.trim_end_matches('%').parse().unwrap_or(0.0);
+                (window as f64 * pct / 100.0 + 0.5).floor() as i64
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Compaction {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto: Option<bool>,
+    /// Write the summary in the background as the session nears automatic compaction, so it does not wait for one
+    /// (default: true). A summary that is never used still costs tokens.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prune: Option<bool>,
+    pub background: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reserved: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ExperimentalConfig {
+    pub keep: Option<CompactionKeep>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub disable_paste_summary: Option<bool>,
+    pub buffer: Option<CompactionBuffer>,
+}
+
+impl Decode for Compaction {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Compaction {
+            auto: opt(o, "auto")?,
+            background: opt(o, "background")?,
+            keep: opt(o, "keep")?,
+            buffer: opt_with(o, "buffer", CompactionBuffer::decode)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Command {
+    pub template: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub batch_tool: Option<bool>,
-    #[serde(alias = "openTelemetry", skip_serializing_if = "Option::is_none")]
-    pub open_telemetry: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub primary_tools: Vec<String>,
+    pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub continue_loop_on_deny: Option<bool>,
+    pub agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mcp_timeout: Option<u64>,
+    pub model: Option<ModelSelection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<bool>,
+    /// Deprecated alias for subagent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtask: Option<bool>,
 }
 
-trait DeepMerge {
-    fn deep_merge(&mut self, other: Self);
-}
-
-fn merge_option_replace<T>(target: &mut Option<T>, source: Option<T>) {
-    if let Some(value) = source {
-        *target = Some(value);
+impl Decode for Command {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Command {
+            template: req(o, "template")?,
+            description: opt(o, "description")?,
+            agent: opt(o, "agent")?,
+            model: opt(o, "model")?,
+            subagent: opt(o, "subagent")?,
+            subtask: opt(o, "subtask")?,
+        })
     }
 }
 
-fn merge_option_deep<T: DeepMerge>(target: &mut Option<T>, source: Option<T>) {
-    if let Some(source_value) = source {
-        if let Some(target_value) = target {
-            target_value.deep_merge(source_value);
-        } else {
-            *target = Some(source_value);
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReferenceGit {
+    pub repository: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReferenceLocal {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+}
+
+/// `string | Git | Local`
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Reference {
+    Text(String),
+    Git(ReferenceGit),
+    Local(ReferenceLocal),
+}
+
+impl Decode for Reference {
+    fn decode(value: &Value) -> Option<Self> {
+        if let Some(s) = value.as_str() {
+            return Some(Reference::Text(s.to_string()));
+        }
+        let o = record(value)?;
+        let git = (|| {
+            Some(ReferenceGit {
+                repository: req(o, "repository")?,
+                branch: opt(o, "branch")?,
+                description: opt(o, "description")?,
+                hidden: opt(o, "hidden")?,
+            })
+        })();
+        if let Some(git) = git {
+            return Some(Reference::Git(git));
+        }
+        Some(Reference::Local(ReferenceLocal {
+            path: req(o, "path")?,
+            description: opt(o, "description")?,
+            hidden: opt(o, "hidden")?,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PluginEntry {
+    pub package: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<JsonRecord>,
+}
+
+/// `string | { package, options? }`
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Plugin {
+    Spec(String),
+    Entry(PluginEntry),
+}
+
+impl Decode for Plugin {
+    fn decode(value: &Value) -> Option<Self> {
+        if let Some(s) = value.as_str() {
+            return Some(Plugin::Spec(s.to_string()));
+        }
+        let o = record(value)?;
+        Some(Plugin::Entry(PluginEntry { package: req(o, "package")?, options: opt(o, "options")? }))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Provider (`config/provider.ts`)
+// ---------------------------------------------------------------------------------------------
+
+/// `Provider.Compaction`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ProviderCompaction {
+    Summary,
+    Native,
+}
+
+impl Decode for ProviderCompaction {
+    fn decode(value: &Value) -> Option<Self> {
+        match record(value)?.get("type")?.as_str()? {
+            "summary" => Some(ProviderCompaction::Summary),
+            "native" => Some(ProviderCompaction::Native),
+            _ => None,
         }
     }
 }
 
-fn merge_map_deep_values<T: DeepMerge>(
-    target: &mut HashMap<String, T>,
-    source: HashMap<String, T>,
-) {
-    for (key, source_value) in source {
-        if let Some(target_value) = target.get_mut(&key) {
-            target_value.deep_merge(source_value);
-        } else {
-            target.insert(key, source_value);
+/// `number | false`
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimeoutSetting {
+    Disabled,
+    Millis(Number),
+}
+
+impl Serialize for TimeoutSetting {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            TimeoutSetting::Disabled => s.serialize_bool(false),
+            TimeoutSetting::Millis(n) => n.serialize(s),
         }
     }
 }
 
-fn merge_option_map_deep_values<T: DeepMerge>(
-    target: &mut Option<HashMap<String, T>>,
-    source: Option<HashMap<String, T>>,
-) {
-    if let Some(source_map) = source {
-        if let Some(target_map) = target {
-            merge_map_deep_values(target_map, source_map);
-        } else {
-            *target = Some(source_map);
+impl Decode for TimeoutSetting {
+    fn decode(value: &Value) -> Option<Self> {
+        if value == &Value::Bool(false) {
+            return Some(TimeoutSetting::Disabled);
         }
+        finite(value).map(TimeoutSetting::Millis)
     }
 }
 
-fn merge_option_map_overwrite_values<T>(
-    target: &mut Option<HashMap<String, T>>,
-    source: Option<HashMap<String, T>>,
-) {
-    if let Some(source_map) = source {
-        if let Some(target_map) = target {
-            for (key, value) in source_map {
-                target_map.insert(key, value);
-            }
-        } else {
-            *target = Some(source_map);
-        }
+/// `Config.Provider.Settings` (struct with JSON rest).
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Settings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<TimeoutSetting>,
+    #[serde(rename = "headerTimeout", skip_serializing_if = "Option::is_none")]
+    pub header_timeout: Option<TimeoutSetting>,
+    #[serde(rename = "chunkTimeout", skip_serializing_if = "Option::is_none")]
+    pub chunk_timeout: Option<TimeoutSetting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<ProviderCompaction>,
+    /// Prompt-cache settings (`Provider.Cache`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<Cache>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<Transport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<Encoding>,
+    /// Client certificate for gateways that require mutual TLS (`Provider.Tls`). Accepted and echoed; never a
+    /// provider option.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<Tls>,
+    #[serde(flatten)]
+    pub rest: JsonRecord,
+}
+
+/// `Provider.Tls`: client certificate for gateways that require mutual TLS. Values are PEM text; use `{file:...}`
+/// to read a file.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Tls {
+    /// PEM client certificate, usually `{file:/path/to/client.pem}`.
+    pub cert: String,
+    /// PEM private key, usually `{file:/path/to/client.key}`.
+    pub key: String,
+    /// Passphrase for an encrypted private key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+}
+
+impl Decode for Tls {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Tls { cert: req(o, "cert")?, key: req(o, "key")?, passphrase: opt(o, "passphrase")? })
     }
 }
 
-fn merge_json_value(target: &mut serde_json::Value, source: serde_json::Value) {
-    match (target, source) {
-        (serde_json::Value::Object(target_map), serde_json::Value::Object(source_map)) => {
-            for (key, source_value) in source_map {
-                if let Some(target_value) = target_map.get_mut(&key) {
-                    merge_json_value(target_value, source_value);
-                } else {
-                    target_map.insert(key, source_value);
-                }
-            }
+/// `Provider.Cache`: `ttl` is sent to the provider as given; each provider accepts its own set.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Cache {
+    /// Prompt-cache lifetime such as "5m", "30m", "1h" or "24h" (`Provider.CacheTTL`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<String>,
+    /// Keep-alive requests for this provider's or model's sessions; overrides the top-level `warming` (2.2.7; read
+    /// by the warming plugin, `rally_core::warming`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warming: Option<CacheWarming>,
+}
+
+/// `Provider.CacheWarming`: `boolean | {interval?: "auto" | string, duration?: string}`; settings hold JSON, so the
+/// durations stay strings.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum CacheWarming {
+    Enabled(bool),
+    Settings {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        interval: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration: Option<String>,
+    },
+}
+
+impl Decode for CacheWarming {
+    fn decode(value: &Value) -> Option<Self> {
+        if let Some(b) = value.as_bool() {
+            return Some(CacheWarming::Enabled(b));
         }
-        (target_value, source_value) => *target_value = source_value,
+        let o = record(value)?;
+        Some(CacheWarming::Settings { interval: opt(o, "interval")?, duration: opt(o, "duration")? })
     }
 }
 
-fn merge_option_json_map(
-    target: &mut Option<HashMap<String, serde_json::Value>>,
-    source: Option<HashMap<String, serde_json::Value>>,
-) {
-    if let Some(source_map) = source {
-        if let Some(target_map) = target {
-            for (key, source_value) in source_map {
-                if let Some(target_value) = target_map.get_mut(&key) {
-                    merge_json_value(target_value, source_value);
-                } else {
-                    target_map.insert(key, source_value);
-                }
-            }
-        } else {
-            *target = Some(source_map);
-        }
+/// `Provider.CacheTTL`: `^\d+(ms|s|m|h|d)$`.
+fn cache_ttl(value: &Value) -> Option<String> {
+    let s = value.as_str()?;
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0 && matches!(&s[digits..], "ms" | "s" | "m" | "h" | "d")).then(|| s.to_string())
+}
+
+impl Decode for Cache {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Cache { ttl: opt_with(o, "ttl", cache_ttl)?, warming: opt(o, "warming")? })
     }
 }
 
-fn append_unique_keep_order(target: &mut Vec<String>, source: Vec<String>) {
-    for item in source {
-        if !target.contains(&item) {
-            target.push(item);
-        }
+const SETTINGS_FIELDS: &[&str] = &["timeout", "headerTimeout", "chunkTimeout", "compaction", "cache", "transport", "encoding", "tls"];
+
+fn rest_of(o: &crate::decode::Object, known: &[&str]) -> JsonRecord {
+    o.iter().filter(|(k, _)| !known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+impl Decode for Settings {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Settings {
+            timeout: opt(o, "timeout")?,
+            header_timeout: opt(o, "headerTimeout")?,
+            chunk_timeout: opt(o, "chunkTimeout")?,
+            compaction: opt(o, "compaction")?,
+            cache: opt(o, "cache")?,
+            transport: opt(o, "transport")?,
+            encoding: opt(o, "encoding")?,
+            tls: opt(o, "tls")?,
+            rest: rest_of(o, SETTINGS_FIELDS),
+        })
     }
 }
 
-impl DeepMerge for KeybindsConfig {
-    fn deep_merge(&mut self, other: Self) {
-        merge_option_replace(&mut self.leader, other.leader);
-        merge_option_replace(&mut self.app_exit, other.app_exit);
-        merge_option_replace(&mut self.editor_open, other.editor_open);
-        merge_option_replace(&mut self.theme_list, other.theme_list);
-        merge_option_replace(&mut self.sidebar_toggle, other.sidebar_toggle);
-        merge_option_replace(&mut self.scrollbar_toggle, other.scrollbar_toggle);
-        merge_option_replace(&mut self.username_toggle, other.username_toggle);
-        merge_option_replace(&mut self.status_view, other.status_view);
-        merge_option_replace(&mut self.session_export, other.session_export);
-        merge_option_replace(&mut self.session_new, other.session_new);
-        merge_option_replace(&mut self.session_list, other.session_list);
-        merge_option_replace(&mut self.session_timeline, other.session_timeline);
-        merge_option_replace(&mut self.session_fork, other.session_fork);
-        merge_option_replace(&mut self.session_rename, other.session_rename);
-        merge_option_replace(&mut self.session_delete, other.session_delete);
-        merge_option_replace(&mut self.stash_delete, other.stash_delete);
-        merge_option_replace(&mut self.model_provider_list, other.model_provider_list);
-        merge_option_replace(&mut self.model_favorite_toggle, other.model_favorite_toggle);
-        merge_option_replace(&mut self.session_share, other.session_share);
-        merge_option_replace(&mut self.session_unshare, other.session_unshare);
-        merge_option_replace(&mut self.session_interrupt, other.session_interrupt);
-        merge_option_replace(&mut self.session_compact, other.session_compact);
-        merge_option_replace(&mut self.messages_page_up, other.messages_page_up);
-        merge_option_replace(&mut self.messages_page_down, other.messages_page_down);
-        merge_option_replace(&mut self.messages_line_up, other.messages_line_up);
-        merge_option_replace(&mut self.messages_line_down, other.messages_line_down);
-        merge_option_replace(&mut self.messages_half_page_up, other.messages_half_page_up);
-        merge_option_replace(
-            &mut self.messages_half_page_down,
-            other.messages_half_page_down,
+/// `Config.Model.Settings`
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct ModelSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<ProviderCompaction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<Cache>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<Encoding>,
+    #[serde(flatten)]
+    pub rest: JsonRecord,
+}
+
+impl Decode for ModelSettings {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(ModelSettings {
+            compaction: opt(o, "compaction")?,
+            cache: opt(o, "cache")?,
+            encoding: opt(o, "encoding")?,
+            rest: rest_of(o, &["compaction", "cache", "encoding"]),
+        })
+    }
+}
+
+/// `Config.Model.VariantSettings`: model settings without `cache` (the prompt cache belongs to the model, so a
+/// variant can't change it; a `cache` key is just another provider option).
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct VariantSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<ProviderCompaction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<Encoding>,
+    #[serde(flatten)]
+    pub rest: JsonRecord,
+}
+
+impl Decode for VariantSettings {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(VariantSettings {
+            compaction: opt(o, "compaction")?,
+            encoding: opt(o, "encoding")?,
+            rest: rest_of(o, &["compaction", "encoding"]),
+        })
+    }
+}
+
+/// `Model.Compatibility`
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Compatibility {
+    #[serde(rename = "reasoningField", skip_serializing_if = "Option::is_none")]
+    pub reasoning_field: Option<String>,
+    #[serde(rename = "requireReasoning", skip_serializing_if = "Option::is_none")]
+    pub require_reasoning: Option<bool>,
+    #[serde(rename = "maxTokensField", skip_serializing_if = "Option::is_none")]
+    pub max_tokens_field: Option<MaxTokensField>,
+    #[serde(rename = "requireFinishReason", skip_serializing_if = "Option::is_none")]
+    pub require_finish_reason: Option<bool>,
+    #[serde(rename = "requireAssistantAfterTool", skip_serializing_if = "Option::is_none")]
+    pub require_assistant_after_tool: Option<bool>,
+    #[serde(rename = "supportsPromptCacheKey", skip_serializing_if = "Option::is_none")]
+    pub supports_prompt_cache_key: Option<bool>,
+    /// Request usage in the stream with `stream_options.include_usage`. Defaults to true.
+    #[serde(rename = "streamUsage", skip_serializing_if = "Option::is_none")]
+    pub stream_usage: Option<bool>,
+    /// Prompt-cache marker syntax the endpoint accepts. Overrides the route default; both send
+    /// `cache_control`, and `alibaba` skips tool definitions.
+    #[serde(rename = "cacheFormat", skip_serializing_if = "Option::is_none")]
+    pub cache_format: Option<CacheFormat>,
+    #[serde(rename = "supportsThinkingBlockBinding", skip_serializing_if = "Option::is_none")]
+    pub supports_thinking_block_binding: Option<bool>,
+    #[serde(rename = "supportsEffortUpdates", skip_serializing_if = "Option::is_none")]
+    pub supports_effort_updates: Option<bool>,
+}
+
+impl Decode for Compatibility {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Compatibility {
+            reasoning_field: opt(o, "reasoningField")?,
+            require_reasoning: opt(o, "requireReasoning")?,
+            max_tokens_field: opt(o, "maxTokensField")?,
+            require_finish_reason: opt(o, "requireFinishReason")?,
+            require_assistant_after_tool: opt(o, "requireAssistantAfterTool")?,
+            supports_prompt_cache_key: opt(o, "supportsPromptCacheKey")?,
+            stream_usage: opt(o, "streamUsage")?,
+            cache_format: opt(o, "cacheFormat")?,
+            supports_thinking_block_binding: opt(o, "supportsThinkingBlockBinding")?,
+            supports_effort_updates: opt(o, "supportsEffortUpdates")?,
+        })
+    }
+}
+
+/// `Provider.Compatibility`: provider defaults inherited by its models. Model-version features
+/// (`supportsThinkingBlockBinding`, `supportsEffortUpdates`) stay model-only.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[serde(transparent)]
+pub struct ProviderCompatibility(pub Compatibility);
+
+impl Decode for ProviderCompatibility {
+    fn decode(value: &Value) -> Option<Self> {
+        let mut decoded = Compatibility::decode(value)?;
+        decoded.supports_thinking_block_binding = None;
+        decoded.supports_effort_updates = None;
+        Some(ProviderCompatibility(decoded))
+    }
+}
+
+impl Compatibility {
+    /// `{ ...self, ...other }` for defined fields.
+    pub fn overlay(&mut self, other: &Compatibility) {
+        macro_rules! o {
+            ($($f:ident),*) => {$( if other.$f.is_some() { self.$f = other.$f.clone(); } )*};
+        }
+        o!(
+            reasoning_field,
+            require_reasoning,
+            max_tokens_field,
+            require_finish_reason,
+            require_assistant_after_tool,
+            supports_prompt_cache_key,
+            stream_usage,
+            cache_format,
+            supports_thinking_block_binding,
+            supports_effort_updates
         );
-        merge_option_replace(&mut self.messages_first, other.messages_first);
-        merge_option_replace(&mut self.messages_last, other.messages_last);
-        merge_option_replace(&mut self.messages_next, other.messages_next);
-        merge_option_replace(&mut self.messages_previous, other.messages_previous);
-        merge_option_replace(&mut self.messages_last_user, other.messages_last_user);
-        merge_option_replace(&mut self.messages_copy, other.messages_copy);
-        merge_option_replace(&mut self.messages_undo, other.messages_undo);
-        merge_option_replace(&mut self.messages_redo, other.messages_redo);
-        merge_option_replace(
-            &mut self.messages_toggle_conceal,
-            other.messages_toggle_conceal,
-        );
-        merge_option_replace(&mut self.tool_details, other.tool_details);
-        merge_option_replace(&mut self.model_list, other.model_list);
-        merge_option_replace(&mut self.model_cycle_recent, other.model_cycle_recent);
-        merge_option_replace(
-            &mut self.model_cycle_recent_reverse,
-            other.model_cycle_recent_reverse,
-        );
-        merge_option_replace(&mut self.model_cycle_favorite, other.model_cycle_favorite);
-        merge_option_replace(
-            &mut self.model_cycle_favorite_reverse,
-            other.model_cycle_favorite_reverse,
-        );
-        merge_option_replace(&mut self.command_list, other.command_list);
-        merge_option_replace(&mut self.agent_list, other.agent_list);
-        merge_option_replace(&mut self.agent_cycle, other.agent_cycle);
-        merge_option_replace(&mut self.agent_cycle_reverse, other.agent_cycle_reverse);
-        merge_option_replace(&mut self.variant_cycle, other.variant_cycle);
-        merge_option_replace(&mut self.input_clear, other.input_clear);
-        merge_option_replace(&mut self.input_paste, other.input_paste);
-        merge_option_replace(&mut self.input_submit, other.input_submit);
-        merge_option_replace(&mut self.input_newline, other.input_newline);
-        merge_option_replace(&mut self.input_move_left, other.input_move_left);
-        merge_option_replace(&mut self.input_move_right, other.input_move_right);
-        merge_option_replace(&mut self.input_move_up, other.input_move_up);
-        merge_option_replace(&mut self.input_move_down, other.input_move_down);
-        merge_option_replace(&mut self.input_select_left, other.input_select_left);
-        merge_option_replace(&mut self.input_select_right, other.input_select_right);
-        merge_option_replace(&mut self.input_select_up, other.input_select_up);
-        merge_option_replace(&mut self.input_select_down, other.input_select_down);
-        merge_option_replace(&mut self.input_line_home, other.input_line_home);
-        merge_option_replace(&mut self.input_line_end, other.input_line_end);
-        merge_option_replace(
-            &mut self.input_select_line_home,
-            other.input_select_line_home,
-        );
-        merge_option_replace(&mut self.input_select_line_end, other.input_select_line_end);
-        merge_option_replace(
-            &mut self.input_visual_line_home,
-            other.input_visual_line_home,
-        );
-        merge_option_replace(&mut self.input_visual_line_end, other.input_visual_line_end);
-        merge_option_replace(
-            &mut self.input_select_visual_line_home,
-            other.input_select_visual_line_home,
-        );
-        merge_option_replace(
-            &mut self.input_select_visual_line_end,
-            other.input_select_visual_line_end,
-        );
-        merge_option_replace(&mut self.input_buffer_home, other.input_buffer_home);
-        merge_option_replace(&mut self.input_buffer_end, other.input_buffer_end);
-        merge_option_replace(
-            &mut self.input_select_buffer_home,
-            other.input_select_buffer_home,
-        );
-        merge_option_replace(
-            &mut self.input_select_buffer_end,
-            other.input_select_buffer_end,
-        );
-        merge_option_replace(&mut self.input_delete_line, other.input_delete_line);
-        merge_option_replace(
-            &mut self.input_delete_to_line_end,
-            other.input_delete_to_line_end,
-        );
-        merge_option_replace(
-            &mut self.input_delete_to_line_start,
-            other.input_delete_to_line_start,
-        );
-        merge_option_replace(&mut self.input_backspace, other.input_backspace);
-        merge_option_replace(&mut self.input_delete, other.input_delete);
-        merge_option_replace(&mut self.input_undo, other.input_undo);
-        merge_option_replace(&mut self.input_redo, other.input_redo);
-        merge_option_replace(&mut self.input_word_forward, other.input_word_forward);
-        merge_option_replace(&mut self.input_word_backward, other.input_word_backward);
-        merge_option_replace(
-            &mut self.input_select_word_forward,
-            other.input_select_word_forward,
-        );
-        merge_option_replace(
-            &mut self.input_select_word_backward,
-            other.input_select_word_backward,
-        );
-        merge_option_replace(
-            &mut self.input_delete_word_forward,
-            other.input_delete_word_forward,
-        );
-        merge_option_replace(
-            &mut self.input_delete_word_backward,
-            other.input_delete_word_backward,
-        );
-        merge_option_replace(&mut self.history_previous, other.history_previous);
-        merge_option_replace(&mut self.history_next, other.history_next);
-        merge_option_replace(&mut self.session_child_cycle, other.session_child_cycle);
-        merge_option_replace(
-            &mut self.session_child_cycle_reverse,
-            other.session_child_cycle_reverse,
-        );
-        merge_option_replace(&mut self.session_parent, other.session_parent);
-        merge_option_replace(&mut self.terminal_suspend, other.terminal_suspend);
-        merge_option_replace(&mut self.terminal_title_toggle, other.terminal_title_toggle);
-        merge_option_replace(&mut self.tips_toggle, other.tips_toggle);
-        merge_option_replace(&mut self.display_thinking, other.display_thinking);
-        // Legacy fields
-        merge_option_replace(&mut self.submit, other.submit);
-        merge_option_replace(&mut self.cancel, other.cancel);
-        merge_option_replace(&mut self.interrupt, other.interrupt);
     }
 }
 
-impl DeepMerge for TuiConfig {
-    fn deep_merge(&mut self, other: Self) {
-        merge_option_replace(&mut self.mode, other.mode);
-        merge_option_replace(&mut self.sidebar, other.sidebar);
-        merge_option_replace(&mut self.scroll_speed, other.scroll_speed);
-        merge_option_replace(&mut self.scroll_acceleration, other.scroll_acceleration);
-        merge_option_replace(&mut self.diff_style, other.diff_style);
+/// Partial `Model.Capabilities` (`Config.Model.Capabilities`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Capabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<bool>,
+    /// Freeform tool input formats; unset falls back to the base model's, `[]` turns freeform off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freeform: Option<Vec<FreeformFormat>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<Vec<String>>,
+    /// Whether the model accepts a sampling temperature. Unknown when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<Reasoning>,
+}
+
+impl Decode for Capabilities {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Capabilities {
+            tools: opt(o, "tools")?,
+            freeform: opt(o, "freeform")?,
+            input: opt(o, "input")?,
+            output: opt(o, "output")?,
+            temperature: opt(o, "temperature")?,
+            reasoning: opt(o, "reasoning")?,
+        })
     }
 }
 
-impl DeepMerge for ServerConfig {
-    fn deep_merge(&mut self, other: Self) {
-        merge_option_replace(&mut self.port, other.port);
-        merge_option_replace(&mut self.hostname, other.hostname);
-        merge_option_replace(&mut self.mdns, other.mdns);
-        merge_option_replace(&mut self.mdns_domain, other.mdns_domain);
-        merge_option_replace(&mut self.cors, other.cors);
+/// `Config.Model.Reasoning.budget`
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct ReasoningBudget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<i64>,
+}
+
+impl Decode for ReasoningBudget {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(ReasoningBudget { min: opt_with(o, "min", int)?, max: opt_with(o, "max", int)? })
     }
 }
 
-impl DeepMerge for CommandConfig {
-    fn deep_merge(&mut self, other: Self) {
-        merge_option_replace(&mut self.name, other.name);
-        merge_option_replace(&mut self.description, other.description);
-        merge_option_replace(&mut self.template, other.template);
-        merge_option_replace(&mut self.model, other.model);
-        merge_option_replace(&mut self.agent, other.agent);
-        merge_option_replace(&mut self.subtask, other.subtask);
-    }
+/// `Config.Model.Reasoning`: models.dev v2's `capabilities.reasoning`. OpenCode builds the model's
+/// variants from it; no control means none.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Reasoning {
+    Unsupported {
+        supported: bool,
+    },
+    Supported {
+        supported: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        toggle: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        effort: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        budget: Option<ReasoningBudget>,
+    },
 }
 
-impl DeepMerge for SkillsConfig {
-    fn deep_merge(&mut self, other: Self) {
-        if !other.paths.is_empty() {
-            self.paths = other.paths;
-        }
-        if !other.urls.is_empty() {
-            self.urls = other.urls;
-        }
-    }
-}
-
-impl DeepMerge for WatcherConfig {
-    fn deep_merge(&mut self, other: Self) {
-        if !other.ignore.is_empty() {
-            self.ignore = other.ignore;
-        }
-    }
-}
-
-impl DeepMerge for AgentConfig {
-    fn deep_merge(&mut self, other: Self) {
-        merge_option_replace(&mut self.name, other.name);
-        merge_option_replace(&mut self.model, other.model);
-        merge_option_replace(&mut self.variant, other.variant);
-        merge_option_replace(&mut self.temperature, other.temperature);
-        merge_option_replace(&mut self.top_p, other.top_p);
-        merge_option_replace(&mut self.prompt, other.prompt);
-        merge_option_replace(&mut self.disable, other.disable);
-        merge_option_replace(&mut self.description, other.description);
-        merge_option_replace(&mut self.mode, other.mode);
-        merge_option_replace(&mut self.hidden, other.hidden);
-        merge_option_json_map(&mut self.options, other.options);
-        merge_option_replace(&mut self.color, other.color);
-        merge_option_replace(&mut self.steps, other.steps);
-        merge_option_replace(&mut self.max_tokens, other.max_tokens);
-        merge_option_replace(&mut self.max_steps, other.max_steps);
-        merge_option_deep(&mut self.permission, other.permission);
-        merge_option_map_overwrite_values(&mut self.tools, other.tools);
-    }
-}
-
-impl DeepMerge for AgentConfigs {
-    fn deep_merge(&mut self, other: Self) {
-        merge_map_deep_values(&mut self.entries, other.entries);
-    }
-}
-
-impl DeepMerge for ModelConfig {
-    fn deep_merge(&mut self, other: Self) {
-        merge_option_replace(&mut self.name, other.name);
-        merge_option_replace(&mut self.model, other.model);
-        merge_option_replace(&mut self.api_key, other.api_key);
-        merge_option_replace(&mut self.base_url, other.base_url);
-        merge_option_map_deep_values(&mut self.variants, other.variants);
-    }
-}
-
-impl DeepMerge for ModelVariantConfig {
-    fn deep_merge(&mut self, other: Self) {
-        merge_option_replace(&mut self.disabled, other.disabled);
-        for (key, value) in other.extra {
-            self.extra.insert(key, value);
-        }
-    }
-}
-
-impl DeepMerge for ProviderConfig {
-    fn deep_merge(&mut self, other: Self) {
-        merge_option_replace(&mut self.name, other.name);
-        merge_option_replace(&mut self.api_key, other.api_key);
-        merge_option_replace(&mut self.base_url, other.base_url);
-        merge_option_map_deep_values(&mut self.models, other.models);
-        merge_option_json_map(&mut self.options, other.options);
-        merge_option_replace(&mut self.npm, other.npm);
-        if !other.whitelist.is_empty() {
-            self.whitelist = other.whitelist;
-        }
-        if !other.blacklist.is_empty() {
-            self.blacklist = other.blacklist;
-        }
-    }
-}
-
-impl DeepMerge for McpServer {
-    fn deep_merge(&mut self, other: Self) {
-        merge_option_replace(&mut self.server_type, other.server_type);
-        if !other.command.is_empty() {
-            self.command = other.command;
-        }
-        merge_option_map_overwrite_values(&mut self.environment, other.environment);
-        merge_option_replace(&mut self.url, other.url);
-        merge_option_replace(&mut self.enabled, other.enabled);
-        merge_option_replace(&mut self.timeout, other.timeout);
-        merge_option_map_overwrite_values(&mut self.headers, other.headers);
-        merge_option_replace(&mut self.oauth, other.oauth);
-        // Legacy fields
-        if !other.args.is_empty() {
-            self.args = other.args;
-        }
-        merge_option_map_overwrite_values(&mut self.env, other.env);
-        merge_option_replace(&mut self.client_id, other.client_id);
-        merge_option_replace(&mut self.authorization_url, other.authorization_url);
-    }
-}
-
-impl DeepMerge for McpServerConfig {
-    fn deep_merge(&mut self, other: Self) {
-        match other {
-            McpServerConfig::Enabled { enabled } => match self {
-                McpServerConfig::Enabled {
-                    enabled: target_enabled,
-                } => *target_enabled = enabled,
-                McpServerConfig::Full(target_server) => target_server.enabled = Some(enabled),
-            },
-            McpServerConfig::Full(mut source_server) => match self {
-                McpServerConfig::Full(target_server) => target_server.deep_merge(source_server),
-                McpServerConfig::Enabled { enabled } => {
-                    if source_server.enabled.is_none() {
-                        source_server.enabled = Some(*enabled);
-                    }
-                    *self = McpServerConfig::Full(source_server);
-                }
-            },
-        }
-    }
-}
-
-impl DeepMerge for FormatterEntry {
-    fn deep_merge(&mut self, other: Self) {
-        merge_option_replace(&mut self.disabled, other.disabled);
-        if !other.command.is_empty() {
-            self.command = other.command;
-        }
-        merge_option_map_overwrite_values(&mut self.environment, other.environment);
-        if !other.extensions.is_empty() {
-            self.extensions = other.extensions;
-        }
-    }
-}
-
-impl DeepMerge for FormatterConfig {
-    fn deep_merge(&mut self, other: Self) {
-        match other {
-            FormatterConfig::Disabled(value) => *self = FormatterConfig::Disabled(value),
-            FormatterConfig::Enabled(source_map) => match self {
-                FormatterConfig::Disabled(_) => *self = FormatterConfig::Enabled(source_map),
-                FormatterConfig::Enabled(target_map) => {
-                    merge_map_deep_values(target_map, source_map);
-                }
-            },
-        }
-    }
-}
-
-impl DeepMerge for LspServerConfig {
-    fn deep_merge(&mut self, other: Self) {
-        if !other.command.is_empty() {
-            self.command = other.command;
-        }
-        if !other.extensions.is_empty() {
-            self.extensions = other.extensions;
-        }
-        merge_option_replace(&mut self.disabled, other.disabled);
-        merge_option_map_overwrite_values(&mut self.env, other.env);
-        merge_option_json_map(&mut self.initialization, other.initialization);
-    }
-}
-
-impl DeepMerge for LspConfig {
-    fn deep_merge(&mut self, other: Self) {
-        match other {
-            LspConfig::Disabled(value) => *self = LspConfig::Disabled(value),
-            LspConfig::Enabled(source_map) => match self {
-                LspConfig::Disabled(_) => *self = LspConfig::Enabled(source_map),
-                LspConfig::Enabled(target_map) => {
-                    merge_map_deep_values(target_map, source_map);
-                }
-            },
-        }
-    }
-}
-
-impl DeepMerge for PermissionConfig {
-    fn deep_merge(&mut self, other: Self) {
-        for (key, value) in other.rules {
-            self.rules.insert(key, value);
-        }
-    }
-}
-
-impl DeepMerge for EnterpriseConfig {
-    fn deep_merge(&mut self, other: Self) {
-        merge_option_replace(&mut self.url, other.url);
-        merge_option_replace(&mut self.managed_config_dir, other.managed_config_dir);
-    }
-}
-
-impl DeepMerge for CompactionConfig {
-    fn deep_merge(&mut self, other: Self) {
-        merge_option_replace(&mut self.auto, other.auto);
-        merge_option_replace(&mut self.prune, other.prune);
-        merge_option_replace(&mut self.reserved, other.reserved);
-    }
-}
-
-impl DeepMerge for ExperimentalConfig {
-    fn deep_merge(&mut self, other: Self) {
-        merge_option_replace(&mut self.disable_paste_summary, other.disable_paste_summary);
-        merge_option_replace(&mut self.batch_tool, other.batch_tool);
-        merge_option_replace(&mut self.open_telemetry, other.open_telemetry);
-        if !other.primary_tools.is_empty() {
-            self.primary_tools = other.primary_tools;
-        }
-        merge_option_replace(&mut self.continue_loop_on_deny, other.continue_loop_on_deny);
-        merge_option_replace(&mut self.mcp_timeout, other.mcp_timeout);
-    }
-}
-
-impl Config {
-    pub fn merge(&mut self, other: Config) {
-        merge_option_replace(&mut self.schema, other.schema);
-        merge_option_replace(&mut self.theme, other.theme);
-        merge_option_deep(&mut self.keybinds, other.keybinds);
-        merge_option_replace(&mut self.log_level, other.log_level);
-        merge_option_deep(&mut self.tui, other.tui);
-        merge_option_deep(&mut self.server, other.server);
-        merge_option_map_deep_values(&mut self.command, other.command);
-        merge_option_deep(&mut self.skills, other.skills);
-        merge_option_deep(&mut self.watcher, other.watcher);
-        merge_option_replace(&mut self.snapshot, other.snapshot);
-        merge_option_replace(&mut self.share, other.share);
-        merge_option_replace(&mut self.autoshare, other.autoshare);
-        merge_option_replace(&mut self.autoupdate, other.autoupdate);
-        merge_option_replace(&mut self.model, other.model);
-        merge_option_replace(&mut self.small_model, other.small_model);
-        merge_option_replace(&mut self.default_agent, other.default_agent);
-        merge_option_replace(&mut self.username, other.username);
-        merge_option_deep(&mut self.mode, other.mode);
-        merge_option_deep(&mut self.agent, other.agent);
-        merge_option_map_deep_values(&mut self.provider, other.provider);
-        merge_option_map_deep_values(&mut self.mcp, other.mcp);
-        merge_option_deep(&mut self.formatter, other.formatter);
-        merge_option_deep(&mut self.lsp, other.lsp);
-        merge_option_replace(&mut self.layout, other.layout);
-        merge_option_deep(&mut self.permission, other.permission);
-        merge_option_map_overwrite_values(&mut self.tools, other.tools);
-        merge_option_deep(&mut self.enterprise, other.enterprise);
-        merge_option_deep(&mut self.compaction, other.compaction);
-        merge_option_deep(&mut self.experimental, other.experimental);
-        merge_option_map_overwrite_values(&mut self.env, other.env);
-
-        append_unique_keep_order(&mut self.plugin, other.plugin);
-        append_unique_keep_order(&mut self.instructions, other.instructions);
-
-        if !other.disabled_providers.is_empty() {
-            self.disabled_providers = other.disabled_providers;
-        }
-        if !other.enabled_providers.is_empty() {
-            self.enabled_providers = other.enabled_providers;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn merges_nested_structs_without_losing_existing_fields() {
-        let mut base = Config {
-            keybinds: Some(KeybindsConfig {
-                submit: Some("enter".to_string()),
-                ..Default::default()
+impl Decode for Reasoning {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        match o.get("supported")?.as_bool()? {
+            false => Some(Reasoning::Unsupported { supported: false }),
+            true => Some(Reasoning::Supported {
+                supported: true,
+                toggle: opt(o, "toggle")?,
+                effort: opt(o, "effort")?,
+                budget: opt(o, "budget")?,
             }),
-            ..Default::default()
-        };
-
-        let overlay = Config {
-            keybinds: Some(KeybindsConfig {
-                interrupt: Some("esc".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        base.merge(overlay);
-
-        let merged = base.keybinds.unwrap();
-        assert_eq!(merged.submit, Some("enter".to_string()));
-        assert_eq!(merged.interrupt, Some("esc".to_string()));
-    }
-
-    #[test]
-    fn merges_maps_recursively_for_same_keys() {
-        let mut base = Config {
-            provider: Some(HashMap::from([(
-                "openai".to_string(),
-                ProviderConfig {
-                    base_url: Some("https://old".to_string()),
-                    models: Some(HashMap::from([(
-                        "gpt-4o".to_string(),
-                        ModelConfig {
-                            api_key: Some("old-key".to_string()),
-                            ..Default::default()
-                        },
-                    )])),
-                    ..Default::default()
-                },
-            )])),
-            ..Default::default()
-        };
-
-        let overlay = Config {
-            provider: Some(HashMap::from([(
-                "openai".to_string(),
-                ProviderConfig {
-                    api_key: Some("new-provider-key".to_string()),
-                    models: Some(HashMap::from([(
-                        "gpt-4o".to_string(),
-                        ModelConfig {
-                            model: Some("gpt-4o-2026".to_string()),
-                            ..Default::default()
-                        },
-                    )])),
-                    ..Default::default()
-                },
-            )])),
-            ..Default::default()
-        };
-
-        base.merge(overlay);
-
-        let provider = base.provider.unwrap().remove("openai").unwrap();
-        assert_eq!(provider.base_url, Some("https://old".to_string()));
-        assert_eq!(provider.api_key, Some("new-provider-key".to_string()));
-
-        let model = provider.models.unwrap().remove("gpt-4o").unwrap();
-        assert_eq!(model.api_key, Some("old-key".to_string()));
-        assert_eq!(model.model, Some("gpt-4o-2026".to_string()));
-    }
-
-    #[test]
-    fn plugin_and_instruction_arrays_append_unique_keep_order() {
-        let mut base = Config {
-            plugin: vec!["a".to_string(), "b".to_string()],
-            instructions: vec!["one".to_string(), "two".to_string()],
-            ..Default::default()
-        };
-
-        let overlay = Config {
-            plugin: vec!["b".to_string(), "c".to_string()],
-            instructions: vec!["two".to_string(), "three".to_string()],
-            ..Default::default()
-        };
-
-        base.merge(overlay);
-
-        assert_eq!(
-            base.plugin,
-            vec!["a".to_string(), "b".to_string(), "c".to_string()]
-        );
-        assert_eq!(
-            base.instructions,
-            vec!["one".to_string(), "two".to_string(), "three".to_string()]
-        );
-    }
-
-    #[test]
-    fn provider_lists_follow_replace_semantics_instead_of_union() {
-        let mut base = Config {
-            disabled_providers: vec!["anthropic".to_string()],
-            enabled_providers: vec!["openai".to_string()],
-            ..Default::default()
-        };
-
-        let overlay = Config {
-            disabled_providers: vec!["google".to_string()],
-            ..Default::default()
-        };
-
-        base.merge(overlay);
-
-        assert_eq!(base.disabled_providers, vec!["google".to_string()]);
-        assert_eq!(base.enabled_providers, vec!["openai".to_string()]);
-    }
-
-    #[test]
-    fn mcp_enabled_flag_overlay_keeps_existing_full_server_fields() {
-        let mut base = Config {
-            mcp: Some(HashMap::from([(
-                "repo".to_string(),
-                McpServerConfig::Full(McpServer {
-                    command: vec!["node".to_string(), "mcp.js".to_string()],
-                    timeout: Some(3000),
-                    ..Default::default()
-                }),
-            )])),
-            ..Default::default()
-        };
-
-        let overlay = Config {
-            mcp: Some(HashMap::from([(
-                "repo".to_string(),
-                McpServerConfig::Enabled { enabled: false },
-            )])),
-            ..Default::default()
-        };
-
-        base.merge(overlay);
-
-        let server = base.mcp.unwrap().remove("repo").unwrap();
-        match server {
-            McpServerConfig::Full(server) => {
-                assert_eq!(
-                    server.command,
-                    vec!["node".to_string(), "mcp.js".to_string()]
-                );
-                assert_eq!(server.timeout, Some(3000));
-                assert_eq!(server.enabled, Some(false));
-            }
-            McpServerConfig::Enabled { .. } => panic!("expected full MCP server config"),
         }
     }
+}
 
-    #[test]
-    fn agent_configs_support_dynamic_keys_and_deep_merge() {
-        let mut base = Config {
-            agent: Some(AgentConfigs {
-                entries: HashMap::from([(
-                    "reviewer".to_string(),
-                    AgentConfig {
-                        prompt: Some("old prompt".to_string()),
-                        options: Some(HashMap::from([("a".to_string(), serde_json::json!(1))])),
-                        ..Default::default()
-                    },
-                )]),
-            }),
-            ..Default::default()
-        };
+/// `releaseDate`: `YYYY-MM-DD` or `YYYY-MM`.
+fn release_date(value: &Value) -> Option<String> {
+    let text = value.as_str()?;
+    let bytes = text.as_bytes();
+    let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
+    let ok = match bytes.len() {
+        7 => digits(0..4) && bytes[4] == b'-' && digits(5..7),
+        10 => digits(0..4) && bytes[4] == b'-' && digits(5..7) && bytes[7] == b'-' && digits(8..10),
+        _ => false,
+    };
+    ok.then(|| text.to_string())
+}
 
-        let overlay = Config {
-            agent: Some(AgentConfigs {
-                entries: HashMap::from([
-                    (
-                        "reviewer".to_string(),
-                        AgentConfig {
-                            prompt: Some("new prompt".to_string()),
-                            options: Some(HashMap::from([("b".to_string(), serde_json::json!(2))])),
-                            ..Default::default()
-                        },
-                    ),
-                    (
-                        "research".to_string(),
-                        AgentConfig {
-                            mode: Some(AgentMode::Subagent),
-                            ..Default::default()
-                        },
-                    ),
-                ]),
-            }),
-            ..Default::default()
-        };
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Variant {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<VariantSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<StringRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<JsonRecord>,
+}
 
-        base.merge(overlay);
-
-        let agents = base.agent.unwrap().entries;
-        let reviewer = agents.get("reviewer").unwrap();
-        assert_eq!(reviewer.prompt.as_deref(), Some("new prompt"));
-        let options = reviewer.options.as_ref().unwrap();
-        assert_eq!(options.get("a"), Some(&serde_json::json!(1)));
-        assert_eq!(options.get("b"), Some(&serde_json::json!(2)));
-        assert!(agents.contains_key("research"));
+impl Decode for Variant {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Variant { id: req(o, "id")?, settings: opt(o, "settings")?, headers: opt(o, "headers")?, body: opt(o, "body")? })
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CostTier {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub size: i64,
+}
+
+impl Decode for CostTier {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        literal(o.get("type")?, &["context"])?;
+        Some(CostTier { kind: "context", size: req_with(o, "size", int)? })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct CostCache {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read: Option<Number>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write: Option<Number>,
+}
+
+impl Decode for CostCache {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(CostCache { read: opt_with(o, "read", finite)?, write: opt_with(o, "write", finite)? })
+    }
+}
+
+/// USD per 1M tokens.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Cost {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<CostTier>,
+    pub input: Number,
+    pub output: Number,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CostCache>,
+}
+
+impl Decode for Cost {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Cost {
+            tier: opt(o, "tier")?,
+            input: req_with(o, "input", finite)?,
+            output: req_with(o, "output", finite)?,
+            cache: opt(o, "cache")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum CostSetting {
+    Single(Cost),
+    Tiers(Vec<Cost>),
+}
+
+impl CostSetting {
+    pub fn as_slice(&self) -> &[Cost] {
+        match self {
+            CostSetting::Single(c) => std::slice::from_ref(c),
+            CostSetting::Tiers(c) => c,
+        }
+    }
+}
+
+impl Decode for CostSetting {
+    fn decode(value: &Value) -> Option<Self> {
+        if value.is_array() {
+            return Decode::decode(value).map(CostSetting::Tiers);
+        }
+        Cost::decode(value).map(CostSetting::Single)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Limit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<i64>,
+}
+
+impl Decode for Limit {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Limit {
+            context: opt_with(o, "context", int)?,
+            input: opt_with(o, "input", int)?,
+            output: opt_with(o, "output", int)?,
+        })
+    }
+}
+
+/// `Config.Model`
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct ProviderModel {
+    #[serde(rename = "modelID", skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// `Model.Type`: `chat`, `decision`, `image`, `video` or any other string; unset means chat.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Release date as YYYY-MM-DD or YYYY-MM
+    #[serde(rename = "releaseDate", skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compatibility: Option<Compatibility>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<ModelSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<StringRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<JsonRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variants: Option<Vec<Variant>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<CostSetting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Limit>,
+}
+
+impl Decode for ProviderModel {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(ProviderModel {
+            model_id: opt(o, "modelID")?,
+            kind: opt(o, "type")?,
+            family: opt(o, "family")?,
+            name: opt(o, "name")?,
+            release_date: opt_with(o, "releaseDate", release_date)?,
+            compatibility: opt(o, "compatibility")?,
+            package: opt(o, "package")?,
+            settings: opt(o, "settings")?,
+            headers: opt(o, "headers")?,
+            body: opt(o, "body")?,
+            capabilities: opt(o, "capabilities")?,
+            variants: opt(o, "variants")?,
+            cost: opt(o, "cost")?,
+            disabled: opt(o, "disabled")?,
+            limit: opt(o, "limit")?,
+        })
+    }
+}
+
+/// `Config.Provider`
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Provider {
+    /// Provider ID to inherit the catalog definition from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canonical: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// Defaults for every model of this provider; model compatibility overrides individual fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compatibility: Option<ProviderCompatibility>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Settings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<StringRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<JsonRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<IndexMap<String, ProviderModel>>,
+}
+
+impl Decode for Provider {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Provider {
+            canonical: opt(o, "canonical")?,
+            name: opt(o, "name")?,
+            env: opt(o, "env")?,
+            package: opt(o, "package")?,
+            compatibility: opt(o, "compatibility")?,
+            settings: opt(o, "settings")?,
+            headers: opt(o, "headers")?,
+            body: opt(o, "body")?,
+            models: opt(o, "models")?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Experimental + policies
+// ---------------------------------------------------------------------------------------------
+
+/// `ConfigPolicy.Info`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Policy {
+    pub action: PolicyAction,
+    pub resource: String,
+    pub effect: PolicyEffect,
+}
+
+impl Decode for Policy {
+    /// `ConfigPolicy.Info`. Before `mcp.use`, `skill.use` and `plugin.use` existed, `integration.use` covered them
+    /// with a resource prefix: every policy source decodes through here, so an `integration.use` statement whose
+    /// resource is `mcp:…`, `skill:…` or `plugin:…` becomes the new action with the prefix stripped. A bare
+    /// `integration.use` keeps its action.
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        let mut policy = Policy { action: req(o, "action")?, resource: req(o, "resource")?, effect: req(o, "effect")? };
+        if policy.action == PolicyAction::IntegrationUse
+            && let Some((prefix, rest)) = policy.resource.split_once(':')
+        {
+            let action = match prefix {
+                "mcp" => Some(PolicyAction::McpUse),
+                "skill" => Some(PolicyAction::SkillUse),
+                "plugin" => Some(PolicyAction::PluginUse),
+                _ => None,
+            };
+            if let Some(action) = action {
+                policy = Policy { action, resource: rest.to_string(), effect: policy.effect };
+            }
+        }
+        Some(policy)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Experimental {
+    /// Deprecated: the built-in shell permission scanner is now always enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub portable_shell_scanner: Option<bool>,
+    /// Deprecated: ignored because Code Mode always runs on the VM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codemode_vm: Option<bool>,
+    /// Turn every feature flag on regardless of the build channel, like `OPENCODE_FLAGS=all`, except opt-in-only
+    /// flags (see [`crate::flag`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_flags: Option<bool>,
+    /// Flag: enable the experimental todowrite tool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub todo: Option<bool>,
+    /// Flag: store new session media once in a deduplicated blob table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_blob: Option<bool>,
+    /// Flag: automations, prompts or Code Mode actions on a timer (accepted; not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automations: Option<bool>,
+    /// Flag: experimental artifacts backed by pluggable providers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<bool>,
+    /// Flag: the experimental video generation API (accepted; not ported).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_generate: Option<bool>,
+    /// Flag: OpenCode Console watches (`rally_core::console_watches`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub console_watches: Option<bool>,
+    /// Flag: experimental MCP Events, a draft MCP extension (accepted; not ported).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_events: Option<bool>,
+    /// Opt-in-only flag: the full Code Mode work in progress (accepted; not ported).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_codemode: Option<bool>,
+    /// Deprecated: use experimental.automations (read as its old name).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedules: Option<bool>,
+    /// Write each assistant part as its own session_part row instead of rewriting the whole message on every event.
+    /// Defaults to false (read where an event projects: the session's location).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_rows: Option<bool>,
+    /// Settings for the experimental_image_generate tool: `false` turns the tool off, `{model}` sets its preferred
+    /// model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_generate: Option<ImageGenerate>,
+    /// Maximum subagent nesting depth. Defaults to 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_depth: Option<u64>,
+    /// How long a location can go without session activity before its services are unloaded
+    /// (accepted; rally never unloads idle locations).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location_idle_timeout: Option<IdleTimeout>,
+    /// Deprecated: use top-level policies. Ordered policies controlling access to configured resources.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policies: Option<Vec<Policy>>,
+}
+
+impl Experimental {
+    /// The value of a flag of the registry, or of a flag's old name (`experimental.<key>`).
+    pub fn flag(&self, key: &str) -> Option<bool> {
+        match key {
+            "todo" => self.todo,
+            "media_blob" => self.media_blob,
+            "automations" => self.automations,
+            "artifacts" => self.artifacts,
+            "video_generate" => self.video_generate,
+            "console_watches" => self.console_watches,
+            "mcp_events" => self.mcp_events,
+            "full_codemode" => self.full_codemode,
+            "schedules" => self.schedules,
+            _ => None,
+        }
+    }
+}
+
+impl Decode for Experimental {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Experimental {
+            portable_shell_scanner: opt(o, "portable_shell_scanner")?,
+            codemode_vm: opt(o, "codemode_vm")?,
+            all_flags: opt(o, "all_flags")?,
+            todo: opt(o, "todo")?,
+            media_blob: opt(o, "media_blob")?,
+            automations: opt(o, "automations")?,
+            artifacts: opt(o, "artifacts")?,
+            video_generate: opt(o, "video_generate")?,
+            console_watches: opt(o, "console_watches")?,
+            mcp_events: opt(o, "mcp_events")?,
+            full_codemode: opt(o, "full_codemode")?,
+            schedules: opt(o, "schedules")?,
+            part_rows: opt(o, "part_rows")?,
+            image_generate: opt(o, "image_generate")?,
+            subagent_depth: opt_with(o, "subagent_depth", non_negative_int)?,
+            location_idle_timeout: opt(o, "location_idle_timeout")?,
+            policies: opt(o, "policies")?,
+        })
+    }
+}
+
+/// `experimental.image_generate`: `boolean | {model?: Config.ModelSelection}`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ImageGenerate {
+    Enabled(bool),
+    Settings {
+        /// Default model for the tool when the agent doesn't choose one, as providerID/modelID.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<ModelSelection>,
+    },
+}
+
+impl Decode for ImageGenerate {
+    fn decode(value: &Value) -> Option<Self> {
+        if let Value::Bool(b) = value {
+            return Some(ImageGenerate::Enabled(*b));
+        }
+        let o = record(value)?;
+        Some(ImageGenerate::Settings { model: opt(o, "model")? })
+    }
+}
+
+/// `Schema.Union([Schema.DurationFromString, Schema.Literal(false)])`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum IdleTimeout {
+    Never(bool),
+    After(Duration),
+}
+
+impl Decode for IdleTimeout {
+    fn decode(value: &Value) -> Option<Self> {
+        match value {
+            Value::Bool(false) => Some(IdleTimeout::Never(false)),
+            _ => Duration::decode(value).map(IdleTimeout::After),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Info
+// ---------------------------------------------------------------------------------------------
+
+/// `Config.Info` — one canonical location configuration document.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Info {
+    /// JSON schema reference for configuration validation
+    #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// Default shell to use for terminal and shell tool execution
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    /// Default model to use when no session or agent model is selected
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelSelection>,
+    /// Default primary agent to use when no session agent is selected
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdatePolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share: Option<Share>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enterprise: Option<Enterprise>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// IANA time zone for schedules, e.g. America/Los_Angeles. Defaults to the server's local zone
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Ruleset>,
+    /// Ordered policies controlling access to providers, tools, and integrations
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policies: Option<Vec<Policy>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents: Option<IndexMap<String, Agent>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshots: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watcher: Option<Watcher>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formatter: Option<Formatter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lsp: Option<Lsp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<Media>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_output: Option<ToolOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<Mcp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<Compaction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<IndexMap<String, Command>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub references: Option<IndexMap<String, Reference>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub websearch: Option<WebSearch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<Vec<Plugin>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<Worktree>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warming: Option<Warming>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub providers: Option<IndexMap<String, Provider>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub experimental: Option<Experimental>,
+}
+
+impl Decode for Info {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Info {
+            schema: opt(o, "$schema")?,
+            shell: opt(o, "shell")?,
+            model: opt(o, "model")?,
+            default_agent: opt(o, "default_agent")?,
+            update: opt(o, "update")?,
+            share: opt(o, "share")?,
+            enterprise: opt(o, "enterprise")?,
+            username: opt(o, "username")?,
+            timezone: opt(o, "timezone")?,
+            permissions: opt(o, "permissions")?,
+            policies: opt(o, "policies")?,
+            agents: opt(o, "agents")?,
+            snapshots: opt(o, "snapshots")?,
+            watcher: opt(o, "watcher")?,
+            formatter: opt(o, "formatter")?,
+            lsp: opt(o, "lsp")?,
+            media: opt(o, "media")?,
+            tool_output: opt(o, "tool_output")?,
+            mcp: opt(o, "mcp")?,
+            compaction: opt(o, "compaction")?,
+            skills: opt(o, "skills")?,
+            commands: opt(o, "commands")?,
+            instructions: opt(o, "instructions")?,
+            references: opt(o, "references")?,
+            websearch: opt(o, "websearch")?,
+            plugins: opt(o, "plugins")?,
+            worktree: opt(o, "worktree")?,
+            warming: opt(o, "warming")?,
+            providers: opt(o, "providers")?,
+            experimental: opt(o, "experimental")?,
+        })
+    }
+}
+
+impl Info {
+    /// Decode a canonical document (`Schema.decodeUnknownOption(Info, …)`).
+    pub fn from_value(value: &Value) -> Option<Info> {
+        Info::decode(value)
+    }
+    /// Encode to canonical JSON (`Schema.encode(Info)`).
+    pub fn to_value(&self) -> Value {
+        crate::decode::encode(self)
+    }
+}
+
+deserialize_via_decode!(
+    Info,
+    ModelSelection,
+    Agent,
+    Command,
+    Provider,
+    ProviderModel,
+    McpServer,
+    McpTimeout,
+    Reference,
+    Plugin,
+    Policy,
+    Warming,
+    Duration,
+    Formatter,
+    Lsp,
+    WebSearch,
+    Compaction,
+    Media,
+    ToolOutput,
+    Worktree,
+    Experimental,
+    IdleTimeout,
+    Settings,
+);
+
+/// `Config.Patch`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Patch {
+    pub shell: Option<String>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Entries
+// ---------------------------------------------------------------------------------------------
+
+/// The integration connection that delivered a config document (`ConfigIntegration.Document`), such as the
+/// OpenCode Console's workspace config. Its providers authenticate with, and only exist for, that connection,
+/// and its policies are those of the organization behind it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IntegrationSource {
+    #[serde(rename = "integrationID")]
+    pub integration_id: String,
+    /// `Connection.Info`: `{type: "credential", id, label, method}` or `{type: "env", name}`.
+    pub connection: Value,
+    /// Organization behind the connection, named in denials by the document's policies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    /// The account of the connection's stored credential (`ManagedPolicy.account`: `metadata.orgID`, else
+    /// `metadata.accountID`), which `integration.use` names as `<integration>#<account>`. Not serialized.
+    #[serde(skip)]
+    pub account: Option<String>,
+}
+
+impl IntegrationSource {
+    /// `IntegrationConnection.key(connection)`: `credential:<id>` or `env:<name>`.
+    pub fn connection_key(&self) -> Option<String> {
+        let c = self.connection.as_object()?;
+        match c.get("type")?.as_str()? {
+            "credential" => Some(format!("credential:{}", c.get("id")?.as_str()?)),
+            "env" => Some(format!("env:{}", c.get("name")?.as_str()?)),
+            _ => None,
+        }
+    }
+}
+
+/// `Config.Entry`: lowest priority first.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Entry {
+    /// One parsed + normalized config document; `path` is absent for virtual sources.
+    Document {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<PathBuf>,
+        info: Info,
+        /// Set on a document an integration connection contributes (`ConfigIntegration.Document`).
+        #[serde(flatten)]
+        integration: Option<IntegrationSource>,
+        /// The well-known origin that delivered the document (`ConfigIntegration.WellKnownDocument`): its
+        /// `integrationID`, which `integration.use` decides the providers it defines by.
+        #[serde(rename = "integrationID", skip_serializing_if = "Option::is_none")]
+        wellknown: Option<String>,
+    },
+    /// A config root directory scanned for Markdown agents/commands, plugins and skills.
+    Directory { path: PathBuf },
+}
+
+impl Entry {
+    pub fn document(path: Option<PathBuf>, info: Info) -> Entry {
+        Entry::Document { path, info, integration: None, wellknown: None }
+    }
+    /// The origin of a well-known document.
+    pub fn wellknown(&self) -> Option<&str> {
+        match self {
+            Entry::Document { wellknown, .. } => wellknown.as_deref(),
+            Entry::Directory { .. } => None,
+        }
+    }
+    /// The integration connection behind an integration document.
+    pub fn integration(&self) -> Option<&IntegrationSource> {
+        match self {
+            Entry::Document { integration, .. } => integration.as_ref(),
+            Entry::Directory { .. } => None,
+        }
+    }
+    pub fn info(&self) -> Option<&Info> {
+        match self {
+            Entry::Document { info, .. } => Some(info),
+            Entry::Directory { .. } => None,
+        }
+    }
+    pub fn path(&self) -> Option<&PathBuf> {
+        match self {
+            Entry::Document { path, .. } => path.as_ref(),
+            Entry::Directory { path } => Some(path),
+        }
+    }
+    pub fn directory(&self) -> Option<&PathBuf> {
+        match self {
+            Entry::Directory { path } => Some(path),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        let o = value.as_object().ok_or_else(|| serde::de::Error::custom("invalid Config.Entry"))?;
+        match o.get("type").and_then(Value::as_str) {
+            Some("document") => {
+                let path = match o.get("path") {
+                    None => None,
+                    Some(Value::String(s)) => Some(PathBuf::from(s)),
+                    Some(_) => return Err(serde::de::Error::custom("invalid Config.Document path")),
+                };
+                let info = o
+                    .get("info")
+                    .and_then(Info::decode)
+                    .ok_or_else(|| serde::de::Error::custom("invalid Config.Info"))?;
+                let integration = match (o.get("integrationID").and_then(Value::as_str), o.get("connection")) {
+                    (Some(id), Some(connection)) => Some(IntegrationSource {
+                        integration_id: id.to_string(),
+                        connection: connection.clone(),
+                        organization: o.get("organization").and_then(Value::as_str).map(String::from),
+                        account: None,
+                    }),
+                    _ => None,
+                };
+                let wellknown = match (o.get("integrationID").and_then(Value::as_str), o.get("connection")) {
+                    (Some(id), None) => Some(id.to_string()),
+                    _ => None,
+                };
+                Ok(Entry::Document { path, info, integration, wellknown })
+            }
+            Some("directory") => {
+                let path = o
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| serde::de::Error::custom("invalid Config.Directory path"))?;
+                Ok(Entry::Directory { path: PathBuf::from(path) })
+            }
+            _ => Err(serde::de::Error::custom("invalid Config.Entry")),
+        }
+    }
+}
+
+/// `Config.Event.Updated` type string.
+pub const EVENT_UPDATED: &str = "config.updated";

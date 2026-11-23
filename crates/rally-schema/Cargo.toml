@@ -1,0 +1,16 @@
+[package]
+name = "rally-schema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rally-util = { path = "../rally-util" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+rand.workspace = true
+indexmap.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+unicode-normalization = "0.1"

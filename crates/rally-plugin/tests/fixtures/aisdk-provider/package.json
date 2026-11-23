@@ -1,0 +1,9 @@
+{
+  "name": "rally-aisdk-fixture",
+  "version": "1.0.0",
+  "description": "Test AI SDK provider (LanguageModelV3) for the rally AI SDK bridge",
+  "type": "module",
+  "main": "index.js",
+  "exports": { ".": "./index.js" },
+  "license": "MIT"
+}

@@ -1,6 +1,11 @@
-pub mod database;
-pub mod repository;
-pub mod schema;
+//! SQLite storage compatible with the upstream opencode database (`core/src/database`).
 
-pub use database::{Database, DatabaseError};
-pub use repository::{MessageRepository, SessionRepository, TodoItem, TodoRepository};
+pub mod db;
+pub mod failure;
+pub mod kv;
+pub mod migrate;
+pub mod projector;
+pub mod session;
+pub mod stored;
+
+pub use db::Database;

@@ -1,0 +1,71 @@
+[package]
+name = "rally"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rally — the opencode-compatible command line interface (port of packages/cli)"
+
+[dependencies]
+rally-util = { path = "../rally-util" }
+# The global allocator: faster than the system one here and keeps less memory (with the default set in
+# .cargo/config.toml).
+mimalloc = { version = "0.1", default-features = false }
+rally-schema = { path = "../rally-schema" }
+rally-storage = { path = "../rally-storage" }
+rally-ai = { path = "../rally-ai" }
+rally-core = { path = "../rally-core" }
+rally-server = { path = "../rally-server" }
+rally-backend = { path = "../rally-backend" }
+rally-tools = { path = "../rally-tools" }
+rally-config = { path = "../rally-config" }
+rally-mcp = { path = "../rally-mcp" }
+rally-plugin = { path = "../rally-plugin" }
+rally-tui = { path = "../rally-tui" }
+rally-tunnel = { path = "../rally-tunnel" }
+rally-connect = { path = "../rally-connect" }
+rally-persistent-pty = { path = "../rally-persistent-pty" }
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+chrono.workspace = true
+base64.workspace = true
+which.workspace = true
+rand.workspace = true
+regex.workspace = true
+url.workspace = true
+indexmap.workspace = true
+parking_lot.workspace = true
+unicode-width.workspace = true
+unicode-normalization = "0.1"
+unicode-segmentation.workspace = true
+mime_guess.workspace = true
+hex.workspace = true
+bytes.workspace = true
+sha2.workspace = true
+sha1 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+libc = "0.2"
+percent-encoding = "2"
+flate2 = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[build-dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+brotli = "8"
+axum.workspace = true
+rally-tunnel = { path = "../rally-tunnel", features = ["fake"] }
+
+[[bin]]
+name = "rally"
+path = "src/main.rs"

@@ -1,16 +1,25 @@
 [package]
 name = "rally-plugin"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-tokio = { version = "1.0", features = ["full"] }
-async-trait = "0.1"
-anyhow = "1.0"
-thiserror = "2"
-chrono = { version = "0.4", features = ["serde"] }
-tracing = "0.1"
-which = "7"
-dirs = "6"
+rally-util = { path = "../rally-util" }
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+indexmap.workspace = true
+flate2 = "1"
+
+[dev-dependencies]
+tempfile = "3"

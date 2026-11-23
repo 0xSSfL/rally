@@ -1,352 +1,314 @@
-use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::io::{Read as _, Write as _};
-use std::sync::{Arc, Mutex};
-use tokio::sync::{broadcast, RwLock};
-use tokio::task::JoinHandle;
+//! PTY WebSocket transports (spec 06 §9).
 
-/// Maximum size of the retained output buffer (2 MiB, matching TS).
-const BUFFER_LIMIT: usize = 2 * 1024 * 1024;
+use std::sync::Arc;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PtySession {
-    pub id: String,
-    pub command: String,
-    pub cwd: String,
-    pub status: PtyStatus,
-    pub env: HashMap<String, String>,
-    pub created_at: i64,
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::http::StatusCode;
+use axum::response::Response;
+use base64::Engine;
+use bytes::Bytes;
+use futures::{SinkExt, StreamExt};
+use serde_json::json;
+
+use crate::app::App;
+use crate::auth::TicketScope;
+use crate::backend::{
+    PersistentPtyAttachRequest, PersistentPtyEvent, PtyAttachRequest, PtyRole,
+};
+use crate::context::RequestContext;
+use crate::cors::is_allowed_request_origin;
+use crate::error::ApiError;
+use crate::generated::{Backend, PtyGetRequest};
+use crate::router::{Call, parse_js_number};
+
+/// Replay frames carry at most this many UTF-16 code units.
+pub const REPLAY_CHUNK: usize = 64 * 1024;
+
+/// Split replay text into chunks of ≤ `REPLAY_CHUNK` UTF-16 code units (never splitting a
+/// character).
+pub fn replay_chunks(data: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut units = 0;
+    for (i, ch) in data.char_indices() {
+        let n = ch.len_utf16();
+        if units + n > REPLAY_CHUNK {
+            out.push(&data[start..i]);
+            start = i;
+            units = 0;
+        }
+        units += n;
+    }
+    if start < data.len() {
+        out.push(&data[start..]);
+    }
+    out
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum PtyStatus {
-    Running,
-    Exited,
-    Error,
+/// `0x00` + UTF-8 JSON `{"cursor":n}`.
+pub fn meta_frame(cursor: i64) -> Vec<u8> {
+    let mut out = vec![0u8];
+    out.extend_from_slice(json!({ "cursor": cursor }).to_string().as_bytes());
+    out
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PtyOutput {
-    pub session_id: String,
-    pub data: String,
-    pub is_error: bool,
+/// Framed persistent-PTY input: `[type:u8][cols:u16 BE][rows:u16 BE][payload…]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FramedInput<'a> {
+    Control { cols: u16, rows: u16 },
+    Input { cols: u16, rows: u16, payload: &'a [u8] },
 }
 
-struct PtySessionInner {
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Arc<Mutex<Box<dyn std::io::Write + Send>>>,
-    child: Mutex<Box<dyn portable_pty::Child + Send>>,
-    /// Retained output buffer for replay on WebSocket connect.
-    output_buffer: Arc<Mutex<Vec<u8>>>,
-    /// Cumulative byte count of all output ever produced (including trimmed bytes).
-    /// Used together with `output_buffer` to compute replay offsets.
-    cursor: Arc<Mutex<usize>>,
-    /// Broadcast channel for live PTY output to WebSocket subscribers.
-    output_tx: broadcast::Sender<Vec<u8>>,
-    reader_handle: JoinHandle<()>,
+/// Decode a framed input message; `None` = ignore.
+pub fn decode_framed(data: &[u8]) -> Option<FramedInput<'_>> {
+    if data.len() < 5 {
+        return None;
+    }
+    let cols = u16::from_be_bytes([data[1], data[2]]);
+    let rows = u16::from_be_bytes([data[3], data[4]]);
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    match data[0] {
+        0 => Some(FramedInput::Control { cols, rows }),
+        1 => Some(FramedInput::Input { cols, rows, payload: &data[5..] }),
+        _ => None,
+    }
 }
 
-pub struct PtyManager {
-    sessions: Arc<RwLock<HashMap<String, (PtySession, PtySessionInner)>>>,
+fn close(code: u16, reason: &str) -> Message {
+    Message::Close(Some(CloseFrame { code, reason: reason.into() }))
 }
 
-impl PtyManager {
-    pub fn new() -> Self {
-        Self {
-            sessions: Arc::new(RwLock::new(HashMap::new())),
+fn ticket(call: &Call) -> Option<&str> {
+    call.query_raw("ticket").filter(|t| !t.is_empty())
+}
+
+/// `GET /api/pty/{ptyID}/connect`.
+pub(crate) async fn connect(app: &App, call: Call, ws: Option<WebSocketUpgrade>) -> Result<Response, ApiError> {
+    if !is_allowed_request_origin(&call.headers, &app.cors) {
+        return Err(ApiError::Empty(StatusCode::FORBIDDEN));
+    }
+    let pty_id = call.path_str("ptyID", Some("^pty"))?;
+    let location = call.ctx.location.clone();
+    if let Some(t) = ticket(&call) {
+        let scope = TicketScope {
+            pty_id: pty_id.clone(),
+            directory: Some(location.directory.clone()),
+            workspace_id: location.workspace_id.clone(),
+        };
+        if !app.tickets.consume(t, &scope) {
+            return Err(ApiError::Empty(StatusCode::FORBIDDEN));
         }
     }
+    app.check_location(&location)?;
+    if app.backend.pty_get(&call.ctx, PtyGetRequest { pty_id: pty_id.clone() }).await.is_err() {
+        return Err(ApiError::Empty(StatusCode::NOT_FOUND));
+    }
+    let cursor = call
+        .query_raw("cursor")
+        .and_then(parse_js_number)
+        .filter(|n| n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 && *n >= -1.0)
+        .map(|n| n as i64);
+    let Some(ws) = ws else { return Err(ApiError::defect("pty.connect requires a WebSocket upgrade")) };
+    let backend = app.backend.clone();
+    let ctx = call.ctx.clone();
+    Ok(ws.on_upgrade(move |socket| run_pty(socket, backend, ctx, PtyAttachRequest { pty_id, cursor })))
+}
 
-    pub async fn create_session(
-        &self,
-        command: &str,
-        cwd: Option<&str>,
-        env: Option<HashMap<String, String>>,
-    ) -> Result<PtySession, PtyError> {
-        let id = format!("pty_{}", uuid::Uuid::new_v4().simple());
-        let env_map = env.unwrap_or_default();
-        let cwd_str = cwd.unwrap_or(".").to_string();
-
-        let cmd_string = command.to_string();
-        let cwd_clone = cwd_str.clone();
-        let env_clone = env_map.clone();
-
-        // Spawn the PTY on a blocking thread since portable-pty is synchronous
-        let (master, child, reader) = tokio::task::spawn_blocking(move || {
-            let pty_system = native_pty_system();
-            let pair = pty_system
-                .openpty(PtySize {
-                    rows: 24,
-                    cols: 80,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-                .map_err(|e| PtyError::SpawnFailed(e.to_string()))?;
-
-            let mut cmd = CommandBuilder::new(&cmd_string);
-            cmd.cwd(&cwd_clone);
-            for (k, v) in &env_clone {
-                cmd.env(k, v);
-            }
-
-            let child = pair
-                .slave
-                .spawn_command(cmd)
-                .map_err(|e| PtyError::SpawnFailed(e.to_string()))?;
-
-            let reader = pair
-                .master
-                .try_clone_reader()
-                .map_err(|e| PtyError::IoError(e.to_string()))?;
-
-            Ok::<_, PtyError>((pair.master, child, reader))
-        })
-        .await
-        .map_err(|e| PtyError::SpawnFailed(e.to_string()))??;
-
-        let writer = master
-            .take_writer()
-            .map_err(|e| PtyError::IoError(e.to_string()))?;
-        let writer = Arc::new(Mutex::new(writer));
-
-        let output_buffer: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-        let cursor: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
-        let (output_tx, _) = broadcast::channel::<Vec<u8>>(256);
-
-        let buffer_clone = output_buffer.clone();
-        let cursor_clone = cursor.clone();
-        let tx_clone = output_tx.clone();
-
-        // Spawn a blocking task to continuously read PTY output, buffer it,
-        // and broadcast to any connected WebSocket subscribers.
-        let reader_handle = tokio::task::spawn_blocking(move || {
-            let mut reader = reader;
-            let mut buf = [0u8; 4096];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let chunk = buf[..n].to_vec();
-                        {
-                            let mut b = buffer_clone.lock().unwrap();
-                            let mut c = cursor_clone.lock().unwrap();
-                            b.extend_from_slice(&chunk);
-                            *c += n;
-                            // Trim buffer if it exceeds the limit, matching TS behaviour.
-                            if b.len() > BUFFER_LIMIT {
-                                let excess = b.len() - BUFFER_LIMIT;
-                                b.drain(..excess);
-                            }
-                        }
-                        // Best-effort broadcast; receivers may lag and miss frames.
-                        let _ = tx_clone.send(chunk);
+async fn run_pty(socket: WebSocket, backend: Arc<dyn Backend>, ctx: RequestContext, req: PtyAttachRequest) {
+    let (mut sink, mut stream) = socket.split();
+    let attachment = match backend.pty_connect(&ctx, req).await {
+        Ok(a) => a,
+        Err(e) => {
+            let reason = if e == ApiError::pty_exited() { "session exited" } else { "session not found" };
+            let _ = sink.send(close(4404, reason)).await;
+            return;
+        }
+    };
+    let control = attachment.control.clone();
+    let mut output = attachment.output;
+    let mut shutdown = attachment.shutdown.unwrap_or_else(|| futures::FutureExt::boxed(futures::future::pending::<()>()));
+    let ok = async {
+        for chunk in replay_chunks(&attachment.replay) {
+            sink.send(Message::Text(chunk.into())).await.ok()?;
+        }
+        sink.send(Message::Binary(Bytes::from(meta_frame(attachment.cursor)))).await.ok()?;
+        Some(())
+    }
+    .await;
+    if ok.is_some() {
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => { let _ = sink.send(close(1012, "location shut down")).await; break }
+                out = output.next() => match out {
+                    Some(text) => if sink.send(Message::Text(text.into())).await.is_err() { break },
+                    None => {
+                        // The location's shutdown ends its PTYs too; that close is the shutdown's.
+                        let code = if futures::FutureExt::now_or_never(&mut shutdown).is_some() { 1012 } else { 1000 };
+                        let reason = if code == 1012 { "location shut down" } else { "" };
+                        let _ = sink.send(close(code, reason)).await;
+                        break
                     }
-                    Err(_) => break,
+                },
+                msg = stream.next() => match msg {
+                    Some(Ok(Message::Text(t))) => control.write(t.as_str()),
+                    Some(Ok(Message::Binary(b))) => if let Ok(s) = std::str::from_utf8(&b) { control.write(s) },
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    _ => break,
+                },
+            }
+        }
+    }
+    control.detach();
+}
+
+/// `GET /api/experimental/persistent-pty/{ptyID}/connect`.
+pub(crate) async fn persistent_connect(app: &App, call: Call, ws: Option<WebSocketUpgrade>) -> Result<Response, ApiError> {
+    if !is_allowed_request_origin(&call.headers, &app.cors) {
+        return Err(ApiError::Empty(StatusCode::FORBIDDEN));
+    }
+    let pty_id = call.path_str("ptyID", Some("^pty"))?;
+    if let Some(t) = ticket(&call) {
+        let scope = TicketScope { pty_id: pty_id.clone(), directory: None, workspace_id: None };
+        if !app.tickets.consume(t, &scope) {
+            return Err(ApiError::Empty(StatusCode::FORBIDDEN));
+        }
+    }
+    let cursor = parse_js_number(call.query_raw("cursor").unwrap_or("0"))
+        .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= 9_007_199_254_740_991.0)
+        .ok_or(ApiError::Empty(StatusCode::BAD_REQUEST))? as u64;
+    let role = if call.query_raw("role") == Some("observer") { PtyRole::Observer } else { PtyRole::Controller };
+    let framed = call.query_raw("input_protocol") == Some("1");
+    let attachment_id = call.query_raw("attachment_id").map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let takeover = call.query_raw("takeover") == Some("true");
+    let Some(ws) = ws else { return Err(ApiError::defect("persistentPty.connect requires a WebSocket upgrade")) };
+    let backend = app.backend.clone();
+    let ctx = call.ctx.clone();
+    let req = PersistentPtyAttachRequest { pty_id, cursor, attachment_id, role, takeover };
+    Ok(ws.on_upgrade(move |socket| run_persistent(socket, backend, ctx, req, framed)))
+}
+
+async fn run_persistent(
+    socket: WebSocket,
+    backend: Arc<dyn Backend>,
+    ctx: RequestContext,
+    req: PersistentPtyAttachRequest,
+    framed: bool,
+) {
+    let (mut sink, mut stream) = socket.split();
+    let attachment_id = req.attachment_id.clone();
+    let attachment = match backend.experimental_persistent_pty_connect(&ctx, req).await {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = sink.send(close(4404, "terminal unavailable")).await;
+            return;
+        }
+    };
+    let control = attachment.control.clone();
+    let cols = attachment.info.size.cols as u16;
+    let rows = attachment.info.size.rows as u16;
+    let attached = json!({
+        "type": "attached",
+        "attachmentID": attachment_id,
+        "inputProtocol": if framed { 1 } else { 0 },
+        "info": attachment.info,
+        "role": attachment.role,
+        "generation": attachment.generation,
+        "replay": {
+            "requestedOffset": attachment.replay.requested_offset,
+            "availableOffset": attachment.replay.available_offset,
+            "endOffset": attachment.replay.end_offset,
+            "truncated": attachment.replay.truncated,
+        },
+    });
+    let end_offset = attachment.replay.end_offset;
+    let replay = attachment.replay.data.clone();
+    let mut events = attachment.events;
+    let ok = async {
+        sink.send(Message::Text(attached.to_string().into())).await.ok()?;
+        if !replay.is_empty() {
+            sink.send(Message::Binary(replay)).await.ok()?;
+        }
+        sink.send(Message::Text(json!({ "type": "replay_complete", "endOffset": end_offset }).to_string().into()))
+            .await
+            .ok()?;
+        Some(())
+    }
+    .await;
+    if ok.is_some() {
+        loop {
+            tokio::select! {
+                ev = events.next() => {
+                    let msg = match ev {
+                        Some(PersistentPtyEvent::Output(b)) => Message::Binary(b),
+                        Some(PersistentPtyEvent::Resized { cols, rows, generation, checkpoint }) => Message::Text(
+                            json!({
+                                "type": "resized",
+                                "cols": cols,
+                                "rows": rows,
+                                "generation": generation,
+                                "checkpoint": base64::engine::general_purpose::STANDARD.encode(&checkpoint),
+                            })
+                            .to_string()
+                            .into(),
+                        ),
+                        Some(PersistentPtyEvent::Json(v)) => Message::Text(crate::support::to_js_string(&v).unwrap_or_default().into()),
+                        None => { let _ = sink.send(close(1000, "")).await; break }
+                    };
+                    if sink.send(msg).await.is_err() { break }
+                }
+                msg = stream.next() => {
+                    let data: Bytes = match msg {
+                        Some(Ok(Message::Text(t))) => Bytes::copy_from_slice(t.as_str().as_bytes()),
+                        Some(Ok(Message::Binary(b))) => b,
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                        _ => break,
+                    };
+                    if !framed {
+                        control.input(cols, rows, data).await;
+                        continue;
+                    }
+                    match decode_framed(&data) {
+                        Some(FramedInput::Control { cols, rows }) => control.control(cols, rows).await,
+                        Some(FramedInput::Input { cols, rows, payload }) => {
+                            control.input(cols, rows, Bytes::copy_from_slice(payload)).await
+                        }
+                        None => {}
+                    }
                 }
             }
-        });
-
-        let session = PtySession {
-            id: id.clone(),
-            command: command.to_string(),
-            cwd: cwd_str,
-            status: PtyStatus::Running,
-            env: env_map,
-            created_at: chrono::Utc::now().timestamp(),
-        };
-
-        let inner = PtySessionInner {
-            master: Mutex::new(master),
-            writer,
-            child: Mutex::new(child),
-            output_buffer,
-            cursor,
-            output_tx,
-            reader_handle,
-        };
-
-        self.sessions
-            .write()
-            .await
-            .insert(id, (session.clone(), inner));
-
-        Ok(session)
-    }
-
-    pub async fn get_session(&self, id: &str) -> Option<PtySession> {
-        self.sessions.read().await.get(id).map(|(s, _)| s.clone())
-    }
-
-    pub async fn list_sessions(&self) -> Vec<PtySession> {
-        self.sessions
-            .read()
-            .await
-            .values()
-            .map(|(s, _)| s.clone())
-            .collect()
-    }
-
-    pub async fn update_session(
-        &self,
-        id: &str,
-        command: Option<&str>,
-        cwd: Option<&str>,
-    ) -> Result<PtySession, PtyError> {
-        let mut sessions = self.sessions.write().await;
-
-        if let Some((session, _)) = sessions.get_mut(id) {
-            if let Some(cmd) = command {
-                session.command = cmd.to_string();
-            }
-            if let Some(dir) = cwd {
-                session.cwd = dir.to_string();
-            }
-            Ok(session.clone())
-        } else {
-            Err(PtyError::SessionNotFound(id.to_string()))
         }
     }
-
-    pub async fn delete_session(&self, id: &str) -> bool {
-        let mut sessions = self.sessions.write().await;
-        if let Some((_, inner)) = sessions.remove(id) {
-            // Abort the background reader task
-            inner.reader_handle.abort();
-            // Kill the child process
-            let _ = inner.child.lock().unwrap().kill();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub async fn resize_session(&self, id: &str, cols: u16, rows: u16) -> Result<(), PtyError> {
-        let sessions = self.sessions.read().await;
-        let (_, inner) = sessions
-            .get(id)
-            .ok_or_else(|| PtyError::SessionNotFound(id.to_string()))?;
-
-        inner
-            .master
-            .lock()
-            .unwrap()
-            .resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| PtyError::IoError(e.to_string()))?;
-
-        Ok(())
-    }
-
-    pub async fn write_to_session(&self, id: &str, data: &[u8]) -> Result<(), PtyError> {
-        let data = data.to_vec();
-        let writer = {
-            let sessions = self.sessions.read().await;
-            let (_, inner) = sessions
-                .get(id)
-                .ok_or_else(|| PtyError::SessionNotFound(id.to_string()))?;
-            inner.writer.clone()
-        };
-
-        tokio::task::spawn_blocking(move || {
-            let mut w = writer.lock().unwrap();
-            w.write_all(&data)
-                .map_err(|e| PtyError::IoError(e.to_string()))?;
-            w.flush().map_err(|e| PtyError::IoError(e.to_string()))?;
-            Ok::<_, PtyError>(())
-        })
-        .await
-        .map_err(|e| PtyError::IoError(e.to_string()))??;
-
-        Ok(())
-    }
-
-    pub async fn read_from_session(&self, id: &str) -> Result<PtyOutput, PtyError> {
-        let sessions = self.sessions.read().await;
-        let (_, inner) = sessions
-            .get(id)
-            .ok_or_else(|| PtyError::SessionNotFound(id.to_string()))?;
-
-        let data = {
-            let mut buf = inner.output_buffer.lock().unwrap();
-            let bytes: Vec<u8> = buf.drain(..).collect();
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-
-        Ok(PtyOutput {
-            session_id: id.to_string(),
-            data,
-            is_error: false,
-        })
-    }
-
-    /// Returns a snapshot of the current output buffer, the cumulative cursor
-    /// position, a broadcast receiver for live output, and a clone of the PTY
-    /// writer so the WebSocket handler can forward input.
-    ///
-    /// This is the primary integration point for the `/{id}/connect` WebSocket
-    /// endpoint, mirroring the TS `Pty.connect` behaviour:
-    ///   - replay buffered output from a caller-supplied cursor
-    ///   - subscribe to live output via the broadcast channel
-    ///   - write user input into the PTY
-    pub async fn subscribe(&self, id: &str) -> Result<PtySubscription, PtyError> {
-        let sessions = self.sessions.read().await;
-        let (_, inner) = sessions
-            .get(id)
-            .ok_or_else(|| PtyError::SessionNotFound(id.to_string()))?;
-
-        let (buffer_snapshot, buffer_start, cursor) = {
-            let buf = inner.output_buffer.lock().unwrap();
-            let cursor = *inner.cursor.lock().unwrap();
-            let buffer_start = cursor - buf.len();
-            (buf.clone(), buffer_start, cursor)
-        };
-
-        Ok(PtySubscription {
-            buffer: buffer_snapshot,
-            buffer_start,
-            cursor,
-            rx: inner.output_tx.subscribe(),
-            writer: inner.writer.clone(),
-        })
-    }
+    control.detach();
 }
 
-/// Handle returned by [`PtyManager::subscribe`] containing everything needed
-/// to drive a WebSocket connection for a PTY session.
-pub struct PtySubscription {
-    /// Snapshot of the retained output buffer at subscribe time.
-    pub buffer: Vec<u8>,
-    /// The cumulative byte offset where `buffer` starts (i.e. total bytes
-    /// produced minus `buffer.len()`).
-    pub buffer_start: usize,
-    /// The cumulative byte cursor at subscribe time (end of buffer).
-    pub cursor: usize,
-    /// Broadcast receiver for live PTY output after the snapshot.
-    pub rx: broadcast::Receiver<Vec<u8>>,
-    /// Writer handle to forward WebSocket input into the PTY.
-    pub writer: Arc<Mutex<Box<dyn std::io::Write + Send>>>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Default for PtyManager {
-    fn default() -> Self {
-        Self::new()
+    #[test]
+    fn chunking_counts_utf16_units() {
+        let s = "a".repeat(REPLAY_CHUNK + 1);
+        let c = replay_chunks(&s);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].len(), REPLAY_CHUNK);
+        // astral chars count 2 units and are never split
+        let s = "😀".repeat(REPLAY_CHUNK / 2 + 1);
+        let c = replay_chunks(&s);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].chars().count(), REPLAY_CHUNK / 2);
+        assert!(replay_chunks("").is_empty());
     }
-}
 
-#[derive(Debug, thiserror::Error)]
-pub enum PtyError {
-    #[error("PTY session not found: {0}")]
-    SessionNotFound(String),
-
-    #[error("Failed to spawn process: {0}")]
-    SpawnFailed(String),
-
-    #[error("IO error: {0}")]
-    IoError(String),
+    #[test]
+    fn meta_and_framed() {
+        assert_eq!(meta_frame(42), b"\x00{\"cursor\":42}".to_vec());
+        assert_eq!(decode_framed(&[0, 0, 80, 0, 24]), Some(FramedInput::Control { cols: 80, rows: 24 }));
+        assert_eq!(decode_framed(&[1, 0, 80, 0, 24, b'x']), Some(FramedInput::Input { cols: 80, rows: 24, payload: b"x" }));
+        assert_eq!(decode_framed(&[1, 0, 0, 0, 24, b'x']), None);
+        assert_eq!(decode_framed(&[2, 0, 80, 0, 24]), None);
+        assert_eq!(decode_framed(&[1, 0, 80, 0]), None);
+    }
 }

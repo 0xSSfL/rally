@@ -1,665 +1,678 @@
-use once_cell::sync::Lazy;
-use ratatui::style::{Color, Modifier, Style};
-use serde::Deserialize;
+//! Theme system: built-in/custom theme registry, V1 migration, V2 resolution, the generated
+//! `system` theme, syntax styles and light/dark mode handling (spec §6).
+
+pub mod color;
+pub mod resolve;
+pub mod v1;
+
+pub use color::{Rgba, tint};
+pub use resolve::{Mode, Theme};
+
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
-const PRESET_SOURCES: &[(&str, &str)] = &[
-    ("aura", include_str!("presets/aura.json")),
-    ("ayu", include_str!("presets/ayu.json")),
-    ("carbonfox", include_str!("presets/carbonfox.json")),
-    ("catppuccin", include_str!("presets/catppuccin.json")),
-    (
-        "catppuccin-frappe",
-        include_str!("presets/catppuccin-frappe.json"),
-    ),
-    (
-        "catppuccin-macchiato",
-        include_str!("presets/catppuccin-macchiato.json"),
-    ),
-    ("cobalt2", include_str!("presets/cobalt2.json")),
-    ("cursor", include_str!("presets/cursor.json")),
-    ("dracula", include_str!("presets/dracula.json")),
-    ("everforest", include_str!("presets/everforest.json")),
-    ("flexoki", include_str!("presets/flexoki.json")),
-    ("github", include_str!("presets/github.json")),
-    ("gruvbox", include_str!("presets/gruvbox.json")),
-    ("kanagawa", include_str!("presets/kanagawa.json")),
-    ("lucent-orng", include_str!("presets/lucent-orng.json")),
-    ("material", include_str!("presets/material.json")),
-    ("matrix", include_str!("presets/matrix.json")),
-    ("mercury", include_str!("presets/mercury.json")),
-    ("monokai", include_str!("presets/monokai.json")),
-    ("nightowl", include_str!("presets/nightowl.json")),
-    ("nord", include_str!("presets/nord.json")),
-    ("one-dark", include_str!("presets/one-dark.json")),
-    ("rally", include_str!("presets/rally.json")),
-    ("orng", include_str!("presets/orng.json")),
-    ("osaka-jade", include_str!("presets/osaka-jade.json")),
-    ("palenight", include_str!("presets/palenight.json")),
-    ("rosepine", include_str!("presets/rosepine.json")),
-    ("solarized", include_str!("presets/solarized.json")),
-    ("synthwave84", include_str!("presets/synthwave84.json")),
-    ("tokyonight", include_str!("presets/tokyonight.json")),
-    ("vercel", include_str!("presets/vercel.json")),
-    ("vesper", include_str!("presets/vesper.json")),
-    ("zenburn", include_str!("presets/zenburn.json")),
-];
-
-static PRESET_THEMES: Lazy<HashMap<String, ThemeFile>> = Lazy::new(|| {
-    PRESET_SOURCES
-        .iter()
-        .filter_map(|(name, source)| {
-            serde_json::from_str::<ThemeFile>(source)
-                .ok()
-                .map(|theme| ((*name).to_string(), theme))
-        })
-        .collect()
-});
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThemeMode {
-    Dark,
-    Light,
+macro_rules! builtin {
+    ($($name:literal),* $(,)?) => {
+        &[$(($name, include_str!(concat!("../../../../assets/themes/", $name, ".json")))),*]
+    };
 }
 
+/// The 32 registered V1 built-ins (`tui/src/theme/v1.ts:37-70`).
+pub const BUILTIN_V1: &[(&str, &str)] = builtin!(
+    "aura",
+    "ayu",
+    "carbonfox",
+    "catppuccin",
+    "catppuccin-frappe",
+    "catppuccin-macchiato",
+    "cobalt2",
+    "cursor",
+    "dracula",
+    "everforest",
+    "flexoki",
+    "github",
+    "gruvbox",
+    "kanagawa",
+    "lucent-orng",
+    "material",
+    "matrix",
+    "mercury",
+    "monokai",
+    "nightowl",
+    "nord",
+    "one-dark",
+    "orng",
+    "osaka-jade",
+    "palenight",
+    "rosepine",
+    "solarized",
+    "synthwave84",
+    "tokyonight",
+    "vercel",
+    "vesper",
+    "zenburn",
+);
+
+/// The V2 default theme (`assets/v2/opencode.json`).
+pub const OPENCODE_V2: &str = include_str!("../../../../assets/themes/v2/opencode.json");
+
+pub const DEFAULT_THEME: &str = "opencode";
+
+/// Terminal palette as reported by OSC 4/10/11 queries.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TerminalColors {
+    pub palette: Vec<Option<String>>,
+    #[serde(rename = "defaultForeground", skip_serializing_if = "Option::is_none")]
+    pub default_foreground: Option<String>,
+    #[serde(rename = "defaultBackground", skip_serializing_if = "Option::is_none")]
+    pub default_background: Option<String>,
+}
+
+impl TerminalColors {
+    pub fn usable(&self) -> bool {
+        let bg = self.default_background.is_some() || self.palette.first().is_some_and(|p| p.is_some());
+        let fg = self.default_foreground.is_some() || self.palette.get(7).is_some_and(|p| p.is_some());
+        bg && fg
+    }
+}
+
+/// The terminal's mode from its default background: OpenTUI's `renderer.themeMode`, light when
+/// `(r*299 + g*587 + b*114) / 1000 > 128` on 0-255 channels (2.2.7 takes it before `terminalMode(palette)`).
+pub fn terminal_mode(colors: &TerminalColors) -> Option<Mode> {
+    let bg = Rgba::from_hex(colors.default_background.as_deref()?)?;
+    let brightness = (bg.r as u32 * 299 + bg.g as u32 * 587 + bg.b as u32 * 114) as f64 / 1000.0;
+    Some(if brightness > 128.0 { Mode::Light } else { Mode::Dark })
+}
+
+fn gray_scale(bg: Rgba, dark: bool) -> [Rgba; 13] {
+    let mut out = [Rgba::default(); 13];
+    let (r, g, b) = (bg.r as f64, bg.g as f64, bg.b as f64);
+    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    for (i, slot) in out.iter_mut().enumerate().skip(1) {
+        let f = i as f64 / 12.0;
+        if dark && lum < 10.0 {
+            let v = (f * 0.4 * 255.0).floor() as u8;
+            *slot = Rgba::rgb(v, v, v);
+            continue;
+        }
+        if !dark && lum > 245.0 {
+            let v = (255.0 - f * 0.4 * 255.0).floor() as u8;
+            *slot = Rgba::rgb(v, v, v);
+            continue;
+        }
+        let next = if dark { lum + (255.0 - lum) * f * 0.4 } else { lum * (1.0 - f * 0.4) };
+        let ratio = next / lum;
+        let c = |x: f64| (x * ratio).clamp(0.0, 255.0).floor() as u8;
+        *slot = Rgba::rgb(c(r), c(g), c(b));
+    }
+    out
+}
+
+fn muted_text(bg: Rgba, dark: bool) -> Rgba {
+    let lum = 0.299 * bg.r as f64 + 0.587 * bg.g as f64 + 0.114 * bg.b as f64;
+    let v = if dark {
+        if lum < 10.0 { 180.0 } else { (160.0 + lum * 0.3).floor().min(200.0) }
+    } else if lum > 245.0 {
+        75.0
+    } else {
+        (100.0 - (255.0 - lum) * 0.2).floor().max(60.0)
+    };
+    Rgba::rgb(v as u8, v as u8, v as u8)
+}
+
+/// `generateSystem(colors, mode)` producing a resolved V1 theme.
+pub fn generate_system(colors: &TerminalColors, mode: Mode) -> v1::V1Resolved {
+    let pal = |i: usize| -> Option<Rgba> { colors.palette.get(i).cloned().flatten().and_then(|h| Rgba::from_hex(&h)) };
+    let bg = colors.default_background.as_deref().and_then(Rgba::from_hex).or_else(|| pal(0)).unwrap_or_default();
+    let fg = colors.default_foreground.as_deref().and_then(Rgba::from_hex).or_else(|| pal(7)).unwrap_or_default();
+    let transparent = Rgba::rgba(bg.r, bg.g, bg.b, 0);
+    let dark = mode == Mode::Dark;
+    let col = |i: usize| pal(i).unwrap_or_else(|| color::ansi(i as i64));
+    let grays = gray_scale(bg, dark);
+    let muted = muted_text(bg, dark);
+    let (red, green, yellow, blue, magenta, cyan) = (col(1), col(2), col(3), col(4), col(5), col(6));
+    let (red_b, green_b) = (col(9), col(10));
+    let a = if dark { 0.22 } else { 0.14 };
+    let entries: Vec<(&str, Rgba)> = vec![
+        ("primary", cyan),
+        ("secondary", magenta),
+        ("accent", cyan),
+        ("error", red),
+        ("warning", yellow),
+        ("success", green),
+        ("info", cyan),
+        ("text", fg),
+        ("textMuted", muted),
+        ("selectedListItemText", bg),
+        ("background", transparent),
+        ("backgroundPanel", grays[2]),
+        ("backgroundElement", grays[3]),
+        ("backgroundMenu", grays[3]),
+        ("borderSubtle", grays[6]),
+        ("border", grays[7]),
+        ("borderActive", grays[8]),
+        ("diffAdded", green),
+        ("diffRemoved", red),
+        ("diffContext", grays[7]),
+        ("diffHunkHeader", grays[7]),
+        ("diffHighlightAdded", green_b),
+        ("diffHighlightRemoved", red_b),
+        ("diffAddedBg", tint(bg, green, a)),
+        ("diffRemovedBg", tint(bg, red, a)),
+        ("diffContextBg", grays[2]),
+        ("diffLineNumber", muted),
+        ("diffAddedLineNumberBg", tint(grays[2], green, a)),
+        ("diffRemovedLineNumberBg", tint(grays[2], red, a)),
+        ("markdownText", fg),
+        ("markdownHeading", fg),
+        ("markdownLink", blue),
+        ("markdownLinkText", cyan),
+        ("markdownCode", green),
+        ("markdownBlockQuote", yellow),
+        ("markdownEmph", yellow),
+        ("markdownStrong", fg),
+        ("markdownHorizontalRule", grays[7]),
+        ("markdownListItem", blue),
+        ("markdownListEnumeration", cyan),
+        ("markdownImage", blue),
+        ("markdownImageText", cyan),
+        ("markdownCodeBlock", fg),
+        ("syntaxComment", muted),
+        ("syntaxKeyword", magenta),
+        ("syntaxFunction", blue),
+        ("syntaxVariable", fg),
+        ("syntaxString", green),
+        ("syntaxNumber", yellow),
+        ("syntaxType", cyan),
+        ("syntaxOperator", cyan),
+        ("syntaxPunctuation", fg),
+    ];
+    v1::V1Resolved {
+        colors: entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        has_selected_list_item_text: true,
+    }
+}
+
+/// A parsed theme source: always normalized to a V2 document.
 #[derive(Clone, Debug)]
-pub struct Theme {
-    pub text: Color,
-    pub text_muted: Color,
-    pub background: Color,
-    pub background_panel: Color,
-    pub background_element: Color,
-    pub border: Color,
-    pub primary: Color,
-    pub secondary: Color,
-    pub success: Color,
-    pub warning: Color,
-    pub error: Color,
-    pub info: Color,
-    pub diff_added: Color,
-    pub diff_removed: Color,
-    pub agent_colors: Vec<Color>,
-    // Extended semantic tokens
-    pub background_menu: Color,
-    pub border_active: Color,
-    pub border_subtle: Color,
-    // Markdown tokens
-    pub markdown_heading: Color,
-    pub markdown_link: Color,
-    pub markdown_link_text: Color,
-    pub markdown_code: Color,
-    pub markdown_code_bg: Color,
-    pub markdown_block_quote: Color,
-    pub markdown_emph: Color,
-    pub markdown_strong: Color,
-    pub markdown_horizontal_rule: Color,
-    pub markdown_list_item: Color,
-    pub markdown_list_enumeration: Color,
-    pub markdown_image: Color,
-    pub markdown_image_text: Color,
-    pub markdown_code_block: Color,
-    // Syntax tokens
-    pub syntax_comment: Color,
-    pub syntax_keyword: Color,
-    pub syntax_function: Color,
-    pub syntax_string: Color,
-    pub syntax_number: Color,
-    // Diff background tokens
-    pub diff_added_bg: Color,
-    pub diff_removed_bg: Color,
-    pub diff_context_bg: Color,
-    // Tool semantic tokens
-    pub tool_icon: Color,
-    pub tool_border: Color,
+pub enum Source {
+    Json(Value),
+    Generated(Value),
 }
 
-#[derive(Debug, Deserialize)]
-struct ThemeFile {
-    #[serde(default)]
-    defs: HashMap<String, Value>,
-    theme: HashMap<String, Value>,
+fn to_document(name: &str, value: &Value) -> anyhow::Result<Value> {
+    if value.get("theme").is_some() {
+        return v1::migrate_v1(value);
+    }
+    if value.get("base").is_some() {
+        return resolve::parse_document(value, name);
+    }
+    anyhow::bail!("Invalid theme: {name} value is an invalid value")
 }
 
-impl Default for Theme {
-    fn default() -> Self {
-        Self::fallback_dark()
+/// Directories searched for custom themes: rally's config dir, then each `.opencode` from root to cwd.
+pub fn config_directories(cwd: &Path) -> Vec<PathBuf> {
+    let mut out = vec![crate::util::paths::config_dir()];
+    let mut ancestors: Vec<&Path> = cwd.ancestors().collect();
+    ancestors.reverse();
+    for a in ancestors {
+        let p = a.join(".opencode");
+        if !out.contains(&p) {
+            out.push(p);
+        }
     }
+    out
 }
 
-impl Theme {
-    pub fn builtin_theme_names() -> Vec<&'static str> {
-        PRESET_SOURCES.iter().map(|(name, _)| *name).collect()
-    }
-
-    pub fn dark() -> Self {
-        Self::from_preset("rally", ThemeMode::Dark).unwrap_or_else(Self::fallback_dark)
-    }
-
-    pub fn light() -> Self {
-        Self::from_preset("rally", ThemeMode::Light).unwrap_or_else(Self::fallback_light)
-    }
-
-    pub fn agent_color(&self, index: usize) -> Color {
-        self.agent_colors[index % self.agent_colors.len()]
-    }
-
-    pub fn by_name(name: &str) -> Option<Self> {
-        let normalized = name.trim();
-        if normalized.is_empty() {
-            return None;
-        }
-
-        match normalized {
-            "dark" => return Some(Self::dark()),
-            "light" => return Some(Self::light()),
-            _ => {}
-        }
-
-        if let Some(base) = normalized
-            .strip_suffix("@light")
-            .or_else(|| normalized.strip_suffix(":light"))
-        {
-            return Self::from_preset(base, ThemeMode::Light);
-        }
-        if let Some(base) = normalized
-            .strip_suffix("@dark")
-            .or_else(|| normalized.strip_suffix(":dark"))
-        {
-            return Self::from_preset(base, ThemeMode::Dark);
-        }
-
-        Self::from_preset(normalized, ThemeMode::Dark)
-    }
-
-    pub fn from_preset(name: &str, mode: ThemeMode) -> Option<Self> {
-        let theme = PRESET_THEMES.get(name)?;
-        Some(build_theme(theme, mode))
-    }
-
-    fn fallback_dark() -> Self {
-        Self {
-            text: Color::Rgb(255, 255, 255),
-            text_muted: Color::Rgb(128, 128, 128),
-            background: Color::Reset,
-            background_panel: Color::Rgb(30, 30, 30),
-            background_element: Color::Rgb(45, 45, 45),
-            border: Color::Rgb(80, 80, 80),
-            primary: Color::Rgb(100, 200, 255),
-            secondary: Color::Rgb(180, 180, 255),
-            success: Color::Rgb(80, 200, 120),
-            warning: Color::Rgb(255, 200, 80),
-            error: Color::Rgb(255, 80, 80),
-            info: Color::Rgb(100, 180, 255),
-            diff_added: Color::Rgb(80, 200, 120),
-            diff_removed: Color::Rgb(255, 80, 80),
-            agent_colors: vec![
-                Color::Rgb(255, 100, 100),
-                Color::Rgb(100, 255, 100),
-                Color::Rgb(100, 100, 255),
-                Color::Rgb(255, 255, 100),
-                Color::Rgb(255, 100, 255),
-                Color::Rgb(100, 255, 255),
-                Color::Rgb(255, 180, 100),
-                Color::Rgb(180, 100, 255),
-            ],
-            background_menu: Color::Rgb(50, 50, 55),
-            border_active: Color::Rgb(100, 200, 255),
-            border_subtle: Color::Rgb(60, 60, 60),
-            markdown_heading: Color::Rgb(100, 200, 255),
-            markdown_link: Color::Rgb(100, 180, 255),
-            markdown_link_text: Color::Rgb(100, 255, 255),
-            markdown_code: Color::Rgb(220, 220, 170),
-            markdown_code_bg: Color::Rgb(40, 40, 40),
-            markdown_block_quote: Color::Rgb(255, 200, 80),
-            markdown_emph: Color::Rgb(255, 200, 80),
-            markdown_strong: Color::Rgb(255, 255, 255),
-            markdown_horizontal_rule: Color::Rgb(80, 80, 80),
-            markdown_list_item: Color::Rgb(100, 180, 255),
-            markdown_list_enumeration: Color::Rgb(100, 255, 255),
-            markdown_image: Color::Rgb(100, 180, 255),
-            markdown_image_text: Color::Rgb(100, 255, 255),
-            markdown_code_block: Color::Rgb(255, 255, 255),
-            syntax_comment: Color::Rgb(106, 153, 85),
-            syntax_keyword: Color::Rgb(197, 134, 192),
-            syntax_function: Color::Rgb(220, 220, 170),
-            syntax_string: Color::Rgb(206, 145, 120),
-            syntax_number: Color::Rgb(181, 206, 168),
-            diff_added_bg: Color::Rgb(30, 60, 30),
-            diff_removed_bg: Color::Rgb(60, 30, 30),
-            diff_context_bg: Color::Rgb(40, 40, 40),
-            tool_icon: Color::Rgb(180, 180, 255),
-            tool_border: Color::Rgb(60, 60, 80),
-        }
-    }
-
-    fn fallback_light() -> Self {
-        Self {
-            text: Color::Rgb(30, 30, 30),
-            text_muted: Color::Rgb(128, 128, 128),
-            background: Color::Rgb(255, 255, 255),
-            background_panel: Color::Rgb(245, 245, 245),
-            background_element: Color::Rgb(230, 230, 230),
-            border: Color::Rgb(200, 200, 200),
-            primary: Color::Rgb(0, 120, 200),
-            secondary: Color::Rgb(100, 100, 200),
-            success: Color::Rgb(40, 160, 80),
-            warning: Color::Rgb(200, 160, 40),
-            error: Color::Rgb(200, 50, 50),
-            info: Color::Rgb(60, 140, 220),
-            diff_added: Color::Rgb(40, 160, 80),
-            diff_removed: Color::Rgb(200, 50, 50),
-            agent_colors: vec![
-                Color::Rgb(200, 60, 60),
-                Color::Rgb(60, 160, 60),
-                Color::Rgb(60, 60, 200),
-                Color::Rgb(200, 180, 60),
-                Color::Rgb(200, 60, 180),
-                Color::Rgb(60, 180, 180),
-                Color::Rgb(200, 140, 60),
-                Color::Rgb(140, 60, 200),
-            ],
-            background_menu: Color::Rgb(220, 220, 225),
-            border_active: Color::Rgb(0, 120, 200),
-            border_subtle: Color::Rgb(210, 210, 210),
-            markdown_heading: Color::Rgb(0, 120, 200),
-            markdown_link: Color::Rgb(60, 140, 220),
-            markdown_link_text: Color::Rgb(0, 140, 170),
-            markdown_code: Color::Rgb(100, 100, 100),
-            markdown_code_bg: Color::Rgb(240, 240, 240),
-            markdown_block_quote: Color::Rgb(200, 160, 40),
-            markdown_emph: Color::Rgb(200, 160, 40),
-            markdown_strong: Color::Rgb(30, 30, 30),
-            markdown_horizontal_rule: Color::Rgb(200, 200, 200),
-            markdown_list_item: Color::Rgb(60, 140, 220),
-            markdown_list_enumeration: Color::Rgb(0, 140, 170),
-            markdown_image: Color::Rgb(60, 140, 220),
-            markdown_image_text: Color::Rgb(0, 140, 170),
-            markdown_code_block: Color::Rgb(30, 30, 30),
-            syntax_comment: Color::Rgb(0, 128, 0),
-            syntax_keyword: Color::Rgb(175, 0, 219),
-            syntax_function: Color::Rgb(121, 94, 38),
-            syntax_string: Color::Rgb(163, 21, 21),
-            syntax_number: Color::Rgb(9, 134, 88),
-            diff_added_bg: Color::Rgb(220, 255, 220),
-            diff_removed_bg: Color::Rgb(255, 220, 220),
-            diff_context_bg: Color::Rgb(245, 245, 245),
-            tool_icon: Color::Rgb(80, 80, 160),
-            tool_border: Color::Rgb(180, 180, 200),
-        }
-    }
-}
-
-fn build_theme(file: &ThemeFile, mode: ThemeMode) -> Theme {
-    let mut stack = Vec::new();
-    let primary = resolve_theme_color(file, "primary", mode, &mut stack).unwrap_or(Color::Cyan);
-    let secondary = resolve_theme_color(file, "secondary", mode, &mut stack).unwrap_or(Color::Blue);
-    let info = resolve_theme_color(file, "info", mode, &mut stack).unwrap_or(primary);
-    let success = resolve_theme_color(file, "success", mode, &mut stack).unwrap_or(Color::Green);
-    let warning = resolve_theme_color(file, "warning", mode, &mut stack).unwrap_or(Color::Yellow);
-    let error = resolve_theme_color(file, "error", mode, &mut stack).unwrap_or(Color::Red);
-
-    Theme {
-        text: resolve_theme_color(file, "text", mode, &mut stack).unwrap_or(Color::White),
-        text_muted: resolve_theme_color(file, "textMuted", mode, &mut stack)
-            .unwrap_or(Color::DarkGray),
-        background: resolve_theme_color(file, "background", mode, &mut stack)
-            .unwrap_or(Color::Reset),
-        background_panel: resolve_theme_color(file, "backgroundPanel", mode, &mut stack)
-            .unwrap_or(Color::Black),
-        background_element: resolve_theme_color(file, "backgroundElement", mode, &mut stack)
-            .unwrap_or(Color::DarkGray),
-        border: resolve_theme_color(file, "border", mode, &mut stack).unwrap_or(Color::Gray),
-        primary,
-        secondary,
-        success,
-        warning,
-        error,
-        info,
-        diff_added: resolve_theme_color(file, "diffAdded", mode, &mut stack).unwrap_or(success),
-        diff_removed: resolve_theme_color(file, "diffRemoved", mode, &mut stack).unwrap_or(error),
-        agent_colors: vec![
-            primary,
-            secondary,
-            info,
-            success,
-            warning,
-            error,
-            resolve_theme_color(file, "accent", mode, &mut stack).unwrap_or(secondary),
-            resolve_theme_color(file, "markdownLink", mode, &mut stack).unwrap_or(primary),
-        ],
-        background_menu: resolve_theme_color(file, "backgroundMenu", mode, &mut stack).unwrap_or(
-            resolve_theme_color(file, "backgroundElement", mode, &mut stack).unwrap_or(
-                if mode == ThemeMode::Dark {
-                    Color::Rgb(50, 50, 55)
-                } else {
-                    Color::Rgb(220, 220, 225)
-                },
-            ),
-        ),
-        border_active: resolve_theme_color(file, "borderActive", mode, &mut stack)
-            .unwrap_or(primary),
-        border_subtle: resolve_theme_color(file, "borderSubtle", mode, &mut stack).unwrap_or(
-            resolve_theme_color(file, "border", mode, &mut stack).unwrap_or(Color::Gray),
-        ),
-        markdown_heading: resolve_theme_color(file, "markdownHeading", mode, &mut stack)
-            .unwrap_or(primary),
-        markdown_link: resolve_theme_color(file, "markdownLink", mode, &mut stack).unwrap_or(info),
-        markdown_link_text: resolve_theme_color(file, "markdownLinkText", mode, &mut stack)
-            .unwrap_or(info),
-        markdown_code: resolve_theme_color(file, "markdownCode", mode, &mut stack).unwrap_or(
-            if mode == ThemeMode::Dark {
-                Color::Rgb(220, 220, 170)
-            } else {
-                Color::Rgb(100, 100, 100)
-            },
-        ),
-        markdown_code_bg: resolve_theme_color(file, "markdownCodeBg", mode, &mut stack).unwrap_or(
-            if mode == ThemeMode::Dark {
-                Color::Rgb(40, 40, 40)
-            } else {
-                Color::Rgb(240, 240, 240)
-            },
-        ),
-        markdown_block_quote: resolve_theme_color(file, "markdownBlockQuote", mode, &mut stack)
-            .unwrap_or(warning),
-        markdown_emph: resolve_theme_color(file, "markdownEmph", mode, &mut stack)
-            .unwrap_or(warning),
-        markdown_strong: resolve_theme_color(file, "markdownStrong", mode, &mut stack).unwrap_or(
-            resolve_theme_color(file, "text", mode, &mut stack).unwrap_or(
-                if mode == ThemeMode::Dark {
-                    Color::White
-                } else {
-                    Color::Black
-                },
-            ),
-        ),
-        markdown_horizontal_rule: resolve_theme_color(
-            file,
-            "markdownHorizontalRule",
-            mode,
-            &mut stack,
-        )
-        .unwrap_or(resolve_theme_color(file, "border", mode, &mut stack).unwrap_or(Color::Gray)),
-        markdown_list_item: resolve_theme_color(file, "markdownListItem", mode, &mut stack)
-            .unwrap_or(primary),
-        markdown_list_enumeration: resolve_theme_color(
-            file,
-            "markdownListEnumeration",
-            mode,
-            &mut stack,
-        )
-        .unwrap_or(info),
-        markdown_image: resolve_theme_color(file, "markdownImage", mode, &mut stack)
-            .unwrap_or(primary),
-        markdown_image_text: resolve_theme_color(file, "markdownImageText", mode, &mut stack)
-            .unwrap_or(info),
-        markdown_code_block: resolve_theme_color(file, "markdownCodeBlock", mode, &mut stack)
-            .unwrap_or(
-                resolve_theme_color(file, "text", mode, &mut stack).unwrap_or(
-                    if mode == ThemeMode::Dark {
-                        Color::White
-                    } else {
-                        Color::Black
-                    },
-                ),
-            ),
-        syntax_comment: resolve_theme_color(file, "syntaxComment", mode, &mut stack).unwrap_or(
-            if mode == ThemeMode::Dark {
-                Color::Rgb(106, 153, 85)
-            } else {
-                Color::Rgb(0, 128, 0)
-            },
-        ),
-        syntax_keyword: resolve_theme_color(file, "syntaxKeyword", mode, &mut stack).unwrap_or(
-            if mode == ThemeMode::Dark {
-                Color::Rgb(197, 134, 192)
-            } else {
-                Color::Rgb(175, 0, 219)
-            },
-        ),
-        syntax_function: resolve_theme_color(file, "syntaxFunction", mode, &mut stack).unwrap_or(
-            if mode == ThemeMode::Dark {
-                Color::Rgb(220, 220, 170)
-            } else {
-                Color::Rgb(121, 94, 38)
-            },
-        ),
-        syntax_string: resolve_theme_color(file, "syntaxString", mode, &mut stack).unwrap_or(
-            if mode == ThemeMode::Dark {
-                Color::Rgb(206, 145, 120)
-            } else {
-                Color::Rgb(163, 21, 21)
-            },
-        ),
-        syntax_number: resolve_theme_color(file, "syntaxNumber", mode, &mut stack).unwrap_or(
-            if mode == ThemeMode::Dark {
-                Color::Rgb(181, 206, 168)
-            } else {
-                Color::Rgb(9, 134, 88)
-            },
-        ),
-        diff_added_bg: resolve_theme_color(file, "diffAddedBg", mode, &mut stack).unwrap_or(
-            if mode == ThemeMode::Dark {
-                Color::Rgb(30, 60, 30)
-            } else {
-                Color::Rgb(220, 255, 220)
-            },
-        ),
-        diff_removed_bg: resolve_theme_color(file, "diffRemovedBg", mode, &mut stack).unwrap_or(
-            if mode == ThemeMode::Dark {
-                Color::Rgb(60, 30, 30)
-            } else {
-                Color::Rgb(255, 220, 220)
-            },
-        ),
-        diff_context_bg: resolve_theme_color(file, "diffContextBg", mode, &mut stack).unwrap_or(
-            if mode == ThemeMode::Dark {
-                Color::Rgb(40, 40, 40)
-            } else {
-                Color::Rgb(245, 245, 245)
-            },
-        ),
-        tool_icon: resolve_theme_color(file, "toolIcon", mode, &mut stack).unwrap_or(secondary),
-        tool_border: resolve_theme_color(file, "toolBorder", mode, &mut stack).unwrap_or(
-            resolve_theme_color(file, "border", mode, &mut stack).unwrap_or(Color::Gray),
-        ),
-    }
-}
-
-fn resolve_theme_color(
-    file: &ThemeFile,
-    key: &str,
-    mode: ThemeMode,
-    stack: &mut Vec<String>,
-) -> Option<Color> {
-    let value = file.theme.get(key)?;
-    resolve_color_value(file, value, mode, stack)
-}
-
-fn resolve_color_value(
-    file: &ThemeFile,
-    value: &Value,
-    mode: ThemeMode,
-    stack: &mut Vec<String>,
-) -> Option<Color> {
-    match value {
-        Value::String(raw) => resolve_color_string(file, raw, mode, stack),
-        Value::Number(number) => number.as_u64().map(ansi_to_color),
-        Value::Object(map) => {
-            let key = match mode {
-                ThemeMode::Dark => "dark",
-                ThemeMode::Light => "light",
-            };
-            map.get(key)
-                .and_then(|v| resolve_color_value(file, v, mode, stack))
-        }
-        _ => None,
-    }
-}
-
-fn resolve_color_string(
-    file: &ThemeFile,
-    value: &str,
-    mode: ThemeMode,
-    stack: &mut Vec<String>,
-) -> Option<Color> {
-    let trimmed = value.trim();
-    if trimmed.eq_ignore_ascii_case("transparent")
-        || trimmed.eq_ignore_ascii_case("none")
-        || trimmed.starts_with('#')
-    {
-        return parse_color_literal(trimmed);
-    }
-
-    if let Some(v) = file.defs.get(trimmed) {
-        if stack.iter().any(|seen| seen == trimmed) {
-            return None;
-        }
-        stack.push(trimmed.to_string());
-        let resolved = resolve_color_value(file, v, mode, stack);
-        stack.pop();
-        return resolved;
-    }
-
-    if let Some(v) = file.theme.get(trimmed) {
-        if stack.iter().any(|seen| seen == trimmed) {
-            return None;
-        }
-        stack.push(trimmed.to_string());
-        let resolved = resolve_color_value(file, v, mode, stack);
-        stack.pop();
-        return resolved;
-    }
-
-    parse_color_literal(trimmed)
-}
-
-fn parse_color_literal(value: &str) -> Option<Color> {
-    let lowered = value.trim().to_ascii_lowercase();
-    if lowered == "transparent" || lowered == "none" {
-        return Some(Color::Reset);
-    }
-
-    let hex = lowered.strip_prefix('#')?;
-    match hex.len() {
-        3 => {
-            let r = parse_hex_nibble(hex.as_bytes()[0])?;
-            let g = parse_hex_nibble(hex.as_bytes()[1])?;
-            let b = parse_hex_nibble(hex.as_bytes()[2])?;
-            Some(Color::Rgb(r * 17, g * 17, b * 17))
-        }
-        4 => {
-            let r = parse_hex_nibble(hex.as_bytes()[0])?;
-            let g = parse_hex_nibble(hex.as_bytes()[1])?;
-            let b = parse_hex_nibble(hex.as_bytes()[2])?;
-            let a = parse_hex_nibble(hex.as_bytes()[3])?;
-            if a == 0 {
-                Some(Color::Reset)
-            } else {
-                Some(Color::Rgb(r * 17, g * 17, b * 17))
+/// Discover `<dir>/themes/*.json` (later directories override earlier ones).
+pub fn discover(cwd: &Path) -> anyhow::Result<BTreeMap<String, Value>> {
+    let mut out = BTreeMap::new();
+    for dir in config_directories(cwd) {
+        let themes = dir.join("themes");
+        let mut entries = match std::fs::read_dir(&themes) {
+            Ok(e) => e.filter_map(|e| e.ok()).map(|e| e.path()).collect::<Vec<_>>(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.kind() == std::io::ErrorKind::NotADirectory => {
+                continue;
             }
-        }
-        6 => {
-            let bytes = hex.as_bytes();
-            let r = parse_hex_byte(bytes[0], bytes[1])?;
-            let g = parse_hex_byte(bytes[2], bytes[3])?;
-            let b = parse_hex_byte(bytes[4], bytes[5])?;
-            Some(Color::Rgb(r, g, b))
-        }
-        8 => {
-            let bytes = hex.as_bytes();
-            let r = parse_hex_byte(bytes[0], bytes[1])?;
-            let g = parse_hex_byte(bytes[2], bytes[3])?;
-            let b = parse_hex_byte(bytes[4], bytes[5])?;
-            let a = parse_hex_byte(bytes[6], bytes[7])?;
-            if a == 0 {
-                Some(Color::Reset)
-            } else {
-                Some(Color::Rgb(r, g, b))
-            }
-        }
-        _ => None,
-    }
-}
-
-fn parse_hex_nibble(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(10 + c - b'a'),
-        _ => None,
-    }
-}
-
-fn parse_hex_byte(a: u8, b: u8) -> Option<u8> {
-    let high = parse_hex_nibble(a)?;
-    let low = parse_hex_nibble(b)?;
-    Some((high << 4) | low)
-}
-
-fn ansi_to_color(code: u64) -> Color {
-    if code < 16 {
-        return match code {
-            0 => Color::Rgb(0, 0, 0),
-            1 => Color::Rgb(128, 0, 0),
-            2 => Color::Rgb(0, 128, 0),
-            3 => Color::Rgb(128, 128, 0),
-            4 => Color::Rgb(0, 0, 128),
-            5 => Color::Rgb(128, 0, 128),
-            6 => Color::Rgb(0, 128, 128),
-            7 => Color::Rgb(192, 192, 192),
-            8 => Color::Rgb(128, 128, 128),
-            9 => Color::Rgb(255, 0, 0),
-            10 => Color::Rgb(0, 255, 0),
-            11 => Color::Rgb(255, 255, 0),
-            12 => Color::Rgb(0, 0, 255),
-            13 => Color::Rgb(255, 0, 255),
-            14 => Color::Rgb(0, 255, 255),
-            _ => Color::Rgb(255, 255, 255),
+            Err(e) => return Err(e.into()),
         };
+        entries.sort();
+        for path in entries {
+            if path.extension().and_then(|e| e.to_str()) != Some("json") || !path.is_file() {
+                continue;
+            }
+            let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+            let text = std::fs::read_to_string(&path)?;
+            let value: Value = serde_json::from_str(&text)?;
+            if value.get("theme").is_none() && value.get("base").is_none() {
+                continue;
+            }
+            out.insert(name, value);
+        }
     }
-
-    if code < 232 {
-        let index = code - 16;
-        let b = index % 6;
-        let g = (index / 6) % 6;
-        let r = index / 36;
-        let convert = |v: u64| if v == 0 { 0 } else { (v * 40 + 55) as u8 };
-        return Color::Rgb(convert(r), convert(g), convert(b));
-    }
-
-    if code < 256 {
-        let gray = ((code - 232) * 10 + 8) as u8;
-        return Color::Rgb(gray, gray, gray);
-    }
-
-    Color::Reset
+    Ok(out)
 }
 
-pub struct Styles;
+/// Runtime theme registry and the currently active resolved theme.
+pub struct ThemeManager {
+    pub active: String,
+    /// The requested mode (`store.mode`).
+    pub mode: Mode,
+    pub lock: Option<Mode>,
+    custom: BTreeMap<String, Value>,
+    docs: HashMap<String, Value>,
+    system: Option<TerminalColors>,
+    pub current: Theme,
+    /// Load errors waiting to be shown as toasts: (name, message).
+    pub errors: Vec<(String, String)>,
+    /// Bumped on every resolve of `current` (render caches key on it).
+    pub epoch: u64,
+}
 
-impl Styles {
-    pub fn title() -> Style {
-        Style::default().add_modifier(Modifier::BOLD)
+impl ThemeManager {
+    pub fn new(active: Option<&str>, mode: Mode, lock: Option<Mode>) -> Self {
+        let mut m = ThemeManager {
+            active: active.unwrap_or(DEFAULT_THEME).to_string(),
+            mode: lock.unwrap_or(mode),
+            lock,
+            custom: BTreeMap::new(),
+            docs: HashMap::new(),
+            system: None,
+            current: Theme::default(),
+            errors: Vec::new(),
+            epoch: 0,
+        };
+        m.reload();
+        m
     }
 
-    pub fn muted() -> Style {
-        Style::default().fg(Color::Rgb(128, 128, 128))
+    pub fn set_custom(&mut self, custom: BTreeMap<String, Value>) {
+        self.custom = custom;
+        self.docs.clear();
+        self.reload();
     }
 
-    pub fn success() -> Style {
-        Style::default().fg(Color::Rgb(80, 200, 120))
+    pub fn set_system_palette(&mut self, colors: Option<TerminalColors>) {
+        self.system = colors.filter(|c| c.usable());
+        self.docs.remove("system");
+        if self.active == "system" {
+            self.reload();
+        }
     }
 
-    pub fn error() -> Style {
-        Style::default().fg(Color::Rgb(255, 80, 80))
+    pub fn system_palette(&self) -> Option<&TerminalColors> {
+        self.system.as_ref()
     }
 
-    pub fn warning() -> Style {
-        Style::default().fg(Color::Rgb(255, 200, 80))
+    /// All registered names, sorted case-insensitively.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = BUILTIN_V1.iter().map(|(n, _)| n.to_string()).collect();
+        names.push(DEFAULT_THEME.into());
+        for k in self.custom.keys() {
+            if !names.contains(k) {
+                names.push(k.clone());
+            }
+        }
+        if !names.iter().any(|n| n == "system") {
+            names.push("system".into());
+        }
+        names.sort_by_key(|a| a.to_lowercase());
+        names
     }
 
-    pub fn selected() -> Style {
-        Style::default().add_modifier(Modifier::REVERSED)
+    pub fn has(&self, name: &str) -> bool {
+        self.names().iter().any(|n| n == name)
+    }
+
+    fn source_value(&self, name: &str) -> Option<Value> {
+        if name == "system"
+            && let Some(colors) = &self.system
+        {
+            let generated = generate_system(colors, self.mode);
+            return v1::migrate_resolved(&generated, &generated).ok();
+        }
+        if let Some(v) = self.custom.get(name) {
+            return Some(v.clone());
+        }
+        if name == DEFAULT_THEME || name == "system" {
+            return serde_json::from_str(OPENCODE_V2).ok();
+        }
+        BUILTIN_V1.iter().find(|(n, _)| *n == name).and_then(|(_, s)| serde_json::from_str(s).ok())
+    }
+
+    pub fn document(&mut self, name: &str) -> anyhow::Result<Value> {
+        if let Some(d) = self.docs.get(name) {
+            return Ok(d.clone());
+        }
+        let Some(src) = self.source_value(name) else {
+            anyhow::bail!("Theme not found: {name}");
+        };
+        let doc = if name == "system" && self.system.is_some() { src } else { to_document(name, &src)? };
+        self.docs.insert(name.to_string(), doc.clone());
+        Ok(doc)
+    }
+
+    pub fn modes_of(&mut self, name: &str) -> Vec<Mode> {
+        self.document(name).map(|d| resolve::modes(&d)).unwrap_or_default()
+    }
+
+    pub fn supports(&mut self, mode: Mode) -> bool {
+        let n = self.active.clone();
+        self.modes_of(&n).contains(&mode)
+    }
+
+    /// Resolve the active theme; on failure record an error and fall back to `opencode`.
+    pub fn reload(&mut self) {
+        self.epoch += 1;
+        let name = if self.has(&self.active) { self.active.clone() } else { DEFAULT_THEME.to_string() };
+        match self.document(&name).and_then(|d| resolve::resolve_document(&d, self.mode)) {
+            Ok(t) => self.current = t,
+            Err(e) => {
+                self.errors.push((name.clone(), e.to_string()));
+                self.active = DEFAULT_THEME.into();
+                let doc: Value = serde_json::from_str(OPENCODE_V2).expect("default theme");
+                self.current = resolve::resolve_document(&doc, self.mode).expect("default theme resolves");
+            }
+        }
+    }
+
+    pub fn set(&mut self, name: &str) -> bool {
+        if !self.has(name) {
+            return false;
+        }
+        self.active = name.to_string();
+        self.reload();
+        true
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.docs.remove("system");
+        self.reload();
+    }
+
+    /// Effective mode of the active theme.
+    pub fn effective_mode(&self) -> Mode {
+        self.current.mode.unwrap_or(self.mode)
+    }
+
+    pub fn theme(&self) -> &Theme {
+        &self.current
+    }
+}
+
+/// One syntax style rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TokenStyle {
+    pub fg: Option<Rgba>,
+    pub bg: Option<Rgba>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+/// The paste chip's text (2.3.0): the page color, dark in dark mode and light in light mode. A transparent page
+/// (the system theme) falls back to the selected-row text.
+pub fn paste_fg(t: &Theme) -> Rgba {
+    if t.background.base.a == 255 { t.background.base } else { t.text.action.primary.focused }
+}
+
+/// `generateSyntax` (`theme/src/tui/syntax.ts`).
+pub struct SyntaxStyle {
+    rules: HashMap<String, TokenStyle>,
+    pub default: TokenStyle,
+}
+
+impl SyntaxStyle {
+    pub fn from_theme(t: &Theme) -> SyntaxStyle {
+        let mut rules: HashMap<String, TokenStyle> = HashMap::new();
+        let mut rule = |scopes: &[&str], fg: Rgba, bold: bool, italic: bool, underline: bool, bg: Option<Rgba>| {
+            for s in scopes {
+                rules.insert(s.to_string(), TokenStyle { fg: Some(fg), bg, bold, italic, underline });
+            }
+        };
+        let s = &t.syntax;
+        let md = &t.markdown;
+        let fb = &t.text.feedback;
+        rule(&["default"], t.text.base, false, false, false, None);
+        rule(&["prompt"], t.accent(200), false, false, false, None);
+        rule(&["extmark.file"], fb.warning.base, true, false, false, None);
+        rule(&["extmark.agent"], t.categorical(0, 200), true, false, false, None);
+        let skill = if t.categorical.len() > 1 { t.categorical(1, 200) } else { t.categorical(0, 200) };
+        rule(&["extmark.skill"], skill, true, false, false, None);
+        rule(&["extmark.paste"], paste_fg(t), true, false, false, Some(fb.warning.base));
+        rule(&["comment", "comment.documentation"], s.comment, false, true, false, None);
+        rule(&["string", "symbol", "character.special", "character"], s.string, false, false, false, None);
+        rule(&["number", "boolean", "constant", "float"], s.number, false, false, false, None);
+        rule(&["keyword.return", "keyword.conditional", "keyword.repeat", "keyword.coroutine"], s.keyword, false, true, false, None);
+        rule(&["keyword.type"], s.type_, true, true, false, None);
+        rule(&["keyword.function", "function.method"], s.function, false, false, false, None);
+        rule(&["keyword"], s.keyword, false, true, false, None);
+        rule(&["keyword.import", "string.escape", "string.regexp", "tag.attribute", "keyword.export"], s.keyword, false, false, false, None);
+        rule(&["operator", "keyword.operator", "punctuation.delimiter", "keyword.conditional.ternary"], s.operator, false, false, false, None);
+        rule(
+            &["variable", "variable.parameter", "function.method.call", "function.call", "property", "parameter", "field"],
+            s.variable,
+            false,
+            false,
+            false,
+            None,
+        );
+        rule(&["variable.member", "function", "constructor"], s.function, false, false, false, None);
+        rule(&["type", "module", "class", "namespace"], s.type_, false, false, false, None);
+        rule(&["type.definition"], s.type_, true, false, false, None);
+        rule(&["punctuation", "punctuation.bracket"], s.punctuation, false, false, false, None);
+        rule(
+            &["variable.builtin", "type.builtin", "function.builtin", "module.builtin", "constant.builtin", "variable.super"],
+            fb.error.base,
+            false,
+            false,
+            false,
+            None,
+        );
+        rule(&["keyword.directive", "keyword.modifier", "keyword.exception"], s.keyword, false, true, false, None);
+        rule(&["punctuation.special", "tag.delimiter"], s.operator, false, false, false, None);
+        rule(
+            &["markup.heading", "markup.heading.2", "markup.heading.3", "markup.heading.4", "markup.heading.5", "markup.heading.6"],
+            md.heading,
+            true,
+            false,
+            false,
+            None,
+        );
+        rule(&["markup.heading.1"], md.heading, true, false, true, None);
+        rule(&["markup.bold", "markup.strong"], md.strong, true, false, false, None);
+        rule(&["markup.italic"], md.emphasis, false, true, false, None);
+        rule(&["markup.list"], md.list_item, false, false, false, None);
+        rule(&["markup.quote"], md.block_quote, false, true, false, None);
+        rule(&["markup.raw", "markup.raw.block"], md.code, false, false, false, None);
+        rule(&["markup.raw.inline"], md.code, false, false, false, Some(t.background.base));
+        rule(&["markup.link", "markup.link.url", "string.special", "string.special.url"], md.link, false, false, true, None);
+        rule(&["markup.link.label"], md.link_text, false, false, true, None);
+        rule(&["label"], md.link_text, false, false, false, None);
+        rule(&["spell", "nospell"], t.text.base, false, false, false, None);
+        rule(&["markup.underline"], t.text.base, false, false, true, None);
+        rule(&["comment.error"], fb.error.base, true, true, false, None);
+        rule(&["comment.warning"], fb.warning.base, true, true, false, None);
+        rule(&["comment.todo", "comment.note"], fb.info.base, true, true, false, None);
+        rule(&["attribute", "annotation"], fb.warning.base, false, false, false, None);
+        rule(&["tag"], fb.error.base, false, false, false, None);
+        rule(&["markup.strikethrough", "markup.list.unchecked", "debug"], t.text.muted, false, false, false, None);
+        rule(&["markup.list.checked"], fb.success.base, false, false, false, None);
+        rule(&["diff.plus"], t.diff.text_added, false, false, false, Some(t.diff.bg_added));
+        rule(&["diff.minus"], t.diff.text_removed, false, false, false, Some(t.diff.bg_removed));
+        rule(&["diff.delta"], t.diff.text_context, false, false, false, Some(t.diff.bg_context));
+        rule(&["error"], fb.error.base, true, false, false, None);
+        rule(&["warning"], fb.warning.base, true, false, false, None);
+        rule(&["info"], fb.info.base, false, false, false, None);
+        let default = rules["default"];
+        SyntaxStyle { rules, default }
+    }
+
+    /// Thinking blocks: every style with fg forced to `text.muted`.
+    pub fn muted(t: &Theme) -> SyntaxStyle {
+        let mut s = SyntaxStyle::from_theme(t);
+        for r in s.rules.values_mut() {
+            r.fg = Some(t.text.muted);
+        }
+        s.default.fg = Some(t.text.muted);
+        s
+    }
+
+    /// Look up a scope with dotted-prefix fallback.
+    pub fn get(&self, scope: &str) -> TokenStyle {
+        let mut s = scope;
+        loop {
+            if let Some(r) = self.rules.get(s) {
+                return *r;
+            }
+            match s.rfind('.') {
+                Some(i) => s = &s[..i],
+                None => return self.default,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opencode(mode: Mode) -> Theme {
+        let doc: Value = serde_json::from_str(OPENCODE_V2).unwrap();
+        resolve::resolve_document(&doc, mode).unwrap()
+    }
+
+    #[test]
+    fn default_dark_values() {
+        let t = opencode(Mode::Dark);
+        assert_eq!(t.text.base.hex(), "#eeeeee");
+        assert_eq!(t.text.muted.hex(), "#808080");
+        assert_eq!(t.background.base.hex(), "#0a0a0a");
+        assert_eq!(t.background.raised.base.hex(), "#141414");
+        assert_eq!(t.background.raised.high.hex(), "#1e1e1e");
+        assert_eq!(t.background.raised.max.hex(), "#4c4c4c");
+        assert_eq!(t.text.action.primary.focused.hex(), "#0a0a0a");
+        assert_eq!(t.text.action.primary.selected.hex(), "#fab283");
+        assert_eq!(t.background.action.primary.focused.hex(), "#fab283");
+        assert_eq!(t.background.action.primary.hovered.hex(), "#141414");
+        assert_eq!(t.text.feedback.warning.base.hex(), "#f5a742");
+        assert_eq!(t.border.hex(), "#484848");
+        assert_eq!(t.diff.bg_context.hex(), "#141414");
+        assert_eq!(t.syntax.keyword.hex(), "#9d7cd8");
+        assert_eq!(t.dialog().background.base.hex(), "#141414");
+        assert_eq!(t.dialog().background.action.primary.hovered.hex(), "#1e1e1e");
+        assert_eq!(t.dialog().background.formfield.base.hex(), "#141414");
+        // decrease(background.raised.base) = neutral.600
+        assert_eq!(t.dec(t.background.raised.base).hex(), "#1e1e1e");
+        assert_eq!(t.background.action.destructive.focused.hex(), "#e06c75");
+    }
+
+    #[test]
+    fn default_light_values() {
+        let t = opencode(Mode::Light);
+        assert_eq!(t.text.base.hex(), "#1a1a1a");
+        assert_eq!(t.background.base.hex(), "#ffffff");
+        assert_eq!(t.text.action.primary.selected.hex(), "#3b7dd8");
+        assert_eq!(t.dialog().background.base.hex(), "#fafafa");
+        assert_eq!(t.syntax.type_.hex(), "#b0851f");
+    }
+
+    #[test]
+    fn every_builtin_resolves() {
+        let mut m = ThemeManager::new(None, Mode::Dark, None);
+        for name in m.names() {
+            let doc = m.document(&name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            for mode in resolve::modes(&doc) {
+                resolve::resolve_document(&doc, mode).unwrap_or_else(|e| panic!("{name} {mode:?}: {e}"));
+            }
+        }
+        assert_eq!(m.names().len(), 34);
+    }
+
+    #[test]
+    fn single_mode_builtins() {
+        let mut m = ThemeManager::new(None, Mode::Dark, None);
+        for name in ["aura", "ayu", "catppuccin-frappe", "catppuccin-macchiato", "nightowl"] {
+            assert_eq!(m.modes_of(name), vec![Mode::Dark], "{name}");
+        }
+        assert_eq!(m.modes_of("lucent-orng"), vec![Mode::Light, Mode::Dark]);
+        assert_eq!(m.modes_of("tokyonight"), vec![Mode::Light, Mode::Dark]);
+    }
+
+    #[test]
+    fn v1_migration_references_hues() {
+        let src: Value = serde_json::from_str(BUILTIN_V1.iter().find(|(n, _)| *n == "tokyonight").unwrap().1).unwrap();
+        let doc = v1::migrate_v1(&src).unwrap();
+        // text references the neutral scale so decrease() works on it.
+        assert_eq!(doc["dark"]["text"]["base"], "$hue.neutral.200");
+        let t = resolve::resolve_document(&doc, Mode::Dark).unwrap();
+        assert!(t.source(t.background.raised.base).is_some());
+    }
+
+    #[test]
+    fn circular_v1_reference() {
+        let src = serde_json::json!({"theme": {"primary": "a"}, "defs": {"a": "b", "b": "a"}});
+        let err = v1::migrate_v1(&src).unwrap_err().to_string();
+        assert!(err.starts_with("Circular color reference: a -> b -> a"), "{err}");
+    }
+
+    #[test]
+    fn system_theme() {
+        let colors = TerminalColors {
+            palette: vec![
+                Some("#000000".into()),
+                Some("#cc0000".into()),
+                Some("#00cc00".into()),
+                Some("#cccc00".into()),
+                Some("#0000cc".into()),
+                Some("#cc00cc".into()),
+                Some("#00cccc".into()),
+                Some("#cccccc".into()),
+            ],
+            default_foreground: Some("#dddddd".into()),
+            default_background: Some("#101010".into()),
+        };
+        assert_eq!(terminal_mode(&colors), Some(Mode::Dark));
+        // OpenTUI's brightness on 0-255 channels: #808080 is exactly 128, so dark; #818181 is light.
+        let gray = |bg: &str| terminal_mode(&TerminalColors { default_background: Some(bg.into()), ..colors.clone() });
+        assert_eq!(gray("#808080"), Some(Mode::Dark));
+        assert_eq!(gray("#818181"), Some(Mode::Light));
+        let mut m = ThemeManager::new(Some("system"), Mode::Dark, None);
+        m.set_system_palette(Some(colors));
+        assert_eq!(m.current.background.base.a, 0);
+        assert_eq!(m.current.text.base.hex(), "#dddddd");
+    }
+
+    /// `resolve.test.ts` "draws paste chip text dark in dark mode and light in light mode".
+    #[test]
+    fn paste_chip_text_follows_the_mode() {
+        let luminance = |c: Rgba| 0.299 * c.r as f64 + 0.587 * c.g as f64 + 0.114 * c.b as f64;
+        let mut m = ThemeManager::new(None, Mode::Dark, None);
+        for name in ["opencode", "tokyonight", "github"] {
+            for mode in m.modes_of(name) {
+                let doc = m.document(name).unwrap();
+                let t = resolve::resolve_document(&doc, mode).unwrap();
+                let style = SyntaxStyle::from_theme(&t).get("extmark.paste");
+                assert_eq!(style.bg, Some(t.text.feedback.warning.base), "{name} {mode:?}");
+                assert!(style.bold);
+                let (fg, bg) = (luminance(style.fg.unwrap()), luminance(style.bg.unwrap()));
+                if mode == Mode::Dark { assert!(fg < bg, "{name} dark") } else { assert!(fg > bg, "{name} light") }
+            }
+        }
+        // A transparent page keeps the selected-row text.
+        let mut t = opencode(Mode::Dark);
+        t.background.base.a = 0;
+        assert_eq!(SyntaxStyle::from_theme(&t).get("extmark.paste").fg, Some(t.text.action.primary.focused));
+    }
+
+    #[test]
+    fn syntax_fallback() {
+        let t = opencode(Mode::Dark);
+        let s = SyntaxStyle::from_theme(&t);
+        assert_eq!(s.get("keyword.return.foo").fg, Some(t.syntax.keyword));
+        assert!(s.get("keyword.return").italic);
+        assert_eq!(s.get("unknown.scope"), s.default);
     }
 }

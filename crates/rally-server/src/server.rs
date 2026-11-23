@@ -1,645 +1,387 @@
-use async_trait::async_trait;
-use axum::http::{header::HeaderValue, request::Parts};
-use futures::StreamExt;
-use once_cell::sync::Lazy;
-use std::collections::{HashMap, HashSet};
+//! Startup: bind first, serve immediately (readiness-gated), compression + CORS layering.
+
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::RwLock;
-use tokio::sync::{broadcast, Mutex};
-use tokio_stream::wrappers::ReceiverStream;
-use tower_http::cors::{AllowOrigin, Any, CorsLayer};
-use tower_http::trace::TraceLayer;
+use std::time::Duration;
 
-use rally_config::load_config;
-use rally_plugin::init_global;
-use rally_plugin::subprocess::{
-    PluginAuthBridge, PluginContext, PluginFetchRequest, PluginLoader,
-};
-use rally_provider::{
-    bootstrap_config_from_raw, create_registry_from_bootstrap_config, register_custom_fetch_proxy,
-    unregister_custom_fetch_proxy, AuthInfo, AuthManager, ConfigModel as BootstrapConfigModel,
-    ConfigProvider as BootstrapConfigProvider, CustomFetchProxy, CustomFetchRequest,
-    CustomFetchResponse, CustomFetchStreamResponse, ProviderError, ProviderRegistry,
-};
-use rally_session::SessionManager;
-use rally_storage::{Database, MessageRepository, SessionRepository};
+use axum::Router;
+use axum::body::HttpBody;
+use axum::http::{Response as HttpResponse, StatusCode, header};
+use axum::middleware::from_fn_with_state;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tower_http::compression::{CompressionLayer, Predicate};
 
-use crate::routes;
+use crate::app::{App, Status};
+use crate::auth::Auth;
+use crate::context::ServerMeta;
+use crate::generated::Backend;
+use crate::webui::{WebUi, WebUiSource};
 
-const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:4096";
+/// First port tried when no port is given.
+pub const DEFAULT_PORT: u16 = 4096;
 
-struct PluginBridgeFetchProxy {
-    bridge: Arc<PluginAuthBridge>,
+/// Server configuration.
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    /// Bind host (default `127.0.0.1`).
+    pub hostname: String,
+    /// `Some(p)` binds exactly (`0` = ephemeral); `None` tries 4096 and counts up while busy.
+    pub port: Option<u16>,
+    /// Server password; `None`/empty = unauthenticated mode.
+    pub password: Option<String>,
+    /// Extra allowed CORS origins (`--cors`).
+    pub cors: Vec<String>,
+    /// App version reported by `/api/info` (`"unknown"` if empty).
+    pub version: String,
+    /// Global tmp directory (`paths.tmp`).
+    pub tmp_dir: String,
+    /// Default location when a request names none (default: process cwd).
+    pub cwd: Option<String>,
+    /// Web UI served for every non-API path before auth (`None` = no web UI layer: non-API
+    /// paths reach the API router). An empty [`WebUi`] answers 404 like an upstream build made
+    /// with `--skip-web-ui`.
+    pub web_ui: Option<WebUiSource>,
+    /// Start in the `ready` state (otherwise call [`RunningServer::set_ready`]).
+    pub ready: bool,
 }
 
-#[async_trait]
-impl CustomFetchProxy for PluginBridgeFetchProxy {
-    async fn fetch(
-        &self,
-        request: CustomFetchRequest,
-    ) -> Result<CustomFetchResponse, ProviderError> {
-        let response = self
-            .bridge
-            .fetch_proxy(PluginFetchRequest {
-                url: request.url,
-                method: request.method,
-                headers: request.headers,
-                body: request.body,
-            })
-            .await
-            .map_err(|e| ProviderError::NetworkError(e.to_string()))?;
-
-        Ok(CustomFetchResponse {
-            status: response.status,
-            headers: response.headers,
-            body: response.body,
-        })
-    }
-
-    async fn fetch_stream(
-        &self,
-        request: CustomFetchRequest,
-    ) -> Result<CustomFetchStreamResponse, ProviderError> {
-        let response = self
-            .bridge
-            .fetch_proxy_stream(PluginFetchRequest {
-                url: request.url,
-                method: request.method,
-                headers: request.headers,
-                body: request.body,
-            })
-            .await
-            .map_err(|e| ProviderError::NetworkError(e.to_string()))?;
-
-        let stream = ReceiverStream::new(response.chunks)
-            .map(|item| item.map_err(|e| ProviderError::NetworkError(e.to_string())));
-        Ok(CustomFetchStreamResponse {
-            status: response.status,
-            headers: response.headers,
-            stream: Box::pin(stream),
-        })
-    }
-}
-
-pub(crate) fn sync_custom_fetch_proxy(
-    provider_id: &str,
-    bridge: Arc<PluginAuthBridge>,
-    enabled: bool,
-) {
-    if enabled {
-        register_custom_fetch_proxy(
-            provider_id.to_string(),
-            Arc::new(PluginBridgeFetchProxy {
-                bridge: bridge.clone(),
-            }),
-        );
-        if provider_id == "github-copilot" {
-            register_custom_fetch_proxy(
-                "github-copilot-enterprise",
-                Arc::new(PluginBridgeFetchProxy { bridge }),
-            );
-        }
-    } else {
-        unregister_custom_fetch_proxy(provider_id);
-        if provider_id == "github-copilot" {
-            unregister_custom_fetch_proxy("github-copilot-enterprise");
-        }
-    }
-}
-
-pub struct ServerState {
-    pub sessions: Mutex<SessionManager>,
-    pub providers: ProviderRegistry,
-    pub auth_manager: Arc<AuthManager>,
-    pub event_bus: broadcast::Sender<String>,
-    session_repo: Option<SessionRepository>,
-    message_repo: Option<MessageRepository>,
-}
-
-impl ServerState {
-    pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(1024);
+impl Default for ServerOptions {
+    fn default() -> Self {
         Self {
-            sessions: Mutex::new(SessionManager::new()),
-            providers: ProviderRegistry::new(),
-            auth_manager: Arc::new(AuthManager::new()),
-            event_bus: tx,
-            session_repo: None,
-            message_repo: None,
+            hostname: "127.0.0.1".into(),
+            port: None,
+            password: None,
+            cors: Vec::new(),
+            version: "unknown".into(),
+            tmp_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            cwd: None,
+            web_ui: None,
+            ready: false,
         }
-    }
-
-    pub async fn new_with_storage() -> anyhow::Result<Self> {
-        Self::new_with_storage_for_url(DEFAULT_SERVER_URL.to_string()).await
-    }
-
-    pub async fn new_with_storage_for_url(server_url: String) -> anyhow::Result<Self> {
-        let mut state = Self::new();
-        let auth_manager = Arc::new(AuthManager::load_from_file(&auth_data_dir()).await);
-        state.auth_manager = auth_manager.clone();
-        load_plugin_auth_store(&server_url, auth_manager.clone()).await;
-        let auth_store = auth_manager.list().await;
-
-        // Load config and convert providers to bootstrap format
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let bootstrap_config = match load_config(&cwd) {
-            Ok(config) => {
-                let providers = convert_config_providers_for_bootstrap(&config);
-                bootstrap_config_from_raw(
-                    providers,
-                    config.disabled_providers.clone(),
-                    config.enabled_providers.clone(),
-                    config.model.clone(),
-                    config.small_model.clone(),
-                )
-            }
-            Err(error) => {
-                tracing::warn!(%error, "failed to load config for provider bootstrap, using defaults");
-                rally_provider::BootstrapConfig::default()
-            }
-        };
-
-        state.providers = create_registry_from_bootstrap_config(&bootstrap_config, &auth_store);
-        let db = Database::new().await?;
-        let pool = db.pool().clone();
-        state.session_repo = Some(SessionRepository::new(pool.clone()));
-        state.message_repo = Some(MessageRepository::new(pool));
-        state.load_sessions_from_storage().await?;
-        Ok(state)
-    }
-
-    pub fn broadcast(&self, event: &str) {
-        let _ = self.event_bus.send(event.to_string());
-    }
-
-    async fn load_sessions_from_storage(&self) -> anyhow::Result<()> {
-        let (Some(session_repo), Some(message_repo)) = (&self.session_repo, &self.message_repo)
-        else {
-            return Ok(());
-        };
-
-        let stored_sessions = session_repo.list(None, 100_000).await?;
-        let mut manager = self.sessions.lock().await;
-
-        for mut stored in stored_sessions {
-            let stored_messages = message_repo.list_for_session(&stored.id).await?;
-            stored.messages = stored_messages;
-            let session: rally_session::Session =
-                serde_json::from_value(serde_json::to_value(stored)?)?;
-            manager.update(session);
-        }
-
-        Ok(())
-    }
-
-    pub async fn sync_sessions_to_storage(&self) -> anyhow::Result<()> {
-        let (Some(session_repo), Some(message_repo)) = (&self.session_repo, &self.message_repo)
-        else {
-            return Ok(());
-        };
-
-        let snapshot: Vec<rally_session::Session> = {
-            let manager = self.sessions.lock().await;
-            manager.list().into_iter().cloned().collect()
-        };
-
-        let snapshot_ids: HashSet<String> = snapshot.iter().map(|s| s.id.clone()).collect();
-        let persisted = session_repo.list(None, 100_000).await?;
-
-        for stale in persisted {
-            if !snapshot_ids.contains(&stale.id) {
-                message_repo.delete_for_session(&stale.id).await?;
-                session_repo.delete(&stale.id).await?;
-            }
-        }
-
-        for session in snapshot {
-            let mut stored_session: rally_types::Session =
-                serde_json::from_value(serde_json::to_value(&session)?)?;
-            let stored_messages: Vec<rally_types::SessionMessage> =
-                stored_session.messages.clone();
-            stored_session.messages.clear();
-
-            if session_repo.get(&stored_session.id).await?.is_some() {
-                session_repo.update(&stored_session).await?;
-            } else {
-                session_repo.create(&stored_session).await?;
-            }
-
-            message_repo.delete_for_session(&stored_session.id).await?;
-            for message in stored_messages {
-                message_repo.create(&message).await?;
-            }
-        }
-
-        Ok(())
     }
 }
 
-/// Convert rally_config::ProviderConfig map to bootstrap ConfigProvider map.
-fn convert_config_providers_for_bootstrap(
-    config: &rally_config::Config,
-) -> std::collections::HashMap<String, BootstrapConfigProvider> {
-    let Some(ref providers) = config.provider else {
-        return std::collections::HashMap::new();
-    };
+/// A listening server.
+pub struct RunningServer {
+    url: String,
+    addr: SocketAddr,
+    app: Arc<App>,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+}
 
-    providers
+impl RunningServer {
+    /// `http://host:port` of the bound listener.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Bound socket address.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Connection URLs reported by `/api/info`.
+    pub fn urls(&self) -> Vec<String> {
+        self.app.meta.urls()
+    }
+
+    /// Server identity (e.g. to append remote tunnel URLs).
+    pub fn meta(&self) -> Arc<ServerMeta> {
+        self.app.meta.clone()
+    }
+
+    /// Mark the application ready: routes are served.
+    pub fn set_ready(&self) {
+        self.app.set_status(Status::Ready);
+    }
+
+    /// Mark boot as failed: `/api/info` answers 500, other routes 503 `service_failed`.
+    pub fn set_failed(&self) {
+        self.app.set_status(Status::Failed);
+    }
+
+    /// Current lifecycle status.
+    pub fn status(&self) -> Status {
+        self.app.status()
+    }
+
+    /// Stop accepting connections and wait (≤ 2 s) for in-flight requests.
+    pub async fn shutdown(mut self) {
+        self.app.set_status(Status::Stopping);
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let abort = task.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(2), task).await.is_err() {
+                abort.abort();
+            }
+        }
+    }
+
+    /// Wait until the server task ends.
+    pub async fn wait(mut self) {
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Compression policy mirroring Effect's `HttpMiddleware.compression()`: skip 1xx/204/206/304,
+/// already-encoded bodies, `no-transform`, non-compressible types, SSE, and bodies < 1024 bytes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CompressionPolicy;
+
+fn compressible(ct: &str) -> bool {
+    let t = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if t == "text/event-stream" {
+        return false;
+    }
+    if t.starts_with("text/") {
+        return true;
+    }
+    matches!(t.as_str(), "application/json" | "application/javascript" | "application/xml" | "image/svg+xml" | "application/wasm")
+        || t.ends_with("+json")
+        || t.ends_with("+xml")
+}
+
+impl Predicate for CompressionPolicy {
+    fn should_compress<B>(&self, response: &HttpResponse<B>) -> bool
+    where
+        B: HttpBody,
+    {
+        let s = response.status();
+        if s.as_u16() < 200 || s == StatusCode::NO_CONTENT || s == StatusCode::PARTIAL_CONTENT || s == StatusCode::NOT_MODIFIED {
+            return false;
+        }
+        let h = response.headers();
+        if h.contains_key(header::CONTENT_ENCODING) {
+            return false;
+        }
+        if let Some(cc) = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok())
+            && cc.to_ascii_lowercase().split([',', ' ', ';']).any(|p| p == "no-transform")
+        {
+            return false;
+        }
+        match h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+            Some(ct) if compressible(ct) => {}
+            _ => return false,
+        }
+        let len = h
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| response.body().size_hint().exact());
+        !matches!(len, Some(n) if n < 1024)
+    }
+}
+
+/// Response marker: `Vary` already named `accept-encoding` before compression (the web UI's
+/// brotli assets set it themselves).
+#[derive(Debug, Clone, Copy)]
+struct VaryPreset;
+
+fn vary_members(headers: &axum::http::HeaderMap) -> Vec<String> {
+    headers
+        .get_all(header::VARY)
         .iter()
-        .map(|(id, provider)| (id.clone(), provider_to_bootstrap(provider)))
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
         .collect()
 }
 
-fn provider_to_bootstrap(provider: &rally_config::ProviderConfig) -> BootstrapConfigProvider {
-    let mut options = provider.options.clone().unwrap_or_default();
-    if let Some(api_key) = &provider.api_key {
-        options
-            .entry("apiKey".to_string())
-            .or_insert_with(|| serde_json::Value::String(api_key.clone()));
+/// Inside compression: remember whether the handler set `Vary: accept-encoding` itself.
+async fn mark_vary(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    if vary_members(res.headers()).iter().any(|m| m.eq_ignore_ascii_case("accept-encoding")) {
+        res.extensions_mut().insert(VaryPreset);
     }
-    if let Some(base_url) = &provider.base_url {
-        options
-            .entry("baseURL".to_string())
-            .or_insert_with(|| serde_json::Value::String(base_url.clone()));
-    }
+    res
+}
 
-    let models = provider.models.as_ref().map(|models| {
-        models
-            .iter()
-            .map(|(id, model)| (id.clone(), model_to_bootstrap(id, model)))
-            .collect()
+/// Outermost: Node's `compression` (behind Effect's middleware) adds `Vary: Accept-Encoding` when
+/// it writes the headers, i.e. after CORS's `Origin`, to every response with a compressible type
+/// that allows transforms and has a body, whatever its size. tower-http adds `accept-encoding` before CORS and
+/// only when it compresses; rewrite to upstream's form (`Origin, Accept-Encoding`).
+async fn vary_accept_encoding(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    // Nothing to compress: upstream adds no `Vary` to bodiless answers (e.g. the web UI's `HEAD`).
+    let bodiless = res.body().size_hint().exact() == Some(0) || res.extensions().get::<crate::webui::Bodiless>().is_some();
+    let preset = res.extensions().get::<VaryPreset>().is_some();
+    let h = res.headers_mut();
+    let before = vary_members(h);
+    let mut members = before.clone();
+    if !preset {
+        members.retain(|m| !m.eq_ignore_ascii_case("accept-encoding"));
+    }
+    let transform = !h
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|cc| cc.to_ascii_lowercase().split([',', ' ', ';']).any(|p| p == "no-transform"));
+    let typed = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(compressible);
+    if typed && transform && !bodiless && !members.iter().any(|m| m == "*" || m.eq_ignore_ascii_case("accept-encoding")) {
+        members.push("Accept-Encoding".to_string());
+    }
+    if members != before {
+        h.remove(header::VARY);
+        if let Ok(v) = axum::http::HeaderValue::from_str(&members.join(", ")) {
+            h.insert(header::VARY, v);
+        }
+    }
+    res
+}
+
+/// Build the full HTTP application (CORS → compression → cross-site check → web UI → gate → panic catch → API
+/// router).
+pub(crate) fn build_router(app: Arc<App>) -> Router {
+    crate::router::api_router(app.clone())
+        .layer(axum::middleware::from_fn(crate::error::catch_panic))
+        .layer(from_fn_with_state(app.clone(), crate::app::gate))
+        .layer(from_fn_with_state(app.clone(), crate::webui::web_ui))
+        .layer(from_fn_with_state(app.clone(), crate::request_site::middleware))
+        .layer(axum::middleware::from_fn(mark_vary))
+        .layer(CompressionLayer::new().compress_when(CompressionPolicy))
+        .layer(from_fn_with_state(app, crate::cors::cors))
+        .layer(axum::middleware::from_fn(vary_accept_encoding))
+}
+
+fn format_url(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') { format!("http://[{host}]:{port}") } else { format!("http://{host}:{port}") }
+}
+
+/// `connectionURLs`: wildcard binds report the loopback URL.
+pub(crate) fn connection_urls(hostname: &str, port: u16) -> Vec<String> {
+    match hostname {
+        "0.0.0.0" => vec![format!("http://127.0.0.1:{port}")],
+        "::" | "[::]" => vec![format!("http://[::1]:{port}")],
+        h => vec![format_url(h, port)],
+    }
+}
+
+async fn bind(hostname: &str, port: Option<u16>) -> anyhow::Result<TcpListener> {
+    let host = hostname.trim_start_matches('[').trim_end_matches(']');
+    if let Some(p) = port {
+        return Ok(TcpListener::bind((host, p)).await?);
+    }
+    let mut p = DEFAULT_PORT;
+    loop {
+        match TcpListener::bind((host, p)).await {
+            Ok(l) => return Ok(l),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && p < u16::MAX => p += 1,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Build the application state + router without binding (tests, embedding).
+pub fn router(backend: Arc<dyn Backend>, opts: &ServerOptions) -> anyhow::Result<(Router, RouterHandle)> {
+    let app = Arc::new(make_app(backend, opts)?);
+    if opts.ready {
+        app.set_status(Status::Ready);
+    }
+    Ok((build_router(app.clone()), RouterHandle { app }))
+}
+
+/// Readiness control for a [`router`] built without [`serve`].
+#[derive(Clone)]
+pub struct RouterHandle {
+    app: Arc<App>,
+}
+
+impl RouterHandle {
+    pub fn set_ready(&self) {
+        self.app.set_status(Status::Ready);
+    }
+    pub fn set_failed(&self) {
+        self.app.set_status(Status::Failed);
+    }
+    pub fn set_stopping(&self) {
+        self.app.set_status(Status::Stopping);
+    }
+    pub fn meta(&self) -> Arc<ServerMeta> {
+        self.app.meta.clone()
+    }
+    /// Issue a pairing session token (as `/auth/connect` would).
+    pub fn issue_session(&self) -> Option<String> {
+        self.app.auth.issue_session()
+    }
+}
+
+fn make_app(backend: Arc<dyn Backend>, opts: &ServerOptions) -> anyhow::Result<App> {
+    let version = if opts.version.is_empty() { "unknown".to_string() } else { opts.version.clone() };
+    let mut meta = ServerMeta::new(version, opts.tmp_dir.clone());
+    if let Some(cwd) = &opts.cwd {
+        meta = meta.with_cwd(cwd.clone());
+    }
+    let web_ui = match &opts.web_ui {
+        Some(WebUiSource::Path(p)) => Some(Arc::new(WebUi::load(p)?)),
+        Some(WebUiSource::Loaded(ui)) => Some(ui.clone()),
+        None => None,
+    };
+    let password = opts.password.clone().filter(|p| !p.is_empty());
+    Ok(App::new(backend, Arc::new(meta), Auth::new(password), opts.cors.clone(), web_ui))
+}
+
+/// Bind the listener and start serving. The server answers immediately (readiness-gated:
+/// `/api/info` 503 + `retry-after`, other routes 503 `{code}`) until [`RunningServer::set_ready`].
+pub async fn serve(backend: Arc<dyn Backend>, opts: ServerOptions) -> anyhow::Result<RunningServer> {
+    let listener = bind(&opts.hostname, opts.port).await?;
+    let addr = listener.local_addr()?;
+    let app = Arc::new(make_app(backend, &opts)?);
+    let urls = connection_urls(&opts.hostname, addr.port());
+    let url = format_url(opts.hostname.trim_start_matches('[').trim_end_matches(']'), addr.port());
+    app.meta.set_urls(urls);
+    if opts.ready {
+        app.set_status(Status::Ready);
+    }
+    let router = build_router(app.clone());
+    let (tx, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let result = axum::serve(listener, router.into_make_service())
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await;
+        if let Err(e) = result {
+            tracing::error!(error = %e, "http server failed");
+        }
     });
-
-    BootstrapConfigProvider {
-        name: provider.name.clone(),
-        api: provider.base_url.clone(),
-        npm: provider.npm.clone(),
-        options: (!options.is_empty()).then_some(options),
-        models,
-        blacklist: (!provider.blacklist.is_empty()).then_some(provider.blacklist.clone()),
-        whitelist: (!provider.whitelist.is_empty()).then_some(provider.whitelist.clone()),
-        ..Default::default()
-    }
-}
-
-fn model_to_bootstrap(id: &str, model: &rally_config::ModelConfig) -> BootstrapConfigModel {
-    let mut options = HashMap::new();
-    if let Some(api_key) = &model.api_key {
-        options.insert(
-            "apiKey".to_string(),
-            serde_json::Value::String(api_key.clone()),
-        );
-    }
-
-    let variants = model.variants.as_ref().map(|variants| {
-        variants
-            .iter()
-            .map(|(name, variant)| (name.clone(), variant_to_bootstrap(variant)))
-            .collect()
-    });
-
-    BootstrapConfigModel {
-        id: model.model.clone().or_else(|| Some(id.to_string())),
-        name: model.name.clone(),
-        provider: model.base_url.as_ref().map(|url| {
-            rally_provider::bootstrap::ConfigModelProvider {
-                api: Some(url.clone()),
-                npm: None,
-            }
-        }),
-        options: (!options.is_empty()).then_some(options),
-        variants,
-        ..Default::default()
-    }
-}
-
-fn variant_to_bootstrap(
-    variant: &rally_config::ModelVariantConfig,
-) -> HashMap<String, serde_json::Value> {
-    let mut values = variant.extra.clone();
-    if let Some(disabled) = variant.disabled {
-        values.insert("disabled".to_string(), serde_json::Value::Bool(disabled));
-    }
-    values
-}
-
-fn auth_data_dir() -> PathBuf {
-    if let Ok(path) = std::env::var("RALLY_DATA_DIR") {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-
-    dirs::data_local_dir()
-        .or_else(dirs::data_dir)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("rally")
-        .join("data")
-}
-
-async fn load_plugin_auth_store(server_url: &str, auth_manager: Arc<AuthManager>) {
-    let cwd = match std::env::current_dir() {
-        Ok(cwd) => cwd,
-        Err(error) => {
-            tracing::warn!(%error, "failed to get current directory for plugin bootstrap");
-            return;
-        }
-    };
-
-    let config = match load_config(&cwd) {
-        Ok(config) => config,
-        Err(error) => {
-            tracing::warn!(%error, "failed to load config for plugin bootstrap");
-            return;
-        }
-    };
-
-    let loader = match PluginLoader::new() {
-        Ok(loader) => Arc::new(loader),
-        Err(error) => {
-            tracing::warn!(%error, "failed to initialize plugin loader");
-            return;
-        }
-    };
-    init_global(loader.hook_system());
-
-    let directory = cwd.to_string_lossy().to_string();
-    let context = PluginContext {
-        worktree: directory.clone(),
-        directory,
-        server_url: server_url.to_string(),
-    };
-
-    if let Err(error) = loader.load_builtins(&context).await {
-        tracing::warn!(%error, "failed to load builtin auth plugins");
-    }
-
-    if !config.plugin.is_empty() {
-        if let Err(error) = loader.load_all(&config.plugin, &context).await {
-            tracing::warn!(%error, "failed to load configured plugins");
-            return;
-        }
-    }
-
-    routes::set_plugin_loader(loader.clone());
-
-    let bridges = loader.auth_bridges().await;
-    for (provider_id, bridge) in bridges {
-        match bridge.load().await {
-            Ok(result) => {
-                sync_custom_fetch_proxy(&provider_id, bridge.clone(), result.has_custom_fetch);
-
-                if let Some(api_key) = result.api_key {
-                    auth_manager
-                        .set(
-                            &provider_id,
-                            AuthInfo::Api {
-                                key: api_key.clone(),
-                            },
-                        )
-                        .await;
-                    // TS parity: copilot auth can power both standard and enterprise providers.
-                    if provider_id == "github-copilot" {
-                        auth_manager
-                            .set("github-copilot-enterprise", AuthInfo::Api { key: api_key })
-                            .await;
-                    }
-                }
-            }
-            Err(error) => {
-                sync_custom_fetch_proxy(&provider_id, bridge.clone(), false);
-                tracing::warn!(provider = provider_id, %error, "failed to load plugin auth");
-            }
-        }
-    }
-}
-
-impl Default for ServerState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-static EXTRA_CORS_WHITELIST: Lazy<RwLock<HashSet<String>>> =
-    Lazy::new(|| RwLock::new(HashSet::new()));
-
-fn normalize_origin(origin: &str) -> Option<String> {
-    let trimmed = origin.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-pub fn set_cors_whitelist(origins: Vec<String>) {
-    let mut next = HashSet::new();
-    for origin in origins {
-        if let Some(normalized) = normalize_origin(&origin) {
-            next.insert(normalized);
-        }
-    }
-
-    match EXTRA_CORS_WHITELIST.write() {
-        Ok(mut guard) => *guard = next,
-        Err(poisoned) => *poisoned.into_inner() = next,
-    }
-}
-
-fn is_extra_allowed_origin(origin: &str) -> bool {
-    let normalized = normalize_origin(origin).unwrap_or_else(|| origin.to_string());
-    match EXTRA_CORS_WHITELIST.read() {
-        Ok(guard) => guard.contains(&normalized),
-        Err(poisoned) => poisoned.into_inner().contains(&normalized),
-    }
-}
-
-fn is_allowed_origin(origin: &str) -> bool {
-    origin.starts_with("http://localhost:")
-        || origin.starts_with("http://127.0.0.1:")
-        || origin == "tauri://localhost"
-        || origin == "http://tauri.localhost"
-        || origin == "https://tauri.localhost"
-        || (origin.starts_with("https://") && origin.ends_with(".rally.ai"))
-        || is_extra_allowed_origin(origin)
-}
-
-fn cors_layer() -> CorsLayer {
-    CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(
-            |origin: &HeaderValue, _parts: &Parts| {
-                origin.to_str().map(is_allowed_origin).unwrap_or(false)
-            },
-        ))
-        .allow_methods(Any)
-        .allow_headers(Any)
-}
-
-pub async fn run_server(addr: SocketAddr) -> anyhow::Result<()> {
-    let state = Arc::new(ServerState::new_with_storage_for_url(format!("http://{}", addr)).await?);
-
-    let app = routes::router()
-        .layer(cors_layer())
-        .layer(TraceLayer::new_for_http())
-        .with_state(state);
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-
-    tracing::info!("Server listening on {}", addr);
-
-    axum::serve(listener, app).await?;
-
-    Ok(())
-}
-
-pub async fn run_server_with_state(
-    addr: SocketAddr,
-    state: Arc<ServerState>,
-) -> anyhow::Result<()> {
-    let app = routes::router()
-        .layer(cors_layer())
-        .layer(TraceLayer::new_for_http())
-        .with_state(state);
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-
-    tracing::info!("Server listening on {}", addr);
-
-    axum::serve(listener, app).await?;
-
-    Ok(())
+    tracing::info!(%url, "server listening");
+    Ok(RunningServer { url, addr, app, shutdown: Some(tx), task: Some(task) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
-    fn state_with_repos(
-        session_repo: SessionRepository,
-        message_repo: MessageRepository,
-    ) -> ServerState {
-        let mut state = ServerState::new();
-        state.session_repo = Some(session_repo);
-        state.message_repo = Some(message_repo);
-        state
+    #[test]
+    fn urls() {
+        assert_eq!(connection_urls("127.0.0.1", 4096), vec!["http://127.0.0.1:4096"]);
+        assert_eq!(connection_urls("0.0.0.0", 1), vec!["http://127.0.0.1:1"]);
+        assert_eq!(connection_urls("::1", 2), vec!["http://[::1]:2"]);
+        assert_eq!(connection_urls("::", 3), vec!["http://[::1]:3"]);
     }
 
-    #[tokio::test]
-    async fn storage_roundtrip_restores_sessions_and_messages() {
-        let db = Database::in_memory()
-            .await
-            .expect("in-memory db should initialize");
-        let pool = db.pool().clone();
-
-        let state = state_with_repos(
-            SessionRepository::new(pool.clone()),
-            MessageRepository::new(pool.clone()),
-        );
-        let (session_id, user_created_at, assistant_created_at) = {
-            let mut manager = state.sessions.lock().await;
-            let session = manager.create("default", ".");
-            let session_id = session.id.clone();
-
-            let fixed_user_time = chrono::Utc
-                .timestamp_millis_opt(1_700_000_000_000)
-                .single()
-                .expect("valid user timestamp");
-            let fixed_assistant_time = chrono::Utc
-                .timestamp_millis_opt(1_700_000_000_123)
-                .single()
-                .expect("valid assistant timestamp");
-
-            let session = manager
-                .get_mut(&session_id)
-                .expect("session should be available for mutation");
-            let user = session.add_user_message("hello");
-            user.created_at = fixed_user_time;
-            if let Some(part) = user.parts.first_mut() {
-                part.created_at = fixed_user_time;
-            }
-
-            let assistant = session.add_assistant_message();
-            assistant.created_at = fixed_assistant_time;
-            assistant.add_text("world");
-            if let Some(part) = assistant.parts.first_mut() {
-                part.created_at = fixed_assistant_time;
-            }
-
-            (session_id, fixed_user_time, fixed_assistant_time)
-        };
-
-        state
-            .sync_sessions_to_storage()
-            .await
-            .expect("session snapshot should sync to storage");
-
-        let reloaded = state_with_repos(
-            SessionRepository::new(pool.clone()),
-            MessageRepository::new(pool),
-        );
-        reloaded
-            .load_sessions_from_storage()
-            .await
-            .expect("sessions should reload from storage");
-
-        let manager = reloaded.sessions.lock().await;
-        let session = manager
-            .get(&session_id)
-            .expect("session should exist after reload");
-        assert_eq!(session.messages.len(), 2);
-        assert_eq!(session.messages[0].created_at, user_created_at);
-        assert_eq!(session.messages[1].created_at, assistant_created_at);
-        assert_eq!(session.messages[0].get_text(), "hello");
-        assert_eq!(session.messages[1].get_text(), "world");
-    }
-
-    #[tokio::test]
-    async fn sync_removes_deleted_sessions_from_storage() {
-        let db = Database::in_memory()
-            .await
-            .expect("in-memory db should initialize");
-        let pool = db.pool().clone();
-        let session_repo = SessionRepository::new(pool.clone());
-
-        let state = state_with_repos(
-            SessionRepository::new(pool.clone()),
-            MessageRepository::new(pool),
-        );
-        let session_id = {
-            let mut manager = state.sessions.lock().await;
-            manager.create("default", ".").id
-        };
-
-        state
-            .sync_sessions_to_storage()
-            .await
-            .expect("initial snapshot should sync");
-        assert_eq!(
-            session_repo
-                .list(None, 10)
-                .await
-                .expect("list should succeed")
-                .len(),
-            1
-        );
-
-        {
-            let mut manager = state.sessions.lock().await;
-            manager.delete(&session_id);
-        }
-
-        state
-            .sync_sessions_to_storage()
-            .await
-            .expect("delete sync should succeed");
-        assert!(session_repo
-            .get(&session_id)
-            .await
-            .expect("get should succeed")
-            .is_none());
+    #[test]
+    fn compressible_types() {
+        assert!(compressible("application/json"));
+        assert!(compressible("text/html; charset=utf-8"));
+        assert!(compressible("application/problem+json"));
+        assert!(!compressible("text/event-stream"));
+        assert!(!compressible("image/png"));
+        assert!(!compressible("application/octet-stream"));
     }
 }
