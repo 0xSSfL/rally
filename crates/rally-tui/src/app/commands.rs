@@ -143,6 +143,7 @@ impl App {
         v.push(cmd("model.cycle_favorite_reverse", "Favorite cycle reverse", "Agent").hidden());
         v.push(cmd("agent.list", "Switch agent", "Agent").slash("agents"));
         v.push(cmd("usage.show", "View usage", "Agent").slash("usage"));
+        v.push(cmd("health.show", "View provider health", "Agent").slash("health"));
         v.push(cmd("mcp.list", "MCP servers", "Agent").slash("mcps"));
         v.push(cmd("agent.cycle", "Agent cycle", "Agent").hidden());
         v.push(cmd("variant.cycle", "Variant cycle", "Agent"));
@@ -391,6 +392,7 @@ impl App {
             }
             "mcp.list" => self.open_mcp_dialog(),
             "usage.show" => self.open_usage(),
+            "health.show" => self.open_health(),
             "provider.connect" => self.open_integrations(true, None, false),
             // One key to the custom-provider form: the 75+ known services are a list to browse, not a
             // step to pass through when the user already knows they have an endpoint to declare.
