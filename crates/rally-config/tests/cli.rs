@@ -337,6 +337,96 @@ fn router_config_survives_decoding_and_updates() {
 }
 
 #[test]
+fn router_failover_keys_survive_decoding_and_updates() {
+    let tmp = Tmp::new();
+    // The comment proves the update path keeps JSONC comments (`jsonc_edit`).
+    tmp.write(
+        "cli.json",
+        r#"{
+  // Failover settings
+  "router": {
+    "enabled": true,
+    "chain": ["100milionseek/*/deepseek-v4.1-flash-free", "opencode/*"],
+    "on": ["rate_limit", "quota", "auth", "overloaded"],
+    "policy": "same_model_first",
+    "rotate_accounts": true,
+    "cooldown_ms": 60000,
+    "max_cooldown_ms": 900000
+  }
+}
+"#,
+    );
+    let svc = service(&tmp, None);
+    let expected = json!({
+        "enabled": true,
+        "chain": ["100milionseek/*/deepseek-v4.1-flash-free", "opencode/*"],
+        "on": ["rate_limit", "quota", "auth", "overloaded"],
+        "policy": "same_model_first",
+        "rotate_accounts": true,
+        "cooldown_ms": 60000,
+        "max_cooldown_ms": 900000,
+    });
+    let loaded = rt(svc.get());
+    assert_eq!(loaded["router"], expected);
+    // The decoded object is canonical: declared keys in schema order, nothing stripped.
+    assert_eq!(loaded["router"].as_object().unwrap().keys().collect::<Vec<_>>(), vec![
+        "enabled",
+        "chain",
+        "on",
+        "policy",
+        "rotate_accounts",
+        "cooldown_ms",
+        "max_cooldown_ms",
+    ]);
+
+    let updated = rt(svc.update(|d| d["router"]["policy"] = json!("free_first"))).unwrap();
+    assert_eq!(updated["router"]["policy"], json!("free_first"));
+    let text = tmp.read("cli.json");
+    assert!(text.contains("// Failover settings"));
+    let written = tmp.json("cli.json");
+    assert_eq!(written["router"]["policy"], json!("free_first"));
+    // The untouched failover keys are still there after the edit.
+    assert_eq!(written["router"]["rotate_accounts"], json!(true));
+    assert_eq!(written["router"]["cooldown_ms"], json!(60000));
+    assert_eq!(written["router"]["max_cooldown_ms"], json!(900000));
+    assert_eq!(written["router"]["chain"], json!(["100milionseek/*/deepseek-v4.1-flash-free", "opencode/*"]));
+
+    // `cooldown_ms: 0` means "no cooldown" and must not invalidate the file.
+    let zero = Tmp::new();
+    zero.write("cli.json", r#"{"router":{"enabled":true,"cooldown_ms":0,"max_cooldown_ms":0}}"#);
+    let zero_svc = service(&zero, None);
+    let zero_loaded = rt(zero_svc.get());
+    assert_eq!(zero_loaded["router"], json!({ "enabled": true, "cooldown_ms": 0, "max_cooldown_ms": 0 }));
+    // A chain of wildcard strings needs no special schema: `*` segments are plain strings.
+    let wildcard = Tmp::new();
+    wildcard.write("cli.json", r#"{"router":{"chain":["a/*/b","c/*","*/*"]}}"#);
+    assert_eq!(rt(service(&wildcard, None).get())["router"]["chain"], json!(["a/*/b", "c/*", "*/*"]));
+}
+
+#[test]
+fn router_rejects_an_unknown_policy() {
+    // `policy` is a `Lit`: an unknown value fails `Spec::Struct`, and because CLI decoding is
+    // whole-file all-or-nothing the *entire* `cli.json` is ignored — the router block never
+    // reaches `rally_core::router`, rather than passing through unchecked.
+    let tmp = Tmp::new();
+    tmp.write(
+        "cli.json",
+        r#"{"animations":true,"router":{"enabled":true,"chain":["opencode/*"],"policy":"cheapest_maybe"}}"#,
+    );
+    assert_eq!(rt(service(&tmp, None).get()), json!({}));
+
+    // A valid policy in the same position decodes, proving the rejection is about the value.
+    let ok = Tmp::new();
+    ok.write("cli.json", r#"{"router":{"enabled":true,"chain":["opencode/*"],"policy":"cheapest"}}"#);
+    assert_eq!(rt(service(&ok, None).get())["router"]["policy"], json!("cheapest"));
+
+    // Negative cooldowns are outside the inclusive lower bound of 0, so they invalidate the file.
+    let negative = Tmp::new();
+    negative.write("cli.json", r#"{"router":{"cooldown_ms":-1}}"#);
+    assert_eq!(rt(service(&negative, None).get()), json!({}));
+}
+
+#[test]
 fn resolve_applies_defaults() {
     let resolved = rally_config::cli::schema::resolve(&json!({ "tabs": { "enabled": true }, "cursor": {} }), false, None);
     assert_eq!(resolved["tabs"], json!({ "enabled": true, "mode": "on", "scope": "cwd", "layout": "horizontal", "indicators": "status" }));
