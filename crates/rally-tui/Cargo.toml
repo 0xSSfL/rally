@@ -2,45 +2,44 @@
 name = "rally-tui"
 version.workspace = true
 edition.workspace = true
-authors.workspace = true
 license.workspace = true
 
 [dependencies]
-# Workspace dependencies
-rally-core = { path = "../rally-core" }
 rally-util = { path = "../rally-util" }
-rally-config = { path = "../rally-config" }
-rally-provider = { path = "../rally-provider" }
-rally-session = { path = "../rally-session" }
-rally-agent = { path = "../rally-agent" }
-rally-tool = { path = "../rally-tool" }
-rally-mcp = { path = "../rally-mcp" }
-tokio = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-anyhow = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
-async-trait = { workspace = true }
-parking_lot = { workspace = true }
-chrono = { workspace = true }
-once_cell = { workspace = true }
-walkdir = { workspace = true }
-syntect = { workspace = true }
+rally-codemode = { path = "../rally-codemode" }
+# The single provider-usage aggregation shared with `rally usage` (plain serde data + pure functions).
+rally-core = { path = "../rally-core" }
+tokio.workspace = true
+futures.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+pulldown-cmark.workspace = true
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
+unicode-normalization = "0.1"
+similar.workspace = true
+chrono.workspace = true
+chrono-tz = { version = "0.10", features = ["case-insensitive"] }
+parking_lot.workspace = true
+indexmap.workspace = true
+regex.workspace = true
+fancy-regex = "0.16"
+base64.workspace = true
+dirs.workspace = true
+rand.workspace = true
+once_cell.workspace = true
+vt100 = "0.15"
+# `wss:` terminal sockets for servers reached over https (this used to come from rally-ai through feature unification).
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+syntect = { version = "5", default-features = false, features = ["default-syntaxes", "regex-onig", "parsing"] }
 
-# TUI dependencies
-ratatui = "0.27"
-crossterm = { version = "0.27", features = ["event-stream"] }
-atty = "0.2"
-nucleo-matcher = { workspace = true }
-similar = { workspace = true }
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
-# Additional dependencies
-tokio-stream = { workspace = true }
-futures = { workspace = true }
-unicode-width = "0.1"
-uuid = { workspace = true }
-reqwest = { workspace = true, features = ["blocking"] }
-dirs = { workspace = true }
-base64 = { workspace = true }
-pulldown-cmark = "0.13"
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

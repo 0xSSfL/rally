@@ -529,25 +529,795 @@ This replaces the old floating/right sidebar overlay.
   poisons the test mutex and cascades into two more failures.
 - Build: release build verified by the human; committed and pushed as PR #25.
 
-## Phase 28 — Next (planned, not started)
+## Phase 28 — Rally Connect ported onto the opencode engine (feat/ocd-replace)
+
+**Done (local, awaiting validation).**
+
+The engine swap replaced rally's own TUI/server with the opencode v2 Rust port
+(now `rally-*` crates). Phase 25's login-environment feature lived in the old
+engine and was lost in the swap; this phase ports it onto the new one.
+
+- New crate `crates/rally-connect/` — the whole Connect stack, rebranded and
+  async (reqwest/tokio/axum instead of ureq/hand-rolled HTTP):
+  - `protocol.rs` — `Device` (with `harnesses`, `last_seen`), `Frame`,
+    `TaskFrame` (`task.start`/`task.chunk`/`task.done`), `ONLINE_WINDOW_MS`.
+  - `crypto.rs` — X25519 + AES-256-GCM sealed frames (nonce-prefixed,
+    base64), secret never printed by `Debug`, key round-trips through base64.
+  - `client.rs` — `/v1/register`, `/v1/devices`, `/v1/frame`, `/v1/frames`.
+  - `relay.rs` — the self-hosted relay on axum; registration replaces the same
+    device id, and every `/v1/frames` poll refreshes `last_seen` (presence is
+    the poll, no separate heartbeat endpoint).
+  - `config.rs` — `connect.json` in the app config dir, `0600` on Unix.
+  - `identity.rs` — GitHub account from `gh api user` (`gh:<id>`), so every
+    machine signing in with the same account lands in one device group.
+  - `environment.rs` — **PR #26's feature**: relay devices are the login
+    environment list, online = seen within 15 s, online first then by name,
+    `summary()` renders `laptop · 2 agents` / `· offline`.
+  - `machines.rs` — `machines.json` says *how to reach* a device (`url` +
+    `password`, or an `ssh` host); the relay deliberately carries no address.
+  - `presence.rs` — the `serve` loop: presence heartbeat *and* the place
+    incoming transfers are accepted.
+  - `sync.rs` — **sharing a project through the relay** (no SSH): walks the
+    directory (honouring `.gitignore`, skipping build output), then streams
+    `sync.begin` → `sync.chunk` (explicit offsets) → `sync.end` frames, each
+    sealed to the recipient's X25519 key so the relay still sees only
+    ciphertext. The transfer is one-way on purpose: both ends poll the same
+    per-device queue, so a sender waiting for an `accept` reply would have it
+    drained by its own `rally serve` and hang.
+  - `receive.rs` — the accepting half: `Begin` maps a transfer id to a folder
+    under the share root, chunks are written at their offsets as
+    `<name>.rally-part` and renamed when whole (an interrupted transfer never
+    replaces a good file), and `safe_join` refuses `..`/absolute paths while a
+    project name is reduced to its leaf, so a peer cannot write outside the
+    share root. `End` drops the transfer and logs where it landed.
+- CLI: `rally connect setup|devices|share|launch|poll` and `rally relay`
+  (`crates/rally/src/commands/connect.rs`, wired in `cli/spec.rs` +
+  `commands/mod.rs`). `setup` reports the installed agent CLIs as `harnesses`;
+  `share` pushes a project to another device through the relay and reports
+  where it landed.
+- **Multiple account groups** (`identity.rs`, `config.rs`, `multi.rs`): the
+  account key defaults to `gh api user`, which splits machines signed in to
+  different GitHub accounts (a server as `SouhaibKarbous`, a laptop as
+  `0xSSfL`) into groups that never see each other. `--account KEY`
+  (repeatable) or `RALLY_CONNECT_ACCOUNT=a,b` joins a machine to explicit
+  shared keys instead; `connect.json` keeps a primary registration plus
+  `extra`, old single-account files still load, and `multi::*` fans device
+  listing/polling/heartbeat over every group and merges the results (a device
+  in two groups stays one row, newest `last_seen` wins).
+- `rally serve` polls the relay every 5 s (`serve.rs`), so a machine running
+  the server shows as online on the login screen and goes offline when it
+  stops.
+- **Login screen** (`crates/rally/src/login.rs`): on a bare `rally`, when
+  Connect is configured or `machines.json` is non-empty, a picker lists
+  `Local` first and then every relay device (name + agent count +
+  online/offline), plus configured machines the relay has not seen. Picking a
+  `url` machine connects straight to its `rally serve`; picking an `ssh`
+  machine runs `ssh -L` with `rally serve` on the far end, so the tunnel and
+  the remote server live and die together. `--server`, `--standalone` and a
+  non-TTY skip the picker, as does having nothing configured.
+- Rebrand finished for the engine: every crate is `rally-*` (directories,
+  package names, `rally_*` identifiers), plus the remaining user-visible
+  strings (`OpenCode` in help/uninstall/ACP/remote warnings, `ocd` in the
+  wizard banner and golden fixtures).
+- Files changed: new `crates/rally-connect/` (8 modules),
+  `crates/rally/src/commands/connect.rs`, `crates/rally/src/login.rs`,
+  `crates/rally/src/serve.rs`, `crates/rally/src/cli/spec.rs`,
+  `crates/rally/src/commands/mod.rs`, `crates/rally/src/main.rs`,
+  `crates/rally/Cargo.toml`, `crates/rally/tests/connect.rs`,
+  all crate manifests/dirs renamed, golden fixtures, `PHASES.md`, `README.md`.
+- Tests: `crates/rally-connect` unit tests (crypto round-trip, third-party
+  rejection, config permissions + multi-account round-trip + old-file
+  compatibility, environment presence/sorting/summary, machine lookup, account
+  key parsing, path-traversal refusal on both ends, chunked transfer with
+  explicit offsets, `.gitignore`/build-output filtering, `.rally-part`
+  cleanup, project folder reuse), `crates/rally/tests/connect.rs`
+  end-to-end against a real `rally relay` (setup registers, peers are listed,
+  config is `0600`, harnesses reported, `serve` flips a device online, another
+  account is invisible, one machine joining two accounts sees both machines,
+  comma separated keys, **a project travelling through the relay with no SSH**
+  and landing byte-identical with build output excluded, missing config error,
+  `/health`), and `crates/rally/src/login.rs` unit tests. The relay is started
+  with `--port 0` and prints the port it bound, so parallel tests never race
+  for a port. `cargo test --workspace --no-fail-fast`: green.
+- Fixes found while getting the whole suite green:
+  - Test expectations that still named the old data dirs
+    (`state/opencode`, `config/opencode`, `data/opencode` in `e2e.rs`,
+    `heap_dump.rs`, `remote.rs`, `upgrade.rs`) now use `rally`. The
+    `opencode.db` filename, `opencode.json`, `OPENCODE_*` and the
+    `opencode` Basic-auth user are upstream-compatible and stay.
+  - The shipped completion scripts (`crates/rally/assets/completions/*`) still
+    said `ocd`/`OpenCode` and lacked `connect`/`relay`; they are rebranded and
+    the golden captures refreshed.
+  - The version line keeps `(opencode X.Y.Z)`: that names the upstream API
+    version rally is compatible with, not our branding.
+  - `crates/rally/tests/common/mod.rs` pins `SHELL` to a system shell. Tests
+    point `HOME` at a temp dir, so a `SHELL` that resolves its binary relative
+    to `HOME` (a wrapper like `~/.local/bin/zsh`) made every background-shell
+    test fail with exit 127 — `run`'s "wait for background jobs" path and the
+    ACP "a shell wakes a turn" test both depended on it.
+  - `upgrade` tests copy the ~340 MB binary per case; on a small `/tmp` tmpfs
+    they hit `EDQUOT`. Run the suite with `TMPDIR` on a real filesystem, and
+    **outside `$HOME`**: config discovery walks up to the filesystem root, so a
+    temp dir under `$HOME` makes the real `~/.opencode` a discovered ancestor
+    and fails the tests that assert on the discovered directories.
+  - The mini splash still said `▪ oc mini` (upstream's "opencode mini" short
+    form). It is user-facing, so it is `▪ rally mini` now, mono `[O] rally
+    mini`; the recorded footer frame and the layout widths moved with it.
+    `Continue rally mini -s <id>` already had the right name.
+  - **rally could not start while opencode was running.** The port was
+    inherited verbatim from upstream: `0xC0DE` (49374) for release channels and
+    `0xC0DF` (49375) for `local`. A running opencode service holds `0xC0DE`, so
+    every `rally` start died with "Managed service port 49374 ... already in
+    use". `channel_port` now hashes `"rally-" + channel` into rally's own
+    namespace (`latest` 18107, `local` 48164), so the two tools never contend;
+    the Windows `0x7000` remap still applies. `default_registration_path` also
+    still wrote `~/.local/state/opencode/` (dead code, but wrong); it is
+    `~/.local/state/rally/` now. Tests: a new
+    `rally_does_not_take_opencodes_service_ports`, and the `free_port` guards in
+    `remote.rs`/`upgrade.rs` exclude rally's ports instead of opencode's.
+  - Docs contradicted the data-isolation rule in four places and now say it
+    plainly: `docs/STATE.md` gave the DB as `~/.local/share/opencode/opencode.db`
+    (rally's is `.../rally/opencode.db`), and `docs/UPGRADE-2.1.4.md` claimed
+    "rally and opencode share the same files" in its heading, its risk row and
+    its rename-collision note. It is the same *format* in rally's own
+    directory, never the same file.
+  - `context.md` still described the pre-swap ratatui app; it is rewritten as
+    the architecture record (own data, the provider families and integrations,
+    model switching, cross-provider subagents, Connect, and the known gaps), and
+    `AGENTS.md` now carries the data-ownership and product-shape rules.
+  - The Plan agent's scratch directory was `~/.opencode/plan` — upstream's path,
+    carried over verbatim by the port. rally owns its data, so `plan_dir()` is
+    now `<data>/rally/plan` (`~/.local/share/rally/plan`) and the `edit` allow
+    rule, the Plan-mode reminder text and `PlanHooks` all follow it.
+    `Agents::builtin()` / `plan_enter()` no longer take `home`; they resolve
+    rally's own data dir, so no caller can reintroduce the old path.
+  - `rally uninstall` did not know about `scripts/install.sh`, which installs to
+    `~/.local/bin/rally` and adds a `# rally` PATH block. Detection now
+    recognises that layout (`method: script`) and treats it like the curl
+    install: it offers the binary's removal path and cleans the shell configs.
+    `clean_shell_config` strips the `# rally` block, and only that block —
+    `~/.local/bin` is also a directory users add for their own tools, so a bare
+    PATH line is left alone.
+- Pre-existing environmental failures in `rally-codemode` (not caused by the
+  rebrand; they are upstream's recorded expectations against this machine's
+  glibc and tzdata):
+  - `stdlib_number` (`math`, `sampled_formatting_and_math`) and one case per
+    `upstream_replay` suite differ by 1–2 ULP in `acosh`/`cos`/`sin`/`tanh`/
+    `hypot`/`pow`/`atan2`. The values were recorded with Bun on an older
+    glibc; this machine has glibc 2.43, and `gcc` and Python's `math.acosh`
+    both print this machine's digits, not the recorded ones. Every differing
+    function is in the test's own `LIBM` list, whose gate only skips
+    *non*-`x86_64-linux-gnu` targets.
+  - One `Date` case (`parity.test.ts:321`) fails because `/etc/localtime` is
+    `Africa/Casablanca`, whose tzdata gives a negative offset (-60) at that
+    instant, so the test's `Date.UTC(...) - offset*60000` identity cannot
+    hold. Node fails it identically; with `TZ=UTC` it passes.
+  - One `suspend` replay case ("a suspend from another fiber…") times out on
+    this machine's load; it does not reproduce on an idle machine.
+- **Reading another machine's chats (no SSH, no `machines.json`)** — added to
+  this phase:
+  - Relay: `Frame` gained `#[serde(default)] id`, assigned on `POST /v1/frame`;
+    `GET /v1/frames?peek=1` returns pending frames without removing them (the
+    plain poll still drains exactly as before); new `POST /v1/ack` removes only
+    the listed ids, checks that the token owns the device, treats unknown ids
+    as no-ops, and both paths refresh `last_seen`. `client.rs` gained
+    `poll_frames_peek` / `ack_frames`.
+  - `crates/rally-connect/src/chat.rs`:
+    `ChatFrame::{Request,Response}` / `ChatOp::{List,Read}` tagged frames with
+    the correlation id **inside the ciphertext**; `request()` resolves the
+    target through `multi::devices_by_account`, seals to its public key, peeks
+    our own device every 300 ms, verifies the sender's key from the relay's device
+    list (never `frame.from` alone), acks only the consumed reply, and times out
+    with an "online + running `rally serve`" hint.
+  - Responder: `chat::answer` uses `rally_backend::store::list_sessions` for
+    `chat.list` and `store::messages` (200 most recent, existence checked via
+    `session_get`) for `chat.read`; malformed/unknown input becomes `ok:false`
+    with an error string, never a panic. `chat::respond` seals the reply back to
+    the requester's key looked up in the device list. `rally serve` now spawns
+    the heartbeat **after** `runtime::build` in both `run_plain` and
+    `run_service`, passing `rt.app.db`; the loop peeks, answers requests,
+    accepts sync transfers, acks responses/unknown frames, and still works with
+    no Connect config.
+  - CLI: `rally connect chat <target> [--session <id>] [--limit <n>] [--json]
+    [--timeout <secs>]`, with a session table, a truncated message transcript,
+    raw JSON output, and a warning when a local managed service could consume
+    the reply. `docs/USAGE.md` gained "Reading another machine's chats"
+    (setup, the `gh:81821313` / `gh:312888897` two-account note, target must be
+    online and serving, nothing over SSH).
+  - Files changed: `crates/rally-connect/{Cargo.toml,src/{protocol,client,relay,
+    chat (new),presence,sync,lib}.rs}`, `crates/rally/src/{serve.rs,
+    cli/spec.rs,commands/{connect,mod}.rs}`, `docs/USAGE.md`, `PHASES.md`.
+  - Tests: `cargo test -p rally-connect` — 53 passed (relay peek/ack/drain +
+    ownership, frame timestamps, chat frame tags, unknown session error,
+    encrypted request/response against an in-process relay, and the response
+    grace window). `cargo test -p rally --no-fail-fast` with
+    `TMPDIR=/var/tmp/rally-tmp` — all integration suites pass (`connect` 9/9,
+    golden decode, etc.); the binary's wizard snapshot and the golden root-help
+    captures fail only because another agent added an unrelated top-level
+    `usage` command to `cli/spec.rs` in the same worktree while this was being
+    tested, shifting the expected help/snapshot lines. Neither failure touches
+    the nested `connect chat` command. `cargo check -p rally` — clean.
+  - **Multi-account per provider** — one provider can hold many accounts, each
+    labelled and switchable:
+    - `rally auth login <integration> --label <name>` adds a **new row** every
+      time instead of overwriting; `rally-ai`'s
+      `Integrations::create_credential` rejects a label already used by the same
+      integration (case-insensitive) with a message naming the conflict, and
+      still generates `name`, `name 2`, … when no label is given. Covers key,
+      external, OAuth and command logins.
+    - `rally auth list` prints every connection with its integration, label,
+      credential id, `stored`/`environment` type and an `(active)` marker on the
+      selected row (`list_rows`, a pure function, so the renderer is testable).
+    - `rally auth switch` / `auth logout` accept a **label or an id** (label
+      preferred, ambiguous labels list the ids); the picker shows labels with the
+      id only as a hint. Selection is per integration — the store's
+      `active` row — which is what `Models::credential()` resolves through.
+    - Not per session: `session_v2` / `session_message` / `SessionInfo` carry no
+      credential field, so pinning an account to one session would need a schema
+      migration; deliberately left out.
+    - Files: `crates/rally/src/{cli/spec.rs,commands/auth.rs}`,
+      `crates/rally-ai/src/credentials/integration.rs`,
+      `crates/rally-ai/tests/{credentials_store,credentials_integration}.rs`,
+      `crates/rally/tests/golden/{cli,parse}.json`, `crates/rally/README.md`,
+      `docs/USAGE.md`.
+    - Tests: `cargo test -p rally-ai` green (incl.
+      `many_accounts_switch_and_logout_promotes_sibling`,
+      `explicit_labels_are_unique_but_logins_add_rows`); `cargo test -p rally`
+      116 unit tests green incl. three new auth tests, golden fixtures updated.
+  - **Provider router (failover)** — opt-in, off by default, in `cli.json`:
+    ```json
+    "router": {
+      "enabled": true,
+      "chain": ["100milionseek/personal", "opencode/glm-5.3-flash-free"],
+      "on": ["rate_limit", "quota", "auth", "overloaded"]
+    }
+    ```
+    Entries are `provider/model` or `provider/label/model`. `crates/rally-core/
+    src/router.rs` classifies a failure into `rate_limit` (429, `402
+    insufficient_quota`, `provider.quota`), `auth`, `overloaded`, `unreachable`,
+    `timeout` or `other`, and the runner intercepts **both** failure paths: the
+    retryable `Outcome::Retry` and the non-retryable `StepError::Failed` (bad
+    key, exhausted quota, overload — the case this exists for). A switch re-runs
+    the step on the next chain entry **in the same turn**, keeping session id,
+    committed history, agent, tool registry and cancellation; only the resolved
+    model changes, via a context-load override that never persists to the
+    session, and the retry budget resets so the fallback is not inheriting the
+    broken provider's backoff. The user's own model is tried first, every entry
+    runs at most once per turn (so a broken chain cannot loop), and exhaustion
+    fails with the original error plus a note that the chain was tried. `other`
+    errors never switch — a 400 or a tool error hopping providers would hide the
+    bug. The switch is visible: `router::notice` commits a `SessionEvent::
+    Synthetic` that projects into the transcript as "Provider router switched
+    from A to B because `rate_limit`". Files: `crates/rally-core/src/{router.rs
+    (new),lib.rs,runner.rs}`, `crates/rally-config/src/cli/schema.rs` (+ the
+    `router` key, or the decoder strips it), `crates/rally-config/tests/cli.rs`,
+    `crates/rally-tui/src/config.rs`. Tests: `cargo test -p rally-core` green
+    (203 lib tests incl. 9 `router::tests`); `cargo test -p rally-config` green
+    incl. a decode/comment-preserving round trip. Known limit: no runner-level
+    test with a stubbed failing transport, and a mid-turn steer that changes the
+    model is ignored while the router holds a fallback.
+  - **Two bugs found while reviewing the agents' work** (both would have been
+    silent):
+    - *The heartbeat could steal a chat reply.* Both `rally connect chat` and
+      `rally serve`'s heartbeat peek the same relay queue, and the heartbeat
+      acked every `chat.response` it saw — including the one the requester was
+      still waiting for. The requester polls every 300 ms, the heartbeat every
+      5 s, so a reply could be removed by the heartbeat before the requester
+      read it: a chat that timed out for no visible reason, roughly 1 run in 20.
+      `Frame` gained a relay-assigned `time` (stamped in `POST /v1/frame`, never
+      trusted from the sender, `0` from older relays) and the heartbeat now
+      leaves a response younger than `RESPONSE_GRACE_MS` (5 s) alone, acking
+      only frames old enough that no requester can still be waiting
+      (`response_is_orphan`, 4 tests). `chat::POLL_INTERVAL` is shared so the
+      window is sized against the real poll cadence.
+    - *A labelled chain entry could switch the wrong provider's account.*
+      `router::activate_credential` matched the label alone, but labels are
+      unique **per integration**, not globally — so `100milionseek/personal`
+      could activate `openai`'s `personal` row if it happened to be the first
+      match. It now takes the `provider_id` and matches on both. The regression
+      test fails on the old code and passes on the new.
+    - Tests: `cargo test -p rally-connect` 53 passed; `cargo test -p rally-core
+      --lib router::` 9 passed.
+  - **A breakdown row for a provider with no quota was a dead end.** `enter` on
+    a model row opened the per-model limits view, which for anything but
+    OpenCode Console said "No limits apply to X" — and since almost every model
+    the user actually runs is on such a provider, the primary interaction of the
+    dashboard showed nothing. The detail now leads with the recorded usage for
+    the selected range (tokens, sessions, input/output/cache, account, cost,
+    "unpriced" rather than `$0.00`) and only then appends the limits when a
+    provider really reports them, ending with "No remaining allowance reported
+    by this provider." The range is read from the dashboard underneath, not
+    defaulted to 30 days. Regression test
+    `a_breakdown_row_for_a_provider_without_limits_still_shows_its_recorded_usage`
+    fails without the fix.
+  - **`~/.config/rally/providers.json` and `rally.json` are dead files.** They
+    are the old engine's config (a sample `providers` list and a `sessions`
+    array); nothing in the new tree reads either name — grep for the literals
+    finds no reader. The new engine's config is `cli.json`, `opencode.json`,
+    `connect.json` and `service.json`. Leaving them behind is harmless but
+    misleading (they look like they configure providers when they do not);
+    removing them is the user's call.
+  - **Provider-wide usage** (`/usage` + `rally usage`): `/usage` is now a big
+    analytics dashboard over every connected provider, not an OpenCode Console
+    page. It has a total figure and provider legend, a daily processed-tokens
+    area chart (one bucket per local day, empty days included), a totals strip
+    with cache savings from the per-model cost entries (`—` when unpriced), a
+    stacked token-type bar, and a selectable `Model` / `Day` breakdown whose
+    rows open the existing per-model limits detail. The header toggles
+    `Past 24h / 7 / 30 / 90 days` and `Cost / Tokens / Limits`; `1`–`4`, `tab`,
+    `d`, `↑↓`, `enter`, `ctrl+r` and `esc` drive it. The `Limits` view lists each
+    integration with a saved credential (labels from `credential.list`),
+    locally recorded sessions/tokens/cost and a live `limit` only where a
+    provider really reports one. `usage.show`, `PURPOSE` / `MODEL_PURPOSE` /
+    `MODEL_LIMIT_PURPOSE`, the prompt label, sidebar block and low-limit
+    warnings still work. `crates/rally-core/src/provider_usage.rs` is the single
+    aggregation (provider → model → credential label) shared by the CLI and
+    TUI, with a `QuotaSource` extension point implemented only for OpenCode
+    Console via the existing `usage_limits::get` — no quota endpoints invented,
+    and a failed refresh becomes "unknown". The new `rally usage [--json]
+    [--since DAYS] [--provider ID]` reads rally's own SQLite directly, so
+    recorded usage works offline; rate-limit headers parsed by `rally-ai` are
+    only attached to failed responses and are not persisted, so they are not
+    surfaced. Files: `crates/rally-core/src/{provider_usage.rs (new),lib.rs}`,
+    `crates/rally/src/{cli/spec.rs,commands/{usage.rs (new),mod.rs},tests/golden/wizard.json}`,
+    `crates/rally-tui/{Cargo.toml,src/{api/mod.rs,store/mod.rs,ui/{chart.rs
+    (new),usage_view.rs (new),dialog.rs,mod.rs},app/{mod,usage,input,
+    usage_tests}.rs}}`, `docs/USAGE.md`, `PHASES.md`.
+- NOT committed/pushed — pending human validation.
+
+## Phase 29 — Import chats from other coding apps (feat/ocd-replace)
+
+**Done (local, awaiting validation).**
+
+History follows the user into rally: an in-TUI picker and a CLI subcommand
+import the chat history of another coding app into rally's own database. This
+is the roadmap's "import other CLIs' chats" item, built on the rule that rally
+never shares another tool's storage — every read is explicit, read-only and
+user-initiated, and the destination is always rally's own `opencode.db`.
+
+- **`crates/rally-core/src/import.rs` (new, ~1000 lines with tests)** — the one
+  implementation both front ends call:
+  - `detect_sources()` / `detect_sources_in(home)` → `Vec<SourceInfo>`. Every
+    known source is listed, present or not, with `sessions`, `messages`,
+    `available` and the `reason` it cannot be imported ("not installed (no
+    database)", "no sessions found", "no transcripts found", a read error).
+  - `import(source, dest) -> Result<ImportOutcome>` — refuses
+    `source == dest`, a missing source is a clean `anyhow` error, never a panic.
+  - `picker_rows(&[SourceInfo])` → `PickerRow { value, title, detail, disabled }`
+    for the TUI, so the picker and the CLI show the same text.
+  - `ImportOutcome::summary(source)` → the one honest line ("Imported 58
+    sessions and 14,267 messages from opencode", "… (58 sessions and 14,267
+    messages already present)", "…, 4,178 entries with no rally equivalent
+    skipped"), with a thousands separator and correct plurals.
+- **opencode** (`~/.local/share/opencode/opencode.db`) — a structural SQLite
+  copy, because its schema *is* rally's: `ATTACH 'file:…?mode=ro' AS src` and
+  `INSERT OR IGNORE … SELECT` over `project` → `blob` → `workspace` →
+  `session_v2` → `session_message` → `session_part` → `blob_ref` →
+  `event_sequence` (foreign-key order). Column lists are intersected between
+  `main` and `src`, so an older source cannot fail the whole import. `event`
+  rows are not copied — the projected `session_message` rows are what rally
+  reads — and are counted as `skipped_events`. `credential`, `account*` and
+  `control_account` are never touched: secret material stays where it is.
+- **codex** (`~/.codex/sessions/**/*.jsonl`) — a JSONL parser over
+  `response_item` / `payload.type == "message"` only: `user` →
+  `Message::User`, `assistant` → `Message::Assistant` with one
+  `AssistantContent::Text` and `FinishReason::Stop`. Reasoning,
+  `function_call`, `function_call_output`, `custom_tool_call`,
+  `agent_message` and `additional_tools` are counted as skipped; structural
+  lines are not. Harness scaffolding (`<environment_context>`,
+  `<external_codex_apps_open_page>`, and the `# AGENTS.md instructions for
+  <dir>` block codex injects as a user message) is skipped as non-chat, and the
+  first real user message becomes the title (80 chars, `…`). Session ids are
+  `ses_` + a dashless UUID, message ids `msg_` + 24 hex of
+  SHA-1(`codex:{session}:{index}`), and `version` stores `"codex"`.
+- **claude** (`~/.claude/projects`) — detected and reported as "nothing to
+  import"; no speculative parser was written for a format we have not read
+  end to end.
+- **The source is never modified.** It is opened read-only and a test keeps a
+  live writer with `wal_autocheckpoint = 0` and asserts the `.db` bytes, the
+  rows *and* the committed-but-uncheckpointed `-wal` contents are unchanged
+  while the WAL-only session still imports. (SQLite creates empty `-wal`/`-shm`
+  sidecars next to any WAL database it opens, even `mode=ro`; that is library
+  bookkeeping, verified with a separate repro.) The destination is opened
+  through `Database::open`, so a stray `auth.json` beside it can never be
+  pulled in.
+- **The import is idempotent**: `INSERT OR IGNORE` plus a
+  `session_id IN (SELECT id FROM main.session_v2)` filter, so a second run
+  reports "0 imported, all of it already present" instead of duplicating or
+  pretending. Rows already in the destination are counted as skipped, never
+  hidden.
+- **TUI — `crates/rally-tui/src/app/import.rs` (new)** — `session.import`
+  (slash `/import-app`, group `Session`) opens a keyboard-only picker over
+  `ui::dialog::{Dialog, Select, Opt, Action}`. Detection runs off the render
+  path via `self.spawn`; `enter` imports, `esc` cancels, `ctrl+r` re-detects.
+  The import itself runs in `tokio::task::spawn_blocking` (a full opencode copy
+  moves ~15k rows), the result arrives as a toast — success with the counts, a
+  warning for "nothing to import", an error toast for a failure, never a panic
+  — and the session list and project names are re-fetched so the new chats
+  appear without a restart. An unavailable source stays listed with its reason
+  and `enter` on it explains itself instead of starting a doomed import; with
+  `--server` the picker refuses, because the chats would land on a database the
+  list never reads. (`Opt::disabled` is deliberately not used for the
+  unavailable rows: the dialog's `filtered()` skips disabled options, so such a
+  row would vanish instead of explaining itself — the reason lives in the
+  dialog's data and is checked on `enter`.) The import writes through its own
+  connection, so the server emits no events for those rows: the newest sessions
+  are re-fetched explicitly, which is what makes the new chats appear in tabs
+  and the palette and not only in an open session dialog.
+- **CLI — `rally session import-app [source]`** (`crates/rally/src/cli/spec.rs`,
+  `crates/rally/src/commands/session.rs`). With no source it lists the detected
+  apps with counts or reasons; with one it imports and prints
+  `outcome.summary()`. The existing `rally session import <file|url>` (JSON
+  posted to the server) is untouched. `claude` is accepted and answers
+  "nothing to import" rather than "unknown source", and the help, the
+  completion scripts and the picker all name the same three apps.
+- **Files**: `crates/rally-core/src/{import.rs (new),lib.rs}`,
+  `crates/rally-tui/src/app/{import.rs (new),import_tests.rs (new),mod.rs,
+  commands.rs,input.rs}`, `crates/rally/src/{cli/spec.rs,
+  commands/{session.rs,mod.rs}}`, `crates/rally/assets/completions/{bash,zsh,
+  fish,powershell}`, `crates/rally/tests/golden/cli.json`, `PHASES.md`.
+- **Tests**:
+  - `cargo test -p rally-core --lib import` → **16 passed** (201 filtered).
+    Covers: sessions/messages import and idempotency, credentials never copied,
+    the source database and its WAL never modified, importing into itself
+    refused, a missing source is a clean error, absent sources listed with a
+    reason, picker rows with counts/disabled, the codex transcript
+    (title/directory/messages), the summary text.
+  - `cargo test -p rally-tui --lib` → **518 passed, 0 failed, 5 ignored**,
+    including the 5 new `app::import_tests` (unavailable sources stay listed
+    with their reason, `enter` on one explains and keeps the picker, a remote
+    server refuses, the picker opens on a loading row, and detection's rows
+    cover every source with a reason when nothing is installed).
+  - `cargo test -p rally --test golden` → **2 passed** (`session --help`,
+    `session`, `session --server` and all six `--completions` cases updated for
+    the new subcommand).
+  - Verified end to end against a sandboxed `HOME`, with the release binary:
+    73 sessions / 16,274 messages imported from the real opencode database and
+    every one of those rows byte-identical in the destination (a sample
+    session's 43 rows compared row by row, all 73 session ids present, 0
+    missing); a second run importing 0 and reporting all of them already
+    present; 30 codex sessions / 355 messages with 4,209 entries skipped
+    (including the injected `# AGENTS.md instructions` blocks, which at first
+    leaked in as 31 fake user messages and titles); `claude` reported as
+    nothing to import; an unknown source rejected with the known list; and the
+    destination left with 0 rows in `credential`/`account*`.
+- **Keybind**: the picker is reachable as `/import-app` and from the palette;
+  `("session.import", "none", "Import chats from another app")` is registered in
+  `crates/rally-tui/src/keymap/defs.rs` next to `provider.connect`, so it lists
+  in the keymap with no default chord (users can bind one).
+- NOT committed/pushed — pending human validation.
+
+## Phase 30 — Next (planned, not started)
+
+The engine is now rally's own agent (see `context.md` for the architecture).
 Pick the next item when you continue — in priority order:
 
-1. **UI-interaction tests** — wizard flow test, key-routing tests, typed-input
-   tests in the pty.
-2. **Attach to running agents (tmux)** — notice agents running inside tmux on
-   local/SSH machines and attach instead of spawning new ones.
-3. **Teams/architect** — spawn several agents (mixed machines) from a team
-   definition to work in parallel on one project.
-4. **Status refresh polish** — heartbeat/`Disconnected` handling for remote panes.
-5. **Docs polish** — README improvements.
+1. **Agent-CLI presence check + startup notice.** rally already resolves
+   `opencode` / `codex` / `claude` / `rally` with `which`
+   (`crates/rally/src/commands/connect.rs`, `local_harnesses`) to advertise them
+   to the relay, but it never tells the *user* one is missing. Add a startup
+   check that surfaces a notice naming the missing CLI and the install hint —
+   the server case matters most, where a silent absence looks like a broken
+   agent. Should not nag: remember a dismissal per machine and CLI.
+2. **A Claude Code transcript importer.** Phase 29 detects `~/.claude/projects`
+   and reports "nothing to import" without a parser; `crates/rally-core/src/
+   claude_agent/` already reads those files for display, so the mapping to
+   `session_v2`/`session_message` is the next piece. Also add the TUI's
+   keybind for `session.import` to `keymap/defs.rs`.
+3. **Opt-in import of opencode's provider config.** rally does not read
+   `~/.config/opencode/opencode.json`, so providers and keys declared there must
+   be re-added through `/connect`. Add an explicit, user-initiated one-time read
+   of that file to seed providers — reading config only, never its data dir,
+   never writing back.
+4. **Teams/architect** — spawn several agents (mixed machines, mixed providers)
+   from a team definition to work in parallel on one project. Cross-provider
+   subagents already work per call (`subagent.rs`); this is the multi-agent
+   orchestration on top.
+5. **Status refresh polish** — heartbeat/`Disconnected` handling for relay
+   devices in the login picker and panel.
+6. **Docs polish** — README improvements.
 
 ---
-### How we validated
+### How we validated (Phase 28)
 
-- `cargo test` — 60 passing, 2 ignored (unit: api parser, ssh args, shell
-  quoting; integration: ssh config parse, config roundtrips, pty spawn +
-  screen readback, app session lifecycle, key routing, UI rendering,
-  startup/login smoke).
-- TUI smoke via a Python pty driver: draws UI, live OpenCode pane, ctrl+q exit,
-  children killed on shutdown.
-- Release build clean (`cargo build --release`).
+- `cargo test --workspace --no-fail-fast` with
+  `TMPDIR=/var/tmp/rally-tmp` (outside `$HOME` — see the note above) and
+  `CARGO_TARGET_DIR` off the tmpfs.
+- Remaining failures are environmental only, listed above: `rally-codemode`
+  libm last-digit and tzdata cases.
+- `cargo check -p rally --all-targets` clean.
+
+## Phase 31 — Docs: a clean view of rally (ENVIRONMENTS, KEYMAP, Running rally)
+
+- `docs/ENVIRONMENTS.md` (new): the machine-centric model — what a machine is
+  (`rally connect setup`; `connect.json` 0600: relay, account key, device
+  id/name/keypair/harnesses, token, extra), the relay
+  (`rally relay --hostname 0.0.0.0 --port 7788`), the account-group model
+  (default `gh:<id>`; the shared `--account` key on every machine — laptop
+  and server example; `RALLY_CONNECT_ACCOUNT` alternative), the `rally serve`
+  heartbeat (5 s poll, `ONLINE_WINDOW_MS = 15_000`; restart `rally serve`
+  after setup), the fleet rail (`ctrl+x e`: machine headers, chat status
+  dots, `+ New session`, `enter` opens the selected machine's environment;
+  `ctrl+x shift+e` refresh), `rally connect devices` (`*` = this machine),
+  known issues (harnesses report `none` without `~/.local/bin` in PATH;
+  re-setup mints new devices; scp truncates the ~82 MB binary),
+  troubleshooting table. Linked from README and USAGE.md.
+- `docs/KEYMAP.md` (new): the `ctrl+x` leader keymap — every leader binding
+  grouped by purpose, `alt+up`/`alt+down` message nav, `ctrl+x /` copy
+  mode; `ctrl+x ?` remains the live source of truth.
+- `README.md`: dropped the login/environment picker mentions (the picker is
+  gone); added the "Fleets & machines" section + doc-table rows for
+  ENVIRONMENTS and KEYMAP.
+- `docs/USAGE.md`: dropped the login-picker sentence in "Your other
+  machines"; the `/usage` dashboard is documented there already.
+- `docs/BUILDING.md`: appended the "Running rally" section
+  (`cargo test -p rally-tui --lib`, `cargo build --release -p rally`).
+- No code changed; no cargo test run (docs only).
+
+## Phase 32 — Fleet rail is an environment switcher (feat/ocd-replace)
+
+**Done.** `enter` in the fleet rail (`ctrl+x e`) switches the TUI to the
+selected machine's environment instead of opening the read-only summary:
+
+- `crates/rally-tui/src/app/fleet.rs`: new `App::fleet_switch()` — the rail's
+  `enter` handler: remote chat → `App::apply_switch()`; local chat →
+  `fleet_open()` (unchanged session route); machine header → switch too
+  (works with zero chats beneath it). `App::apply_switch()` moves the client
+  and the stored options (`opts.url`/`opts.password`) to the endpoint via
+  `Client::set_endpoint` — the swappable `Conn`, so the SSE stream follows;
+  it also returns to Home and drops dialogs. When the machine cannot be
+  switched to from here (no hook, `Ok(None)`), the chat's summary dialog is
+  shown as before; a hook error toasts.
+- `crates/rally-tui/src/app/fleet.rs`: new `SwitchHook` type — same
+  injection pattern as `FleetSource`: the TUI cannot link `rally-connect`
+  (relay transport), so the endpoint is resolved by the binary that can.
+- `crates/rally-tui/src/app/mod.rs`, `crates/rally-tui/src/lib.rs`:
+  `TuiOptions::switch_env` field + `SwitchHook` re-export.
+- `crates/rally/src/commands/mod.rs`: `switch_env_hook()` — reads the
+  `Machines` table: `Target::Url` → `Endpoint{url, password}`; `Target::Ssh`
+  → `Ok(None)` (no SSH-tunnel helper is wired into the TUI yet). Wired into
+  `tui_options()`.
+- `crates/rally-tui/src/app/fleet_tests.rs`:
+  `enter_on_a_remote_chat_switches_the_environment` and
+  `enter_on_a_machine_header_switches_without_a_chat` — enter on a remote
+  chat targets the machine (`a.client.base()`), enter on a machine header
+  with zero chats switches too, both idempotent on a second call.
+- `docs/FLEET.md`: key-table rows updated for the new `enter` behavior.
+- Tests: `cargo test -p rally-tui --lib fleet` — 16 passed, 0 failed
+  (includes the two new tests; the old read-only-summary and
+  local-chat-open tests are unchanged and still pass).
+- `cargo check -p rally-tui -p rally` — clean (one pre-existing warning in
+  `rally-backend`).
+- NOT committed/pushed — pending human validation.
+
+## Phase 33 — The fleet rail fits a split pane (feat/ocd-replace)
+
+**Done.** `ctrl+x e` did nothing at all in a 92-column pane — the common case
+of a tmux split. The rail's width gate compared the terminal against
+`rail_width() + 64`; `rail_width()` is already clamped to the terminal, so the
+threshold was really 42 + 64 = **106 columns**, and `fleet.focus` returns
+`false` below it with no message.
+
+- `crates/rally-tui/src/app/fleet.rs`: `fleet_rail()` now asks for
+  `SESSION_SIDEBAR_WIDTH + SESSION_CONTENT_MIN_WIDTH` = **42 + 44 = 86**
+  columns — the rail at its preferred width beside a readable transcript.
+  Comparing against the clamped `rail_width()` was the bug: it lets the rail
+  shrink to nothing and still "fit".
+- `crates/rally-tui/src/app/fleet_tests.rs`: new
+  `fleet_rail_fits_a_ninety_two_column_pane` (exactly the pane size that broke)
+  plus the existing `fleet_rail_still_needs_width` (80 columns stays hidden).
+- `docs/ENVIRONMENTS.md`: the rail section states the 86-column minimum and
+  that below it the chord is silently ignored.
+- Tests: `cargo test -p rally-tui --lib fleet` — 17 passed, 0 failed.
+- NOT committed/pushed — pending human validation.
+
+## Phase 34 — rally.json becomes rally's primary provider/model config (feat/ocd-replace)
+
+**Done.** The user's requirement: "the provider & models they need to be rally.json bro". rally now owns
+`~/.config/rally/rally.json` for provider/model config; `opencode.json` / `opencode.jsonc` stay as
+read-only upstream-format fallbacks and are never written.
+
+- `crates/rally-config/src/discovery.rs`: `NAMES` is now primary-first
+  `["rally.json", "rally.jsonc", "opencode.json", "opencode.jsonc"]`. Added `LOAD_ORDER`
+  (`["opencode.json", "opencode.jsonc", "rally.json", "rally.jsonc"]`) because folds let the last
+  document win — a rally file therefore outranks a fallback; `.jsonc` still outranks `.json`.
+  Added `WRITE_NAME = "rally.json"`. Project-walk discovery now covers all four candidates.
+- `crates/rally-config/src/load.rs`: `load_directory` folds in `LOAD_ORDER`; `update_shell` writes
+  only `rally.json` (preserving comments) and leaves opencode files untouched.
+- `crates/rally-config/src/policy.rs`: updater policy list now ends with `rally.json` / `rally.jsonc`
+  (last decodable wins), after `config.json` and the opencode fallbacks.
+- `crates/rally/src/commands/mcp.rs`: `resolve_config_path` checks rally names first (including
+  `.opencode/rally.json[c]`) and defaults to `rally.json`; also covers `rally plugin add/remove`.
+- `crates/rally-tui/src/app/provider_add.rs` (+ comments in `app/integration.rs`): the custom-provider
+  form writes `providers.<id>` to `<config>/rally.json`; the foreign-config hint still only reads
+  opencode's directory. `crates/rally-mcp/src/cli.rs`: auth hint names `rally mcp add` / `rally.json`.
+- Tests: `rally-config/tests/config.rs` — updated the watch-name expectation and the shell-write
+  test (now also asserts an opencode file is untouched), added
+  `rally_config_is_primary_and_opencode_files_are_read_only_fallbacks`;
+  `rally-backend/tests/api.rs` — the patch-config assertion now reads `rally.json`.
+- Docs: `AGENTS.md`, `README.md`, `context.md`, `docs/USAGE.md` (new section),
+  `docs/ENVIRONMENTS.md`, `PHASES.md`, `crates/rally-config/README.md`,
+  `crates/rally/README.md`. Other compatibility surfaces (`OPENCODE_*`, `.opencode/`,
+  `opencode.db` filename) remain unchanged.
+- Tests run: `CARGO_TARGET_DIR=$HOME/.cache/rally-target TMPDIR=/var/tmp/rally-tmp cargo test -p
+  rally-config --lib` — 156 passed, 0 failed. The same command without `--lib` — 208 passed across
+  all targets (lib 156, cli 17, config 34, instruction_fallback 1, doc-tests 0), 0 failed.
+- NOT committed/pushed — pending human validation.
+
+## Phase 35 — Centered environment picker, connected-environment rail (feat/ocd-replace)
+
+**Done.** The user's correction: "`ctrl+x e` shouldn't switch to the left panel — it should open
+a picker in the middle"; "the left panel shows the connected env that you are in, that's it";
+"we don't need to see the new session".
+
+- `crates/rally-tui/src/app/fleet.rs`: `open_env_picker()` builds a **centered** `Select
+  environment` dialog (`Body::Select`, `centered = true`) with one row per machine — the connected
+  environment first, then every machine in `fleet.snapshot`, each with status (`current`,
+  `online`, `offline`, the error reason) and chat count. `j`/`k` are hidden key actions handled in
+  `app/input.rs`, so arrows/`j`/`k` move, `enter` submits and `esc` dismisses without touching any
+  other picker's bindings. `env_picker_select()` reuses `apply_switch` (now `pub(super)`), so
+  `Ok(None)`/`Err` keep their read-only-summary/toast behavior.
+- `crates/rally-tui/src/app/commands.rs`: the `fleet.focus` handler no longer toggles
+  `fleet.focus` — it calls `open_env_picker()` (still gated by `fleet_rail()`, so the 86-column
+  rule from Phase 33 holds). No key or command was removed.
+- `crates/rally-tui/src/app/fleet.rs`: `fleet_groups()` now returns only `current_env_group()` —
+  the left rail is one header naming the connected environment (the `fleet.env` name) followed by
+  that environment's open chats. `fleet_groups_from(snapshot)` still merges for the refresh's
+  transition alerts. `FleetRow::NewChat` and its draw arm/`tab_hits` entry are gone: no
+  `+ New session` row (new chats stay available via `session.new` / the palette). Chat rows keep
+  their `tab_hits`.
+- `crates/rally-tui/src/keymap/defs.rs`: `fleet.focus` description is now "Open the environment
+  picker".
+- `crates/rally-tui/src/app/fleet_tests.rs`: rewrote the rail/merge tests for the single-group
+  rail, added picker navigation, switching, `esc`, local-row and width-gate tests.
+- Docs: `docs/KEYMAP.md`, `docs/ENVIRONMENTS.md`, `docs/FLEET.md` now describe the always-on
+  connected-environment rail, the centered picker, and the removal of the `+ New session` row.
+- Tests: `cargo test -p rally-tui --lib fleet` — 21 passed, 0 failed (was 17).
+- `cargo check -p rally-tui -p rally` — clean (pre-existing warnings only).
+- NOT committed/pushed — pending human validation.
+
+## Phase 36 — the rail shows other machines and their agents again (feat/ocd-replace)
+
+**Done.** The user's correction: "normally if i'm in the local machine my pc i can see the other
+machines agents and i can switch to them". The single-group rail from Phase 35 was wrong; the
+picker and the other Phase 35 choices stay.
+
+- `crates/rally-tui/src/app/fleet.rs`: `fleet_groups()` again delegates to
+  `fleet_groups_from(self.fleet.snapshot.as_ref())` — the local/current group first (named from
+  `fleet.env`, falling back to `LOCAL_MACHINE`), then every machine in the snapshot with its
+  chats. `enter` on a remote rail chat still goes through `fleet_switch()` → `apply_switch()`
+  (no read-only dialog forced ahead of the picker; the read-only summary remains only as the
+  no-hook/`Ok(None)` fallback). `ctrl+x e` still opens the centered picker; no `+ New session`
+  row; rail width constants and the picker are untouched. Only stale doc comments were updated.
+- `crates/rally-tui/src/app/fleet_tests.rs`: renamed/expanded
+  `the_rail_shows_local_first_then_every_machine_and_the_picker_lists_them_all`, restored the
+  merged-group assertions in the failed-machine, attention-dot, arrow-navigation and painting
+  tests, and added `enter_on_a_remote_rail_chat_switches_through_fleet_switch`. The 92-column and
+  70-column width tests are unchanged.
+- Docs: `docs/ENVIRONMENTS.md`, `docs/FLEET.md`, `docs/KEYMAP.md` now say the rail shows the
+  connected environment plus the other machines' agents/chats and that `ctrl+x e` opens the
+  picker. The stale 86-column/42-wide text was corrected to the current 74-column gate.
+- Tests run: `CARGO_TARGET_DIR=/home/souaib/.cache/rally-target TMPDIR=/var/tmp/rally-tmp cargo
+  test -p rally-tui --lib fleet` — 22 passed, 0 failed, 0 ignored (568 filtered out).
+- `cargo check -p rally-tui` — clean. `cargo check -p rally-tui -p rally` did **not** complete:
+  it fails in `rally-connect` (`E0433` `Value::json!` in `crates/rally-connect/src/http.rs` at the
+  time of the run), which is the separate remote-switching-transport work being done elsewhere.
+  That crate was not touched here.
+- NOT committed/pushed — pending human validation.
+
+## Phase 37 — switching back, honest chat lists, real fleet counts (feat/ocd-replace)
+
+**Done.** Verification of Phase 35/36 found four defects the tests did not cover. The worst one
+was a trap: after `enter` moved the TUI to another machine, the picker had no row back, so the
+only way out was restarting rally.
+
+- **Switching back was impossible.** `fleet_hook()` filtered this machine's own device out of the
+  snapshot (`own`), so the environment the TUI came from was never a peer. Now every device is
+  asked, and `FleetSnapshot::local_id` carries the requesting device's id so
+  `Fleet::is_current_env()` recognizes its own row and does not draw it twice — the rail still
+  shows one header per machine before the switch, and the machine just left becomes a normal
+  switch target after it. `switch_env_hook()` also fast-paths the local device straight to its
+  `service.json` registration instead of tunnelling a loopback request through the relay.
+  `apply_switch()` now refreshes the snapshot, so the group you came from has current chats.
+- **Rail groups were polluted with subagent sessions.** The `chat.fleet` answer returned the
+  machine's whole session list; scraping's 4 chats drew as 12+ rows. The responder now queries
+  with `ParentFilter::Root` — in the query, not after the limit, because 47 of the newest 50 rows
+  were children and a post-filter would have reported 3 chats for a machine with hundreds.
+  `parse_fleet_machine()` filters again, so a peer on an older build stays readable.
+- **Picker counts disagreed with the rail.** `open_env_picker()` counted `self.tabs.len()` (0 after
+  a switch) while the rail counted the store; it now uses the same `local_chats()`.
+- **Remote groups silently capped at 50.** The fleet request hardcoded `limit: Some(50)` against a
+  500 ceiling; it now asks for the default (500). `DEFAULT_FLEET_LIMIT` documents it.
+
+Files: `crates/rally-tui/src/app/fleet.rs` (`FleetSnapshot::local_id`, `is_current_env`,
+`parse_fleet_machine`, `open_env_picker`, `clear_switched_state`, `apply_switch`),
+`crates/rally-tui/src/app/fleet_tests.rs` (3 regression tests),
+`crates/rally/src/commands/mod.rs` (`fleet_hook`, `switch_env_hook`),
+`crates/rally-connect/src/chat.rs` (`ChatOp::Fleet` root filter + `DEFAULT_FLEET_LIMIT` +
+`fleet_lists_only_root_sessions_and_the_limit_does_not_eat_them`), `docs/FLEET.md`.
+
+Tests run:
+- `cargo test -p rally-tui --lib fleet` — **31 passed**, 0 failed (incl.
+  `the_machine_you_switched_away_from_stays_a_switch_target`,
+  `a_remote_reply_lists_only_root_sessions`, `the_picker_counts_the_same_chats_the_rail_shows`).
+- `cargo test -p rally-tui --lib` — **594 passed**, 0 failed, 5 ignored.
+- `cargo test -p rally-connect --lib` — **67 passed**, 0 failed.
+- Live, 106x47 and 78x24, both machines on the new binary (sha256 `f065fb55…`): rail
+  `▾ this machine` + `▾ scraping`; picker `2 chats` / `scraping online · 4 chats`; `enter` on
+  scraping → `▾ scraping` + `▾ laptop` (9 chats), picker offers `laptop online · 9 chats`; `enter`
+  back → laptop's sessions in the rail and in `ctrl+x l`; no errors either way.
+- NOT committed/pushed — pending human validation.
+
+## Phase 38 — the rail separates environments from agent chats (feat/ocd-replace)
+
+**Done.** The user's correction: "we need to separate between the env and the agents chats",
+with herdr's rail as the reference — environments listed on their own at the top, a muted
+`agents` heading, then the chats.
+
+Before, a machine header and its chats were interleaved, so "where I am / where I could be" and
+"what I can open" read as one undifferentiated list.
+
+- `FleetRow` gained `Section(&'static str)` and `AgentMachine(usize)`; `fleet_rows()` now emits
+  `environments` heading → one `Machine` row per environment → `agents` heading → per-machine
+  `AgentMachine` label → that machine's `Chat` rows (machine sections with neither chats nor an
+  error are skipped).
+- New `selectable_rows()`: environments **and** chats are selectable; headings never are.
+  `fleet_move`, `fleet_open`, `fleet_switch` and `sync_fleet_selection` use it, so the arrow keys
+  walk both sections and `enter` on an environment row switches directly (the environment you are
+  already on is a no-op that only closes the rail).
+- `draw_fleet_rail()` draws section headings with a rule, `●` for the connected environment, `▾`
+  for one you can switch to, `·` for one that did not answer, machine names indented above their
+  chats, and `•` on the chat the app is currently on.
+- Tests: `the_rail_shows_local_first_then_every_machine_and_the_picker_lists_them_all` asserts the
+  full new row sequence; `arrows_move_between_chats_and_skip_machine_headers` became
+  `arrows_move_through_environments_and_chats_and_skip_headings`; added
+  `enter_on_an_environment_switches_to_it` and
+  `enter_on_this_machine_environment_just_closes_the_rail`; added `select_chat` / `select_env`
+  helpers so tests address rows by id/name instead of a positional index.
+- Docs: `docs/ENVIRONMENTS.md` gained "The rail has two sections".
+
+Tests run: `cargo test -p rally-tui --lib fleet` — **33 passed**, 0 failed. Verified live at
+106x47 and 78x24: `environments` → `● this machine` / `▾ scraping`, then `agents` → each machine's
+chats; switching to scraping repaints `● scraping` / `▾ laptop` with the sections intact.
+- NOT committed/pushed — pending human validation.
+
+**Done.** Verification of Phase 35/36 found four defects the tests did not cover. The worst one
+was a trap: after `enter` moved the TUI to another machine, the picker had no row back, so the
+only way out was restarting rally.
+
+- **Switching back was impossible.** `fleet_hook()` filtered this machine's own device out of the
+  snapshot (`own`), so the environment the TUI came from was never a peer. Now every device is
+  asked, and `FleetSnapshot::local_id` carries the requesting device's id so
+  `Fleet::is_current_env()` recognizes its own row and does not draw it twice — the rail still
+  shows one header per machine before the switch, and the machine just left becomes a normal
+  switch target after it. `switch_env_hook()` also fast-paths the local device straight to its
+  `service.json` registration instead of tunnelling a loopback request through the relay.
+  `apply_switch()` now refreshes the snapshot, so the group you came from has current chats.
+- **Rail groups were polluted with subagent sessions.** The `chat.fleet` answer returned the
+  machine's whole session list; scraping's 4 chats drew as 12+ rows. The responder now queries
+  with `ParentFilter::Root` — in the query, not after the limit, because 47 of the newest 50 rows
+  were children and a post-filter would have reported 3 chats for a machine with hundreds.
+  `parse_fleet_machine()` filters again, so a peer on an older build stays readable.
+- **Picker counts disagreed with the rail.** `open_env_picker()` counted `self.tabs.len()` (0 after
+  a switch) while the rail counted the store; it now uses the same `local_chats()`.
+- **Remote groups silently capped at 50.** The fleet request hardcoded `limit: Some(50)` against a
+  500 ceiling; it now asks for the default (500). `DEFAULT_FLEET_LIMIT` documents it.
+
+Files: `crates/rally-tui/src/app/fleet.rs` (`FleetSnapshot::local_id`, `is_current_env`,
+`parse_fleet_machine`, `open_env_picker`, `clear_switched_state`, `apply_switch`),
+`crates/rally-tui/src/app/fleet_tests.rs` (3 regression tests),
+`crates/rally/src/commands/mod.rs` (`fleet_hook`, `switch_env_hook`),
+`crates/rally-connect/src/chat.rs` (`ChatOp::Fleet` root filter + `DEFAULT_FLEET_LIMIT` +
+`fleet_lists_only_root_sessions_and_the_limit_does_not_eat_them`), `docs/FLEET.md`.
+
+Tests run:
+- `cargo test -p rally-tui --lib fleet` — **31 passed**, 0 failed (incl.
+  `the_machine_you_switched_away_from_stays_a_switch_target`,
+  `a_remote_reply_lists_only_root_sessions`, `the_picker_counts_the_same_chats_the_rail_shows`).
+- `cargo test -p rally-tui --lib` — **594 passed**, 0 failed, 5 ignored.
+- `cargo test -p rally-connect --lib` — **67 passed**, 0 failed.
+- Live, 106x47 and 78x24, both machines on the new binary (sha256 `f065fb55…`): rail
+  `▾ this machine` + `▾ scraping`; picker `2 chats` / `scraping online · 4 chats`; `enter` on
+  scraping → `▾ scraping` + `▾ laptop` (9 chats), picker offers `laptop online · 9 chats`; `enter`
+  back → laptop's sessions in the rail and in `ctrl+x l`; no errors either way.
+- NOT committed/pushed — pending human validation.

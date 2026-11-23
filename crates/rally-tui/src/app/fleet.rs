@@ -1,0 +1,1120 @@
+//! The fleet: every machine's chats in one rail (`docs/FLEET.md`, phase B).
+//!
+//! The rail has always listed this client's open tabs. With `tabs.fleet` on it becomes a
+//! two-level list — a header per machine, that machine's chats beneath — where the other
+//! machines' rows come from a source the `rally` crate injects ([`FleetSource`]). The TUI must
+//! not link `rally-connect`: that would drag the X25519/AES relay transport into the TUI binary,
+//! so the fan-out lives in the binary that already has it and arrives here as a hook, exactly
+//! like `ServiceHooks::reconnect` (`app/mod.rs`).
+//!
+//! A machine that cannot answer is one muted row carrying its reason ("offline", "too old"): a
+//! peer being down must never blank the rest of the rail.
+
+use super::tabs::{SESSION_CONTENT_MIN_WIDTH, SESSION_SIDEBAR_WIDTH, TabStatus};
+use super::{App, Route};
+use crate::api::types::{ModelRef, SessionInfo};
+use crate::theme::{Rgba, Theme, tint};
+use crate::ui::dialog::{Action, Body, Dialog, Opt, Select, Size, TextDialog};
+use crate::ui::text::*;
+use crate::util::locale::{self, width as sw};
+use futures::future::BoxFuture;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Modifier;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// The local machine's header. Every other machine is named by its relay device name.
+pub const LOCAL_MACHINE: &str = "this machine";
+/// Dialog purpose of the centered environment picker (`ctrl+x e`).
+pub const ENV_PICKER_PURPOSE: &str = "env";
+/// A chat row keeps this much room for its title before the model/cost suffix is dropped.
+const SUFFIX_MIN_TITLE: usize = 12;
+/// Width the remote-chat dialog wraps its lines to.
+const DIALOG_WIDTH: usize = 56;
+
+/// Another machine, as the relay knows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteMachine {
+    pub id: String,
+    pub name: String,
+    pub online: bool,
+    /// Why the machine could not be read (`offline`, `too old`, a transport error). `None` when it
+    /// answered: a machine with an error shows no chats at all, so the rail says why instead of
+    /// pretending it has none.
+    pub error: Option<String>,
+}
+
+/// One permission a chat is blocked on (`chat.fleet`'s `pending` entries).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct PendingPermission {
+    pub id: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub resources: Vec<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+}
+
+/// A chat on another machine: the session as that machine reports it, plus what blocks it.
+#[derive(Clone, Debug)]
+pub struct RemoteSession {
+    pub session: SessionInfo,
+    pub pending: Vec<PendingPermission>,
+}
+
+/// Everything the hook could gather in one round: a machine's chats, or its failure.
+#[derive(Clone, Debug, Default)]
+pub struct FleetSnapshot {
+    pub machines: Vec<(RemoteMachine, Vec<RemoteSession>)>,
+    /// The relay id of the device running this TUI. The snapshot includes this machine (so the
+    /// rail can switch *back* to it), and this is how a row is recognized as "the one we are on"
+    /// and not drawn twice.
+    pub local_id: Option<String>,
+}
+
+/// The injected fleet source (`TuiOptions::fleet`), supplied by the `rally` crate.
+#[derive(Clone)]
+pub struct FleetSource(Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<FleetSnapshot>> + Send + Sync>);
+
+impl FleetSource {
+    pub fn new(f: impl Fn() -> BoxFuture<'static, anyhow::Result<FleetSnapshot>> + Send + Sync + 'static) -> FleetSource {
+        FleetSource(Arc::new(f))
+    }
+    /// Ask every configured device for its fleet. The future resolves even when machines fail:
+    /// a failure is a machine entry with `error` set, not an error for the whole snapshot.
+    pub fn fetch(&self) -> BoxFuture<'static, anyhow::Result<FleetSnapshot>> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for FleetSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FleetSource")
+    }
+}
+
+/// Injected by the `rally` crate (`TuiOptions::switch_env`): resolve one machine the fleet rail
+/// names to the endpoint the TUI should switch to. The TUI cannot read the machine table
+/// (`rally-connect`'s relay transport is not linked into it) or build SSH tunnels, so the
+/// binary that can does it here — the machine is reached by its url, or over a tunnel to the
+/// host running `rally serve`. `Ok(None)` means the machine cannot be entered from here.
+#[derive(Clone)]
+pub struct SwitchHook(Arc<dyn Fn(&RemoteMachine) -> anyhow::Result<Option<crate::api::Endpoint>> + Send + Sync>);
+
+impl SwitchHook {
+    pub fn new(f: impl Fn(&RemoteMachine) -> anyhow::Result<Option<crate::api::Endpoint>> + Send + Sync + 'static) -> SwitchHook {
+        SwitchHook(Arc::new(f))
+    }
+
+    /// Resolve the machine to the endpoint the TUI switches to.
+    pub fn resolve(&self, machine: &RemoteMachine) -> anyhow::Result<Option<crate::api::Endpoint>> {
+        (self.0)(machine)
+    }
+}
+
+impl std::fmt::Debug for SwitchHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SwitchHook")
+    }
+}
+
+/// Fleet state: the source, the last snapshot, and the rail's keyboard cursor.
+#[derive(Clone, Debug, Default)]
+pub struct Fleet {
+    pub hook: Option<FleetSource>,
+    pub snapshot: Option<FleetSnapshot>,
+    /// The last fetch's own failure (no relay configured, the device list unreachable). Per-machine
+    /// failures live in the snapshot instead.
+    pub error: Option<String>,
+    pub loading: bool,
+    /// Index into the selectable chats, i.e. the chat rows only — a machine header is never a
+    /// selection, so the arrow keys cannot land on one.
+    pub selected: usize,
+    /// The rail owns the arrow keys while it is focused (`fleet.focus`).
+    pub focus: bool,
+    /// First row drawn (rows are one line each).
+    pub scroll: u16,
+    /// The environment the app is talking to right now, by machine name. `None` is this machine:
+    /// the rail's first header names where you are, so a switch does not leave a stale label.
+    pub env: Option<String>,
+    /// The relay id behind [`Fleet::env`], set on a switch. The snapshot still names that machine
+    /// as remote (it is our own device as far as the relay is concerned), so the id is what keeps
+    /// the rail from drawing it a second time. Name is the fallback when no id was recorded.
+    pub env_id: Option<String>,
+}
+
+impl Fleet {
+    /// Is this snapshot machine the environment we are connected to? The first rail group already
+    /// names that environment and holds the connected server's chats, so the snapshot entry must
+    /// be skipped — otherwise one machine gets two headers after a switch.
+    pub fn is_current_env(&self, machine: &RemoteMachine) -> bool {
+        // An id is stable across name changes (and across a fleet refresh), so prefer it when the
+        // switch recorded one and the peer reported one. Otherwise fall back to the name `env`
+        // holds — that is also how tests and the "this machine" label address the first group.
+        if !machine.id.is_empty()
+            && let Some(id) = &self.env_id
+            && !id.is_empty()
+        {
+            return machine.id == *id;
+        }
+        if let Some(name) = self.env.as_deref().filter(|n| !n.is_empty()) {
+            return machine.name == name;
+        }
+        // Not switched: the environment we are on is this machine's own device, which the
+        // snapshot now lists too (that is what makes switching back possible).
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.local_id.as_ref())
+            .is_some_and(|id| !id.is_empty() && machine.id == *id)
+    }
+}
+
+/// A chat row: what the rail needs, from a local tab or from another machine's session.
+#[derive(Clone, Debug)]
+pub struct FleetChat {
+    pub id: String,
+    /// `None` for a chat of this machine, `Some(machine id)` for another machine's.
+    pub machine: Option<String>,
+    pub title: String,
+    pub model: Option<String>,
+    pub cost: f64,
+    pub status: TabStatus,
+    pub pending: Vec<PendingPermission>,
+}
+
+/// A machine header plus its chats.
+#[derive(Clone, Debug)]
+pub struct MachineGroup {
+    pub machine: RemoteMachine,
+    pub chats: Vec<FleetChat>,
+}
+
+/// One rail row. Section and machine rows are drawn but never selected; chats are the only
+/// selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FleetRow {
+    /// An environment row: the `environments` section, selecting it switches the TUI to it.
+    Machine(usize),
+    /// A section heading (`environments`, `agents`) that separates and labels the two lists.
+    Section(&'static str),
+    /// A machine's name inside the `agents` section, above that machine's chats.
+    AgentMachine(usize),
+    Chat(usize, usize),
+}
+
+/// The wire shape of a `chat.fleet` answer (`docs/FLEET.md`, "Wire contract"). Unknown fields are
+/// ignored and `pending` defaults to empty, so a newer peer stays readable.
+#[derive(Deserialize)]
+struct FleetPayload {
+    #[serde(default)]
+    machine: MachineWire,
+    #[serde(default)]
+    sessions: Vec<SessionWire>,
+}
+
+#[derive(Default, Deserialize)]
+struct MachineWire {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct SessionWire {
+    /// Everything `SessionInfo` knows (id, title, model, cost, tokens, time, outcome, directory)
+    /// plus the one field the contract adds to it.
+    #[serde(flatten)]
+    session: SessionInfo,
+    #[serde(default)]
+    pending: Vec<PendingPermission>,
+}
+
+/// Parse one machine's `chat.fleet` answer. `fallback_name` is the relay device name, used when
+/// the peer does not name itself.
+pub fn parse_fleet_machine(fallback_name: &str, value: &serde_json::Value) -> anyhow::Result<(RemoteMachine, Vec<RemoteSession>)> {
+    let payload: FleetPayload = serde_json::from_value(value.clone()).map_err(|e| anyhow::anyhow!("unexpected fleet reply: {e}"))?;
+    let machine = RemoteMachine {
+        id: payload.machine.id,
+        name: if payload.machine.name.is_empty() { fallback_name.to_string() } else { payload.machine.name },
+        online: true,
+        error: None,
+    };
+    // A chat is a root session. The responder filters these out of the query already, but a peer
+    // running an older build answers with its whole session list, so filter again here: a
+    // subagent's session would otherwise appear in the rail as a chat of its own.
+    let sessions = payload
+        .sessions
+        .into_iter()
+        .filter(|s| s.session.parent_id.is_none())
+        .map(|s| RemoteSession { session: s.session, pending: s.pending })
+        .collect();
+    Ok((machine, sessions))
+}
+
+/// A model id shortened for the rail: the part after the provider, so
+/// `deepseek-v4.1-flash-free` fits where `100milionseek/deepseek-v4.1-flash-free` would not.
+pub fn model_short(m: &ModelRef) -> String {
+    m.id.rsplit('/').next().unwrap_or(&m.id).to_string()
+}
+
+/// Status of another machine's chat. This is `tab_status`'s vocabulary — permission, question,
+/// busy, unread — computed from what the peer reports instead of from the local store, so both
+/// levels of the rail read the same way.
+pub fn remote_status(rs: &RemoteSession) -> TabStatus {
+    let s = &rs.session;
+    // A turn is running while the last execution start is newer than the last finish.
+    let busy = s.time.busy.is_some_and(|b| b > s.time.idle.unwrap_or(0));
+    let attention = if rs.pending.is_empty() { None } else { Some("permission") };
+    let unread = if busy {
+        None
+    } else if s.outcome.as_deref() == Some("failed") {
+        Some("error")
+    } else if s.time.idle.is_some() {
+        Some("activity")
+    } else {
+        None
+    };
+    TabStatus { attention, busy, unread }
+}
+
+/// A finishing or blocking change on another machine's chat, for the attention layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteAlert {
+    /// `"done"`, `"error"`, `"permission"` or `"question"` — also the key into
+    /// `attention.sounds.<kind>`, so a per-kind sound file works for remote chats too.
+    pub kind: &'static str,
+    /// The machine's relay name, so the notification says where it happened.
+    pub machine: String,
+    /// The chat's title, so the notification says what finished or what waits.
+    pub chat: String,
+}
+
+/// Which attention a waiting chat is asking for.
+///
+/// `chat.fleet` carries only the permission registry (`fleet.pending()`), never forms, so a remote
+/// "question" normally cannot be told apart from an approval — and the `question` tool is
+/// `Allow`-by-default (`agent.rs`), so it never lands in `pending` at all. The one case where it
+/// does is a user who configures `question` to `ask`: that request's `action` is `"question"`, and
+/// that is what this looks for. Everything else is an approval.
+fn pending_kind(chat: &FleetChat) -> &'static str {
+    if chat.pending.iter().any(|p| p.action == "question") { "question" } else { "permission" }
+}
+
+/// Alerts for chats whose state changed between two snapshots. Pure: no `App`, no IO.
+///
+/// Only transitions count. A chat that appears is a session someone just opened, and a chat that
+/// disappears was closed — neither is news. Local chats (`machine: None`) are skipped because the
+/// SSE handler already notifies for them; alerting here too would ring twice.
+pub fn remote_alerts(old: &[MachineGroup], new: &[MachineGroup]) -> Vec<RemoteAlert> {
+    // Chats are identified across snapshots by `(machine, session id)`: a title can be renamed
+    // between polls, and the same id on two machines is two different chats.
+    let mut before: HashMap<(&str, &str), &FleetChat> = HashMap::new();
+    for group in old {
+        for chat in &group.chats {
+            if let Some(machine) = &chat.machine {
+                before.insert((machine.as_str(), chat.id.as_str()), chat);
+            }
+        }
+    }
+    let mut alerts = Vec::new();
+    // `remote_status` sets `attention` exactly when something is pending, so this pair is what
+    // "blocked" means on the wire; requiring both keeps a hand-built group honest.
+    let blocked = |c: &FleetChat| c.status.attention.is_some() && !c.pending.is_empty();
+    for group in new {
+        for chat in &group.chats {
+            let Some(machine) = &chat.machine else { continue };
+            let Some(prev) = before.get(&(machine.as_str(), chat.id.as_str())) else { continue };
+            let (now, was) = (blocked(chat), blocked(prev));
+            let kind = if now && !was {
+                // Newly blocked: the approval/question itself is the news.
+                Some(pending_kind(chat))
+            } else if prev.status.busy && !chat.status.busy && !now {
+                // The turn ended and nothing waits: it finished. A chat that ends blocked emits
+                // only the attention alert above, never both. A failed turn keeps its own sound.
+                Some(if chat.status.unread == Some("error") { "error" } else { "done" })
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                alerts.push(RemoteAlert { kind, machine: group.machine.name.clone(), chat: chat.title.clone() });
+            }
+        }
+    }
+    alerts
+}
+
+/// The rail's rows. Two sections, in herdr's order: the **environments** (one row per machine)
+/// first, then an **agents** heading and every machine's chats beneath it. The environment section
+/// is what tells you *where* you are and what else you could switch to; the agent section is what
+/// you open. No `+ New session` slot — new sessions come from the `session.new` command (the
+/// command palette / `ctrl+x n`).
+pub fn fleet_rows(groups: &[MachineGroup]) -> Vec<FleetRow> {
+    let mut rows = Vec::with_capacity(groups.len() * 2 + 2);
+    // Environments: where you can be.
+    if !groups.is_empty() {
+        rows.push(FleetRow::Section("environments"));
+    }
+    for g in 0..groups.len() {
+        rows.push(FleetRow::Machine(g));
+    }
+    // Agents: what you can open, each under its machine's name so a chat is never ambiguous about
+    // which machine it runs on.
+    if groups.iter().any(|g| !g.chats.is_empty() || g.machine.error.is_some()) {
+        rows.push(FleetRow::Section("agents"));
+        for (g, group) in groups.iter().enumerate() {
+            if group.chats.is_empty() && group.machine.error.is_none() {
+                continue;
+            }
+            rows.push(FleetRow::AgentMachine(g));
+            for c in 0..group.chats.len() {
+                rows.push(FleetRow::Chat(g, c));
+            }
+        }
+    }
+    rows
+}
+
+/// Indices of the selectable rows — environments and chats — the arrow keys move through. Section
+/// and in-section machine labels are headings, never selections.
+pub fn selectable_rows(rows: &[FleetRow]) -> Vec<usize> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, r)| matches!(r, FleetRow::Machine(_) | FleetRow::Chat(..)))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Indices of the chat rows only — the sessions `ctrl+x l` style navigation and `sync_fleet_selection`
+/// care about.
+pub fn chat_rows(rows: &[FleetRow]) -> Vec<usize> {
+    rows.iter().enumerate().filter(|(_, r)| matches!(r, FleetRow::Chat(..))).map(|(i, _)| i).collect()
+}
+
+/// `model · $cost`, or nothing when a chat has neither.
+fn fleet_suffix(chat: &FleetChat) -> String {
+    let mut parts = Vec::new();
+    if let Some(m) = &chat.model {
+        parts.push(m.clone());
+    }
+    if chat.cost > 0.0 {
+        parts.push(locale::usd(chat.cost));
+    }
+    parts.join(" ")
+}
+
+impl App {
+    /// `tabs.fleet` with a source injected. The terminal width is checked separately by
+    /// [`App::fleet_rail`], so the source can be fetched before the first frame.
+    pub fn fleet_enabled(&self) -> bool {
+        self.config.tabs_fleet() && self.fleet.hook.is_some()
+    }
+
+    /// The rail is the fleet list: enabled and wide enough for it at its preferred width beside a
+    /// readable transcript. Deliberately independent of `tabs.layout`: the fleet rail is not the
+    /// tab rail, and a user with horizontal tabs still wants to see their machines.
+    ///
+    /// The threshold is the preferred rail width plus the minimum content width (30 + 44 = 74
+    /// columns), not `rail_width()`: that one is already clamped to the terminal, so comparing
+    /// against it would let the rail shrink to nothing and still "fit".
+    pub fn fleet_rail(&self) -> bool {
+        self.fleet_enabled() && self.size.0 >= SESSION_SIDEBAR_WIDTH + SESSION_CONTENT_MIN_WIDTH
+    }
+
+    /// Whether the snapshot has anything beyond this machine. A fleet with no remote machine keeps
+    /// the rail hidden when no tab is open, exactly as before.
+    pub fn fleet_has_remote(&self) -> bool {
+        self.fleet.snapshot.as_ref().is_some_and(|s| !s.machines.is_empty())
+    }
+
+    /// The local group: the environment this TUI is connected to and its chats. It is the first
+    /// group in the rail, named after `fleet.env` (falling back to `LOCAL_MACHINE`), so a switch
+    /// does not leave a stale label. Its chats come from the connected server's store, not from
+    /// `tabs`: after a switch the server's sessions are what the rail has to show.
+    pub fn current_env_group(&self) -> MachineGroup {
+        MachineGroup {
+            machine: RemoteMachine {
+                id: String::new(),
+                name: self.fleet.env.clone().unwrap_or_else(|| LOCAL_MACHINE.into()),
+                online: true,
+                error: None,
+            },
+            chats: self.local_chats(),
+        }
+    }
+
+    /// The rail's groups: the connected environment first, then every machine in the fleet
+    /// snapshot with its chats. Seeing the other machines' agents while working locally is the
+    /// whole point of the rail; `ctrl+x e` opens the picker as the switching surface.
+    pub fn fleet_groups(&self) -> Vec<MachineGroup> {
+        self.fleet_groups_from(self.fleet.snapshot.as_ref())
+    }
+
+    /// The machine-centric merge (connected environment first, then every machine in the given
+    /// snapshot). Shared by the rail and by the refresh's transition alerts; the picker gets its
+    /// machines straight from the snapshot.
+    pub fn fleet_groups_from(&self, snapshot: Option<&FleetSnapshot>) -> Vec<MachineGroup> {
+        // The first group is the connected server, built from the sessions its sync put in the
+        // store. The open tabs are just a view onto those sessions, not the source of the rail.
+        let mut groups = vec![self.current_env_group()];
+        if let Some(snapshot) = snapshot {
+            for (machine, sessions) in &snapshot.machines {
+                // The relay still lists our own device as remote after a switch: the first group
+                // is that very machine, built from the connected server's store. Skip it here so
+                // the rail shows one header per machine, not a duplicate of the one we are on.
+                if self.fleet.is_current_env(machine) {
+                    continue;
+                }
+                groups.push(MachineGroup {
+                    machine: machine.clone(),
+                    chats: sessions.iter().map(|rs| remote_chat(machine, rs)).collect(),
+                });
+            }
+        }
+        groups
+    }
+
+    /// The connected server's root sessions, newest first: the local group's chats. A session
+    /// opened on another client still belongs here; `tabs` is only the subset opened here.
+    fn local_chats(&self) -> Vec<FleetChat> {
+        self.store
+            .session_list()
+            .into_iter()
+            .filter(|s| s.parent_id.is_none())
+            .map(|s| self.local_chat(&s.id))
+            .collect()
+    }
+
+    /// This machine's row for a session in the connected server's store. An open tab keeps the
+    /// richer `tab_status`; a session that is not open here derives its status from the
+    /// `SessionInfo` the server reported instead.
+    fn local_chat(&self, id: &str) -> FleetChat {
+        let s = self.store.session(id);
+        let status = if self.tabs.iter().any(|t| t == id) {
+            self.tab_status(id)
+        } else if let Some(s) = s {
+            // A turn is running while its last start is newer than the last finish, the same
+            // rule `remote_status` uses for another machine's chat.
+            let busy = s.time.busy.is_some_and(|b| b > s.time.idle.unwrap_or(0));
+            let unread = if busy {
+                None
+            } else if let Some(idle) = s.time.idle {
+                if idle <= s.time.viewed.unwrap_or(0) {
+                    None
+                } else {
+                    Some(if s.outcome.as_deref() == Some("failed") { "error" } else { "activity" })
+                }
+            } else {
+                None
+            };
+            TabStatus { attention: None, busy, unread }
+        } else {
+            TabStatus::default()
+        };
+        FleetChat {
+            id: id.to_string(),
+            machine: None,
+            title: self.tab_title(id),
+            model: s.and_then(|s| s.model.as_ref()).map(model_short),
+            cost: s.map(|s| s.cost).unwrap_or(0.0),
+            status,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Fetch the fleet again (`fleet.refresh`, and once at startup).
+    pub fn fleet_refresh(&mut self) {
+        let Some(hook) = self.fleet.hook.clone() else { return };
+        if self.fleet.loading {
+            return;
+        }
+        // No runtime (tests, headless construction): leave the state alone rather than sticking at
+        // `loading` forever.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        self.fleet.loading = true;
+        self.fleet.error = None;
+        self.spawn(hook.fetch(), |app, r| {
+            app.fleet.loading = false;
+            match r {
+                Ok(snapshot) => {
+                    // Alerts only on a transition, and only from a second poll: on the first load
+                    // every chat is new, so nothing would have a previous state to compare with.
+                    // A machine that joins or drops out needs no special case — its chats have no
+                    // counterpart in `prev`, so they read as new/closed and stay silent.
+                    if let Some(prev) = &app.fleet.snapshot
+                        && app.config.remote_notifications()
+                    {
+                        let old = app.fleet_groups_from(Some(prev));
+                        let new = app.fleet_groups_from(Some(&snapshot));
+                        for a in remote_alerts(&old, &new) {
+                            crate::attention::notify(app, a.kind, &format!("{} · {}", a.machine, a.chat), Some("rally"));
+                        }
+                    }
+                    app.fleet.snapshot = Some(snapshot);
+                    app.fleet.error = None;
+                }
+                Err(e) => app.fleet.error = Some(crate::api::error_message(&e)),
+            }
+            app.dirty = true;
+        });
+        self.dirty = true;
+    }
+
+    /// Keep the rail's cursor on the active session. `ctrl+tab` and the tab-select keys change the
+    /// route directly; without this the panel keeps highlighting the previous chat.
+    pub fn sync_fleet_selection(&mut self) {
+        let Some(id) = self.session_id().map(|s| self.store.root(s)) else { return };
+        let groups = self.fleet_groups();
+        let rows = fleet_rows(&groups);
+        let selectable = selectable_rows(&rows);
+        let pos = selectable.iter().position(|&r| match rows[r] {
+            FleetRow::Chat(g, c) => groups[g].chats[c].id == id,
+            _ => false,
+        });
+        if let Some(pos) = pos {
+            self.fleet.selected = pos;
+            self.dirty = true;
+        }
+    }
+
+    /// Move the rail cursor by `delta` rows, over environments and chats, clamping at the ends.
+    pub fn fleet_move(&mut self, delta: isize) {
+        let groups = self.fleet_groups();
+        let rows = fleet_rows(&groups);
+        let selectable = selectable_rows(&rows);
+        if selectable.is_empty() {
+            self.fleet.selected = 0;
+            return;
+        }
+        let cur = self.fleet.selected.min(selectable.len() - 1) as isize;
+        self.fleet.selected = (cur + delta).clamp(0, selectable.len() as isize - 1) as usize;
+        self.dirty = true;
+    }
+
+    /// A local chat: open it as a session route. (`App::fleet_switch` is the `enter` path; this is
+    /// what it falls back to — and what the old behavior was.)
+    pub fn fleet_open(&mut self) {
+        let groups = self.fleet_groups();
+        let rows = fleet_rows(&groups);
+        let selectable = selectable_rows(&rows);
+        let Some(&row) = selectable.get(self.fleet.selected) else { return };
+        let FleetRow::Chat(g, c) = rows[row] else { return };
+        let group = &groups[g];
+        let chat = &group.chats[c];
+        self.fleet.focus = false;
+        if chat.machine.is_none() {
+            self.navigate(Route::Session(chat.id.clone()));
+        }
+        self.dirty = true;
+    }
+
+    /// The rail's `enter`: switch this TUI to the selected environment, or open a chat. An
+    /// environment row switches even with no chats beneath it; a remote machine's chat switches to
+    /// that machine first (phase C will send to it); a local chat opens as a session.
+    pub fn fleet_switch(&mut self) {
+        let groups = self.fleet_groups();
+        let rows = fleet_rows(&groups);
+        let selectable = selectable_rows(&rows);
+        let Some(&row) = selectable.get(self.fleet.selected) else { return };
+        match rows[row] {
+            FleetRow::Chat(g, c) => {
+                let chat = groups[g].chats[c].clone();
+                if chat.machine.is_some() {
+                    self.apply_switch(&groups[g].machine, Some(&chat));
+                } else {
+                    self.fleet_open();
+                }
+            }
+            FleetRow::Machine(g) => {
+                // The environment we are already on has nothing to switch to; `apply_switch`
+                // ignores an empty id, and a switched-to row is the machine we are on now.
+                let machine = groups[g].machine.clone();
+                if machine.id.is_empty() || self.fleet.env_id.as_deref() == Some(machine.id.as_str()) {
+                    self.fleet.focus = false;
+                    self.dirty = true;
+                    return;
+                }
+                self.apply_switch(&machine, None);
+            }
+            FleetRow::Section(_) | FleetRow::AgentMachine(_) => {}
+        }
+    }
+
+    /// Open the centered environment picker (`ctrl+x e`). Every machine in the fleet snapshot is
+    /// one row — the environment we are connected to first, then the remote machines — with its
+    /// status and chat count. The rail already shows those machines and their chats; this picker
+    /// is the switching surface, though `enter` on a remote rail chat switches too, through the
+    /// same `fleet_switch()` path.
+    pub fn open_env_picker(&mut self) {
+        let mut machines: Vec<RemoteMachine> = vec![RemoteMachine {
+            id: String::new(),
+            name: self.fleet.env.clone().unwrap_or_else(|| LOCAL_MACHINE.into()),
+            online: true,
+            error: None,
+        }];
+        // The same count the rail shows for the connected environment: the sessions the server
+        // reports, not the tabs opened here (which is 0 after a switch, hence "0 chats" beside a
+        // rail listing four).
+        let local_chats = self.local_chats().len();
+        if let Some(snapshot) = &self.fleet.snapshot {
+            // The connected environment has its own "current" row above; showing its snapshot row
+            // again is a duplicate, not a second environment to switch to.
+            machines.extend(snapshot.machines.iter().filter(|(m, _)| !self.fleet.is_current_env(m)).map(|(m, _)| m.clone()));
+        }
+        let mut opts = Vec::with_capacity(machines.len());
+        for (i, m) in machines.iter().enumerate() {
+            let (status, chats) = if i == 0 {
+                ("current".to_string(), local_chats)
+            } else {
+                let sessions = self
+                    .fleet
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.machines.iter().find(|(rm, _)| rm.id == m.id).map(|(_, v)| v.len()))
+                    .unwrap_or(0);
+                let status = if let Some(err) = &m.error {
+                    err.clone()
+                } else if m.online {
+                    "online".to_string()
+                } else {
+                    "offline".to_string()
+                };
+                (status, sessions)
+            };
+            let count = if chats == 1 { "1 chat".to_string() } else { format!("{chats} chats") };
+            let mut o = Opt::new(m.name.clone(), m.id.clone()).desc(format!("{status} · {count}"));
+            if i == 0 {
+                o.footer = Some("current".into());
+            }
+            opts.push(o);
+        }
+        let mut s = Select::new("Select environment", opts);
+        // A pure list: `j`/`k` move the selection instead of typing into a search field.
+        s.render_filter = false;
+        // Row zero is always the environment we are connected to (named after `fleet.env` once
+        // switched), so mark that one as current regardless of its display name.
+        s.current = Some(String::new());
+        s.hints = vec![("navigate".into(), "↑/↓ j/k".into()), ("switch".into(), "enter".into())];
+        // Hidden key actions: the generic select handler turns these into `Outcome::Action`, which
+        // `dialog_action` uses to move the cursor without touching any other picker's keybinds.
+        s.actions = vec![Action::key("j"), Action::key("k")];
+        let mut d = Dialog::select(ENV_PICKER_PURPOSE, s, Size::Medium);
+        d.centered = true;
+        self.open_dialog(d);
+    }
+
+    /// Activate one row of the environment picker. The option value is the machine id; an empty
+    /// id is "this machine" (nothing to switch to, so just close). A remote id goes through the
+    /// same `apply_switch` path the rail's `enter` used, so `Ok(None)`/`Err` keep their behavior.
+    pub(super) fn env_picker_select(&mut self, id: &str) {
+        if id.is_empty() {
+            self.dialogs.clear();
+            self.dirty = true;
+            return;
+        }
+        let machine = self
+            .fleet
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.machines.iter().find(|(m, _)| m.id == id).map(|(m, _)| m.clone()));
+        if let Some(m) = machine {
+            self.apply_switch(&m, None);
+        }
+        // `apply_switch` clears dialogs on a successful switch; close the picker in every other
+        // case too (no hook, `Ok(None)`, an error, or a stale id).
+        if self.dialogs.last().is_some_and(|d| d.purpose == ENV_PICKER_PURPOSE) {
+            self.dialogs.clear();
+        }
+        self.dirty = true;
+    }
+
+    /// Drop every piece of state that belongs to the server we just left. User preferences
+    /// (models, pins, prompt history, keybinds, config) are local and survive the move; anything
+    /// keyed by a session id from that server does not. In particular a stale tab id must not stay
+    /// open and let `ctrl+x l` route to a session that only exists on the old machine.
+    pub(super) fn clear_switched_state(&mut self) {
+        let dir = self.store.directory.clone();
+        self.store = crate::store::Store::new(&dir);
+        self.tabs.clear();
+        self.closed_tabs.clear();
+        self.views.clear();
+        // The transcript renderer caches rows by session id; without this a switch could show the
+        // old server's transcript under a new session id (or reuse it for a stale tab).
+        self.tcache = Default::default();
+        self.prompt_pulses.clear();
+        self.view_acked.clear();
+        self.view_retry = (None, 0);
+        self.title_generating.clear();
+        self.pending_actions.clear();
+        self.shell_output.clear();
+        self.drafts.clear();
+        self.terminal_lists.clear();
+        self.terminal_states.clear();
+        self.terminal_open = false;
+        self.link_lookups.clear();
+        self.notified.clear();
+        self.busy.clear();
+        self.session_search = Default::default();
+        self.open_sessions = Default::default();
+        self.diff = None;
+        self.panel = None;
+        self.stats = None;
+        self.composer = None;
+        self.selection = None;
+        self.copy_mode = None;
+        self.last_frame = None;
+        self.diff_cache.borrow_mut().clear();
+        self.previous_route = None;
+        self.fleet.selected = 0;
+        self.fleet.scroll = 0;
+        // A fetch started before the switch must not block the one that repopulates the machine we
+        // just left; its own completion is harmless (the snapshot is machine-level, not per-server).
+        self.fleet.loading = false;
+    }
+
+    /// Completion of the post-switch session fetch: put the new server's sessions in the store so
+    /// the rail's first group and `ctrl+x l` show that machine's chats. Kept separate from the
+    /// async call so the repopulation is exercised directly by tests without a runtime.
+    pub(super) fn adopt_switched_sessions(&mut self, sessions: Vec<SessionInfo>) {
+        for s in sessions {
+            self.store.remember(s);
+        }
+        self.dirty = true;
+    }
+
+    /// Move this TUI to another machine's environment: the client and the stored options move
+    /// to the endpoint the injected switch hook resolves — the machine's `url`, or an SSH
+    /// tunnel to the host running `rally serve` (`connection::Resolved`'s endpoint: `service`
+    /// is `None`, we own no child, and `standalone` stays `None`). The client's swappable Conn
+    /// moves every clone — the SSE stream included — to the new server at once.
+    ///
+    /// When the machine cannot be switched to from here (no hook, `Ok(None)`), the chat's
+    /// summary dialog is shown as before; a hook error toasts.
+    pub(super) fn apply_switch(&mut self, machine: &RemoteMachine, chat: Option<&FleetChat>) {
+        if machine.id.is_empty() {
+            return; // "this machine": there is no other environment to switch to
+        }
+        let Some(hook) = self.opts.switch_env.clone() else {
+            if let Some(chat) = chat {
+                self.open_remote_chat(machine, chat);
+            }
+            return;
+        };
+        match hook.resolve(machine) {
+            Ok(Some(endpoint)) => {
+                self.client.set_endpoint(&endpoint);
+                self.opts.url = endpoint.url;
+                self.opts.password = endpoint.password;
+                // The rail's first header names where the app is now, so a switch does not leave
+                // the vague "this machine" label pointing at a server that is somewhere else.
+                // Remember the id too: the snapshot keeps listing our own device as remote, and
+                // the id is how `fleet_groups_from` drops that duplicate row.
+                self.fleet.env = Some(machine.name.clone());
+                self.fleet.env_id = Some(machine.id.clone());
+                // Everything we knew came from the server we just left: drop its sessions,
+                // transcripts, tabs and per-session view state before showing the new one.
+                self.clear_switched_state();
+                // Views and dialogs from the old server do not survive the move: back to Home.
+                self.route = Route::Home;
+                self.dialogs.clear();
+                self.fleet.focus = false;
+                self.dirty = true;
+
+                // The snapshot was taken on the old machine: refresh it so the group for the
+                // machine we just left (the row that takes us back) shows its current chats.
+                self.fleet_refresh();
+
+                // The client's swappable Conn has already moved every clone — this one included —
+                // to the new endpoint, so this reads the machine we just switched to. The first
+                // call follows the parent's `session_list(&[])` shape; cursors cover a fleet with
+                // more sessions than the server's default page size (the relay forwards the query
+                // unchanged, so a bare call asks for 50).
+                let c = self.client.clone();
+                self.call(
+                    async move {
+                        let mut sessions: Vec<SessionInfo> = Vec::new();
+                        let mut params: Vec<(&str, String)> = Vec::new();
+                        for _ in 0..64 {
+                            let page = c.session_list(&params).await?;
+                            sessions.extend(page.data);
+                            match page.cursor.next {
+                                Some(cursor) => params = vec![("cursor", cursor)],
+                                None => break,
+                            }
+                        }
+                        Ok(sessions)
+                    },
+                    |app, sessions| app.adopt_switched_sessions(sessions),
+                );
+            }
+            // Nothing to switch to here: the chat's summary is still useful.
+            Ok(None) => {
+                if let Some(chat) = chat {
+                    self.open_remote_chat(machine, chat);
+                }
+            }
+            Err(e) => self.toast_error(&e),
+        }
+    }
+
+    /// The fleet rail's keys, while it is focused: arrows move through the chats, `enter`
+    /// switches the environment (or opens a local chat), `R` refreshes, `esc` (or the focus
+    /// binding again) gives the keyboard back. Everything else is swallowed, so a key meant for
+    /// the rail can never land in the prompt behind it.
+    pub fn fleet_key(&mut self, s: &crate::keymap::Stroke) -> bool {
+        if !self.fleet_rail() {
+            self.fleet.focus = false;
+            return false;
+        }
+        if !self.fleet.focus {
+            return false;
+        }
+        let kb = self.keybinds.clone();
+        if kb.match_command("fleet.focus", std::slice::from_ref(s)) == crate::keymap::Match::Full {
+            self.fleet.focus = false;
+            self.dirty = true;
+            return true;
+        }
+        // A leader sequence still belongs to the keymap: `fleet.focus` must be able to fire again,
+        // and every other binding keeps working while the rail has the keyboard.
+        if kb.is_leader(s) {
+            return false;
+        }
+        match s.name.as_str() {
+            "up" | "k" if !s.ctrl && !s.meta => self.fleet_move(-1),
+            "down" | "j" if !s.ctrl && !s.meta => self.fleet_move(1),
+            "return" if !s.shift && !s.meta => self.fleet_switch(),
+            "escape" | "q" => self.fleet.focus = false,
+            // `R`: an uppercase letter arrives as `r` with `shift` set (`stroke_from_event`).
+            "r" if s.shift && !s.ctrl && !s.meta => self.fleet_refresh(),
+            // Unmodified keys belong to the rail; a modified one keeps its global binding, so
+            // ctrl+c still quits and ctrl+p still opens the palette from here.
+            _ if !s.ctrl && !s.meta && !s.super_ && !s.hyper => {}
+            _ => return false,
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// The rail's status glyph: `!` approval, `?` question, the spinner while busy, `✗` a failed
+    /// chat, `•` a finished one, `·` idle.
+    fn fleet_dot(&self, st: &TabStatus, t: &Theme, bg: Rgba) -> (String, Rgba) {
+        let idle = tint(t.text.formfield.base, bg, 0.55);
+        match (st.attention, st.busy, st.unread) {
+            (Some("permission"), ..) => ("!".into(), t.accent(200)),
+            (Some(_), ..) => ("?".into(), t.accent(200)),
+            (_, true, _) => (if self.config.animations() { SPINNER_GLYPH.to_string() } else { "⠋".into() }, t.interactive(200)),
+            (_, _, Some("error")) => ("✗".into(), t.text.feedback.error.base),
+            (_, _, Some(_)) => ("•".into(), t.accent(200)),
+            _ => ("·".into(), idle),
+        }
+    }
+
+    /// The rail: an `environments` section (one row per machine, the connected one first), then an
+    /// `agents` section listing each machine's chats. Environments are what you switch to; agents
+    /// are what you open.
+    pub(super) fn draw_fleet_rail(&mut self, buf: &mut Buffer, area: Rect, t: &Theme, _delta: f64) {
+        let bg = t.background.raised.base;
+        fill(buf, area, bg.tui());
+        let w = area.width;
+        let compact = w < super::tabs::SESSION_TABS_COMPACT_BREAKPOINT;
+        let groups = self.fleet_groups();
+        let rows = fleet_rows(&groups);
+        let selectable = selectable_rows(&rows);
+        // Chat rows are still the ones `sync_fleet_selection` can point at (the active session).
+        let open_session = self.session_id().map(|s| self.store.root(s));
+        let active_chat = selectable
+            .iter()
+            .find(|&&r| match rows[r] {
+                FleetRow::Chat(g, c) => groups[g].chats[c].machine.is_none() && Some(groups[g].chats[c].id.as_str()) == open_session.as_deref(),
+                _ => false,
+            })
+            .copied();
+        let selected_bg = t.background.action.primary.selected;
+        let sel_row = selectable.get(self.fleet.selected.min(selectable.len().saturating_sub(1))).copied();
+        // One padding row at the top, as in the single-level rail.
+        let top = area.y + 1;
+        let visible = area.bottom().saturating_sub(top) as usize;
+        // Keep the selected row in view: it is what `enter` acts on next.
+        if let Some(row) = sel_row {
+            let scroll = self.fleet.scroll as usize;
+            if row < scroll {
+                self.fleet.scroll = row as u16;
+            } else if visible > 0 && row >= scroll + visible {
+                self.fleet.scroll = (row + 1 - visible) as u16;
+            }
+        }
+        let scroll = self.fleet.scroll as usize;
+        let lw = (w as usize).saturating_sub(2);
+        for (i, row) in rows.iter().enumerate().skip(scroll).take(visible.max(1)) {
+            let y = top + (i - scroll) as u16;
+            if y >= area.bottom() {
+                break;
+            }
+            match *row {
+                FleetRow::Machine(g) => {
+                    let m = &groups[g].machine;
+                    let selected = sel_row == Some(i);
+                    let is_current = m.id.is_empty() || self.fleet.env_id.as_deref() == Some(m.id.as_str());
+                    let rowbg = if selected { selected_bg } else { bg };
+                    if rowbg.a > 0 {
+                        fill(buf, Rect::new(area.x, y, w, 1), rowbg.tui());
+                    }
+                    let effective_bg = if rowbg.a > 0 { rowbg } else { bg };
+                    // `●` the environment we are on, `▾` another one we can switch to, `·` one
+                    // that did not answer.
+                    let (glyph, glyph_c) = if m.error.is_some() {
+                        ("·", tint(t.text.muted, effective_bg, 0.55))
+                    } else if is_current {
+                        ("●", t.accent(200))
+                    } else {
+                        ("▾", tint(t.text.muted, effective_bg, 0.55))
+                    };
+                    put(buf, area.x + 1, y, glyph, fg(glyph_c).bg(effective_bg.tui()), 1);
+                    let title_fg = if selected || is_current { t.text.base } else { t.text.muted };
+                    let mut st = fg(title_fg).bg(effective_bg.tui());
+                    if selected || is_current {
+                        st = st.add_modifier(Modifier::BOLD);
+                    }
+                    let tw = lw.saturating_sub(2);
+                    put(buf, area.x + 3, y, &locale::take_width(&m.name, tw), st, tw);
+                    if let Some(err) = &m.error {
+                        let x = area.x + 3 + sw(&m.name) as u16 + 1;
+                        put(buf, x, y, err, fg(t.text.feedback.error.base).bg(effective_bg.tui()), (area.right() as usize).saturating_sub(x as usize));
+                    }
+                }
+                FleetRow::Section(label) => {
+                    // A muted lowercase heading with a rule, like the reference layout.
+                    let st = fg(tint(t.text.muted, bg, 0.55)).bg(bg.tui());
+                    put(buf, area.x + 1, y, label, st.add_modifier(Modifier::BOLD), lw);
+                    let rule_x = area.x + 1 + sw(label) as u16 + 1;
+                    let rule_w = (area.right() as usize).saturating_sub(rule_x as usize + 1);
+                    if rule_w > 0 {
+                        let rule = "─".repeat(rule_w);
+                        put(buf, rule_x, y, &rule, fg(tint(t.text.muted, bg, 0.3)).bg(bg.tui()), rule_w);
+                    }
+                }
+                FleetRow::AgentMachine(g) => {
+                    // The machine a chat belongs to, muted and indented, above its chats.
+                    let m = &groups[g].machine;
+                    let st = fg(tint(t.text.muted, bg, 0.5)).bg(bg.tui());
+                    let tw = lw.saturating_sub(2);
+                    put(buf, area.x + 3, y, &locale::take_width(&m.name, tw), st, tw);
+                    // A machine that did not answer says why here, where its chats would be.
+                    if let Some(err) = &m.error {
+                        let x = area.x + 3 + sw(&m.name) as u16 + 1;
+                        put(buf, x, y, err, fg(t.text.feedback.error.base).bg(bg.tui()), (area.right() as usize).saturating_sub(x as usize));
+                    }
+                }
+                FleetRow::Chat(g, c) => {
+                    let chat = &groups[g].chats[c];
+                    let selected = sel_row == Some(i);
+                    let rowbg = if selected { selected_bg } else { bg };
+                    if rowbg.a > 0 {
+                        fill(buf, Rect::new(area.x, y, w, 1), rowbg.tui());
+                    }
+                    let effective_bg = if rowbg.a > 0 { rowbg } else { bg };
+                    let (dot, dot_c) = self.fleet_dot(&chat.status, t, effective_bg);
+                    // Chats are indented two cells under their machine's name.
+                    let x = area.x + 3;
+                    put(buf, x, y, &dot, fg(dot_c).bg(effective_bg.tui()), 1);
+                    let title_fg = if selected { t.text.base } else { t.text.muted };
+                    let mut st = fg(title_fg).bg(effective_bg.tui());
+                    if selected {
+                        st = st.add_modifier(Modifier::BOLD);
+                    }
+                    let suffix = fleet_suffix(chat);
+                    let suffix_w = if compact { 0 } else { sw(&suffix) };
+                    let reserve = if suffix_w > 0 && suffix_w + SUFFIX_MIN_TITLE < w as usize { suffix_w + 1 } else { 0 };
+                    let tw = (w as usize).saturating_sub(4 + reserve);
+                    put(buf, x + 2, y, &locale::take_width(&chat.title, tw), st, tw);
+                    if reserve > 0 {
+                        let sx = (area.right() as usize - suffix_w - 1) as u16;
+                        put(buf, sx, y, &suffix, fg(tint(t.text.muted, effective_bg, 0.35)).bg(effective_bg.tui()), suffix_w);
+                    }
+                    // A local row is a tab id the mouse can open; a remote chat is informational
+                    // (its `enter` switches through `fleet_switch`, not this hit test).
+                    if chat.machine.is_none() {
+                        self.tab_hits.push((Rect::new(area.x, y, w, 1), Some(chat.id.clone())));
+                    }
+                    // The chat the app is actually on keeps a marker, so a switch does not lose it.
+                    if active_chat == Some(i) && !selected {
+                        let mx = area.right().saturating_sub(2);
+                        put(buf, mx, y, "•", fg(t.accent(200)).bg(effective_bg.tui()), 1);
+                    }
+                }
+            }
+        }
+        if self.resizing == Some(super::tabs::Resizing::Rail) {
+            for yy in area.top()..area.bottom() {
+                buf[(area.right() - 1, yy)].set_bg(t.background.raised.high.tui());
+            }
+        }
+    }
+
+    /// Another machine's chat, read-only: the summary the peer reported, with the banner that says
+    /// where it lives. Sending to it is phase C, so there is no prompt here.
+    fn open_remote_chat(&mut self, machine: &RemoteMachine, chat: &FleetChat) {
+        let t = self.theme().clone();
+        // The banner is wrapped, so it occupies one row per wrapped line: flattening the wrap
+        // back into a single `SLine` would clip every row after the first and drop the end of
+        // the sentence (including the machine name, on a long one).
+        let mut lines: Vec<SLine> = wrap(
+            &[
+                seg("Read-only: ", fg(t.text.feedback.warning.base)),
+                seg(format!("this chat lives on {}, another machine. Replying from here comes in a later phase.", machine.name), fg(t.text.muted)),
+            ],
+            DIALOG_WIDTH,
+            Wrap::Word,
+        )
+        .into_iter()
+        .map(SLine::new)
+        .collect();
+        lines.push(SLine::blank());
+        let mut row = |label: &str, value: String| {
+            lines.push(SLine::new(clip(&[seg(format!("{label:<10}"), fg(t.text.muted)), seg(value, fg(t.text.base))], DIALOG_WIDTH)));
+        };
+        row("Machine", machine.name.clone());
+        row("Model", chat.model.clone().unwrap_or_else(|| "—".into()));
+        row("Cost", locale::usd(chat.cost));
+        let status = match (&chat.status.attention, chat.status.busy, chat.status.unread) {
+            (Some("permission"), ..) => "waiting for approval",
+            (Some(_), ..) => "waiting for an answer",
+            (_, true, _) => "working",
+            (_, _, Some("error")) => "failed",
+            (_, _, Some(_)) => "finished",
+            _ => "idle",
+        };
+        row("Status", status.into());
+        row("Session", chat.id.clone());
+        if !chat.pending.is_empty() {
+            lines.push(SLine::blank());
+            for p in &chat.pending {
+                let mut text = format!("{} {}", p.action, p.resources.join(" "));
+                if let Some(agent) = &p.agent {
+                    text.push_str(&format!(" ({agent})"));
+                }
+                lines.push(SLine::new(clip(&[seg("pending    ", fg(t.text.feedback.warning.base)), seg(text, fg(t.text.base))], DIALOG_WIDTH)));
+            }
+        }
+        self.open_dialog(Dialog::new("fleet-chat", Body::Text(Box::new(TextDialog::new(chat.title.clone(), lines)))));
+    }
+}
+
+/// Another machine's row for the rail.
+fn remote_chat(machine: &RemoteMachine, rs: &RemoteSession) -> FleetChat {
+    FleetChat {
+        id: rs.session.id.clone(),
+        machine: Some(machine.id.clone()),
+        title: rs.session.display_title(),
+        model: rs.session.model.as_ref().map(model_short),
+        cost: rs.session.cost,
+        status: remote_status(rs),
+        pending: rs.pending.clone(),
+    }
+}

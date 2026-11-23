@@ -1,0 +1,46 @@
+[package]
+name = "rally-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rally-util = { path = "../rally-util" }
+rally-schema = { path = "../rally-schema" }
+rally-persistent-pty = { path = "../rally-persistent-pty" }
+tokio.workspace = true
+indexmap.workspace = true
+sha2.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+ignore.workspace = true
+globset.workspace = true
+similar.workspace = true
+regex.workspace = true
+base64.workspace = true
+mime_guess.workspace = true
+which.workspace = true
+parking_lot.workspace = true
+url.workspace = true
+rand.workspace = true
+chrono.workspace = true
+bytes.workspace = true
+unicode-normalization = "0.1"
+unicode-segmentation.workspace = true
+libc = "0.2"
+fancy-regex = "0.14"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects"] }
+
+[dev-dependencies]
+tempfile = "3"
+rally-persistent-pty = { path = "../rally-persistent-pty", features = ["testing"] }

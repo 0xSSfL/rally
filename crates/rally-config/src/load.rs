@@ -1,0 +1,407 @@
+//! Loading the ordered entry list (`core/src/config.ts` `load`, `parseInfo`, `loadFile`).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use crate::decode::Decode;
+use crate::discovery::{self, LOAD_ORDER, Options, Sources, WRITE_NAME};
+use crate::normalize::{NormalizeResult, normalize};
+use crate::schema::{Entry, Info};
+
+/// Fatal location load errors (a defect upstream; the previous config stays active on reload).
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    /// Read error other than NotFound / PermissionDenied.
+    #[error("failed to read {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+impl LoadError {
+    /// The named error a failed location load reports.
+    pub fn to_named_error(&self) -> Value {
+        match self {
+            LoadError::Io { path, source } => serde_json::json!({
+                "name": "UnknownError",
+                "data": { "message": format!("failed to read {}: {}", path.display(), source) },
+            }),
+        }
+    }
+}
+
+/// TUI rendering of a `ConfigInvalidError`
+/// (`Configuration is invalid at <path>: <message>` + `↳ <issue> <path>` lines).
+pub fn format_invalid(path: &str, message: Option<&str>, issues: &[(String, Vec<String>)]) -> String {
+    let mut out = String::from("Configuration is invalid");
+    if !path.is_empty() && path != "config" {
+        out.push_str(&format!(" at {path}"));
+    }
+    if let Some(m) = message {
+        out.push_str(&format!(": {m}"));
+    }
+    for (message, path) in issues {
+        out.push_str(&format!("\n↳ {} {}", message, path.join(".")));
+    }
+    out
+}
+
+/// A registered wellknown (remote organization) source, as provided by the core.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WellKnownEntry {
+    pub origin: String,
+    pub integration_id: String,
+}
+
+/// Implemented by the core: wellknown manifest resolution, credentials and caching.
+#[async_trait::async_trait]
+pub trait WellKnown: Send + Sync {
+    /// Registered sources (`wellknown.entries()`).
+    async fn entries(&self) -> anyhow::Result<Vec<WellKnownEntry>>;
+    /// `{ [manifest.auth.env]: key }` when the latest credential is a `key` credential.
+    async fn variables(&self, entry: &WellKnownEntry) -> Option<HashMap<String, String>>;
+    /// Resolve (and cache) the configs for a source.
+    async fn resolve(&self, entry: &WellKnownEntry, variables: &HashMap<String, String>) -> anyhow::Result<Vec<Value>>;
+    /// Last successfully resolved configs for an origin.
+    async fn cached(&self, origin: &str) -> Vec<Value>;
+    /// Drops the last resolved configs of an origin while keeping the source registered (`clearCached`).
+    async fn clear_cached(&self, origin: &str);
+}
+
+fn warn(source: &str, path: &str, kind: &str, action: &str) {
+    tracing::warn!(source = %source, path = %path, kind = %kind, action = %action, "configuration normalization diagnostic");
+}
+
+fn debug(source: &str, path: &str, kind: &str, action: &str) {
+    tracing::debug!(source = %source, path = %path, kind = %kind, action = %action, "configuration normalization diagnostic");
+}
+
+/// `parseInfo(text, source)`: JSONC parse → normalize (logging diagnostics) → final decode.
+pub fn parse_info(text: &str, source: &str) -> Option<Info> {
+    let Ok(input) = rally_util::jsonc::parse(text) else {
+        warn(source, "$", "invalid", "rejected malformed JSON or JSONC document");
+        return None;
+    };
+    let result = normalize(&input);
+    // Every reload repeats the routine notes on a config that loads. A rejected config or a dropped malformed
+    // setting is the user's to fix, so those stay warnings (2.2.7).
+    let rejected = !matches!(result, NormalizeResult::Normalized { .. });
+    for d in result.diagnostics() {
+        let log = if rejected || d.kind.as_str() == "invalid" { warn } else { debug };
+        log(source, &d.log_path(), d.kind.as_str(), d.message);
+    }
+    let NormalizeResult::Normalized { encoded, .. } = result else { return None };
+    let info = Info::decode(&encoded);
+    if info.is_none() {
+        warn(source, "$", "invalid", "rejected canonical configuration after final validation");
+    }
+    info
+}
+
+/// Read a file, treating NotFound / PermissionDenied as absent.
+pub fn read_safe(path: &Path) -> Result<Option<String>, LoadError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => Ok(None),
+        // A directory or other non-file at a candidate path behaves like an unreadable file.
+        Err(e) if e.kind() == std::io::ErrorKind::IsADirectory => Ok(None),
+        Err(e) => Err(LoadError::Io { path: path.to_path_buf(), source: e }),
+    }
+}
+
+/// `loadFile`: read → `{env:}`/`{file:}` substitution → parseInfo → Document.
+pub fn load_file(path: &Path) -> Result<Option<Entry>, LoadError> {
+    let Some(text) = read_safe(path)? else { return Ok(None) };
+    let source = path.to_string_lossy().to_string();
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    let substituted =
+        rally_util::variable::substitute(rally_util::variable::Input { text: &text, dir, source: &source, env: None });
+    Ok(parse_info(&substituted, &source).map(|info| Entry::Document { path: Some(path.to_path_buf()), info, integration: None, wellknown: None }))
+}
+
+/// `loadDirectory`: the read-only opencode fallbacks first, then rally's own files, then
+/// `Directory`. Later entries win, so rally's config is authoritative when both exist.
+pub fn load_directory(directory: &Path) -> Result<Vec<Entry>, LoadError> {
+    let mut out = Vec::new();
+    for name in LOAD_ORDER {
+        if let Some(entry) = load_file(&directory.join(name))? {
+            out.push(entry);
+        }
+    }
+    out.push(Entry::Directory { path: directory.to_path_buf() });
+    Ok(out)
+}
+
+/// `Config.loadPreferences`: a macOS MDM managed preferences plist converted with
+/// `plutil -convert json -o - <plist>` (10 s), MDM payload metadata stripped.
+pub async fn load_preferences(plist: &Path) -> Vec<Entry> {
+    let source = plist.to_string_lossy().to_string();
+    let run = tokio::process::Command::new("plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(plist)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(10), run).await {
+        Ok(Ok(output)) if output.status.success() => output.stdout,
+        _ => {
+            tracing::warn!(source = %source, "failed to convert managed preferences");
+            return vec![];
+        }
+    };
+    let text = crate::discovery::strip_preference_metadata(&String::from_utf8_lossy(&output));
+    let dir = plist.parent().unwrap_or(Path::new("/"));
+    let text = rally_util::variable::substitute(rally_util::variable::Input { text: &text, dir, source: &source, env: None });
+    parse_info(&text, &source)
+        .map(|info| Entry::Document { path: Some(plist.to_path_buf()), info, integration: None, wellknown: None })
+        .into_iter()
+        .collect()
+}
+
+/// Inline content (`OPENCODE_CONFIG_CONTENT`) document; `{file:}` base dir = location directory.
+pub fn load_content(content: &str, directory: &Path) -> Result<Option<Entry>, LoadError> {
+    let source = "OPENCODE_CONFIG_CONTENT";
+    let text =
+        rally_util::variable::substitute(rally_util::variable::Input { text: content, dir: directory, source, env: None });
+    Ok(parse_info(&text, source).map(|info| Entry::Document { path: None, info, integration: None, wellknown: None }))
+}
+
+/// Location config loader.
+#[derive(Clone)]
+pub struct Loader {
+    /// Global config directory `G`.
+    pub global_config: PathBuf,
+    /// `Global.home`.
+    pub home: PathBuf,
+    /// Location working directory `D`.
+    pub directory: PathBuf,
+    pub options: Options,
+    pub wellknown: Option<Arc<dyn WellKnown>>,
+    /// Documents integration connections contribute (`Config.integration`), such as the OpenCode Console's.
+    pub integrations: Vec<Entry>,
+}
+
+impl Loader {
+    pub fn new(global: &rally_util::global::Global, directory: impl Into<PathBuf>, options: Options) -> Loader {
+        Loader {
+            global_config: global.config.clone(),
+            home: global.home.clone(),
+            directory: directory.into(),
+            options,
+            wellknown: None,
+            integrations: Vec::new(),
+        }
+    }
+
+    /// Load these integration documents right after managed policies (`Config.integration`).
+    pub fn with_integrations(mut self, integrations: Vec<Entry>) -> Loader {
+        self.integrations = integrations;
+        self
+    }
+
+    pub fn with_wellknown(mut self, wellknown: Arc<dyn WellKnown>) -> Loader {
+        self.wellknown = Some(wellknown);
+        self
+    }
+
+    pub fn discover(&self) -> Sources {
+        discovery::discover(&self.global_config, &self.home, &self.directory, &self.options)
+    }
+
+    /// Wellknown documents (lowest priority), each tagged with the origin that delivered it
+    /// (`ConfigIntegration.WellKnownDocument`), grouped by origin.
+    pub async fn load_wellknown(&self) -> Result<Vec<(String, Vec<Entry>)>, LoadError> {
+        let Some(wellknown) = &self.wellknown else { return Ok(vec![]) };
+        let entries = match wellknown.entries().await {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to discover wellknown config");
+                return Ok(vec![]);
+            }
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let mut documents = Vec::new();
+            let variables = wellknown.variables(&entry).await;
+            let configs = match &variables {
+                Some(vars) => match wellknown.resolve(&entry, vars).await {
+                    Ok(configs) => configs,
+                    Err(error) => {
+                        tracing::warn!(source = %entry.origin, error = %error, "failed to load wellknown config");
+                        wellknown.cached(&entry.origin).await
+                    }
+                },
+                // Logging out drops the saved remote config, so the source supplies nothing until a fresh fetch
+                // succeeds (2.2.7).
+                None => {
+                    wellknown.clear_cached(&entry.origin).await;
+                    Vec::new()
+                }
+            };
+            for config in configs {
+                let text = serde_json::to_string(&config).unwrap_or_default();
+                let substituted = rally_util::variable::substitute(rally_util::variable::Input {
+                    text: &text,
+                    dir: Path::new(&entry.origin),
+                    source: &entry.origin,
+                    env: variables.as_ref(),
+                });
+                if let Some(info) = parse_info(&substituted, &entry.origin) {
+                    documents.push(Entry::Document { path: None, info, integration: None, wellknown: Some(entry.origin.clone()) });
+                }
+            }
+            out.push((entry.origin.clone(), documents));
+        }
+        Ok(out)
+    }
+
+    /// `Config.load(sources)`: managed policies, wellknown, global dir, explicit, direct, `.opencode`
+    /// dirs, content, then managed settings.
+    pub async fn load(&self, sources: &Sources) -> Result<Vec<Entry>, LoadError> {
+        // Managed settings load last so they override everything, and MDM preferences outrank the
+        // system directory as in V1. Policies evaluate in reverse load order, so managed policies split
+        // off and load first to keep final file-based authority.
+        let mut managed = match sources.system.as_ref().filter(|s| s.present) {
+            Some(system) => load_directory(&system.path)?,
+            None => vec![],
+        };
+        if let Some(plist) = &sources.preferences {
+            managed.extend(load_preferences(plist).await);
+        }
+        let mut managed_policies: Vec<Entry> = managed
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Document { path, info, .. } if info.policies.is_some() => Some(Entry::Document {
+                    path: path.clone(),
+                    info: Info { policies: info.policies.clone(), ..Default::default() },
+                    integration: None,
+                    wellknown: None,
+                }),
+                _ => None,
+            })
+            .collect();
+        managed_policies.reverse();
+        let managed_settings: Vec<Entry> = managed
+            .into_iter()
+            .map(|entry| match entry {
+                Entry::Document { path, mut info, integration, wellknown } if info.policies.is_some() => {
+                    info.policies = None;
+                    Entry::Document { path, info, integration, wellknown }
+                }
+                other => other,
+            })
+            .collect();
+        // `integration.use` decides whether an integration may supply anything. Only managed policies can withhold
+        // the documents an integration delivers, so a project file can never strip the Console document carrying org
+        // policy. A withheld document keeps its policies, so denying an integration never lifts the restrictions it
+        // carries.
+        let lockdown = crate::policy::statements(&managed_policies);
+        let withhold = |entry: Entry| match entry {
+            Entry::Document { path, info, integration, wellknown } => Entry::Document {
+                path,
+                info: Info { policies: info.policies, ..Default::default() },
+                integration,
+                wellknown,
+            },
+            other => other,
+        };
+        let integrated: Vec<Entry> = self
+            .integrations
+            .iter()
+            .cloned()
+            .map(|entry| {
+                let denied = entry.integration().is_some_and(|source| {
+                    crate::policy::integration_denied(&lockdown, &source.integration_id, source.account.as_deref())
+                });
+                if denied { withhold(entry) } else { entry }
+            })
+            .collect();
+        let wellknown: Vec<Entry> = self
+            .load_wellknown()
+            .await?
+            .into_iter()
+            .flat_map(|(origin, documents)| {
+                let denied = crate::policy::integration_denied(&lockdown, &origin, None);
+                documents.into_iter().map(move |d| if denied { withhold(d) } else { d })
+            })
+            .collect();
+        // Integration documents load right after managed policies: every remote, user, and project layer
+        // overrides their settings, and since policies evaluate earliest-loaded first, only managed policies
+        // outrank theirs.
+        Ok([managed_policies, integrated, wellknown, self.load_local(sources)?, managed_settings].concat())
+    }
+
+    /// Wellknown-less, managed-less local entries, in priority order.
+    pub fn load_local(&self, sources: &Sources) -> Result<Vec<Entry>, LoadError> {
+        let mut direct = Vec::new();
+        for file in &sources.direct {
+            if let Some(entry) = load_file(file)? {
+                direct.push(entry);
+            }
+        }
+        let explicit = match &sources.explicit {
+            Some(file) => load_file(file)?.into_iter().collect(),
+            None => vec![],
+        };
+        let content = match &self.options.content {
+            Some(content) => load_content(content, &self.directory)?.into_iter().collect(),
+            None => vec![],
+        };
+        let global = match &sources.global {
+            Some(dir) => load_directory(dir)?,
+            None => vec![],
+        };
+        let mut project = Vec::new();
+        for root in sources.project.iter().filter(|r| r.present) {
+            project.extend(load_directory(&root.path)?);
+        }
+        Ok([global, explicit, direct, project, content].concat())
+    }
+
+    /// Discover and load in one step.
+    pub async fn entries(&self) -> Result<(Sources, Vec<Entry>), LoadError> {
+        let sources = self.discover();
+        let entries = self.load(&sources).await?;
+        Ok((sources, entries))
+    }
+}
+
+/// Reload decision: publish `config.updated` only when entries or compatibility roots changed.
+pub fn changed(previous: (&Sources, &[Entry]), next: (&Sources, &[Entry])) -> bool {
+    previous.1 != next.1 || previous.0.claude != next.0.claude || previous.0.agents != next.0.agents
+}
+
+/// `PATCH /api/experimental/config` (`Config.update`): set or remove `shell` in rally's own
+/// `<dir>/rally.json`, preserving comments. The opencode names are read-only fallbacks and are
+/// never written. `directory` is the initial global dir (or `Global.config`). Returns the path.
+pub fn update_shell(directory: &Path, shell: Option<&str>) -> std::io::Result<PathBuf> {
+    let file = directory.join(WRITE_NAME);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => {
+            "{}\n".to_string()
+        }
+        Err(e) => return Err(e),
+    };
+    let value = shell.map(|s| Value::String(s.to_string()));
+    let edits = crate::jsonc_edit::modify(
+        &text,
+        &[crate::jsonc_edit::Segment::from("shell")],
+        value.as_ref(),
+        &crate::jsonc_edit::ModifyOptions::formatted(),
+    )
+    .map_err(std::io::Error::other)?;
+    let updated = crate::jsonc_edit::apply_edits(&text, &edits).map_err(std::io::Error::other)?;
+    let updated = if updated.ends_with('\n') { updated } else { format!("{updated}\n") };
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&file, updated)?;
+    Ok(file)
+}

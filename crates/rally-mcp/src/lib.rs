@@ -1,15 +1,32 @@
-pub mod auth;
-pub mod client;
-pub mod oauth;
-pub mod protocol;
-pub mod tool;
-pub mod transport;
+//! MCP (Model Context Protocol) client for the opencode Rust port.
+//!
+//! Port of `packages/core/src/mcp/**` plus the parts of `@modelcontextprotocol/client@2.0.0`
+//! that upstream relies on. See `README.md` for the public API.
 
-pub use client::{
-    McpClient, McpClientError, McpClientRegistry, McpServerConfig, McpStatus,
-    MCP_TOOLS_CHANGED_EVENT,
+pub mod cli;
+pub mod config;
+pub mod connection;
+pub mod error;
+pub mod events;
+pub mod jsonrpc;
+pub mod link;
+pub mod manager;
+pub mod naming;
+pub mod oauth;
+pub mod pool;
+pub mod protocol;
+pub mod tool_check;
+pub mod transport;
+pub mod types;
+
+pub use config::{
+    LocalConfig, McpSection, OAuthConfig, OAuthSetting, Protocol, RemoteConfig, ServerConfig, TimeoutConfig,
+    apply_codemode_defaults, merge_documents,
 };
-pub use oauth::{AuthStatus, McpOAuthConfig, McpOAuthManager, OAuthError, OAuthRegistry};
-pub use protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
-pub use tool::{McpTool, McpToolRegistry};
-pub use transport::{HttpTransport, McpTransport, SseTransport, StdioTransport};
+pub use connection::{ConnectError, Connection};
+pub use error::McpError;
+pub use manager::{ManagerError, ManagerOptions, McpManager};
+pub use pool::McpPool;
+pub use oauth::{AuthorizeHandle, McpCredentialStore, MemoryCredentialStore, StoredCredential};
+pub use protocol::ElicitationHandler;
+pub use types::*;
