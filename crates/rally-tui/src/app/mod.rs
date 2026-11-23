@@ -336,6 +336,10 @@ pub struct App {
     pub update: update::UpdateUi,
     pub tab_menu: Option<tabs::TabMenu>,
     pub rail_pref: u16,
+    /// Is the left rail sized from its content (`true`, the default) rather than from
+    /// [`App::rail_pref`]? Dragging the handle stores a manual width and turns this off; a
+    /// double-click on the handle turns it back on. Persisted in the `layout` keyed store.
+    pub rail_auto: bool,
     pub rail_scroll: u16,
     pub resizing: Option<tabs::Resizing>,
     pub last_handle_click: Option<Instant>,
@@ -505,6 +509,7 @@ impl App {
             render_rev: 0,
             tab_menu: None,
             rail_pref: tabs::SESSION_SIDEBAR_WIDTH,
+            rail_auto: true,
             rail_scroll: 0,
             resizing: None,
             last_handle_click: None,
@@ -560,6 +565,14 @@ impl App {
         if let Some(w) = layout.as_ref().and_then(|v| v.get("verticalTabsWidth").and_then(|w| w.as_u64())) {
             app.rail_pref = w as u16;
         }
+        // The rail auto-sizes to its content unless the user dragged it to a width of their own.
+        // An older store has no `verticalTabsWidthAuto`, and a stored width used to mean "manual",
+        // so absence keeps the width it already loaded.
+        if let Some(auto) = layout.as_ref().and_then(|v| v.get("verticalTabsWidthAuto").and_then(|a| a.as_bool())) {
+            app.rail_auto = auto;
+        } else if app.rail_pref != tabs::SESSION_SIDEBAR_WIDTH {
+            app.rail_auto = false;
+        }
         app.pane_pref = layout.as_ref().and_then(|v| v.get("paneWidth").or_else(|| v.get("terminalWidth")).and_then(|w| w.as_u64())).map(|w| w as u16);
         app
     }
@@ -614,6 +627,15 @@ impl App {
 
     pub fn info(&mut self, msg: &str) {
         self.toast(Toast::new("info", msg));
+    }
+
+    /// Is the server the TUI talks to running on this machine?
+    ///
+    /// Neither half is enough alone: `opts.local_server` is the *launch* flag and stays `true` after an environment
+    /// switch (so a remote peer would still be treated as local), while `fleet.env.is_none()` is also true for
+    /// `--server http://other`, which is remote without ever switching. Both must hold.
+    pub fn on_this_machine(&self) -> bool {
+        self.opts.local_server && self.fleet.env.is_none()
     }
 
     // ---- derived state -----------------------------------------------------
@@ -1511,6 +1533,7 @@ impl App {
             self.dirty = true;
         }
         self.turn_tick();
+        self.fleet_tick();
         if self.theme_needs_reload() {
             self.reload_theme();
         }

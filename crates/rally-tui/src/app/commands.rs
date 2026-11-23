@@ -92,7 +92,7 @@ pub fn settings() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>, 
     v.push(("Input", "Image previews", "prompt.image_preview", a, b, json!(false)));
     v.push(("Input", "Leader timeout", "leader.timeout", vec![], vec![], json!(2000)));
     let (a, b) = onoff();
-    v.push(("Alerts", "Notifications", "attention.notifications", a, b, json!(false)));
+    v.push(("Alerts", "Notifications", "attention.notifications", a, b, json!(true)));
     let (a, b) = onoff();
     v.push(("Alerts", "Sounds", "attention.sound", a, b, json!(false)));
     v.push(("Alerts", "Volume", "attention.volume", vec![], vec![], json!(0.4)));

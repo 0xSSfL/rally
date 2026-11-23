@@ -2,7 +2,8 @@
 //! with its chats, while the centered `ctrl+x e` picker is the switching surface. Also covers
 //! failures that stay contained, the attention dot, the wire contract and the rail's width gate.
 
-use super::fleet::{chat_rows, fleet_rows, selectable_rows, parse_fleet_machine, remote_status, Fleet, FleetRow, FleetSnapshot, FleetSource, LOCAL_MACHINE, PendingPermission, RemoteMachine, RemoteSession, SwitchHook};
+use super::fleet::{chat_rows, fleet_rows, fleet_content_width, selectable_rows, parse_fleet_machine, remote_status, Fleet, FleetChat, FleetRow, FleetSnapshot, FleetSource, MachineGroup, LOCAL_MACHINE, FLEET_RAIL_MIN_WIDTH, PendingPermission, RemoteMachine, RemoteSession, SwitchHook};
+use super::tabs::{TabStatus, SESSION_CONTENT_MIN_WIDTH, SESSION_SIDEBAR_MAX_WIDTH};
 use super::tests::{app, render, session};
 use super::*;
 use crate::api::types::{ModelRef, SessionTime};
@@ -46,7 +47,9 @@ fn remote(id: &str, title: &str, pending: Vec<PendingPermission>) -> RemoteSessi
             model: Some(ModelRef { id: "deepseek-v4.1-flash-free".into(), provider_id: "100milionseek".into(), variant: None }),
             cost: 0.42,
             location: LocationRef { directory: "/srv/app".into(), workspace_id: None },
-            time: SessionTime { created: 1, updated: 2, idle: Some(2), ..Default::default() },
+            // Idle 2, viewed 0: the peer reported a finished turn nobody has read, which is what
+            // keeps these chats on the rail (`FleetChat::is_active`).
+            time: SessionTime { created: 1, updated: 2, idle: Some(2), viewed: Some(0), ..Default::default() },
             ..Default::default()
         },
         pending,
@@ -143,11 +146,22 @@ fn the_rail_shows_local_first_then_every_machine_and_the_picker_lists_them_all()
         FleetRow::Section("agents"),
         FleetRow::AgentMachine(0),
         FleetRow::Chat(0, 0),
+        // The model and cost now sit on their own line under the chat, never selectable.
+        FleetRow::ChatMeta(0, 0),
         FleetRow::AgentMachine(1),
         FleetRow::Chat(1, 0),
+        FleetRow::ChatMeta(1, 0),
         FleetRow::AgentMachine(2),
         FleetRow::Chat(2, 0),
+        FleetRow::ChatMeta(2, 0),
     ]);
+    // Only environments and chats are selections: a meta line is context for the chat above it.
+    let selectable = selectable_rows(&fleet_rows(&groups));
+    assert_eq!(selectable.len(), 6, "three environments and three chats");
+    assert!(
+        !selectable.iter().any(|&i| matches!(fleet_rows(&groups)[i], FleetRow::ChatMeta(..))),
+        "a model subline is never a selection"
+    );
 
     // The explicit-snapshot merge (also used by the refresh's transition alerts) is the same.
     let merged = a.fleet_groups_from(a.fleet.snapshot.as_ref());
@@ -316,7 +330,8 @@ fn after_switching_the_rail_lists_the_connected_servers_sessions() {
         a.store.remember(SessionInfo {
             id: id.into(),
             title: Some(title.into()),
-            time: SessionTime { updated, ..Default::default() },
+            // Finished and not read yet: that is what keeps a chat on the active-only rail.
+            time: SessionTime { updated, idle: Some(updated), ..Default::default() },
             ..Default::default()
         });
     }
@@ -325,7 +340,7 @@ fn after_switching_the_rail_lists_the_connected_servers_sessions() {
         id: "ses_child".into(),
         parent_id: Some("ses_a".into()),
         title: Some("Child session".into()),
-        time: SessionTime { updated: 99, ..Default::default() },
+        time: SessionTime { updated: 99, idle: Some(99), ..Default::default() },
         ..Default::default()
     });
 
@@ -333,6 +348,9 @@ fn after_switching_the_rail_lists_the_connected_servers_sessions() {
     assert_eq!(groups[0].machine.name, "scraping");
     assert_eq!(groups[0].chats.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["ses_a", "ses_b"], "root sessions only, newest first");
     assert!(groups[0].chats.iter().all(|c| c.machine.is_none()), "the switched server's chats are local rows");
+    // The unfiltered merge (the alert diff's input, and the picker's total) still holds both.
+    let all = a.fleet_groups_from(a.fleet.snapshot.as_ref());
+    assert_eq!(all[0].chats.len(), 2);
 }
 
 #[test]
@@ -411,7 +429,7 @@ fn after_switching_the_rail_has_one_group_and_loads_the_new_servers_sessions() {
         .map(|(i, id)| SessionInfo {
             id: (*id).into(),
             title: Some(format!("Scraping chat {}", i + 1)),
-            time: SessionTime { updated: 20 - i as i64, ..Default::default() },
+            time: SessionTime { updated: 20 - i as i64, idle: Some(20 - i as i64), ..Default::default() },
             ..Default::default()
         })
         .collect();
@@ -430,7 +448,8 @@ fn a_store_session_without_a_tab_is_listed_and_can_be_opened() {
     a.store.remember(SessionInfo {
         id: "ses_imported".into(),
         title: Some("Ship the migration".into()),
-        time: SessionTime { updated: 50, ..Default::default() },
+        // Finished and not read: an active chat, so it is on the rail and can be opened.
+        time: SessionTime { updated: 50, idle: Some(50), ..Default::default() },
         ..Default::default()
     });
     assert!(!a.tabs.iter().any(|id| id == "ses_imported"));
@@ -568,6 +587,23 @@ fn picker_switch_works_for_a_machine_with_no_chats() {
 }
 
 #[test]
+fn switching_to_a_machine_adopts_a_directory_that_machine_reported() {
+    let mut a = seeded();
+    a.opts.directory = "/home/me/project".into();
+    a.client.directory = "/home/me/project".into();
+    let groups = a.fleet_groups();
+    let machine = groups[1].machine.clone();
+    let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    a.opts.switch_env = Some(switch_hook(None, &requested));
+    a.apply_switch(&machine, None);
+    // The fixture's chat on scraping lives in /srv/app. Every later request must use a path
+    // that machine has, not the directory this PC was launched in.
+    assert_eq!(a.opts.directory, "/srv/app");
+    assert_eq!(a.client.directory, "/srv/app");
+    assert_eq!(a.store.directory, "/srv/app");
+}
+
+#[test]
 fn esc_dismisses_the_picker_without_switching() {
     let mut a = seeded();
     let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -689,6 +725,49 @@ fn the_rail_paints_under_horizontal_tabs() {
 }
 
 #[test]
+fn the_rail_never_shows_an_empty_agents_section() {
+    // Nothing is running, waiting or unread on either machine: only the environment list is left.
+    let mut a = seeded();
+    let read = |id: &str, title: &str| {
+        let mut s = remote(id, title, vec![]);
+        s.session.time.viewed = Some(s.session.time.idle.unwrap_or(0));
+        s
+    };
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![machine("dev_b", "scraping", vec![read("ses_r1", "Done and read")]), machine("dev_c", "build box", vec![])],
+    });
+    // The local fixture tab is open, so `ses_test` stays active; drop it to test an all-quiet rail.
+    a.tabs.clear();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        // Finished and read: inactive.
+        time: SessionTime { updated: 3, idle: Some(3), viewed: Some(3), ..Default::default() },
+        ..Default::default()
+    });
+
+    let groups = a.fleet_groups();
+    assert!(groups.iter().all(|g| g.chats.is_empty()), "{groups:?}");
+    let rows = fleet_rows(&groups);
+    assert_eq!(rows, vec![FleetRow::Section("environments"), FleetRow::Machine(0), FleetRow::Machine(1), FleetRow::Machine(2)], "no agents heading and no machine headers");
+    let joined = render(&mut a, 120, 30).join("\n");
+    assert!(joined.contains("environments"), "{joined}");
+    assert!(!joined.contains("agents ─"), "an empty agents section is not drawn:\n{joined}");
+    assert!(!joined.contains("Done and read"), "a read chat is not on the rail:\n{joined}");
+
+    // One chat starts waiting: the heading and only that machine's header come back.
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![machine("dev_b", "scraping", vec![remote("ses_r1", "Needs a look", vec![PendingPermission { id: "per_1".into(), action: "bash".into(), resources: vec![], agent: None }])])],
+    });
+    let rows = fleet_rows(&a.fleet_groups());
+    assert!(rows.contains(&FleetRow::Section("agents")), "{rows:?}");
+    assert!(rows.contains(&FleetRow::AgentMachine(1)), "only the machine with an active chat: {rows:?}");
+    assert!(!rows.contains(&FleetRow::AgentMachine(2)), "{rows:?}");
+}
+
+#[test]
 fn the_wire_reply_parses_leniently() {
     let value = json!({
         "machine": { "id": "dev_abc", "name": "scraping" },
@@ -729,6 +808,169 @@ fn a_reply_without_a_name_falls_back_to_the_device_name() {
     let (m, sessions) = parse_fleet_machine("scraping", &value).unwrap();
     assert_eq!(m.name, "scraping");
     assert!(sessions.is_empty());
+}
+
+#[test]
+fn a_remote_chat_is_unread_only_while_viewed_lags_idle() {
+    let status = |idle: i64, viewed: Option<i64>| {
+        let mut rs = remote("ses_1", "Fix the parser", vec![]);
+        rs.session.time.idle = Some(idle);
+        rs.session.time.viewed = viewed;
+        remote_status(&rs)
+    };
+    // The wire now reports `viewed`, so the same rule as a local chat applies: read from `idle`.
+    assert_eq!(status(10, Some(10)).unread, None, "read at exactly the finish");
+    assert_eq!(status(10, Some(12)).unread, None, "read after the finish");
+    assert_eq!(status(10, Some(9)).unread, Some("activity"), "a finish newer than the read is unread");
+    assert_eq!(status(10, Some(0)).unread, Some("activity"), "never viewed is unread");
+    // A failed turn keeps its own marker, read or not.
+    let mut failed = remote("ses_2", "Failed", vec![]);
+    failed.session.time = SessionTime { idle: Some(10), viewed: Some(9), ..Default::default() };
+    failed.session.outcome = Some("failed".into());
+    assert_eq!(remote_status(&failed).unread, Some("error"));
+
+    // An old peer sends no `viewed` at all. Deserialised as `None`, that is "cannot tell", so the
+    // chat counts as unread — and therefore active — rather than vanishing off the rail.
+    assert_eq!(status(10, None).unread, Some("activity"), "a missing `viewed` is not read");
+}
+
+#[test]
+fn only_active_chats_are_on_the_rail() {
+    let mut a = seeded();
+    // Idle and read: history, not the live board.
+    let mut read = remote("ses_read", "Old and read", vec![]);
+    read.session.time = SessionTime { created: 1, updated: 2, idle: Some(2), viewed: Some(2), ..Default::default() };
+    // Finished, not read: still needs a look.
+    let unread = remote("ses_unread", "Finished, unread", vec![]);
+    // A turn running now.
+    let mut busy = remote("ses_busy", "Working", vec![]);
+    busy.session.time = SessionTime { created: 1, updated: 5, busy: Some(5), idle: Some(2), viewed: Some(2), ..Default::default() };
+    // Waiting on an approval.
+    let waiting = remote("ses_wait", "Needs approval", vec![PendingPermission { id: "per_1".into(), action: "bash".into(), resources: vec!["rm -rf build".into()], agent: None }]);
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![machine("dev_b", "scraping", vec![read, unread, busy, waiting])],
+    });
+    a.tabs.clear();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 3, idle: Some(3), viewed: Some(3), ..Default::default() },
+        ..Default::default()
+    });
+
+    let ids: Vec<String> = a.fleet_groups()[1].chats.iter().map(|c| c.id.clone()).collect();
+    assert_eq!(ids, vec!["ses_unread", "ses_busy", "ses_wait"], "the read chat is gone");
+    // The raw merge keeps it: the alert diff compares consecutive snapshots and must see it.
+    let all = a.fleet_groups_from(a.fleet.snapshot.as_ref());
+    assert_eq!(all[1].chats.len(), 4, "`fleet_groups_from` stays unfiltered");
+
+    // A local chat open in a tab is active even when it is idle and read.
+    let mut quiet = fleet_app();
+    quiet.size = (120, 30);
+    quiet.store.remember(SessionInfo {
+        id: "ses_open".into(),
+        title: Some("Open here".into()),
+        time: SessionTime { updated: 3, idle: Some(3), viewed: Some(3), ..Default::default() },
+        ..Default::default()
+    });
+    assert!(quiet.fleet_groups()[0].chats.is_empty(), "not open, not active");
+    quiet.tabs = vec!["ses_open".into()];
+    assert_eq!(quiet.fleet_groups()[0].chats.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["ses_open"], "an open tab keeps its chat on the rail");
+}
+
+#[test]
+fn the_model_subline_is_under_the_title_and_never_selectable() {
+    let mut a = seeded();
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    let chat = rows.iter().position(|r| *r == FleetRow::Chat(0, 0)).expect("the local chat");
+    assert_eq!(rows[chat + 1], FleetRow::ChatMeta(0, 0), "the model line follows its chat");
+    let selectable = selectable_rows(&rows);
+    assert!(!selectable.contains(&(chat + 1)), "the model line is never a selection");
+    // Moving through the rail never lands on it, and it does not shift the selection arithmetic.
+    a.fleet.focus = true;
+    for _ in 0..20 {
+        a.on_key(Stroke::key("down"));
+        let rows = fleet_rows(&a.fleet_groups());
+        let index = selectable_rows(&rows)[a.fleet.selected];
+        assert!(matches!(rows[index], FleetRow::Machine(_) | FleetRow::Chat(..)), "landed on {:?}", rows[index]);
+    }
+
+    // The drawn line carries the model and cost, on its own row, indented under the title.
+    let lines = render(&mut a, 120, 30);
+    // Only chat rows are mouse targets: the model line is not a tab hit.
+    let local_chats = a.fleet_groups().iter().flat_map(|g| g.chats.iter()).filter(|c| c.machine.is_none()).count();
+    let chat_hits = a.tab_hits.iter().filter(|(_, id)| id.is_some()).count();
+    assert_eq!(chat_hits, local_chats, "one hit target per chat row, none for the model line: {:?}", a.tab_hits);
+    let meta = lines.iter().position(|l| l.contains("deepseek-v4.1-flash-free")).unwrap_or_else(|| panic!("{}", lines.join("\n")));
+    assert!(lines[meta].contains("$0.42") || lines[meta].contains("0.42"), "model and cost share the line: {}", lines[meta]);
+    let title = lines.iter().position(|l| l.contains("Fix parser bug")).expect("the title row");
+    assert!(meta > title, "the model line is below the title:\n{}", lines.join("\n"));
+    assert!(!lines[title].contains("deepseek"), "the title row no longer carries the model: {}", lines[title]);
+    // Compare columns in characters, not bytes: the status dot is multi-byte.
+    let column = |line: &str, needle: &str| line.find(needle).map(|b| line[..b].chars().count());
+    assert_eq!(column(&lines[meta], "deepseek"), column(&lines[title], "Fix parser bug"), "the subline starts at the title's column:\n{}", lines.join("\n"));
+
+    // A chat with neither model nor cost gets no line at all.
+    let bare = FleetChat { id: "ses_bare".into(), machine: Some("dev_b".into()), title: "No model".into(), model: None, cost: 0.0, status: TabStatus { busy: true, ..Default::default() }, pending: vec![] };
+    let groups = vec![MachineGroup { machine: RemoteMachine { id: "dev_b".into(), name: "scraping".into(), online: true, error: None }, chats: vec![bare] }];
+    assert_eq!(fleet_rows(&groups), vec![FleetRow::Section("environments"), FleetRow::Machine(0), FleetRow::Section("agents"), FleetRow::AgentMachine(0), FleetRow::Chat(0, 0)], "no meta row without a model or cost");
+}
+
+#[test]
+fn the_rail_width_fits_the_content_and_is_clamped() {
+    let mut a = seeded();
+    a.size = (120, 30);
+    assert!(a.rail_auto, "content fitting is the default");
+    let narrow = a.rail_width();
+    // A long title on the rail asks for more columns.
+    a.store.remember(SessionInfo {
+        id: "ses_long".into(),
+        title: Some("An extremely long chat title that needs far more room than the default rail".into()),
+        time: SessionTime { updated: 60, idle: Some(60), ..Default::default() },
+        ..Default::default()
+    });
+    let wide = a.rail_width();
+    assert!(wide > narrow, "the width grew with the content: {narrow} -> {wide}");
+    assert!(wide <= SESSION_SIDEBAR_MAX_WIDTH, "never past the rail ceiling: {wide}");
+    // Frame to frame it is stable: computed from the content, not from the drawn result.
+    assert_eq!(a.rail_width(), wide);
+    let _ = render(&mut a, 120, 30);
+    assert_eq!(a.rail_width(), wide, "drawing does not feed back into the width");
+
+    // A quiet fleet does not collapse to nothing.
+    let mut quiet = fleet_app();
+    quiet.size = (120, 30);
+    assert!(quiet.rail_width() >= FLEET_RAIL_MIN_WIDTH, "the floor holds: {}", quiet.rail_width());
+    // The content measurement itself: the widest line plus its margins.
+    let groups = a.fleet_groups();
+    let measured = fleet_content_width(&groups, &fleet_rows(&groups));
+    assert!(measured > 0, "a measured width for the content");
+    assert!(a.rail_width() <= SESSION_SIDEBAR_MAX_WIDTH, "the clamped width never passes the ceiling: {}", a.rail_width());
+
+    // A terminal too narrow for content-fitted width: the clamp keeps the transcript readable
+    // instead of hiding the rail.
+    let mut tight = seeded();
+    tight.size = (74, 30);
+    assert_eq!(tight.rail_width(), 74 - SESSION_CONTENT_MIN_WIDTH, "content keeps its minimum");
+    assert!(tight.fleet_rail(), "the rail stays visible at 74 columns");
+
+    // Once dragged, the width is the user's and auto-sizing stops; a double-click returns to auto.
+    a.rail_auto = false;
+    a.rail_pref = 40;
+    assert_eq!(a.rail_width(), 40, "a manual width wins over the content");
+    // The manual width and the mode are stored together in the `layout` keyed store, so a restart
+    // keeps the user's choice; auto is stored as well, so the next drag can flip it back.
+    a.save_rail_width();
+    let layout = a.keyed.get("layout").expect("the layout store");
+    assert_eq!(layout["verticalTabsWidth"], 40);
+    assert_eq!(layout["verticalTabsWidthAuto"], false);
+    a.rail_auto = true;
+    a.save_rail_width();
+    let layout = a.keyed.get("layout").expect("the layout store");
+    assert_eq!(layout["verticalTabsWidthAuto"], true, "auto-sizing is remembered too");
+    assert!(a.rail_width() != 0, "auto sizing keeps a usable width");
 }
 
 #[test]
@@ -793,19 +1035,30 @@ fn a_remote_reply_lists_only_root_sessions() {
 #[test]
 fn the_picker_counts_the_same_chats_the_rail_shows() {
     // After a switch no tab is open here, but the connected server still has chats. The picker used
-    // to count `tabs` and said "0 chats" beside a rail listing them.
+    // to count `tabs` and said "0 chats" beside a rail listing them. Its total is now the machine's
+    // real chat count, with the active figure beside it so a shorter rail reconciles.
     let mut a = seeded();
     a.tabs.clear();
-    for (id, updated) in [("ses_a", 20), ("ses_b", 10)] {
-        a.store.remember(SessionInfo {
-            id: id.into(),
-            title: Some(id.into()),
-            time: SessionTime { updated, ..Default::default() },
-            ..Default::default()
-        });
-    }
+    // `ses_a` finished and is unread (active), `ses_b` is finished and read (history).
+    a.store.remember(SessionInfo {
+        id: "ses_a".into(),
+        title: Some("ses_a".into()),
+        time: SessionTime { updated: 20, idle: Some(20), ..Default::default() },
+        ..Default::default()
+    });
+    a.store.remember(SessionInfo {
+        id: "ses_b".into(),
+        title: Some("ses_b".into()),
+        time: SessionTime { updated: 10, idle: Some(10), viewed: Some(10), ..Default::default() },
+        ..Default::default()
+    });
     let rail_chats = a.fleet_groups()[0].chats.len();
+    assert_eq!(rail_chats, 1, "only the unread one is active: {:?}", a.fleet_groups()[0].chats);
     assert!(a.run_command("fleet.focus", None));
     let rows = picker_rows(&a);
-    assert!(rows[0].1.contains(&format!("{rail_chats} chats")), "picker must agree with the rail: {rows:?}");
+    // The fixture's own `ses_test` is a third chat: finished, read and not open, so inactive.
+    assert!(rows[0].1.contains("3 chats"), "the machine's real total: {rows:?}");
+    assert!(rows[0].1.contains("1 active"), "and how many of those the rail lists: {rows:?}");
+    assert!(rows[0].1.contains("current"), "{rows:?}");
 }
+

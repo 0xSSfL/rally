@@ -281,12 +281,15 @@ impl App {
         let q = query.clone();
         self.spawn(
             async move {
+                // The launch directory belongs to this machine. After a switch the machine we are
+                // talking to need not have it, and its location lookup answers 404. Fall back to
+                // every project there rather than failing the whole list.
                 let info = match info {
-                    Some(i) => i,
-                    None => c.location_get(Some(&dir)).await?,
+                    Some(i) => Some(i),
+                    None => c.location_get(Some(&dir)).await.ok(),
                 };
                 let mut params: Vec<(&str, String)> = Vec::new();
-                if !all {
+                if !all && let Some(info) = info {
                     if info.project.id == "global" {
                         params.push(("directory", info.directory.clone()));
                     } else {

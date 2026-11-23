@@ -40,6 +40,17 @@ fn play(path: &str, volume: f64) {
     }
 }
 
+/// Whether a desktop notification should be raised.
+///
+/// Focus reporting is not universal: it needs the terminal to send `CSI ?1004h` focus events, which
+/// tmux only forwards with `focus-events on` and some emulators never send at all. So `focused`
+/// stays `None` when we have not been told anything, and `None` means "unknown", not "unfocused" —
+/// we notify unless the terminal is *known* to be focused. Only a subagent session (`child`) is
+/// silent even then.
+fn should_raise(focused: Option<bool>, child: bool, enabled: bool) -> bool {
+    enabled && !child && focused != Some(true)
+}
+
 /// Raise attention for `kind` (`default|question|permission|error|done|subagent_done`).
 pub fn notify(app: &mut App, kind: &str, message: &str, title: Option<&str>) {
     // The `opencode.notifications` built-in, unless disabled in /plugins.
@@ -52,7 +63,7 @@ pub fn notify(app: &mut App, kind: &str, message: &str, title: Option<&str>) {
         return;
     }
     let child = app.session().is_some_and(|s| s.parent_id.is_some());
-    if notifications && !child && app.focused == Some(false) {
+    if should_raise(app.focused, child, notifications) {
         let seq = notification_sequence(title.unwrap_or("OpenCode"), message);
         use std::io::Write;
         let _ = std::io::stdout().write_all(seq.as_bytes());
@@ -79,9 +90,27 @@ pub fn notify(app: &mut App, kind: &str, message: &str, title: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn sequence() {
         let s = super::notification_sequence("Title", "line\nbreak \x1b[31mred\x1b[0m");
         assert_eq!(s, "\x1b]777;notify;Title;line break red\x07\x1b]9;line break red\x07");
+    }
+
+    /// Focus reporting is optional in terminals, so only a *known* focus suppresses the alert.
+    #[test]
+    fn focus_decides_the_alert() {
+        // Known unfocused and unknown focus both raise: `None` is "unknown", not "unfocused".
+        assert!(should_raise(Some(false), false, true));
+        assert!(should_raise(None, false, true));
+        // Known focused means the user is already looking at it.
+        assert!(!should_raise(Some(true), false, true));
+        // A subagent session never raises a desktop notification.
+        assert!(!should_raise(None, true, true));
+        assert!(!should_raise(Some(false), true, true));
+        // Disabled notifications never raise, whatever the focus.
+        assert!(!should_raise(None, false, false));
+        assert!(!should_raise(Some(false), false, false));
     }
 }

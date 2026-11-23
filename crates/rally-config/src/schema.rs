@@ -1323,6 +1323,11 @@ pub struct Compatibility {
     pub supports_thinking_block_binding: Option<bool>,
     #[serde(rename = "supportsEffortUpdates", skip_serializing_if = "Option::is_none")]
     pub supports_effort_updates: Option<bool>,
+    /// Most inline images one request may carry. Endpoints with a hard per-request limit (many
+    /// OpenAI-compatible gateways answer `400 too_many_images`) wedge a long session otherwise, so an
+    /// unset value falls back to a conservative cap. Raise it for a provider that allows more.
+    #[serde(rename = "maxImages", skip_serializing_if = "Option::is_none")]
+    pub max_images: Option<u64>,
 }
 
 impl Decode for Compatibility {
@@ -1339,6 +1344,7 @@ impl Decode for Compatibility {
             cache_format: opt(o, "cacheFormat")?,
             supports_thinking_block_binding: opt(o, "supportsThinkingBlockBinding")?,
             supports_effort_updates: opt(o, "supportsEffortUpdates")?,
+            max_images: opt_with(o, "maxImages", non_negative_int)?,
         })
     }
 }
@@ -1374,7 +1380,8 @@ impl Compatibility {
             stream_usage,
             cache_format,
             supports_thinking_block_binding,
-            supports_effort_updates
+            supports_effort_updates,
+            max_images
         );
     }
 }

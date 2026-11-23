@@ -575,6 +575,7 @@ pub fn catalog_compatibility(input: &Compatibility) -> Compatibility {
         supports_thinking_block_binding: input.supports_thinking_block_binding,
         supports_effort_updates: input.supports_effort_updates,
         media_input: input.media_input.clone(),
+        max_images: input.max_images,
         ..Default::default()
     }
 }

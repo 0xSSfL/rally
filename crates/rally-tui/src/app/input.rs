@@ -1239,7 +1239,7 @@ impl App {
         let mut entry = self.editor.info();
         entry.mode = Some(if shell { "shell".into() } else { "normal".into() });
         let (files, agents, skills) = self.editor.api_parts();
-        let files = crate::util::paths::prompt_files_for_server(files, self.opts.local_server);
+        let files = crate::util::paths::prompt_files_for_server(files, self.on_this_machine());
         self.history.append(entry);
         self.editor = crate::ui::prompt::Editor::new();
         self.autocomplete = None;

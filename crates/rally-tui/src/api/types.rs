@@ -726,3 +726,50 @@ impl Event {
         }
     }
 }
+
+// ---- rally `import` endpoints (`/api/rally/import`, rally-owned extras) -----------------------
+
+/// One importable app, as the *server's* machine sees it (`GET /api/rally/import/sources`).
+///
+/// `path`, `sessions` and `messages` describe a file on the server's machine, not this terminal's: after a switch of
+/// environment they are the peer's paths and counts.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSource {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub sessions: u64,
+    #[serde(default)]
+    pub messages: u64,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `{"sources": [...]}`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ImportSources {
+    #[serde(default)]
+    pub sources: Vec<ImportSource>,
+}
+
+/// What an import did (`POST /api/rally/import`), counted the way the CLI reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSummary {
+    #[serde(default)]
+    pub imported_sessions: u64,
+    #[serde(default)]
+    pub skipped_sessions: u64,
+    #[serde(default)]
+    pub imported_messages: u64,
+    #[serde(default)]
+    pub skipped_messages: u64,
+    #[serde(default)]
+    pub skipped_events: u64,
+}

@@ -1321,3 +1321,107 @@ Tests run:
   scraping → `▾ scraping` + `▾ laptop` (9 chats), picker offers `laptop online · 9 chats`; `enter`
   back → laptop's sessions in the rail and in `ctrl+x l`; no errors either way.
 - NOT committed/pushed — pending human validation.
+
+## Phase 39 — switching environments adopts the target machine's directory (feat/fleet-session-dir)
+
+**Done.** The user's report: after switching to `scraping`, `ctrl+x l` said "Could not load
+sessions." The remote chat list existed (`GET /api/session` answered 200); the failure was the
+scope: the switched client kept **this PC's** launch directory
+(`/home/sohaib/work/personal/rally`) and asked the peer to resolve it
+(`GET /api/location?location[directory]=…`), which does not exist there and answers
+`404 LocationNotFoundError`. `ctrl+a` (all projects) worked, which confirmed the diagnosis.
+
+- **Adopt a directory the target reported.** `App::switch_directory()` takes the folder of the
+  chat being entered, else the machine's newest chat (its path came from the peer's own snapshot).
+  `App::adopt_directory()` moves `opts.directory`, the client and the store to it and re-runs
+  `sync_location()`, so a new chat, `ctrl+x l` and the catalogs all speak about a path that exists
+  on the machine. A machine with no chats falls back to its own default location through the new
+  `Client::location_default()` (`GET /api/location` with no directory). Switching back to this
+  machine (`FleetSnapshot::local_id`) keeps the launch directory, which is local by definition.
+- **Never fail the whole list for a missing dir.** `search_sessions()` now treats a failed
+  `location_get()` as "no scope" and asks for the machine's sessions unscoped, instead of
+  returning the error that rendered "Could not load sessions.".
+- Tests: `switching_to_a_machine_adopts_a_directory_that_machine_reported` (fleet, asserts
+  `opts`/client/store move to `/srv/app`) and
+  `a_missing_directory_in_the_scope_lists_all_sessions` (catch-up, asserts the
+  rows render, the message is gone, and the request carries no `project=`/`directory=`).
+
+Files: `crates/rally-tui/src/app/fleet.rs` (`switch_directory`, `adopt_directory`,
+`is_local_machine`, `apply_switch`), `crates/rally-tui/src/app/session_list.rs`
+(`search_sessions`), `crates/rally-tui/src/api/mod.rs` (`location_default`),
+`crates/rally-tui/src/app/fleet_tests.rs`, `crates/rally-tui/src/app/catchup227_tests.rs`,
+`docs/ENVIRONMENTS.md`, `docs/FLEET.md`.
+
+Tests run:
+- `cargo test -p rally-tui --lib` — **598 passed**, 0 failed, 5 ignored.
+- `cargo test --workspace --no-fail-fast`: all other targets passed; 3 known pre-existing failures
+  (`-p rally --bin rally` stale wizard golden, `-p rally-codemode --test stdlib_number` and
+  `--test upstream_replay` libm ULP/Date differences) — unrelated to this phase.
+- NOT committed/pushed — pending human validation.
+
+## Phase 40 — the rail is a live board: active chats, a model subline, a content-fitted width (feat/fleet-session-dir)
+
+**Done.** Three user reports about the left rail, plus the wire field they needed.
+
+- **Only active chats.** The rail listed every chat that had ever existed. A chat is now active
+  when a turn is running, something waits on the user (approval or question), it finished and has
+  not been read, or it is a local chat open in a tab; everything else is history and is not drawn.
+  The rule lives once, in `FleetChat::is_active(&[String])`, and `App::fleet_groups()` applies it —
+  `fleet_groups_from()` stays the unfiltered merge, because `remote_alerts()` diffs consecutive
+  snapshots and must still see the poll where a chat stops being active. A machine with no active
+  chat gets no `AgentMachine` header; with nothing active anywhere the `agents` heading is omitted
+  too (a machine that failed still keeps its row with its reason), and the `environments` list
+  always stays. The picker keeps the machine's real total and appends the active count
+  (`online · 12 chats · 3 active`).
+- **The model and cost moved under the chat.** `FleetRow::ChatMeta(usize, usize)` is emitted right
+  after each `Chat` row (only when there is a model or a cost), drawn indented to the title's
+  column and muted, and never selectable or a mouse hit target — `selectable_rows` only accepts
+  `Machine`/`Chat`, so `fleet_move`/`fleet_open`/`fleet_switch`/`sync_fleet_selection` and the
+  draw's selection arithmetic needed no change. `SUFFIX_MIN_TITLE` and the right-aligned suffix are
+  gone.
+- **The width fits the content.** `FleetRow`-driven `fleet_content_width()` measures the longest
+  visible line (machine names, headings, titles, model sublines) plus margins; `App::rail_width()`
+  returns `clamp_rail(that.max(22))` while `rail_auto` is on, else the dragged `rail_pref`. It is
+  computed from the content, never from the drawn frame, so it cannot oscillate. Dragging the
+  handle sets `rail_auto = false` and stores the width; double-clicking the handle returns to auto.
+  `verticalTabsWidthAuto` is persisted beside `verticalTabsWidth` in the `layout` keyed store (an
+  older store without it, holding a non-default width, loads as manual). The 74-column gate is
+  unchanged: below it the rail stays hidden rather than crowding the transcript, and
+  `clamp_rail` keeps `SESSION_CONTENT_MIN_WIDTH` whenever the rail is drawn.
+- **`viewed` on the wire.** The `chat.fleet` responder now sends `"viewed": time.viewed.unwrap_or(0)`
+  inside `time` (additive; number-not-null like `busy`/`idle`), and `remote_status()` uses the same
+  `idle > viewed` rule as `local_chat()` — previously every finished remote turn was unread forever,
+  so nothing would ever leave a remote machine's rail. A peer older than the field sends no `viewed`;
+  that deserialises to `None` and is deliberately read as "cannot tell", i.e. unread/active, so a
+  finished chat does not vanish because the peer is old.
+
+Files: `crates/rally-tui/src/app/fleet.rs` (`FleetChat::is_active`, `FleetRow::ChatMeta`,
+`fleet_rows`, `fleet_content_width`, `remote_status`, `App::fleet_groups`, `open_env_picker`,
+`draw_fleet_rail`), `crates/rally-tui/src/app/tabs.rs` (`rail_width`, `fleet_auto_width`,
+`save_rail_width`, the rail resize/double-click), `crates/rally-tui/src/app/mod.rs` (`rail_auto`,
+loading `verticalTabsWidthAuto`), `crates/rally-connect/src/chat.rs` (`ChatOp::Fleet` responder),
+`crates/rally-tui/src/app/fleet_tests.rs`, `docs/FLEET.md`, `docs/ENVIRONMENTS.md`.
+
+Tests: all in `crates/rally-tui/src/app/fleet_tests.rs` unless noted.
+- Updated: `the_rail_shows_local_first_then_every_machine_and_the_picker_lists_them_all` (expects
+  the `ChatMeta` rows, the 6 selectable rows), `the_picker_counts_the_same_chats_the_rail_shows`
+  (`3 chats · 1 active`), `arrows_move_through_environments_and_chats_and_skip_headings`,
+  `a_store_session_without_a_tab_is_listed_and_can_be_opened`,
+  `after_switching_the_rail_*`, `the_wire_reply_parses_leniently` fixtures (idle sessions now
+  carry `viewed`).
+- New: `only_active_chats_are_on_the_rail`, `the_rail_never_shows_an_empty_agents_section`,
+  `the_model_subline_is_under_the_title_and_never_selectable`,
+  `the_rail_width_fits_the_content_and_is_clamped`,
+  `a_remote_chat_is_unread_only_while_viewed_lags_idle`.
+
+Tests run (`TMPDIR=/var/tmp/rally-tmp CARGO_TARGET_DIR=$HOME/.cache/rally-target`):
+- `cargo test -p rally-tui --lib -- fleet` — **39 passed**, 0 failed.
+- `cargo test -p rally-tui --lib` — **612 passed**, 1 failed, 5 ignored. The one failure,
+  `app::perf::perf_frame_cost_independent_of_transcript_length` (a timing budget: 67 ms against
+  40 ms), is a load-dependent flake in an unrelated benchmark-style test — it passes when run
+  alone (`cargo test -p rally-tui --lib -- app::perf` — 2 passed, 5 ignored) and touches no code
+  from this phase.
+- `cargo test -p rally-connect --lib` — **68 passed**, 0 failed.
+- `cargo check -p rally-tui --lib --tests` — no warnings from `fleet.rs`, `tabs.rs`, `app/mod.rs`
+  or `fleet_tests.rs`.
+- NOT committed/pushed — pending human validation.

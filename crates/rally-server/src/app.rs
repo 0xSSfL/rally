@@ -47,6 +47,8 @@ pub(crate) struct App {
     pub tickets: Tickets,
     pub cors: Vec<String>,
     pub web_ui: Option<Arc<WebUi>>,
+    /// rally's own API extras ([`crate::rally_api`]); `None` when the binary registered none.
+    rally: Option<Arc<dyn crate::rally_api::RallyApi>>,
     status: AtomicU8,
 }
 
@@ -66,8 +68,19 @@ impl App {
             tickets: Tickets::new(),
             cors,
             web_ui,
+            rally: None,
             status: AtomicU8::new(Status::Starting as u8),
         }
+    }
+
+    /// Register the implementation behind `/api/rally/*` (called once, before serving).
+    pub fn set_rally(&mut self, rally: Arc<dyn crate::rally_api::RallyApi>) {
+        self.rally = Some(rally);
+    }
+
+    /// The registered [`crate::rally_api::RallyApi`], if any.
+    pub fn rally(&self) -> Option<&Arc<dyn crate::rally_api::RallyApi>> {
+        self.rally.as_ref()
     }
 
     pub fn status(&self) -> Status {

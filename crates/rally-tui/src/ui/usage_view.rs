@@ -47,6 +47,8 @@ pub struct UsageView {
     /// The whole report; [`UsageView::filtered`] narrows it to the selected provider/account.
     pub report: UsageReport,
     pub buckets: Vec<DayBucket>,
+    /// `true` when `buckets` are hours (the 24h range), `false` when they are days.
+    pub hourly: bool,
     /// The rows `report` and `buckets` were built from. A day bucket carries no provider and no
     /// account, so narrowing either dimension can only re-sum these rows.
     pub records: Vec<UsageRecord>,
@@ -62,10 +64,11 @@ impl UsageView {
     pub fn new(
         report: UsageReport,
         buckets: Vec<DayBucket>,
+        hourly: bool,
         records: Vec<UsageRecord>,
         prices: std::collections::HashMap<String, rally_core::usage::Cost>,
     ) -> Self {
-        UsageView { range: 0, metric: Metric::Tokens, by_day: false, selected: 0, report, buckets, records, prices, provider: None, account: None }
+        UsageView { range: 0, metric: Metric::Tokens, by_day: false, selected: 0, report, buckets, hourly, records, prices, provider: None, account: None }
     }
 
     /// The report and series the dashboard shows: the whole data set when nothing is selected.
@@ -150,7 +153,7 @@ impl UsageView {
         self.rows().len()
     }
 
-    fn rows(&self) -> Vec<(String, String, f64, u64)> {
+    fn rows(&self) -> Vec<Row> {
         let (report, buckets) = self.filtered();
         rows_of(&report, &buckets, self.metric, self.by_day)
     }
@@ -164,15 +167,33 @@ fn next_in_cycle(current: &Option<String>, options: &[String]) -> Option<String>
     }
 }
 
-fn rows_of(report: &UsageReport, buckets: &[DayBucket], metric: Metric, by_day: bool) -> Vec<(String, String, f64, u64)> {
+/// One line of the breakdown table. The metric only decides the sort order and the share basis; the
+/// table always prints the row's real cost and its real tokens, so a Tokens view cannot put a token
+/// count in the `$` column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    /// The hit/action key (`provider/model` for a model row, the bucket label for a day row).
+    pub key: String,
+    /// What the table prints in the name column.
+    pub label: String,
+    pub cost: f64,
+    pub tokens: u64,
+}
+
+impl Row {
+    /// The metric's own value for the row: what the share and the sort are computed from.
+    fn value(&self, metric: Metric) -> f64 {
+        if metric == Metric::Cost { self.cost } else { self.tokens as f64 }
+    }
+}
+
+fn rows_of(report: &UsageReport, buckets: &[DayBucket], metric: Metric, by_day: bool) -> Vec<Row> {
     if by_day {
+        // Newest first: a day series reads as a timeline, so the metric only moves the share basis.
         return buckets
             .iter()
             .rev()
-            .map(|b| {
-                let value = if metric == Metric::Cost { b.cost } else { b.tokens.total() as f64 };
-                (b.date.clone(), b.date.clone(), value, b.tokens.total())
-            })
+            .map(|b| Row { key: b.date.clone(), label: b.date.clone(), cost: b.cost, tokens: b.tokens.total() })
             .collect();
     }
     let mut by_model: BTreeMap<String, (String, TokenTotals, f64)> = BTreeMap::new();
@@ -183,14 +204,11 @@ fn rows_of(report: &UsageReport, buckets: &[DayBucket], metric: Metric, by_day: 
             e.2 += m.cost;
         }
     }
-    let mut rows: Vec<(String, String, f64, u64)> = by_model
+    let mut rows: Vec<Row> = by_model
         .into_values()
-        .map(|(key, tokens, cost)| {
-            let value = if metric == Metric::Cost { cost } else { tokens.total() as f64 };
-            (key.clone(), key.rsplit('/').next().unwrap_or(&key).to_string(), value, tokens.total())
-        })
+        .map(|(key, tokens, cost)| Row { label: key.rsplit('/').next().unwrap_or(&key).to_string(), key, cost, tokens: tokens.total() })
         .collect();
-    rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+    rows.sort_by(|a, b| b.value(metric).total_cmp(&a.value(metric)));
     rows
 }
 
@@ -242,7 +260,7 @@ pub fn handle_key(v: &mut UsageView, s: &Stroke) -> Key {
             Key::Refresh
         }
         "return" if v.metric != Metric::Limits => {
-            v.rows().get(v.selected).map(|r| Key::Run(format!("row:{}", r.0))).unwrap_or(Key::None)
+            v.rows().get(v.selected).map(|r| Key::Run(format!("row:{}", r.key))).unwrap_or(Key::None)
         }
         _ => Key::None,
     }
@@ -273,6 +291,16 @@ fn compact(n: u64) -> String {
 
 fn money(n: f64) -> String {
     format!("${n:.2}")
+}
+
+/// The x-axis tick for a bucket label: `11-22` for a day (`YYYY-MM-DD`), `14:00` for an hour
+/// (`YYYY-MM-DD HH:00`). Falls back to the whole label when it has no date prefix.
+fn x_label(date: &str) -> &str {
+    match date.len() {
+        16 => &date[11..],
+        10 => &date[5..],
+        _ => date,
+    }
 }
 
 /// Draw the dashboard. Returns the panel and clickable toggles/rows as dialog actions.
@@ -346,23 +374,39 @@ pub fn render(buf: &mut Buffer, area: Rect, v: &UsageView, base: &Theme) -> (Rec
         write(buf, panel, left as i32 + 2, (y + 2) as i32, &format!("{share:.0}% of tokens · {}", money(p.cost)), muted);
     }
 
-    write(buf, panel, right_x as i32, body_y as i32, "Daily processed tokens", title);
+    write(buf, panel, right_x as i32, body_y as i32, if v.hourly { "Hourly processed tokens" } else { "Daily processed tokens" }, title);
     let series: Vec<(String, f64)> = buckets.iter().map(|b| (b.date.clone(), b.tokens.total() as f64)).collect();
     let max = chart::axis_max(series.iter().map(|(_, n)| *n).fold(0.0, f64::max));
     let chart_top = body_y + 2;
     let chart_h = 9u16.min(panel.bottom().saturating_sub(chart_top + 4));
-    write(buf, panel, right_x as i32, chart_top as i32, &compact(max as u64), muted);
-    let plot = Rect::new(right_x + 7, chart_top, right_w.saturating_sub(7), chart_h);
+    // Y axis: top value, half and 0, next to the plot so the labels never overlap it. Tick labels are
+    // offset from the plot's own column so a 60-wide plot still gets readable numbers.
+    let axis_w = compact(max as u64).len().max(1) as u16;
+    let plot_x = right_x + axis_w + 1;
+    let plot = Rect::new(plot_x, chart_top, right_w.saturating_sub(axis_w + 1), chart_h);
+    for (frac, value) in [(0.0f64, max), (0.5, max / 2.0), (1.0, 0.0)] {
+        let ry = chart_top + (chart_h.saturating_sub(1) as f64 * frac).round() as u16;
+        let label = compact(value.round() as u64);
+        write(buf, panel, right_x as i32, ry as i32, &label, muted);
+    }
     chart::draw(buf, plot, &series, max, t.text.action.primary.focused, t.background.action.primary.focused);
-    write(buf, panel, right_x as i32, (chart_top + chart_h) as i32, "0", muted);
     if !series.is_empty() {
-        let mut ticks = vec![0, series.len() / 2, series.len().saturating_sub(1)];
-        ticks.dedup();
-        let shown = ticks.len();
+        // Four evenly spaced x ticks at most, deduped: the bucket's own label, clipped to the tick's room.
+        // A day reads `11-22` (`get(5..)`), an hour `14:00`, so both stay readable.
+        let span = plot.width as usize;
+        let mut ticks: Vec<usize> = Vec::new();
+        for i in 0..3 {
+            let idx = if i == 2 { series.len() - 1 } else { i * series.len() / 2 };
+            if !ticks.contains(&idx) {
+                ticks.push(idx);
+            }
+        }
+        let tick_w = (span / ticks.len().max(1)) as u16;
         for (i, idx) in ticks.iter().enumerate() {
-            let label = series[*idx].0.get(5..).unwrap_or(&series[*idx].0);
-            let tx = plot.x + (i as u16 * plot.width / shown as u16);
-            write(buf, panel, tx as i32, (chart_top + chart_h + 1) as i32, label, muted);
+            let raw = &series[*idx].0;
+            let label = x_label(raw);
+            let tx = plot.x + (i as u16 * tick_w);
+            write(buf, panel, tx as i32, (chart_top + chart_h) as i32, &truncate(label, tick_w.max(1) as usize), muted);
         }
     }
 
@@ -412,34 +456,34 @@ pub fn render(buf: &mut Buffer, area: Rect, v: &UsageView, base: &Theme) -> (Rec
     let table_y = bar_y + 4;
     write(buf, panel, left as i32, table_y as i32, "Breakdown", title);
     let toggle_x = x + w - 2 - 16;
-    for (i, label) in ["Model", "Day"].iter().enumerate() {
+    // The day toggle follows the series: the 24h range is bucketed per hour, so it breaks down by hour.
+    let day_label = if v.hourly { "Hour" } else { "Day" };
+    for (i, label) in ["Model", day_label].iter().enumerate() {
         let style = if v.by_day == (i == 1) { active } else { muted };
         write(buf, panel, (toggle_x + i as u16 * 9) as i32, table_y as i32, &format!("[ {label} ]"), style);
         hits.push((Rect::new(toggle_x + i as u16 * 9, table_y, 8, 1), DialogHit::Action(format!("by:{}", i))));
     }
-    write(buf, panel, left as i32, (table_y + 2) as i32, "#   MODEL                                   COST       SHARE   TOKENS", muted);
+    let head = if !v.by_day {
+        "MODEL"
+    } else if v.hourly {
+        "HOUR"
+    } else {
+        "DAY"
+    };
+    let header = format!("{:<3} {:<38} {:>10} {:>9} {:>10}", "#", head, "COST", "SHARE", "TOKENS");
+    write(buf, panel, left as i32, (table_y + 2) as i32, &header, muted);
     let rows = rows_of(&report, &buckets, v.metric, v.by_day);
-    for (i, (key, label, value, tokens)) in rows.iter().enumerate().take((panel.bottom().saturating_sub(table_y + 4)) as usize) {
+    let basis = if v.metric == Metric::Cost { report.cost } else { report.tokens.total() as f64 };
+    for (i, row) in rows.iter().enumerate().take((panel.bottom().saturating_sub(table_y + 4)) as usize) {
         let ry = table_y + 3 + i as u16;
-        let share = if v.metric == Metric::Cost {
-            if report.cost == 0.0 { 0.0 } else { *value / report.cost * 100.0 }
-        } else if report.tokens.total() == 0 {
-            0.0
-        } else {
-            *value as f64 / report.tokens.total() as f64 * 100.0
-        };
-        let line = format!(
-            "{:<3} {:<38} {:>10} {:>8.1}% {:>10}",
-            i + 1,
-                truncate(label, 38),
-            if v.metric == Metric::Cost { money(*value) } else { money(*value) },
-            share,
-            compact(*tokens)
-        );
+        // The share follows the selected metric; the two value columns never do, so `COST` is always
+        // money and `TOKENS` always tokens whatever is being sorted by.
+        let share = if basis == 0.0 { 0.0 } else { row.value(v.metric) / basis * 100.0 };
+        let line = format!("{:<3} {:<38} {:>10} {:>8.1}% {:>10}", i + 1, truncate(&row.label, 38), money(row.cost), share, compact(row.tokens));
         let style = if i == v.selected { active } else { base_style };
         write(buf, panel, left as i32, ry as i32, &line, style);
         if i == v.selected {
-            hits.push((Rect::new(left, ry, w.saturating_sub(4), 1), DialogHit::Action(format!("row:{key}"))));
+            hits.push((Rect::new(left, ry, w.saturating_sub(4), 1), DialogHit::Action(format!("row:{}", row.key))));
         }
     }
     write(buf, panel, left as i32, (panel.bottom() - 2) as i32, FOOTER_HINT, muted);
@@ -532,7 +576,7 @@ mod tests {
             tokens: TokenTotals { input: 1000, output: 200, cache_read: 300, ..Default::default() },
             cost: 12.34,
         }];
-        UsageView::new(report, buckets, records, std::collections::HashMap::new())
+        UsageView::new(report, buckets, false, records, std::collections::HashMap::new())
     }
 
     /// The rendered grid at 120x40, one string per row.
@@ -590,7 +634,7 @@ mod tests {
             cost,
         };
         let records = vec![rec("opencode", "sol", "Acme", 1000, 10.0), rec("anthropic", "sonnet", "personal", 500, 2.0)];
-        let mut v = UsageView::new(report, vec![], records, std::collections::HashMap::new());
+        let mut v = UsageView::new(report, vec![], false, records, std::collections::HashMap::new());
         let _ = handle_key(&mut v, &Stroke::key("p"));
         let text = grid(&v).join("\n");
         assert!(text.contains("OpenCode Console"), "{text}");
@@ -643,7 +687,7 @@ mod tests {
             cost: 0.1,
             ..labelled.clone()
         };
-        let mut v = UsageView::new(report, vec![], vec![labelled, unlabelled], std::collections::HashMap::new());
+        let mut v = UsageView::new(report, vec![], false, vec![labelled, unlabelled], std::collections::HashMap::new());
         // All -> Acme.
         let _ = handle_key(&mut v, &Stroke::key("c"));
         assert_eq!(v.account.as_deref(), Some("Acme"));
@@ -676,7 +720,7 @@ mod tests {
             tokens: TokenTotals { input: 10, ..Default::default() },
             cost: 0.1,
         }];
-        let mut v = UsageView::new(report, vec![], records, std::collections::HashMap::new());
+        let mut v = UsageView::new(report, vec![], false, records, std::collections::HashMap::new());
         let _ = handle_key(&mut v, &Stroke::key("c"));
         assert!(v.account.is_none(), "no labelled account to cycle to");
         assert_eq!(v.rows().len(), 1, "the page is not blanked");
@@ -762,7 +806,7 @@ mod tests {
             "sessions":2,"tokens":{"input":150,"output":0,"reasoning":0,"cacheRead":0,"cacheWrite":0},"cost":3.0
         }))
         .unwrap();
-        let mut v = UsageView::new(report, vec![], vec![], std::collections::HashMap::new());
+        let mut v = UsageView::new(report, vec![], false, vec![], std::collections::HashMap::new());
         assert_eq!(v.rows().len(), 2);
         assert_eq!(v.provider_label(), "All providers");
         let _ = handle_key(&mut v, &Stroke::key("p"));
@@ -786,5 +830,55 @@ mod tests {
         let _ = handle_key(&mut v, &Stroke::key("p"));
         assert!(v.account.is_none());
         assert!(!v.rows().is_empty());
+    }
+
+    #[test]
+    fn a_breakdown_row_keeps_its_own_cost_and_tokens_under_every_metric() {
+        let mut v = view();
+        // The model row: cost 12.34, 1500 tokens. The metric must not swap the two columns.
+        for metric in [Metric::Tokens, Metric::Cost] {
+            v.metric = metric;
+            let rows = v.rows();
+            let row = rows.iter().find(|r| r.label == "sol").unwrap_or_else(|| panic!("{rows:?}"));
+            assert_eq!(row.label, "sol");
+            assert_eq!(row.key, "opencode/sol");
+            assert!((row.cost - 12.34).abs() < 1e-9, "{metric:?}");
+            assert_eq!(row.tokens, 1500, "{metric:?}");
+        }
+        // The tokens metric sorts by tokens and shares by tokens; the cost metric uses cost.
+        v.metric = Metric::Tokens;
+        assert_eq!(v.rows()[0].tokens, 1500);
+        // Day view: same rule, with the buckets' real cost.
+        v.by_day = true;
+        let rows = v.rows();
+        assert_eq!(rows.len(), 3);
+        let day = rows.iter().find(|r| r.label == "2026-11-20").expect("the expensive day");
+        assert!((day.cost - 11.34).abs() < 1e-9);
+        assert_eq!(day.tokens, 900 + 180 + 290);
+        // Newest day first, so the table reads as a timeline.
+        assert_eq!(rows.first().map(|r| r.label.as_str()), Some("2026-11-20"));
+    }
+
+
+
+    #[test]
+    fn an_hourly_series_renders_clock_ticks_and_hourly_day_rows() {
+        let mut v = view();
+        v.hourly = true;
+        v.buckets = vec![
+            DayBucket { date: "2026-11-23 13:00".into(), start: 0, end: 1, sessions: 1, tokens: TokenTotals { input: 100, ..Default::default() }, cost: 1.0 },
+            DayBucket { date: "2026-11-23 14:00".into(), start: 1, end: 2, sessions: 1, tokens: TokenTotals { input: 200, ..Default::default() }, cost: 2.0 },
+        ];
+        let text = grid(&v).join("\n");
+        assert!(text.contains("Hourly processed tokens"), "{text}");
+        assert!(!text.contains("Daily processed tokens"), "{text}");
+        assert!(text.contains(":00"), "the axis ticks read as a clock time: {text}");
+        // The breakdown's day view prints an hour label, and both values stay in their own columns.
+        v.by_day = true;
+        let text = grid(&v).join("\n");
+        assert!(text.contains("2026-11-23 14:00"), "{text}");
+        assert!(text.contains("$2.00"), "the hour's cost, not its token count: {text}");
+        assert_eq!(x_label("2026-11-23"), "11-23");
+        assert_eq!(x_label("2026-11-23 14:00"), "14:00");
     }
 }

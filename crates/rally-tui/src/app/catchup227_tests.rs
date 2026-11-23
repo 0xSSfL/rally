@@ -299,6 +299,32 @@ fn archived_sessions_stay_out_of_the_session_list() {
     assert!(joined.contains("Live one") && !joined.contains("Archived one"), "{joined}");
 }
 
+/// A scoped session search asks the server for the location. If that directory is not present on
+/// the machine (the launch directory after a switch to a peer that does not have it, or a folder
+/// deleted since), the lookup answers 404. The list must still show the machine's sessions
+/// instead of "Could not load sessions.".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_directory_in_the_scope_lists_all_sessions() {
+    let route: Handler = Arc::new(|method: &str, path: &str| match (method, path) {
+        ("GET", "/api/location") => (404, json!({ "_tag": "LocationNotFoundError", "message": "Location not found: /work/proj" })),
+        ("GET", "/api/session") => (200, json!({ "data": [info("ses_remote", "Remote chat", 10)], "cursor": {} })),
+        _ => (200, json!({ "data": null })),
+    });
+    let (mut a, mut rx, log) = flow(route).await;
+    a.open_session_list();
+    drive_until(&mut a, &mut rx, 3000, |a| !a.session_search.loading && a.session_search.latest.is_some()).await;
+    let joined = render(&mut a, 100, 30).join("\n");
+    assert!(joined.contains("Remote chat"), "{joined}");
+    assert!(!joined.contains("Could not load sessions."), "{joined}");
+    // The scoped parameters are dropped when the machine has no such directory, so the search
+    // asks for its sessions instead of repeating a lookup that cannot succeed.
+    assert!(
+        log.calls().iter().any(|c| c.starts_with("GET /api/session?") && !c.contains("project=") && !c.contains("directory=")),
+        "{:?}",
+        log.calls()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continue_skips_archived_sessions() {
     let (mut a, mut rx, log) = flow(open_routes()).await;

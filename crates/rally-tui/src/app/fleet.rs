@@ -29,8 +29,14 @@ use std::sync::Arc;
 pub const LOCAL_MACHINE: &str = "this machine";
 /// Dialog purpose of the centered environment picker (`ctrl+x e`).
 pub const ENV_PICKER_PURPOSE: &str = "env";
-/// A chat row keeps this much room for its title before the model/cost suffix is dropped.
-const SUFFIX_MIN_TITLE: usize = 12;
+/// How often the fleet is polled while the rail is on screen. The relay round trip per machine is
+/// the cost; a finished turn on another machine is worth knowing about within a few seconds, and
+/// `remote_alerts` only compares consecutive snapshots, so this is what makes remote notifications
+/// fire at all.
+pub const FLEET_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+/// The narrowest the auto-sized rail goes: a quiet fleet still needs room for a status dot and a
+/// readable title, so the content width is raised to this before it is clamped.
+pub const FLEET_RAIL_MIN_WIDTH: u16 = 22;
 /// Width the remote-chat dialog wraps its lines to.
 const DIALOG_WIDTH: usize = 56;
 
@@ -144,6 +150,10 @@ pub struct Fleet {
     /// as remote (it is our own device as far as the relay is concerned), so the id is what keeps
     /// the rail from drawing it a second time. Name is the fallback when no id was recorded.
     pub env_id: Option<String>,
+    /// When the last poll was asked for. The fleet is refreshed on a timer as well as on a switch,
+    /// because a transition alert needs two snapshots: a machine whose turn finished while you
+    /// were somewhere else is only visible by comparing this poll with the previous one.
+    pub polled: Option<std::time::Instant>,
 }
 
 impl Fleet {
@@ -185,6 +195,23 @@ pub struct FleetChat {
     pub pending: Vec<PendingPermission>,
 }
 
+impl FleetChat {
+    /// Is this chat *active*, i.e. does it belong on the live rail?
+    ///
+    /// A chat is active when any of these holds:
+    /// - a turn is running now (`status.busy`),
+    /// - something waits on the user (`status.attention` — an approval or a question),
+    /// - it finished and has not been read yet (`status.unread`),
+    /// - it is a local chat open in a tab here (`open_local`).
+    ///
+    /// Everything else is history: finished, answered, read. The rail is a board of what needs you
+    /// or is working, not an archive, so those rows are not drawn. One definition, shared by the
+    /// rail, the picker's active count and the tests.
+    pub fn is_active(&self, open_local: &[String]) -> bool {
+        self.status.busy || self.status.attention.is_some() || self.status.unread.is_some() || (self.machine.is_none() && open_local.iter().any(|id| id == &self.id))
+    }
+}
+
 /// A machine header plus its chats.
 #[derive(Clone, Debug)]
 pub struct MachineGroup {
@@ -192,7 +219,7 @@ pub struct MachineGroup {
     pub chats: Vec<FleetChat>,
 }
 
-/// One rail row. Section and machine rows are drawn but never selected; chats are the only
+/// One rail row. Section, machine and meta rows are drawn but never selected; chats are the only
 /// selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FleetRow {
@@ -203,6 +230,8 @@ pub enum FleetRow {
     /// A machine's name inside the `agents` section, above that machine's chats.
     AgentMachine(usize),
     Chat(usize, usize),
+    /// The chat's model and cost, on its own line under the title. Drawn, never selectable.
+    ChatMeta(usize, usize),
 }
 
 /// The wire shape of a `chat.fleet` answer (`docs/FLEET.md`, "Wire contract"). Unknown fields are
@@ -271,10 +300,21 @@ pub fn remote_status(rs: &RemoteSession) -> TabStatus {
     let attention = if rs.pending.is_empty() { None } else { Some("permission") };
     let unread = if busy {
         None
+    } else if let Some(idle) = s.time.idle {
+        // "Read" is `idle <= viewed`, the same rule `local_chat` applies to this machine's own
+        // sessions. A peer older than the `viewed` field deserialises it to `None`: with no way
+        // to tell whether the chat was read, it counts as unread, i.e. active. That keeps a
+        // finished chat on the rail instead of silently dropping it because the peer is old —
+        // the lesser of the two annoyances.
+        let read = s.time.viewed.is_some_and(|viewed| idle <= viewed);
+        if read {
+            None
+        } else {
+            Some(if s.outcome.as_deref() == Some("failed") { "error" } else { "activity" })
+        }
     } else if s.outcome.as_deref() == Some("failed") {
+        // A failed session that never reported an idle time is still worth showing.
         Some("error")
-    } else if s.time.idle.is_some() {
-        Some("activity")
     } else {
         None
     };
@@ -348,10 +388,16 @@ pub fn remote_alerts(old: &[MachineGroup], new: &[MachineGroup]) -> Vec<RemoteAl
 }
 
 /// The rail's rows. Two sections, in herdr's order: the **environments** (one row per machine)
-/// first, then an **agents** heading and every machine's chats beneath it. The environment section
-/// is what tells you *where* you are and what else you could switch to; the agent section is what
-/// you open. No `+ New session` slot — new sessions come from the `session.new` command (the
-/// command palette / `ctrl+x n`).
+/// first, then an **agents** heading and every machine's active chats beneath it. The environment
+/// section is what tells you *where* you are and what else you could switch to; the agent section
+/// is what you open. No `+ New session` slot — new sessions come from the `session.new` command
+/// (the command palette / `ctrl+x n`).
+///
+/// Only chats [`FleetChat::is_active`] accepts are in `groups` by the time this is called
+/// (`App::fleet_groups` filters), so a machine with nothing running, waiting or unread gets no
+/// header, and a fleet with no active chat anywhere gets no `agents` heading at all. The one
+/// exception is a machine that did not answer: its row carries the reason (`offline`, `too old`),
+/// which is not an empty chat list and must stay visible.
 pub fn fleet_rows(groups: &[MachineGroup]) -> Vec<FleetRow> {
     let mut rows = Vec::with_capacity(groups.len() * 2 + 2);
     // Environments: where you can be.
@@ -372,10 +418,38 @@ pub fn fleet_rows(groups: &[MachineGroup]) -> Vec<FleetRow> {
             rows.push(FleetRow::AgentMachine(g));
             for c in 0..group.chats.len() {
                 rows.push(FleetRow::Chat(g, c));
+                // The model and cost sit on their own line under the title, so a long model name
+                // does not squeeze the title out. Drawn, never selectable.
+                if !fleet_suffix(&group.chats[c]).is_empty() {
+                    rows.push(FleetRow::ChatMeta(g, c));
+                }
             }
         }
     }
     rows
+}
+
+/// The widest line the rail would draw, in columns: machine names, section headings, chat titles
+/// and their model sublines, with the indentation and the one-cell margins. The rail's default
+/// width is this, clamped — computed from the content, never from what was last drawn, so it
+/// cannot oscillate between two widths from frame to frame.
+pub fn fleet_content_width(groups: &[MachineGroup], rows: &[FleetRow]) -> u16 {
+    let mut widest = 0usize;
+    for row in rows {
+        let (indent, text, tail) = match *row {
+            // `● name` with one cell of left margin, one of glyph, one of space.
+            FleetRow::Machine(g) | FleetRow::AgentMachine(g) => (3, groups[g].machine.name.clone(), 0),
+            // The heading keeps a cell of margin before it and one of rule after it; the rule
+            // itself fills whatever is left, so it never asks for more width.
+            FleetRow::Section(label) => (1, label.to_string(), 3),
+            // `• title`: the dot at x+3, the title two cells later.
+            FleetRow::Chat(g, c) => (5, groups[g].chats[c].title.clone(), 0),
+            FleetRow::ChatMeta(g, c) => (5, fleet_suffix(&groups[g].chats[c]), 0),
+        };
+        widest = widest.max(indent + sw(&text) + tail);
+    }
+    // One cell of left margin, one of right margin.
+    (widest + 2).min(u16::MAX as usize) as u16
 }
 
 /// Indices of the selectable rows — environments and chats — the arrow keys move through. Section
@@ -413,13 +487,15 @@ impl App {
         self.config.tabs_fleet() && self.fleet.hook.is_some()
     }
 
-    /// The rail is the fleet list: enabled and wide enough for it at its preferred width beside a
-    /// readable transcript. Deliberately independent of `tabs.layout`: the fleet rail is not the
-    /// tab rail, and a user with horizontal tabs still wants to see their machines.
+    /// The rail is the fleet list: enabled and wide enough for it beside a readable transcript.
+    /// Deliberately independent of `tabs.layout`: the fleet rail is not the tab rail, and a user
+    /// with horizontal tabs still wants to see their machines.
     ///
-    /// The threshold is the preferred rail width plus the minimum content width (30 + 44 = 74
-    /// columns), not `rail_width()`: that one is already clamped to the terminal, so comparing
-    /// against it would let the rail shrink to nothing and still "fit".
+    /// The gate is still the comfortable rail width plus the minimum content width (30 + 44 = 74
+    /// columns), even though the rail now sizes itself to its content: below that a content-fitted
+    /// rail would have to squeeze the transcript, and a rail that crowds the chat out is worse than
+    /// no rail. The drawn width is clamped by [`super::tabs::clamp_rail`], so whatever the content
+    /// asks for, content keeps [`SESSION_CONTENT_MIN_WIDTH`].
     pub fn fleet_rail(&self) -> bool {
         self.fleet_enabled() && self.size.0 >= SESSION_SIDEBAR_WIDTH + SESSION_CONTENT_MIN_WIDTH
     }
@@ -449,13 +525,26 @@ impl App {
     /// The rail's groups: the connected environment first, then every machine in the fleet
     /// snapshot with its chats. Seeing the other machines' agents while working locally is the
     /// whole point of the rail; `ctrl+x e` opens the picker as the switching surface.
+    ///
+    /// This is the *live board*, so only active chats survive ([`FleetChat::is_active`]): a chat
+    /// that finished and was read, or never ran, is history and does not belong on the rail. The
+    /// filter lives here rather than in [`App::fleet_groups_from`] because that merge also feeds
+    /// `remote_alerts`, which has to see a chat the moment it finishes — including the poll where
+    /// it stops being active.
     pub fn fleet_groups(&self) -> Vec<MachineGroup> {
+        let open = self.tabs.clone();
         self.fleet_groups_from(self.fleet.snapshot.as_ref())
+            .into_iter()
+            .map(|mut g| {
+                g.chats.retain(|c| c.is_active(&open));
+                g
+            })
+            .collect()
     }
 
-    /// The machine-centric merge (connected environment first, then every machine in the given
-    /// snapshot). Shared by the rail and by the refresh's transition alerts; the picker gets its
-    /// machines straight from the snapshot.
+    /// Every chat the rail *would* show before the active filter: the raw machine-centric merge
+    /// (connected environment first, then every machine in the given snapshot). Shared by the
+    /// picker's counts and by the refresh's transition alerts; deliberately unfiltered.
     pub fn fleet_groups_from(&self, snapshot: Option<&FleetSnapshot>) -> Vec<MachineGroup> {
         // The first group is the connected server, built from the sessions its sync put in the
         // store. The open tabs are just a view onto those sessions, not the source of the rail.
@@ -523,6 +612,25 @@ impl App {
             status,
             pending: Vec::new(),
         }
+    }
+
+    /// Periodic upkeep: poll the fleet so the rail stays current and the transition alerts (a turn
+    /// finishing, a request appearing on another machine) have a previous snapshot to compare
+    /// with. Only while the rail can be seen — with no fleet source or a hidden rail, the relay
+    /// round trip buys nothing.
+    pub fn fleet_tick(&mut self) {
+        if !self.fleet_enabled() {
+            return;
+        }
+        if self.fleet.polled.is_some_and(|t| t.elapsed() < FLEET_POLL) {
+            return;
+        }
+        // No runtime (tests, headless construction): nothing to poll with.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        self.fleet.polled = Some(std::time::Instant::now());
+        self.fleet_refresh();
     }
 
     /// Fetch the fleet again (`fleet.refresh`, and once at startup).
@@ -641,15 +749,19 @@ impl App {
                 }
                 self.apply_switch(&machine, None);
             }
-            FleetRow::Section(_) | FleetRow::AgentMachine(_) => {}
+            FleetRow::Section(_) | FleetRow::AgentMachine(_) | FleetRow::ChatMeta(..) => {}
         }
     }
 
     /// Open the centered environment picker (`ctrl+x e`). Every machine in the fleet snapshot is
     /// one row — the environment we are connected to first, then the remote machines — with its
-    /// status and chat count. The rail already shows those machines and their chats; this picker
-    /// is the switching surface, though `enter` on a remote rail chat switches too, through the
-    /// same `fleet_switch()` path.
+    /// status, its real chat count and how many of those are active. The rail already shows those
+    /// machines and their active chats; this picker is the switching surface, though `enter` on a
+    /// remote rail chat switches too, through the same `fleet_switch()` path.
+    ///
+    /// The total is the machine's chat count, not the rail's length: the rail lists only active
+    /// chats, so "3 chats" beside a rail of two would be confusing without the active figure
+    /// beside it (`online · 12 chats · 3 active`).
     pub fn open_env_picker(&mut self) {
         let mut machines: Vec<RemoteMachine> = vec![RemoteMachine {
             id: String::new(),
@@ -657,10 +769,11 @@ impl App {
             online: true,
             error: None,
         }];
-        // The same count the rail shows for the connected environment: the sessions the server
-        // reports, not the tabs opened here (which is 0 after a switch, hence "0 chats" beside a
-        // rail listing four).
-        let local_chats = self.local_chats().len();
+        // The same sessions the server reports, not the tabs opened here (which is 0 after a
+        // switch, hence "0 chats" beside a rail listing four).
+        let local = self.local_chats();
+        let local_chats = local.len();
+        let local_active = local.iter().filter(|c| c.is_active(&self.tabs)).count();
         if let Some(snapshot) = &self.fleet.snapshot {
             // The connected environment has its own "current" row above; showing its snapshot row
             // again is a duplicate, not a second environment to switch to.
@@ -668,15 +781,10 @@ impl App {
         }
         let mut opts = Vec::with_capacity(machines.len());
         for (i, m) in machines.iter().enumerate() {
-            let (status, chats) = if i == 0 {
-                ("current".to_string(), local_chats)
+            let (status, chats, active) = if i == 0 {
+                ("current".to_string(), local_chats, local_active)
             } else {
-                let sessions = self
-                    .fleet
-                    .snapshot
-                    .as_ref()
-                    .and_then(|s| s.machines.iter().find(|(rm, _)| rm.id == m.id).map(|(_, v)| v.len()))
-                    .unwrap_or(0);
+                let sessions = self.fleet.snapshot.as_ref().and_then(|s| s.machines.iter().find(|(rm, _)| rm.id == m.id).map(|(_, v)| v)).map(|v| v.as_slice()).unwrap_or(&[]);
                 let status = if let Some(err) = &m.error {
                     err.clone()
                 } else if m.online {
@@ -684,10 +792,13 @@ impl App {
                 } else {
                     "offline".to_string()
                 };
-                (status, sessions)
+                // A remote chat is opened in no tab here, so the tab clause of `is_active` cannot
+                // apply: only what the peer reports counts.
+                let active = sessions.iter().map(|rs| remote_chat(m, rs)).filter(|c| c.is_active(&[])).count();
+                (status, sessions.len(), active)
             };
             let count = if chats == 1 { "1 chat".to_string() } else { format!("{chats} chats") };
-            let mut o = Opt::new(m.name.clone(), m.id.clone()).desc(format!("{status} · {count}"));
+            let mut o = Opt::new(m.name.clone(), m.id.clone()).desc(format!("{status} · {count} · {active} active"));
             if i == 0 {
                 o.footer = Some("current".into());
             }
@@ -787,6 +898,33 @@ impl App {
         self.dirty = true;
     }
 
+    /// Is this machine the one running the TUI? Switching back to it keeps the launch directory;
+    /// there is no reason to replace a path that is already on this filesystem.
+    fn is_local_machine(&self, machine: &RemoteMachine) -> bool {
+        self.fleet.snapshot.as_ref().and_then(|s| s.local_id.as_deref()).is_some_and(|id| id == machine.id)
+    }
+
+    /// A directory the target machine reported: the chat being entered, else that machine's
+    /// newest chat. The fleet snapshot came from the peer, so the path exists there.
+    fn switch_directory(&self, machine: &RemoteMachine, chat: Option<&FleetChat>) -> Option<String> {
+        let sessions = self.fleet.snapshot.as_ref()?.machines.iter().find(|(m, _)| !m.id.is_empty() && m.id == machine.id).map(|(_, s)| s)?;
+        let chosen = chat
+            .and_then(|c| sessions.iter().find(|r| r.session.id == c.id))
+            .or_else(|| sessions.iter().max_by_key(|r| r.session.time.updated))?;
+        Some(chosen.session.location.directory.clone()).filter(|d| !d.is_empty())
+    }
+
+    /// Adopt a directory that belongs to the server we switched to. The launch directory is this
+    /// machine's; keeping it would send the peer a path it may not have when a new chat or a
+    /// scoped listing starts. `sync_location` re-reads the location and catalogs for the new server.
+    pub(super) fn adopt_directory(&mut self, dir: String) {
+        self.opts.directory = dir.clone();
+        self.client.directory = dir.clone();
+        self.store.directory = dir;
+        self.sync_location();
+        self.dirty = true;
+    }
+
     /// Move this TUI to another machine's environment: the client and the stored options move
     /// to the endpoint the injected switch hook resolves — the machine's `url`, or an SSH
     /// tunnel to the host running `rally serve` (`connection::Resolved`'s endpoint: `service`
@@ -828,6 +966,20 @@ impl App {
                 // The snapshot was taken on the old machine: refresh it so the group for the
                 // machine we just left (the row that takes us back) shows its current chats.
                 self.fleet_refresh();
+
+                // The launch directory is this machine's, but every later request — a new chat,
+                // `ctrl+x l`, the catalogs — would carry it to the peer. Move to a directory the
+                // target reported instead: the chat being entered, else its newest chat. A machine
+                // with no chats is asked for its own default location.
+                if !self.is_local_machine(machine) {
+                    match self.switch_directory(machine, chat) {
+                        Some(dir) => self.adopt_directory(dir),
+                        None => {
+                            let c = self.client.clone();
+                            self.call(async move { c.location_default().await }, |app, info| app.adopt_directory(info.directory));
+                        }
+                    }
+                }
 
                 // The client's swappable Conn has already moved every clone — this one included —
                 // to the new endpoint, so this reads the machine we just switched to. The first
@@ -916,13 +1068,13 @@ impl App {
     }
 
     /// The rail: an `environments` section (one row per machine, the connected one first), then an
-    /// `agents` section listing each machine's chats. Environments are what you switch to; agents
-    /// are what you open.
+    /// `agents` section listing each machine's active chats, with the model and cost of each chat
+    /// on a line of its own beneath the title. Environments are what you switch to; agents are what
+    /// you open.
     pub(super) fn draw_fleet_rail(&mut self, buf: &mut Buffer, area: Rect, t: &Theme, _delta: f64) {
         let bg = t.background.raised.base;
         fill(buf, area, bg.tui());
         let w = area.width;
-        let compact = w < super::tabs::SESSION_TABS_COMPACT_BREAKPOINT;
         let groups = self.fleet_groups();
         let rows = fleet_rows(&groups);
         let selectable = selectable_rows(&rows);
@@ -1028,15 +1180,10 @@ impl App {
                     if selected {
                         st = st.add_modifier(Modifier::BOLD);
                     }
-                    let suffix = fleet_suffix(chat);
-                    let suffix_w = if compact { 0 } else { sw(&suffix) };
-                    let reserve = if suffix_w > 0 && suffix_w + SUFFIX_MIN_TITLE < w as usize { suffix_w + 1 } else { 0 };
-                    let tw = (w as usize).saturating_sub(4 + reserve);
+                    // The title owns the whole line: the model and cost moved to their own row
+                    // below (`ChatMeta`), so a long model name no longer squeezes it out.
+                    let tw = (w as usize).saturating_sub(5);
                     put(buf, x + 2, y, &locale::take_width(&chat.title, tw), st, tw);
-                    if reserve > 0 {
-                        let sx = (area.right() as usize - suffix_w - 1) as u16;
-                        put(buf, sx, y, &suffix, fg(tint(t.text.muted, effective_bg, 0.35)).bg(effective_bg.tui()), suffix_w);
-                    }
                     // A local row is a tab id the mouse can open; a remote chat is informational
                     // (its `enter` switches through `fleet_switch`, not this hit test).
                     if chat.machine.is_none() {
@@ -1047,6 +1194,14 @@ impl App {
                         let mx = area.right().saturating_sub(2);
                         put(buf, mx, y, "•", fg(t.accent(200)).bg(effective_bg.tui()), 1);
                     }
+                }
+                FleetRow::ChatMeta(g, c) => {
+                    // `model · $cost` on its own line, indented to the title's column and muted:
+                    // context for the chat above it, never a target of its own.
+                    let meta = fleet_suffix(&groups[g].chats[c]);
+                    let tw = (w as usize).saturating_sub(6);
+                    let st = fg(tint(t.text.muted, bg, 0.4)).bg(bg.tui());
+                    put(buf, area.x + 5, y, &locale::take_width(&meta, tw), st, tw);
                 }
             }
         }

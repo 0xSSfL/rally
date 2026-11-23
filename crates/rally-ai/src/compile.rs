@@ -790,7 +790,17 @@ pub fn reject_local_file_references(request: &LLMRequest) -> Result<(), AIError>
     Ok(())
 }
 
+/// The image cap that applies to `request`: the model's declared `maxImages`, else
+/// [`crate::images::DEFAULT_MAX_IMAGES`]. A provider that really allows more raises it in config.
+pub fn max_images(request: &LLMRequest) -> u32 {
+    request.compat().max_images.unwrap_or(crate::images::DEFAULT_MAX_IMAGES)
+}
+
 /// `prepareRequest`: full compile pipeline before protocol lowering.
+///
+/// Every protocol lowers this request afterwards (`route.protocol.body`), so bounding the images
+/// here covers all of them — chat, responses, anthropic messages, mistral, bedrock converse, gemini,
+/// the AI SDK bridge — instead of each `lower_media` having to enforce the cap itself.
 pub fn prepare_request(request: &LLMRequest) -> LLMRequest {
     let mut req = resolve_request_options(request);
     let sanitizer = sanitizer_for(&req);
@@ -798,6 +808,9 @@ pub fn prepare_request(request: &LLMRequest) -> LLMRequest {
     if !req.model.route.protocol.supports_effort_updates(&req) {
         req.messages = strip_effort_updates(&req.messages);
     }
+    // Bound the images before the cache policy places breakpoints, so a marker never lands on a
+    // part that is about to be replaced.
+    crate::images::limit_images(&mut req.messages, max_images(&req));
     apply_cache_policy(&mut req);
     if let Some(headers_fn) = req.model.route.headers.clone() {
         let headers = headers_fn(&req);
@@ -809,6 +822,8 @@ pub fn prepare_request(request: &LLMRequest) -> LLMRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::MediaAsset;
+    use crate::route::auth;
     use serde_json::json;
 
     fn tool_call(id: &str) -> ContentPart {

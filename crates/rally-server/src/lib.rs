@@ -17,6 +17,7 @@ mod handlers;
 pub mod ids;
 pub mod location;
 pub mod pty;
+pub mod rally_api;
 pub mod request_site;
 pub(crate) mod router;
 pub mod server;
@@ -31,7 +32,8 @@ pub use backend::*;
 pub use context::{LocationRef, RequestContext, ServerMeta};
 pub use error::ApiError;
 pub use generated::{Backend, OPS, Op, OpMeta, Scope, Envelope};
-pub use server::{RouterHandle, RunningServer, ServerOptions, router, serve};
+pub use rally_api::{ImportSource, ImportSummary, RallyApi};
+pub use server::{RallyApiRef, RouterHandle, RunningServer, ServerOptions, router, serve};
 
 /// The OpenAPI document served at `/openapi.json`.
 pub const OPENAPI_JSON: &str = include_str!("../../../assets/openapi.json");
