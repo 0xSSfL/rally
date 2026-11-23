@@ -224,6 +224,21 @@ pub static INFO: LazyLock<Spec> = LazyLock::new(|| {
                         "timeout",
                     ]))),
                 ),
+                // The failover keys below are read by `rally_core::router::Config::from_value`
+                // (`crates/rally-core/src/router.rs`). Decoding here is whole-file all-or-nothing,
+                // so a key missing from this list is silently stripped before the router sees it —
+                // keep the two definitions in sync. `on` deliberately has no `"other"`: a router
+                // reason that is not switchable must not be configurable.
+                //
+                // `policy` is a plain string, not a `Lit` of the known values, on purpose: a `Lit`
+                // would make one typo drop the *whole* `cli.json` (keybinds, animations, everything),
+                // which is a far worse outcome than an unknown policy. `router::Config::from_value`
+                // validates it and reports the typo as a transcript warning instead.
+                ("policy", Spec::Str),
+                ("rotate_accounts", Spec::Bool),
+                // Cooldowns are milliseconds; `0` is valid and means "no cooldown".
+                ("cooldown_ms", Spec::Finite(Some(0.0), None)),
+                ("max_cooldown_ms", Spec::Finite(Some(0.0), None)),
             ]),
         ),
         ("experimental", Spec::Record(Box::new(Spec::Bool))),

@@ -45,6 +45,30 @@ and user-declared OpenAI-compatible endpoints. The user switches models per
 session, and one model can dispatch another provider's model as a subagent.
 `context.md` records the architecture — keep it current when this changes.
 
+## Rule: orchestrate, never work in the main session
+
+The main session is the orchestrator: it talks to the human, understands the
+work, decides the plan, and dispatches subagents. It does not implement.
+
+- **One task → one subagent.** Several independent tasks → several subagents,
+  launched in parallel in the same turn. Never serialize work that could run
+  side by side.
+- **Every brief is self-contained**: the files it owns, the exact behaviour or
+  signature wanted, what it must not touch, and the command that proves it
+  (`cargo test -p <crate>`). A subagent that has to guess the requirement will
+  guess wrong.
+- **Split by file ownership.** Two subagents must never edit the same file in
+  the same round. When one task depends on another's output, send a follow-up
+  to the existing subagent session instead of starting a new one.
+- **Review, then verify.** The main session reads what the subagents produced
+  and runs the workspace suite as a whole-project check; it does not redo their
+  work. Fixes go back to the owning subagent.
+- **The conversation stays in the main session**: clarifying the request,
+  choosing between designs, resolving a conflict between two agents, and the
+  final report to the human.
+- Reading code to write a brief is allowed — that is orchestration. Changing
+  files, building, and running a task's implementation is not.
+
 ## Setup / how to continue
 
 ```
@@ -103,27 +127,70 @@ cd wt/<feature-name>
   there and carries the work.
 - Worktrees live in `wt/` and are ignored (see `.gitignore`).
 
+**A worktree is per-task scratch space.** The goal is that `wt/` only ever
+contains work that is still in flight — a worktree is created for one task and
+gone once that task has landed.
+
+- **One worktree per task, removed when it lands.** After its PR is merged
+  (step 7 of "when you finish a functionality") it is removed with
+  `git worktree remove wt/<feature-name>`. A worktree that outlives its merged
+  branch is a bug, not spare capacity — they cost gigabytes each.
+- **Never force.** `git worktree remove` refuses when there are modified or
+  untracked files, and that refusal is the point: it means work would be lost.
+  Do not pass `--force` to get past it. Inspect what is there, keep anything
+  real, and only then remove.
+- **Never `git branch -D`.** Use `-d`, which refuses an unmerged branch. An
+  unmerged branch is kept, not deleted.
+- **A merged worktree must be provably empty.** Before removing one, both must
+  hold: `git -C wt/<name> status --porcelain` prints nothing, and
+  `git log --oneline main..<branch>` prints nothing. Either one printing
+  anything means keep it and report it.
+- **Cleanup is a scheduled chore.** When several worktrees have accumulated,
+  audit them all at once: list each with its branch, merge state, uncommitted
+  state and size, remove the provably-merged ones, and report the space
+  reclaimed. Never remove the worktree of a task in progress, and never remove
+  one whose branch is not in `main`.
+
 ## Rule: when you finish a functionality
 
-**Keep development local until the human validates.** Do NOT commit, push,
-create a PR, or merge before the human has tested and approved the result.
+**Development stays local.** A feature lives on its branch in
+`wt/<feature-name>` and nothing leaves the machine until the human has
+validated it. Never open a PR in the middle of development — not as a draft,
+not as a placeholder, not to "see if CI passes".
 
-1. Run `cargo test --workspace` — all tests pass (see "Running the tests" for `TMPDIR`).
-2. Add a new completed phase entry to `PHASES.md`: the next free phase
-   number, the functionality name, what was done, files changed, and the
-   tests run + their results.
-3. **Build the release binary**: `cargo build --release -p rally`. Tell the
-   human the exact path (with `CARGO_TARGET_DIR` set, that is
-   `$CARGO_TARGET_DIR/release/rally`; otherwise
-   `wt/<feature-name>/target/release/rally`) and wait for them to test it. Do
-   not push anything at this point.
-4. **Only after the human says it's good**: commit everything in the
-   worktree, then push the branch
-   (`git push -u origin feat/<feature-name>`).
-5. Create the PR: `gh pr create -R 0xSSfL/rally --title "..." --body "..."`
-   (one PR per feature) — still only after validation.
-6. Merge the PR (after it passes review/CI), then remove the worktree:
+**Ownership.** Subagents author the code. The orchestrator runs the suite,
+builds the binary, opens the PR and merges it — it verifies and releases
+finished work, it does not implement. The human is the only one who validates.
+The order below is fixed. There is no contradiction with "Rule: orchestrate,
+never work in the main session": that rule bans doing the implementation, and
+its own "Review, then verify" clause makes running the workspace suite the
+orchestrator's job. Steps 1–3 here are that verification, run on finished work.
+
+1. **Run the full suite — orchestrator.** `cargo test --workspace`, all green,
+   nothing skipped or filtered (see "Running the tests" for `TMPDIR`). A red
+   or partial run stops the sequence here.
+2. **Write the phase entry — orchestrator.** Add the next free phase number to
+   `PHASES.md`: the functionality name, what was done, files changed, and the
+   tests run with their results. This is written **before** the human is asked
+   to validate, so the log is never behind the branch.
+3. **Build the release binary — orchestrator.** `cargo build --release -p
+   rally`. With `CARGO_TARGET_DIR` set the binary is at
+   `$CARGO_TARGET_DIR/release/rally`; otherwise it is at
+   `wt/<feature-name>/target/release/rally`.
+4. **Human validates.** Hand over that exact path, plus what to try and what
+   should happen, then wait. Nothing is committed, pushed, PR'd or merged
+   while waiting — no merge before the human says it is good.
+5. **Commit and push — after approval only.** Commit everything in the
+   worktree, then `git push -u origin feat/<feature-name>`.
+6. **Open the PR — orchestrator.** `gh pr create -R 0xSSfL/rally --title "..."
+   --body "..."`, one PR per feature.
+7. **Merge and clean up — orchestrator.** Merge the PR to `main` once it
+   passes review/CI, confirm it landed, then
    `git worktree remove wt/<feature-name>`.
+
+**If the human finds a problem**, the work goes back to the owning subagent in
+the same worktree — not a new branch, not a fresh session. The sequence
+restarts at step 1, and no PR exists until it passes.
 
 ## Project overview
 

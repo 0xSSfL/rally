@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -28,10 +29,16 @@ use crate::location::Location;
 use crate::models::Models;
 use crate::permission::evaluate;
 use crate::retry::{Policy, MAX_STEPS_PROMPT};
+use crate::health;
 use crate::router::{self, Reason as RouterReason, Router, Switch};
 use crate::step::{self, Outcome, StepError, ToolCall, ToolRun, ToolRunner};
 
 pub const CONTINUE_AFTER_OUTPUT_LIMIT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
+
+/// Whether the router's configuration problem has already been announced. Process-wide on purpose:
+/// the config is read from disk each turn, so without this a single typo would be repeated in every
+/// session's transcript forever.
+static POLICY_WARNED: AtomicBool = AtomicBool::new(false);
 
 pub struct Engine {
     pub app: Arc<App>,
@@ -978,7 +985,19 @@ impl Engine {
         let locks = &self.app.sessions.locks;
         // One router per turn: a chain entry is tried at most once, and a mid-turn switch keeps the
         // whole turn on the fallback model. Disabled by default (`cli.json` `router`).
-        let mut router = Router::new(router::Config::load(&self.app.global));
+        let router_config = router::Config::load(&self.app.global);
+        let policy_error = router_config.policy_error.clone();
+        let mut router = Router::new(router_config);
+        // A mistyped `policy` must not look like a working config that quietly ignores it. Announced
+        // once per process, not once per turn: the config does not change between turns, and a
+        // warning on every turn would bury the transcript it is meant to explain.
+        if let Some(problem) = policy_error {
+            if !POLICY_WARNED.swap(true, Ordering::Relaxed) {
+                if let Err(e) = router::warn(bus, session_id, &problem) {
+                    tracing::warn!(sessionID = %session_id, error = %e, "router: could not report the configuration problem");
+                }
+            }
+        }
         let mut continuing = false;
         let mut step: u32 = 1;
         let mut entering = true;
@@ -1154,9 +1173,32 @@ impl Engine {
         true
     }
 
-    /// Hand a failed step to the provider router. A switch selects the credential by label (through
-    /// the public credential-store API) and publishes a transcript notice; the caller owns the model
-    /// reload and retry-policy reset.
+    /// Everything [`Router::rank`] needs to expand wildcards and the policy tier: the location's
+    /// cached catalog (no rebuild per failure) and its credentials. The registry is loaded by the
+    /// caller, which knows how long it needs it.
+    ///
+    /// Returns `None` when the location has no cached catalog yet (the first turn of a fresh
+    /// location). The router then falls back to the hand-written chain, which needs neither.
+    ///
+    /// The credential list is returned by value so the caller can borrow it for the duration of one
+    /// decision: the store is hit at most once per decision, and nothing outlives the call.
+    async fn router_arena(&self, location_key: &str) -> Option<(rally_ai::catalog::Catalog, Vec<rally_ai::credentials::Credential>)> {
+        let catalog = self.app.plugins.catalog(location_key)?;
+        let store = self.models.integrations_for(Some(location_key)).store().clone();
+        let accounts = match store.all().await {
+            Ok(accounts) => accounts,
+            Err(e) => {
+                tracing::warn!(error = %e, "router: could not list credentials");
+                Vec::new()
+            }
+        };
+        Some((catalog, accounts))
+    }
+
+    /// Hand a failed step to the provider router. Records the failure in the health registry, then
+    /// picks the next candidate (chain → account rotation → policy). A switch selects the credential
+    /// by label and publishes a transcript notice; the caller owns the model reload and retry-policy
+    /// reset.
     async fn router_failure(
         &self,
         router: &mut Router,
@@ -1166,7 +1208,37 @@ impl Engine {
         error: &SessionError,
         from: Option<&ModelRef>,
     ) -> anyhow::Result<router::SwitchPlan> {
-        match router.on_failure(reason) {
+        // Remember the failure globally, so every session skips this account until the cooldown
+        // expires — including the one that is about to switch away from it. Recording happens before
+        // the switch decision so a candidate the router is about to pick already sees it.
+        if let Some(model) = from {
+            let config = router.config();
+            let key = health::Key::new(model.provider_id.clone(), router.current_account().map(str::to_string), model.id.clone());
+            // Back off further on a key that keeps failing, so a dead account is not retried every
+            // turn at the base cooldown.
+            let failures = health::Health::load(&self.app.global).get(&key).map_or(0, |record| record.failures);
+            let cooldown = router::cooldown_for(config, error.retry_after_ms.map(|ms| ms as f64), failures);
+            if let Err(e) = router::record_failure(&self.app.global, key, error, cooldown) {
+                tracing::warn!(sessionID = %session_id, error = %e, "router: could not persist the failure");
+            }
+        }
+        let arena_owned = self.router_arena(location_key).await;
+        let switch = match &arena_owned {
+            Some((catalog, accounts)) => {
+                let current_account = router.current_account().map(str::to_string);
+                let arena = router::Arena {
+                    catalog,
+                    accounts: &accounts,
+                    health: &health::Health::load(&self.app.global),
+                    now_ms: health::now_ms(),
+                    current_account: current_account.as_deref(),
+                };
+                router.on_failure_with(reason, &arena)
+            }
+            // No catalog yet: the chain still works, wildcards and the policy tier cannot.
+            None => router.on_failure(reason),
+        };
+        match switch {
             Switch::No => Ok(router::SwitchPlan::NotHandled),
             Switch::Exhausted => Ok(router::SwitchPlan::Exhausted(router.exhausted(error, reason))),
             Switch::To(target) => {
@@ -1181,6 +1253,60 @@ impl Engine {
                 router::notice(&self.app.bus, session_id, from, &target, reason, error)?;
                 Ok(router::SwitchPlan::Switched)
             }
+        }
+    }
+
+    /// Turn start: when the model about to be used is in cooldown, switch before spending a request
+    /// on it. This is the "check before asking" half of the failover — without it the first call of
+    /// every turn pays a wasted 429 to rediscover what the registry already knows.
+    ///
+    /// Returns whether the model changed, in which case the caller must reload the context.
+    async fn router_preflight(
+        &self,
+        router: &mut Router,
+        session_id: &str,
+        loaded: &Loaded,
+        current: &ModelRef,
+        from_previous_steps: bool,
+    ) -> anyhow::Result<bool> {
+        let location_key = &loaded.sel.location.key;
+        let Some((catalog, accounts)) = self.router_arena(location_key).await else { return Ok(false) };
+        let health = health::Health::load(&self.app.global);
+        // Copy the label out before the arena borrows it: `preflight` needs `&mut Router`, so the
+        // arena cannot hold a borrow of the router at the same time.
+        let current_account = router.current_account().map(str::to_string);
+        let arena = router::Arena {
+            catalog: &catalog,
+            accounts: &accounts,
+            health: &health,
+            now_ms: health::now_ms(),
+            current_account: current_account.as_deref(),
+        };
+        let Some(target) = router.preflight(current, &arena) else { return Ok(false) };
+        // The switch this replaces already ran (`from_previous_steps`): announce only a fresh one,
+        // so a turn does not repeat the same notice on every step.
+        if !from_previous_steps {
+            let skip = SessionError::new("provider.rate-limit", "model is cooling down after a recent failure");
+            router::notice(&self.app.bus, session_id, Some(current), &target, RouterReason::RateLimit, &skip)?;
+        }
+        if let Some(label) = &target.credential_label {
+            let store = self.models.integrations_for(Some(location_key)).store().clone();
+            match router::activate_credential(&*store, &target.provider_id, label).await {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!(sessionID = %session_id, label = %label, "router: no credential with this label"),
+                Err(e) => tracing::warn!(sessionID = %session_id, label = %label, error = %e, "router: failed to select credential"),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Record a successful step for the model in effect, clearing its cooldown and failure count.
+    /// Best effort: a registry that cannot be written must never fail a turn that succeeded.
+    async fn record_router_success(&self, router: &Router) {
+        let Some(model) = router.model() else { return };
+        let key = health::Key::new(model.provider_id.clone(), router.current_account().map(str::to_string), model.id.clone());
+        if let Err(e) = router::record_success(&self.app.global, key) {
+            tracing::warn!(error = %e, "router: could not persist the recovery");
         }
     }
 
@@ -1207,6 +1333,9 @@ impl Engine {
         };
         let mut recover_continuation = true;
         let mut recover_overflow = true;
+        // One preflight per loop entry: after a switch the new model gets its own check, but a model
+        // that is healthy must not be re-checked on every retry within the same attempt.
+        let mut preflighted = false;
         loop {
             let loaded = match initial.take() {
                 Some(l) => l,
@@ -1220,6 +1349,21 @@ impl Engine {
             };
             if router.is_active() && router.model().is_none() {
                 router.set_model(loaded.resolved.model_ref());
+            }
+            // Before this step spends a request: if the model in effect is in cooldown, switch now
+            // rather than paying a guaranteed 429 to rediscover it. A switch changes the model for
+            // the whole turn, so the context is reloaded and the step re-enters with the new one.
+            if router.is_active() && !preflighted {
+                preflighted = true;
+                let current = router.model().cloned().unwrap_or_else(|| loaded.resolved.model_ref());
+                if self.router_preflight(router, &session_id, &loaded, &current, step > 1).await? {
+                    let mut sel = self.prepare_context(&session_id).await?;
+                    if let Some(model) = router.model() {
+                        sel.session.model = Some(model.clone());
+                    }
+                    initial = Some(self.load(sel).await?);
+                    continue;
+                }
             }
             match self.compact(&loaded, crate::compaction::Trigger::Auto, cancel.clone()).await {
                 Ok(crate::compaction::CompactOutcome::Failed(e)) => return Err(DrainError::Failed(crate::errors::StepFailed(e).into())),
@@ -1321,6 +1465,11 @@ impl Engine {
             .await;
             match outcome {
                 Ok(Outcome::Completed { needs_continuation }) => {
+                    // The model in effect answered: clear any cooldown it carried, so the registry
+                    // reflects what is actually broken rather than what once was. Recording it here
+                    // (and not when a candidate is picked) is what makes the failure count a real
+                    // backoff instead of being reset before the model has served a request.
+                    self.record_router_success(router).await;
                     // The session is about to go idle, which leaves the background summary time to finish.
                     if !needs_continuation {
                         self.precompute(&loaded, true).await.map_err(DrainError::Failed)?;
@@ -1338,6 +1487,8 @@ impl Engine {
                             // Each fallback target gets a fresh retry budget, and the step re-runs immediately:
                             // the alternative provider is the recovery, not another backoff on the broken one.
                             retry = Policy::default();
+                            // The fallback itself may be cooling down: check it before spending a request.
+                            preflighted = false;
                             if fresh_assistant {
                                 assistant = rally_schema::id::message();
                             }
@@ -1394,6 +1545,7 @@ impl Engine {
                     {
                         router::SwitchPlan::Switched => {
                             retry = Policy::default();
+                            preflighted = false;
                             assistant = rally_schema::id::message();
                             continue;
                         }
