@@ -412,11 +412,13 @@ pub struct Router {
     tried: HashSet<(String, String, Option<String>)>,
     /// Reasons already handled for the current target, to ignore duplicate failure events.
     failed_here: HashSet<Reason>,
+    /// The account label the current model is running as, when known.
+    current_account: Option<String>,
 }
 
 impl Router {
     pub fn new(config: Config) -> Router {
-        Router { config, model: None, tried: HashSet::new(), failed_here: HashSet::new() }
+        Router { config, model: None, tried: HashSet::new(), failed_here: HashSet::new(), current_account: None }
     }
 
     pub fn is_active(&self) -> bool {
@@ -428,8 +430,15 @@ impl Router {
     }
 
     /// The effective model override, if the router has switched (or is configured to apply one).
+    #[must_use]
     pub fn model(&self) -> Option<&ModelRef> {
         self.config.is_active().then_some(self.model.as_ref()).flatten()
+    }
+
+    /// The account label the current model is running as, when the router knows it. Used to key the
+    /// health registry: `100milionseek/personal` and `100milionseek/work` fail independently.
+    pub fn current_account(&self) -> Option<&str> {
+        self.current_account.as_deref()
     }
 
     /// Record the turn's starting model. No-op once a switch has happened or when disabled.
@@ -438,6 +447,12 @@ impl Router {
             self.tried.insert((model.provider_id.clone(), model.id.clone(), None));
             self.model = Some(model);
         }
+    }
+
+    /// Record which account label the model in effect is running as, so a failure is charged to the
+    /// right credential. Called from the runner once the request's credential is known.
+    pub fn set_account(&mut self, account: Option<&str>) {
+        self.current_account = account.map(str::to_string);
     }
 
     /// Decide what a failure of `reason` means, without an [`Arena`]: walk the hand-written chain, in
@@ -474,6 +489,7 @@ impl Router {
         let current = self.effective_current();
         for target in arena.rank(&current, &self.config) {
             if self.tried.insert(target.key()) {
+                self.current_account = target.credential_label.clone();
                 self.model = Some(target.model_ref());
                 self.failed_here.clear();
                 return Switch::To(target);
@@ -487,6 +503,7 @@ impl Router {
     ///
     /// `current` seeds the turn the first time; once the router has switched, the model it switched
     /// to is what will actually be sent, so that is the one checked on a later call.
+    #[must_use]
     pub fn preflight(&mut self, current: &ModelRef, arena: &Arena<'_>) -> Option<Target> {
         if !self.config.is_active() {
             return None;
@@ -494,6 +511,9 @@ impl Router {
         self.set_model(current.clone());
         let current = self.effective_current();
         let account = arena.current_account.map(str::to_string).or_else(|| arena.selected_label(&current.provider_id));
+        // Remember it, so a failure of this very model is charged to the same registry key the check
+        // just used — a mismatch would make the cooldown invisible to the next turn.
+        self.current_account = account.clone();
         let key = health::Key::new(current.provider_id.clone(), account, current.id.clone());
         if arena.health.available(&key, arena.now_ms) {
             return None;
@@ -514,6 +534,7 @@ impl Router {
     }
 
     /// The original error, annotated when the whole candidate list was tried.
+    #[must_use]
     pub fn exhausted(&self, error: &SessionError, reason: Reason) -> SessionError {
         // With a chain the chain length is what the user configured; without one (rotation/policy)
         // report what was actually walked. `tried` also holds the user's own starting model.
@@ -585,6 +606,7 @@ impl<'a> Arena<'a> {
 
     /// Candidates in priority order, deduplicated, excluding `current`. Never includes a model that is
     /// disabled, not chat, or not on an available provider.
+    #[must_use]
     pub fn rank(&self, current: &ModelRef, config: &Config) -> Vec<Target> {
         let mut out: Vec<Target> = Vec::new();
         let mut seen: HashSet<(String, String, Option<String>)> = HashSet::new();
@@ -787,15 +809,23 @@ impl<'a> Arena<'a> {
     }
 }
 
-/// Cooldown for a failed candidate: `retry_after_ms` when the provider sent one, else
+/// Cooldown for a failed candidate: `retry_after_ms` when the provider sent a sane one, else
 /// `config.cooldown_ms * 2^failures` capped at `config.max_cooldown_ms`.
+///
+/// Always returns a finite value in `0..=max_cooldown_ms`: a provider is free to send a huge or
+/// non-finite `Retry-After`, and honouring it verbatim would park an account for years (or poison
+/// the comparison with NaN).
+#[must_use]
 pub fn cooldown_for(config: &Config, retry_after_ms: Option<f64>, failures: u32) -> f64 {
-    if let Some(retry_after) = retry_after_ms {
-        return retry_after;
+    let max = if config.max_cooldown_ms.is_finite() { config.max_cooldown_ms.max(0.0) } else { DEFAULT_MAX_COOLDOWN_MS };
+    if let Some(retry_after) = retry_after_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
+        return retry_after.clamp(0.0, max);
     }
-    let base = config.cooldown_ms.max(0.0);
+    let base = if config.cooldown_ms.is_finite() { config.cooldown_ms.max(0.0) } else { DEFAULT_COOLDOWN_MS };
+    // 2^64 already exceeds any sane cap, so clamping the exponent keeps this finite without changing
+    // the result for every reachable `failures`.
     let exponential = base * 2f64.powi(failures.min(64) as i32);
-    exponential.min(config.max_cooldown_ms.max(0.0))
+    exponential.clamp(0.0, max)
 }
 
 /// Record a failed candidate in the registry (via [`health::Health::update`], under the flock).
@@ -1339,6 +1369,24 @@ mod tests {
 
         config.cooldown_ms = 0.0;
         assert_eq!(cooldown_for(&config, None, 3), 0.0, "a zero base never cools down");
+    }
+
+    #[test]
+    fn a_hostile_retry_after_cannot_park_an_account_forever() {
+        let mut config = Config::default();
+
+        // A provider asking for a day is honoured…
+        assert_eq!(cooldown_for(&config, Some(86_400_000.0), 0), 900_000.0, "clamped to the cap");
+        // …but one asking for a century, infinity or NaN cannot outlive the configured cap.
+        assert_eq!(cooldown_for(&config, Some(f64::INFINITY), 0), 60_000.0, "non-finite retry-after is ignored");
+        assert_eq!(cooldown_for(&config, Some(f64::NAN), 0), 60_000.0);
+        assert_eq!(cooldown_for(&config, Some(-5.0), 0), 60_000.0, "a negative retry-after is ignored");
+
+        // A corrupt configured base or cap still yields a finite, non-negative value.
+        config.cooldown_ms = f64::NAN;
+        config.max_cooldown_ms = f64::INFINITY;
+        let value = cooldown_for(&config, None, 2);
+        assert!(value.is_finite() && value >= 0.0, "{value}");
     }
 
     #[test]

@@ -7,9 +7,6 @@ Guidelines for agents (and humans) working on the rally project.
 `context.md` — the full picture: the original vision, design decisions,
 current status, key files, roadmap. Read it before starting.
 
-**If you are resuming on another machine: read `HANDOFF.md` first.** It records
-exactly what is finished, what is still missing, and what is unresolved.
-
 **Repo:** https://github.com/0xSSfL/rally (private, account `0xSSfL`).
 **Main checkout:** `~/work/personal/rally`.
 
