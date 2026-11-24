@@ -136,6 +136,18 @@ async fn runs_do_not_stop_early() {
         .to_string(),
     )
     .unwrap();
+    // Turn the provider router off for this test. It is on by default, and the failover it would do
+    // here is correct but out of scope: case 2 gets a 429 on `mock/m1`, so the router records a
+    // cooldown in the global health registry. Case 3 shares that registry (a cooldown is global
+    // across sessions by design) and reaches failover before its first request; the policy tier ranks
+    // the whole `models.dev` catalog, not just this project's one declared model, so it switches to a
+    // real `opencode/*` free model rather than to `mock/m1`. The mock then never serves case 3's first
+    // request and the `.env` tool call this test needs is never emitted.
+    //
+    // Nothing below is about failover — it covers tool panics, interrupts, permission asks and call
+    // ordering — so it runs with the router inert, exactly as it did before the router became opt-out.
+    std::fs::create_dir_all(root.join("config/rally")).unwrap();
+    std::fs::write(root.join("config/rally/cli.json"), json!({"router": {"enabled": false}}).to_string()).unwrap();
 
     let global = rally_util::Global::acquire().unwrap();
     let db = rally_storage::Database::open(&global.database("latest"), &global.data).unwrap();

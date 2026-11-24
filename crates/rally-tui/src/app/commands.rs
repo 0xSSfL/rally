@@ -70,6 +70,13 @@ pub fn settings() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>, 
     v.push(("Session", "TPS", "session.tps", a, b, json!(true)));
     v.push(("Session", "New session location", "session.new_location", vec![json!("launch"), json!("inherit")], vec!["launch directory", "active session"], json!("launch")));
     v.push(("Session", "Permissions", "session.permissions", vec![json!("prompt"), json!("autoaccept")], vec!["prompt", "auto accept"], json!("prompt")));
+    // Provider failover router (`router` in `cli.json`, decoded in `rally-core/src/router.rs`).
+    // The default is `true`: the rows surface it so it can be turned off, not discovered by hand.
+    let (a, b) = onoff();
+    v.push(("Router", "Automatic failover", "router.enabled", a, b, json!(true)));
+    v.push(("Router", "Switch order", "router.policy", vec![json!("same_model_first"), json!("free_first"), json!("cheapest")], vec!["same model first", "free models first", "cheapest"], json!("same_model_first")));
+    let (a, b) = onoff();
+    v.push(("Router", "Rotate accounts", "router.rotate_accounts", a, b, json!(false)));
     v.push(("Tabs", "Mode", "tabs.mode", vec![json!("off"), json!("on"), json!("auto")], vec![], json!("auto")));
     v.push(("Tabs", "Scope", "tabs.scope", vec![json!("cwd"), json!("global")], vec!["current directory", "global"], json!("cwd")));
     v.push(("Tabs", "Layout", "tabs.layout", vec![json!("horizontal"), json!("vertical")], vec![], json!("horizontal")));

@@ -2,9 +2,10 @@
 //!
 //! When a step fails for a configured reason (a rate limit, an exhausted account, a bad key, an
 //! overloaded provider, …), the router advances to the next candidate and the runner re-runs the step
-//! with that model/credential, continuing the turn. Everything here is inert unless `router.enabled`
-//! is true in `<config>/cli.json` and the router has something to choose from (a non-empty `chain`,
-//! `rotate_accounts`, or a non-default `policy`).
+//! with that model/credential, continuing the turn. It is **on by default**: an absent `router` block
+//! in `<config>/cli.json` arms every switchable reason, and the policy tier alone can pick a
+//! candidate — so a setup with many providers and no hand-written `chain` fails over out of the box.
+//! `"enabled": false` (or an empty `on`) is the explicit opt-out.
 //!
 //! Two ways to pick the next model:
 //!
@@ -22,7 +23,7 @@
 //! for the failure.
 //!
 //! The error taxonomy is the one already computed by `rally-ai` (`ErrorKind`) and `errors::from_ai`
-//! (`SessionError.kind`); this module only maps it to the small set of reasons a user can opt into.
+//! (`SessionError.kind`); this module only maps it to the small set of reasons the router switches on.
 
 use std::collections::HashSet;
 
@@ -263,10 +264,6 @@ pub struct Config {
     pub on: Vec<Reason>,
     /// How the policy tier orders candidates the chain did not name.
     pub policy: Policy,
-    /// Whether `policy` was written in the config. Needed because `same_model_first` is both the
-    /// default and a valid explicit choice: writing it alone must arm the policy tier, while leaving
-    /// the key out must keep the router exactly as inert as before.
-    pub policy_set: bool,
     /// Emit the current model on the provider's other credential labels even with no chain.
     pub rotate_accounts: bool,
     /// Base cooldown for a failed candidate, doubled per consecutive failure.
@@ -283,11 +280,13 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            enabled: false,
+            // On by default: no `cli.json` edit is needed to get failover. The policy tier is the
+            // source of candidates (`chain` stays empty, `rotate_accounts` stays off), which is what
+            // a user with many one-key providers and no hand-written chain wants.
+            enabled: DEFAULT_ENABLED,
             chain: Vec::new(),
-            on: Vec::new(),
+            on: DEFAULT_ON.to_vec(),
             policy: Policy::default(),
-            policy_set: false,
             rotate_accounts: false,
             cooldown_ms: DEFAULT_COOLDOWN_MS,
             max_cooldown_ms: DEFAULT_MAX_COOLDOWN_MS,
@@ -296,16 +295,29 @@ impl Default for Config {
     }
 }
 
+/// Whether the router is armed when `enabled` is not written.
+///
+/// On: failover needs no `cli.json` edit. The policy tier supplies the candidates (`chain` stays
+/// empty, `rotate_accounts` stays off), which is what a user with many one-key providers and no
+/// hand-written chain wants. `"enabled": false` is the explicit opt-out.
+pub const DEFAULT_ENABLED: bool = true;
+
 /// Cooldown of a first failure, in milliseconds.
 pub const DEFAULT_COOLDOWN_MS: f64 = 60_000.0;
 /// Cap of the exponential cooldown, in milliseconds.
 pub const DEFAULT_MAX_COOLDOWN_MS: f64 = 900_000.0;
 
+/// Every reason the router switches on when `on` is not written: the provider-availability signals.
+/// `Other` is deliberately absent — a malformed request must never hop providers.
+pub const DEFAULT_ON: [Reason; 5] =
+    [Reason::RateLimit, Reason::Auth, Reason::Overloaded, Reason::Unreachable, Reason::Timeout];
+
 impl Config {
-    /// Decode the `router` sub-object of a decoded `cli.json`. Absent/invalid values disable it.
+    /// Decode the `router` sub-object of a decoded `cli.json`. An absent or unreadable block yields
+    /// the always-on default; only an explicit `enabled: false` (or an empty `on`) disables it.
     pub fn from_value(value: Option<&Value>) -> Config {
         let Some(object) = value.and_then(Value::as_object) else { return Config::default() };
-        let enabled = object.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+        let enabled = object.get("enabled").and_then(Value::as_bool).unwrap_or(DEFAULT_ENABLED);
         let chain = object
             .get("chain")
             .and_then(Value::as_array)
@@ -313,16 +325,13 @@ impl Config {
             .unwrap_or_default();
         let on = match object.get("on").and_then(Value::as_array) {
             Some(values) => values.iter().filter_map(|v| v.as_str().and_then(|s| s.parse().ok())).collect(),
-            None => vec![Reason::RateLimit, Reason::Auth, Reason::Overloaded, Reason::Unreachable, Reason::Timeout],
+            None => DEFAULT_ON.to_vec(),
         };
         let (policy, policy_error) = decode_policy(object.get("policy"));
-        // An explicit `policy` — even the default value — arms the policy tier. A typo does not: it
-        // keeps the default and only reports through `policy_error`.
-        let policy_set = policy_error.is_none() && matches!(object.get("policy"), Some(value) if !value.is_null());
         let rotate_accounts = object.get("rotate_accounts").and_then(Value::as_bool).unwrap_or(false);
         let cooldown_ms = milliseconds(object.get("cooldown_ms")).unwrap_or(DEFAULT_COOLDOWN_MS);
         let max_cooldown_ms = milliseconds(object.get("max_cooldown_ms")).unwrap_or(DEFAULT_MAX_COOLDOWN_MS);
-        Config { enabled, chain, on, policy, policy_set, rotate_accounts, cooldown_ms, max_cooldown_ms, policy_error }
+        Config { enabled, chain, on, policy, rotate_accounts, cooldown_ms, max_cooldown_ms, policy_error }
     }
 
     /// Load `router` from the global `cli.json` (and `OPENCODE_CLI_CONFIG_CONTENT`).
@@ -345,12 +354,15 @@ impl Config {
         Config::from_value(decoded.as_ref().and_then(|d| d.get("router")))
     }
 
-    /// Whether the router can do anything at all: enabled, triggered by a reason, and with at least
-    /// one source of candidates — a chain, account rotation, or an explicitly written policy.
-    /// With none of those the router stays inert, so an old `enabled: true` config keeps its exact
-    /// previous behaviour.
+    /// Whether the router can do anything at all: enabled and triggered by at least one reason.
+    ///
+    /// There is deliberately no "has candidates" clause. The policy tier ranks every available model
+    /// across the catalog, so an active router with no `chain` and no `rotate_accounts` still has
+    /// somewhere to go — that is the default. A router with nothing new to try does not invent a
+    /// failure: [`Router::on_failure_with`] returns [`Switch::No`] there, preserving the original
+    /// error.
     pub fn is_active(&self) -> bool {
-        self.enabled && (!self.chain.is_empty() || self.rotate_accounts || self.policy_set) && !self.on.is_empty()
+        self.enabled && !self.on.is_empty()
     }
 
     fn triggers(&self, reason: Reason) -> bool {
@@ -394,7 +406,8 @@ pub enum SwitchPlan {
 /// What a failure means for the router.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Switch {
-    /// Not a configured reason (or this reason already failed here): use the normal retry path.
+    /// Not a configured reason, this reason already failed here, or there was nothing new to try:
+    /// use the normal retry path and keep the original error.
     No,
     /// Advance to this target and re-run the step.
     To(Target),
@@ -482,6 +495,13 @@ impl Router {
 
     /// Decide what a failure of `reason` means with the full picture: walk the ranked candidates
     /// (chain → account rotation → policy), each at most once per turn.
+    ///
+    /// The router is on by default, so an empty candidate list is the normal case with a one-model
+    /// catalog — and it must not be reported as exhaustion. `tried` holds the user's own starting
+    /// model (see [`Router::set_model`]), so `tried.len() > 1` is precisely "at least one candidate
+    /// was actually walked". Below that, `Switch::No` keeps the ordinary retry/failure path and the
+    /// original error message intact — the same discipline [`Router::on_failure`] applies with its
+    /// `walked` flag.
     pub fn on_failure_with(&mut self, reason: Reason, arena: &Arena<'_>) -> Switch {
         if !self.config.triggers(reason) || !self.failed_here.insert(reason) {
             return Switch::No;
@@ -495,7 +515,11 @@ impl Router {
                 return Switch::To(target);
             }
         }
-        Switch::Exhausted
+        if self.tried.len() > 1 {
+            Switch::Exhausted
+        } else {
+            Switch::No
+        }
     }
 
     /// Turn start: when the current model is unavailable, return the best available candidate.
@@ -977,14 +1001,89 @@ mod tests {
     }
 
     #[test]
-    fn config_is_opt_in() {
-        assert!(!Config::from_value(None).is_active());
+    fn config_is_on_by_default_but_can_be_disabled() {
+        // No `router` key at all: fully armed, policy tier included, no `cli.json` edit needed.
+        let default = Config::from_value(None);
+        assert!(default.is_active(), "the router is on out of the box");
+        assert_eq!(default.policy, Policy::SameModelFirst);
+        assert!(default.chain.is_empty() && !default.rotate_accounts, "the policy tier is what has candidates");
+        assert_eq!(default.on, DEFAULT_ON.to_vec());
+        assert!(!default.on.contains(&Reason::Other), "`Other` is never a default trigger");
+
+        // Explicit opt-outs still work: `enabled: false`, or an empty `on`.
         assert!(!config(false, &["a/b"], &["rate_limit"]).is_active());
-        assert!(!config(true, &[], &["rate_limit"]).is_active());
-        assert!(!config(true, &["a/b"], &[]).is_active());
-        assert!(!config(true, &["a/b"], &["rate_limit"]).on.is_empty());
+        assert!(!config(true, &["a/b"], &[]).is_active(), "an empty `on` disables every trigger");
+        assert!(!config(false, &[], &[]).is_active());
+        assert!(config(true, &["a/b"], &["rate_limit"]).is_active());
+        assert!(config(true, &[], &["rate_limit"]).is_active(), "the policy tier alone arms it");
+        assert!(!config(false, &["a/b"], &["rate_limit"]).triggers(Reason::RateLimit), "`enabled: false` overrides the rest");
+
+        // A `router` block that exists but says nothing is the same as no block at all.
+        let empty = Config::from_value(Some(&serde_json::json!({})));
+        assert!(empty.is_active(), "an empty `router` object is the default, not an opt-out");
+
+        // `Config::default()` is the same policy tier, documented as `same_model_first`: a like-for-like
+        // swap to the same model id on another provider first, then the rest in catalog order.
+        let built = Config::default();
+        assert!(built.is_active());
+        assert_eq!(built.policy, Policy::SameModelFirst);
+
+        // `on` still filters: only the listed reasons fire.
+        assert!(!config(true, &["a/b"], &["rate_limit"]).triggers(Reason::Timeout));
+
         assert_eq!(Reason::from_str("quota"), Ok(Reason::RateLimit));
         assert!(Reason::from_str("other").is_err());
+    }
+
+    /// The router is on by default, so a one-model catalog (or a fully tried one) reaches
+    /// `on_failure_with` with nothing to walk. That must be the ordinary failure path: the original
+    /// error, not "(provider router tried all 0 fallback entries …)".
+    #[test]
+    fn an_active_router_with_nothing_to_try_keeps_the_original_error() {
+        let catalog = models(&[("a", &["m1"])]);
+        let accounts: [Credential; 0] = [];
+        let health = health::Health::default();
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+
+        // An active config with no chain and no rotation: exactly the default.
+        let config = Config::from_value(None);
+        assert!(config.is_active());
+        let mut router = Router::new(config);
+        router.set_model(ref_of("a", "m1"));
+        assert_eq!(router.on_failure_with(Reason::RateLimit, &arena), Switch::No, "the only model is the one that just failed");
+        assert_eq!(router.model().map(|m| m.id.as_str()), Some("m1"), "the turn stays where it is");
+
+        // Every candidate already tried: also nothing new to try.
+        let catalog = models(&[("a", &["m1"]), ("b", &["m2"])]);
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+        let mut router = Router::new(Config::from_value(None));
+        router.set_model(ref_of("a", "m1"));
+        assert_eq!(router.on_failure_with(Reason::RateLimit, &arena), Switch::To(Target::parse("b/m2").unwrap()));
+        // `tried` now holds m1 and m2, so the second failure is genuine exhaustion, not a silent `No`.
+        assert_eq!(router.on_failure_with(Reason::RateLimit, &arena), Switch::Exhausted);
+        assert_eq!(router.on_failure_with(Reason::RateLimit, &arena), Switch::No, "the same failure twice reports once");
+    }
+
+    /// A turn with nowhere to go must be untouched by the always-on default: `preflight` keeps the
+    /// current model even when the registry says it is cooling down, because switching is only the
+    /// right answer when a candidate exists. That is the invariant an active-by-default router has to
+    /// keep for a single-model catalog — the failure of this test would mean every user with one
+    /// model suddenly pays a context reload (or loses the model) for a failover that cannot happen.
+    #[test]
+    fn preflight_with_nothing_to_rank_keeps_the_current_model_even_when_it_is_cooling() {
+        let catalog = models(&[("a", &["m1"])]);
+        let accounts: [Credential; 0] = [];
+        let mut health = health::Health::default();
+        cooling(&mut health, health::Key::new("a", None, "m1"), 120_000.0);
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+
+        let mut router = Router::new(Config::from_value(None));
+        assert!(router.is_active(), "the default is active; that is exactly why this must not switch");
+        assert_eq!(router.preflight(&ref_of("a", "m1"), &arena), None, "no candidate: no switch");
+        assert_eq!(router.model().map(|m| m.id.as_str()), Some("m1"), "the turn stays on the model it had");
+
+        // And the failure after it keeps the original error instead of claiming exhaustion.
+        assert_eq!(router.on_failure_with(Reason::RateLimit, &arena), Switch::No);
     }
 
     fn failure(router: &mut Router, reason: Reason) -> Switch {
@@ -1281,7 +1380,7 @@ mod tests {
 
         let mut config = config(true, &[], &["rate_limit"]);
         config.rotate_accounts = true;
-        assert!(config.is_active(), "rotation alone is enough to arm the router");
+        assert!(config.is_active(), "rotation only runs under an active router");
 
         let ranked = arena.rank(&ref_of("p", "m1"), &config);
         assert_eq!(ids(&ranked), ["p/two / m1", "p/three / m1"], "every other label, never the current one");
