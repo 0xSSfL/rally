@@ -25,6 +25,7 @@ pub mod fork_notice;
 pub mod form;
 pub mod generate;
 pub mod goal;
+pub mod health;
 pub mod history;
 pub mod host;
 pub mod import;

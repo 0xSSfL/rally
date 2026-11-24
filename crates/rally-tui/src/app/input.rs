@@ -216,6 +216,16 @@ impl App {
 
         // Modal dialogs.
         if !self.dialogs.is_empty() && self.pending_keys.is_empty() {
+            // `ctrl+r` reloads `/health` from disk. Intercepted here, before the dialog's own key
+            // handling, because `Outcome::Key` carries the stroke's name alone — a plain `r` in the
+            // dialog must stay free (it is a scroll/`j`-like key elsewhere) while `ctrl+r` refreshes.
+            if s.name == "r"
+                && s.ctrl
+                && self.dialogs.last().is_some_and(|d| d.purpose == super::health::PURPOSE)
+            {
+                self.refresh_health();
+                return;
+            }
             if s.name == "tab"
                 && !s.ctrl
                 && let Some(d) = self.dialogs.last_mut().filter(|d| d.purpose == "worktree-name" || d.purpose == "new-worktree")

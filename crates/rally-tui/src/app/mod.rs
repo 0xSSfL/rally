@@ -9,6 +9,7 @@ pub mod escape;
 pub mod fleet;
 pub mod go_upsell;
 pub mod goal;
+pub mod health;
 pub mod event_loop;
 pub mod stats;
 pub mod input;
@@ -1634,3 +1635,5 @@ mod import_tests;
 mod prefix_tests;
 #[cfg(test)]
 mod remote_notify_tests;
+#[cfg(test)]
+mod health_tests;

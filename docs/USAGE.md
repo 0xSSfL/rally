@@ -162,36 +162,70 @@ still loads.
 ## Provider router (automatic failover)
 
 When one provider or account runs out — a rate limit, an exhausted quota, a bad key, an overloaded backend — rally
-can move to the next one **inside the same turn** instead of failing. It is off by default; declare a chain in
-`~/.config/rally/cli.json`:
+moves to the next one **inside the same turn** instead of failing, and remembers the failure so the *next* turn
+skips that model too. It is off by default; declare it in `~/.config/rally/cli.json`:
 
 ```json
 {
   "router": {
     "enabled": true,
     "chain": ["100milionseek/personal", "opencode/glm-5.3-flash-free"],
-    "on": ["rate_limit", "quota", "auth", "overloaded"]
+    "on": ["rate_limit", "quota", "auth", "overloaded"],
+    "policy": "free_first",
+    "rotate_accounts": true,
+    "cooldown_ms": 60000,
+    "max_cooldown_ms": 900000
   }
 }
 ```
 
 - **Chain entries** are `provider/model`, or `provider/label/model` to pick a named account from
   [several accounts on one provider](#several-accounts-on-one-provider). They are tried in order.
+  Either part may be `*`: `100milionseek/*/glm-5.3-flash-free` means "this model on every account of
+  that provider", and `opencode/*` means "whichever model that provider ranks best under `policy`".
 - **`on`** lists what triggers a switch: `rate_limit` (429s and quota/credit exhaustion; `quota` is an alias),
   `auth`, `overloaded`, `unreachable`, `timeout`. If omitted, all of them apply. `other` can never be configured —
   a malformed request or a tool error must not hop providers, because that hides the bug.
+- **`policy`** orders the candidates the chain does not name. `same_model_first` (default) prefers the same model
+  id on another provider — a like-for-like swap; `free_first` prefers models with no input cost; `cheapest` orders
+  by input + output price. Writing `policy` at all arms this tier, so a chain is no longer required. An unknown
+  value is reported in the transcript and the default is used — it does not invalidate the rest of `cli.json`.
+- **`rotate_accounts: true`** tries the same model on the provider's other credential labels before moving to a
+  different provider. This is the usual fix when one key on a provider is exhausted and the others are not.
 - **Your own model is tried first.** The chain is a fallback, not an override, and each entry runs at most once
-  per turn, so a broken chain cannot loop. If the whole chain fails you get the original error plus a note that it
-  was tried.
+  per turn, so a broken chain cannot loop. If everything fails you get the original error plus a note that it was
+  tried.
+- **`cooldown_ms` / `max_cooldown_ms`** control how long a failed model is skipped: the base doubles on each
+  consecutive failure, up to the cap. A provider's own `Retry-After` wins when it sends a sane one, and is
+  clamped to the cap so a hostile or bogus header cannot park an account for years.
 - **You always see it happen.** A switch appears in the transcript as
   `Provider router switched from A to B because rate_limit`, and it is stored in the session history.
 - **The conversation is kept.** The step re-runs on the new model with the same session, the same committed
   messages, the same agent and tools; only the model (and optionally the account) changes, and the retry budget
   resets so the fallback is not inheriting the broken provider's backoff.
 
-A provider that reports a remaining allowance is shown in `/usage` → `Limits`, but the router itself is reactive:
-it switches when a request actually fails. rally does not poll providers for remaining quota, because most of them
-expose no such endpoint — a fabricated "you have 12% left" would be worse than none.
+### The health registry (why the next turn is smarter)
+
+Every switchable failure is recorded in `~/.local/state/rally/health.json`, keyed by *provider, account label and
+model*, so `100milionseek/personal` and `100milionseek/work` fail and recover independently. The file is shared by
+every session on the machine: a key that is cooling down is skipped by all of them, not just the one that hit the
+limit.
+
+That is what makes turn two different from turn one. Before a turn spends a request, the router checks the registry
+for the model it is about to use and switches first if that model is still cooling down — so a known-dead account
+costs no wasted 429. A model that answers successfully is cleared from the registry, so the cooldown always reflects
+what is actually broken rather than what once was.
+
+Failure sources are deliberately passive: the outcome of the last real request, plus a provider's real quota
+endpoint where one exists (OpenCode Console, shown in `/usage` → `Limits`). rally does not poll providers for
+remaining quota, because most expose no such endpoint — a fabricated "you have 12% left" would be worse than none.
+
+### Inspecting it
+
+`/health` in the TUI lists every recorded model with its state (available, rate limited, quota exhausted,
+authentication failed, unreachable), how long its cooldown has left, and a header counting
+`N available · M cooling down`. It reads the same file the router writes, so what you see is what the next turn
+will act on. On a remote session the panel reports "unknown" rather than showing this machine's state.
 
 ## Your other machines
 
