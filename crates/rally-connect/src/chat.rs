@@ -209,10 +209,19 @@ pub async fn request(config: &ConnectConfig, target: &str, op: ChatOp, timeout: 
     .await?;
 
     let deadline = Instant::now() + timeout;
+    // Public keys come from the relay's device list, never from `frame.from`: that field is only a
+    // claim an attacker can forge. Fetched once, outside the poll loop — the account's device set
+    // does not change while a single request is outstanding, and re-fetching it re-ran the whole
+    // multi-account fan-out on every ~300 ms tick.
+    //
+    // A failed fetch fails the whole request instead of retrying or falling back to an empty list:
+    // without the relay's keys no frame can be verified, so continuing would poll until the
+    // deadline and report "the device is offline", which is the wrong cause. `?` keeps the error
+    // `request` already returns, so callers see the real transport failure.
+    let devices = crate::multi::all_devices(config)
+        .await
+        .context("could not fetch the relay's device list to verify the reply")?;
     loop {
-        // Public keys come from the relay's device list, never from `frame.from`:
-        // that field is only a claim an attacker can forge.
-        let devices = crate::multi::all_devices(config).await.unwrap_or_default();
         let frames = crate::client::poll_frames_peek(&config.relay, &sender.token, &sender.device.id).await?;
 
         let mut consumed: Vec<String> = Vec::new();

@@ -57,10 +57,20 @@ impl SseParser {
 
 enum Outcome {
     Aborted,
+    /// The client was moved to another server (`Client::set_endpoint`) while this stream was open.
+    EndpointChanged,
     Ended { error: String, connected_at: Option<Instant> },
 }
 
-async fn connect(client: &Client, tx: &UnboundedSender<SseMsg>) -> Outcome {
+/// Open one stream and pump it until it ends. Reading stops as soon as the client's endpoint
+/// generation moves: the response keeps reading the socket it was opened on, so without that the
+/// stream would stay attached to the environment the user just left until the idle watchdog fired.
+async fn connect(client: &Client, tx: &UnboundedSender<SseMsg>, idle_timeout: Duration) -> Outcome {
+    // Subscribed before the request: a switch that lands while the handshake is in flight bumps the
+    // value, so the read loop's very first `changed()` fires instead of this stream attaching to the
+    // environment the user just left and waiting out the idle watchdog.
+    // `subscribe` treats the current value as seen, so only later bumps wake `changed()`.
+    let mut generation = client.generation_rx();
     let start = tokio::time::timeout(CONNECT_TIMEOUT, async {
         let resp = client.event_stream().await?;
         let mut stream = resp.bytes_stream();
@@ -92,6 +102,7 @@ async fn connect(client: &Client, tx: &UnboundedSender<SseMsg>) -> Outcome {
         Ok(Ok(v)) => v,
     };
     let connected_at = Instant::now();
+    let mut watches_endpoint = true;
     if tx.send(SseMsg::Event(Box::new(first))).is_err() {
         return Outcome::Aborted;
     }
@@ -100,13 +111,30 @@ async fn connect(client: &Client, tx: &UnboundedSender<SseMsg>) -> Outcome {
         let _ = tx.send(SseMsg::Event(Box::new(ev)));
     }
     loop {
-        match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
-            Err(_) => return Outcome::Ended { error: "Event stream stalled".into(), connected_at: Some(connected_at) },
-            Ok(None) => {
+        let next = tokio::select! {
+            // A switch to another environment. The socket above belongs to the server we left, so
+            // waiting for its next byte would leave the TUI with no live events (and the old
+            // environment's events) for up to `idle_timeout`.
+            changed = generation.changed(), if watches_endpoint => match changed {
+                Ok(()) => return Outcome::EndpointChanged,
+                // The client we borrow holds the sender, so this is unreachable; disabling the arm
+                // rather than looping keeps a dropped sender from spinning here.
+                Err(_) => {
+                    watches_endpoint = false;
+                    continue;
+                }
+            },
+            () = tokio::time::sleep(idle_timeout) => {
+                return Outcome::Ended { error: "Event stream stalled".into(), connected_at: Some(connected_at) };
+            }
+            next = stream.next() => next,
+        };
+        match next {
+            None => {
                 return Outcome::Ended { error: "Event stream disconnected".into(), connected_at: Some(connected_at) };
             }
-            Ok(Some(Err(e))) => return Outcome::Ended { error: e.to_string(), connected_at: Some(connected_at) },
-            Ok(Some(Ok(bytes))) => {
+            Some(Err(e)) => return Outcome::Ended { error: e.to_string(), connected_at: Some(connected_at) },
+            Some(Ok(bytes)) => {
                 for frame in parser.feed(&String::from_utf8_lossy(&bytes)) {
                     match serde_json::from_str::<Event>(&frame) {
                         Ok(ev) => {
@@ -151,14 +179,35 @@ pub const MINI_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 
 /// Run the reconnecting event stream until the receiver is dropped.
 pub async fn run(client: Client, tx: UnboundedSender<SseMsg>, retry: Retry) {
+    run_with_idle(client, tx, retry, IDLE_TIMEOUT).await
+}
+
+/// [`run`] with an explicit idle watchdog, so tests can use a short one instead of waiting
+/// [`IDLE_TIMEOUT`]. Production always goes through [`run`].
+pub(crate) async fn run_with_idle(client: Client, tx: UnboundedSender<SseMsg>, retry: Retry, idle_timeout: Duration) {
     let mut attempt: u32 = 0;
+    // The endpoint generation the reconnect hook resolved for. The hook is the *local* managed
+    // service: it re-resolves this machine and moves the whole client to what it returns. Once a
+    // switch (`Client::set_endpoint`) has taken the client to another environment, that resolution
+    // is stale and running it would drag every request, and the terminal websocket, back home — so
+    // record the generation here and only call the hook while it still matches.
+    let mut hook_generation = client.generation();
     loop {
         let status = if attempt == 0 { ConnStatus::Connecting } else { ConnStatus::Reconnecting };
         if tx.send(SseMsg::Status { status, attempt, error: None }).is_err() {
             return;
         }
-        match connect(&client, &tx).await {
+        match connect(&client, &tx, idle_timeout).await {
             Outcome::Aborted => return,
+            // The user switched environments: reconnect to the client's new base at once. No
+            // backoff, no attempt bump and no error, so the status line never claims a broken
+            // connection for a deliberate move. `attempt = 0` makes the loop top report
+            // `Connecting`, and the switch alone must not re-enable the local service hook.
+            Outcome::EndpointChanged => {
+                tracing::info!(url = %client.base(), "event stream follows the new environment");
+                attempt = 0;
+                continue;
+            }
             Outcome::Ended { error, connected_at } => {
                 if connected_at.is_some_and(|t| t.elapsed() >= RECONNECT_DELAY) {
                     attempt = 0;
@@ -172,21 +221,36 @@ pub async fn run(client: Client, tx: UnboundedSender<SseMsg>, retry: Retry) {
                     return;
                 }
                 if let Some(reconnect) = &retry.reconnect {
-                    let next = reconnect().await;
-                    if tx.is_closed() {
-                        return;
-                    }
-                    match next {
-                        Ok(endpoint) => {
-                            if endpoint.url.trim_end_matches('/') != client.base() {
-                                tracing::info!(url = %endpoint.url, "server endpoint changed");
-                            }
-                            client.set_endpoint(&endpoint);
-                            if retry.immediate && attempt == 1 {
-                                continue;
+                    if client.generation() == hook_generation {
+                        let resolving = client.generation();
+                        let next = reconnect().await;
+                        if tx.is_closed() {
+                            return;
+                        }
+                        if client.generation() != resolving {
+                            // The user switched environments while the hook was resolving this
+                            // machine: its answer describes the environment we left, and applying
+                            // it would drag the client back. Keep the switch.
+                            tracing::info!(url = %client.base(), "event stream follows the new environment");
+                        } else {
+                            match next {
+                                Ok(endpoint) => {
+                                    if endpoint.url.trim_end_matches('/') != client.base() {
+                                        tracing::info!(url = %endpoint.url, "server endpoint changed");
+                                    }
+                                    client.set_endpoint(&endpoint);
+                                    // This resolution is the new baseline the hook belongs to.
+                                    hook_generation = client.generation();
+                                    if retry.immediate && attempt == 1 {
+                                        continue;
+                                    }
+                                }
+                                Err(e) => tracing::info!(attempt, error = %super::error_message(&e), "server resolution failed"),
                             }
                         }
-                        Err(e) => tracing::info!(attempt, error = %super::error_message(&e), "server resolution failed"),
+                    } else {
+                        // A switch moved the client since the loop started: keep following it.
+                        tracing::info!(url = %client.base(), "event stream follows the new environment");
                     }
                 }
                 tokio::time::sleep(retry.delay).await;
@@ -397,5 +461,169 @@ mod live_tests {
         let waited = at.duration_since(called[0]);
         assert!(waited >= MINI_RECONNECT_DELAY - Duration::from_millis(20) && waited < RECONNECT_DELAY, "waited {waited:?}");
         assert_eq!(client.base(), new);
+    }
+
+    /// The watchdog arm still exists after adding the generation arm: a stream that goes silent is
+    /// still reported as stalled and retried (with a short idle timeout here instead of 45 s).
+    #[tokio::test]
+    async fn a_silent_stream_is_still_reported_as_stalled() {
+        // Arrange: a server that opens the stream and then sends nothing more.
+        let (url, mut reqs) = mock(false).await;
+        let client = crate::api::Client::new(&url, None, "/tmp");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let idle = Duration::from_millis(200);
+        let task = tokio::spawn(run_with_idle(client, tx, Retry::tui(None), idle));
+        reqs.recv().await.unwrap();
+
+        // Act: wait for the watchdog to fire.
+        let mut stalled = None;
+        while let Ok(Some(m)) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
+            if let SseMsg::Status { status: ConnStatus::Reconnecting, error: Some(error), .. } = m {
+                stalled = Some(error);
+                break;
+            }
+        }
+        task.abort();
+
+        // Assert.
+        let error = stalled.expect("a silent stream must be reported as stalled");
+        assert!(error.contains("stalled"), "error was {error:?}");
+    }
+
+    /// A switch replaces the endpoint under an already-open stream (`apply_switch` →
+    /// `set_endpoint`). The response keeps reading the socket it was opened on, so without the
+    /// generation arm the stream would stay on the environment the user left until the idle
+    /// watchdog fired: no live transcript, and the old environment's events applied to the new
+    /// environment's store. The stream must re-attach at once instead.
+    #[tokio::test]
+    async fn a_connection_switch_reconnects_without_waiting_for_the_idle_watchdog() {
+        // Arrange: two live servers, a stream open against the first.
+        let (first, mut first_rx) = mock(false).await;
+        let (second, mut second_rx) = mock(false).await;
+        let client = crate::api::Client::new(&first, None, "/tmp");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run(client.clone(), tx, Retry::tui(None)));
+        first_rx.recv().await.unwrap();
+
+        // Act: the user switches environments, exactly as `apply_switch` does.
+        let switched_at = Instant::now();
+        client.set_endpoint(&super::super::Endpoint { url: second.clone(), password: Some("fresh".into()) });
+
+        // Assert: the new server is contacted far sooner than `IDLE_TIMEOUT` could notice.
+        let (reopened_at, auth_header) = tokio::time::timeout(Duration::from_secs(2), second_rx.recv())
+            .await
+            .expect("the stream must follow a switch without waiting for the idle watchdog")
+            .unwrap();
+        task.abort();
+        assert_eq!(auth_header, auth("fresh"));
+        let took = reopened_at.duration_since(switched_at);
+        assert!(took < Duration::from_secs(2), "re-attached only after {took:?}");
+        assert_eq!(client.base(), second);
+
+        // Assert: a deliberate switch is not a failure, so no `Reconnecting` with an error is
+        // reported for it (the status line must not flicker into a broken state).
+        let mut statuses = Vec::new();
+        while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            if let SseMsg::Status { status, attempt, error } = m {
+                statuses.push((status, attempt, error));
+            }
+        }
+        assert!(
+            !statuses.iter().any(|(status, _, error)| *status == ConnStatus::Reconnecting && error.is_some()),
+            "statuses after a switch: {statuses:?}"
+        );
+    }
+
+    /// The generation arm must not swallow real failures: a stream that genuinely ends still goes
+    /// through the retry/backoff path, with the `Reconnecting` status and its error.
+    #[tokio::test]
+    async fn a_normal_disconnect_still_takes_the_retry_backoff_path() {
+        // Arrange: a server that drops the stream right after `server.connected`, no hook.
+        let (url, mut reqs) = mock(true).await;
+        let client = crate::api::Client::new(&url, None, "/tmp");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run(client, tx, Retry::tui(None)));
+
+        // Act: let the stream end and the loop retry.
+        let (first, _) = reqs.recv().await.unwrap();
+        let (second, _) = tokio::time::timeout(Duration::from_secs(3), reqs.recv())
+            .await
+            .expect("a real disconnect must be retried")
+            .unwrap();
+        task.abort();
+
+        // Assert: the retry waited the reconnect delay, and the failure was reported as such.
+        assert!(second.duration_since(first) >= RECONNECT_DELAY - Duration::from_millis(50));
+        let mut statuses = Vec::new();
+        while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            if let SseMsg::Status { status, attempt, error } = m {
+                statuses.push((status, attempt, error));
+            }
+        }
+        assert!(
+            statuses.iter().any(|(status, _, error)| *status == ConnStatus::Reconnecting && error.is_some()),
+            "statuses after a disconnect: {statuses:?}"
+        );
+    }
+
+    /// The reconnect hook is the *local* managed service: it re-resolves this machine and moves the
+    /// whole client to what it returns. Once a switch has taken the client to another environment,
+    /// running it would drag every request and the terminal websocket back home, so it must be
+    /// skipped and the stream must keep following the environment the user chose.
+    #[tokio::test]
+    async fn the_local_reconnect_hook_is_skipped_once_a_switch_moved_the_stream() {
+        // Arrange: a live remote server, and a hook that would resolve this machine locally.
+        let (remote, mut remote_rx) = mock(false).await;
+        let (local, mut local_rx) = mock(false).await;
+        let (moved_to, mut moved_to_rx) = mock(true).await;
+        let (hook, calls) = hook(vec![super::super::Endpoint { url: local.clone(), password: None }]);
+        let client = crate::api::Client::new(&remote, None, "/tmp");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run(client.clone(), tx, Retry::tui(Some(hook))));
+        remote_rx.recv().await.unwrap();
+
+        // Act: switch to another environment, then let that stream die as a dropped service would.
+        let switched_at = Instant::now();
+        client.set_endpoint(&super::super::Endpoint { url: moved_to.clone(), password: None });
+        moved_to_rx.recv().await.unwrap();
+        let (retried_at, _) = tokio::time::timeout(Duration::from_secs(3), moved_to_rx.recv())
+            .await
+            .expect("the stream must retry the environment it was switched to")
+            .unwrap();
+        task.abort();
+
+        // Assert: never re-resolved locally, and the retry went to the switched-to server after the
+        // ordinary reconnect delay (a switch is followed at once; the next real failure backs off).
+        assert_eq!(calls.lock().unwrap().len(), 0, "the local hook ran after a switch");
+        assert!(local_rx.try_recv().is_err(), "the client was dragged back to the local service");
+        assert_eq!(client.base(), moved_to);
+        assert!(retried_at.duration_since(switched_at) < Duration::from_secs(3));
+    }
+
+    /// The generation gate must not disable the hook for an ordinary disconnect: with no switch,
+    /// the local managed service is still re-resolved (this is how a stopped service on this
+    /// machine comes back, possibly on a new port and password).
+    #[tokio::test]
+    async fn the_local_reconnect_hook_still_runs_when_no_switch_moved_the_stream() {
+        // Arrange: a dead local service and a hook that resolves a restarted one.
+        let (gone, mut gone_rx) = mock(true).await;
+        let (local, mut local_rx) = mock(false).await;
+        let (hook, calls) = hook(vec![super::super::Endpoint { url: local.clone(), password: Some("restarted".into()) }]);
+        let client = crate::api::Client::new(&gone, None, "/tmp");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run(client.clone(), tx, Retry::tui(Some(hook))));
+        gone_rx.recv().await.unwrap();
+
+        // Act: the stream ends by itself, no switch involved.
+        let (_, auth_header) = tokio::time::timeout(Duration::from_secs(3), local_rx.recv())
+            .await
+            .expect("the local hook must still re-resolve the service")
+            .unwrap();
+        task.abort();
+
+        // Assert: the hook ran once and the client followed it.
+        assert_eq!(auth_header, auth("restarted"));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(client.base(), local);
     }
 }

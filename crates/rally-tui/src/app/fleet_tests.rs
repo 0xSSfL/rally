@@ -73,6 +73,12 @@ fn seeded() -> App {
     let mut a = fleet_app();
     session(&mut a);
     a.tabs = vec!["ses_test".into()];
+    // The fixture session is finished and not read yet: that is what keeps it on the rail now that
+    // an open tab alone is not a reason. Older than the two remote chats so the ordering the
+    // assertions read stays "newest first".
+    let mut local = a.store.session("ses_test").cloned().expect("the fixture session");
+    local.time = SessionTime { updated: 10, idle: Some(10), viewed: Some(0), ..Default::default() };
+    a.store.remember(local);
     a.fleet.snapshot = Some(snapshot());
     // The terminal the tests render at (they pass 120x30 to `render`): the rail only exists when
     // `vertical_tabs_fit` sees that width, so the fixture must describe it. And these tests start
@@ -741,8 +747,9 @@ fn the_rail_paints_under_horizontal_tabs() {
 }
 
 #[test]
-fn the_rail_never_shows_an_empty_agents_section() {
-    // Nothing is running, waiting or unread on either machine: only the environment list is left.
+fn every_environment_is_still_listed_when_nothing_is_running() {
+    // Arrange: nothing is running, waiting or unread on any machine. The rail used to be an empty
+    // environments list with no explanation of where the chats went.
     let mut a = seeded();
     let read = |id: &str, title: &str| {
         let mut s = remote(id, title, vec![]);
@@ -753,34 +760,197 @@ fn the_rail_never_shows_an_empty_agents_section() {
         local_id: Some("dev_local".into()),
         machines: vec![machine("dev_b", "scraping", vec![read("ses_r1", "Done and read")]), machine("dev_c", "build box", vec![])],
     });
-    // The local fixture tab is open, so `ses_test` stays active; drop it to test an all-quiet rail.
+    // The local fixture chat is finished and read too, and its tab is closed.
     a.tabs.clear();
     a.store.remember(SessionInfo {
         id: "ses_test".into(),
         title: Some("Fix parser bug".into()),
-        // Finished and read: inactive.
         time: SessionTime { updated: 3, idle: Some(3), viewed: Some(3), ..Default::default() },
         ..Default::default()
     });
 
+    // Act
     let groups = a.fleet_groups();
-    assert!(groups.iter().all(|g| g.chats.is_empty()), "{groups:?}");
     let rows = fleet_rows(&groups);
-    assert_eq!(rows, vec![FleetRow::Section("environments"), FleetRow::Machine(0), FleetRow::Machine(1), FleetRow::Machine(2)], "no agents heading and no machine headers");
+    let selectable = selectable_rows(&rows);
+
+    // Assert: the environments survive, and the hint explains the empty agents list.
+    assert!(groups.iter().all(|g| g.chats.is_empty()), "{groups:?}");
+    assert_eq!(
+        rows,
+        vec![
+            FleetRow::Section("environments"),
+            FleetRow::Machine(0),
+            FleetRow::Machine(1),
+            FleetRow::Machine(2),
+            FleetRow::Section("agents"),
+            FleetRow::Hint("nothing running · ctrl+x l for all chats"),
+        ],
+        "no machine headers, one hint: {rows:?}"
+    );
+    // It is drawn, muted, and never selectable — the environments stay the only cursor targets.
+    let hint = rows.iter().position(|r| matches!(r, FleetRow::Hint(_))).expect("the hint row");
+    assert!(!selectable.contains(&hint), "the hint is never a selection");
+    assert_eq!(selectable.len(), 3, "three environments, no chats: {rows:?}");
+    assert!(selectable.iter().all(|&i| matches!(rows[i], FleetRow::Machine(_))), "only environments are selectable: {rows:?}");
     let joined = render(&mut a, 120, 30).join("\n");
     assert!(joined.contains("environments"), "{joined}");
-    assert!(!joined.contains("agents ─"), "an empty agents section is not drawn:\n{joined}");
+    assert!(joined.contains("nothing running · ctrl+x l for all chats"), "the hint is drawn:\n{joined}");
     assert!(!joined.contains("Done and read"), "a read chat is not on the rail:\n{joined}");
 
-    // One chat starts waiting: the heading and only that machine's header come back.
+    // Moving the cursor never lands on the hint, and does not panic on a chat-less rail.
+    a.fleet.focus = true;
+    for _ in 0..8 {
+        a.on_key(Stroke::key("down"));
+        let rows = fleet_rows(&a.fleet_groups());
+        let index = selectable_rows(&rows)[a.fleet.selected];
+        assert!(matches!(rows[index], FleetRow::Machine(_)), "landed on {:?}", rows[index]);
+    }
+
+    // One chat starts waiting: the hint is gone and only that machine's header comes back.
     a.fleet.snapshot = Some(FleetSnapshot {
         local_id: Some("dev_local".into()),
         machines: vec![machine("dev_b", "scraping", vec![remote("ses_r1", "Needs a look", vec![PendingPermission { id: "per_1".into(), action: "bash".into(), resources: vec![], agent: None }])])],
     });
     let rows = fleet_rows(&a.fleet_groups());
     assert!(rows.contains(&FleetRow::Section("agents")), "{rows:?}");
+    assert!(!rows.iter().any(|r| matches!(r, FleetRow::Hint(_))), "a live chat replaces the hint: {rows:?}");
     assert!(rows.contains(&FleetRow::AgentMachine(1)), "only the machine with an active chat: {rows:?}");
     assert!(!rows.contains(&FleetRow::AgentMachine(2)), "{rows:?}");
+}
+
+#[test]
+fn sync_fleet_selection_clamps_when_the_chat_it_was_on_disappears() {
+    // Arrange: the cursor sits on the local chat because its turn is running. The turn then ends and
+    // is read, so the chat leaves the rail and the rail shrinks under the cursor. Only this machine
+    // is in the fleet, so the chat is the last selectable row — the position a stale cursor would
+    // fall off.
+    let mut a = seeded();
+    a.fleet.snapshot = None;
+    a.fleet.focus = true;
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 20, busy: Some(20), idle: Some(10), viewed: Some(0), ..Default::default() },
+        ..Default::default()
+    });
+    a.route = Route::Session("ses_test".into());
+    a.sync_fleet_selection();
+    let on_chat = a.fleet.selected;
+    assert!(on_chat > 0, "the cursor is on a chat, past the environments");
+
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, busy: Some(20), idle: Some(30), viewed: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+    assert!(a.fleet_groups()[0].chats.is_empty(), "the chat left the rail with nothing running");
+
+    // Act
+    a.sync_fleet_selection();
+
+    // Assert: clamped to the last selectable row, never past the end.
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    let selectable = selectable_rows(&rows);
+    assert!(a.fleet.selected < selectable.len(), "the cursor stays on a real row: {} of {}", a.fleet.selected, selectable.len());
+    assert_eq!(a.fleet.selected, selectable.len() - 1, "clamped to the last row");
+}
+
+#[test]
+fn a_finished_read_chat_is_not_on_the_rail_even_with_a_tab_open() {
+    // Arrange: the exact bug — a chat left open in a tab whose turn finished and which was read.
+    // The old rule added "open in a tab here" as a reason of its own, so it never left the rail.
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, busy: Some(20), idle: Some(30), viewed: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+    assert!(a.tabs.iter().any(|t| t == "ses_test"), "its tab is open here");
+
+    // Act
+    let groups = a.fleet_groups();
+
+    // Assert: not busy, not unread, so history — the open tab is not a reason.
+    assert!(!groups[0].chats.iter().any(|c| c.id == "ses_test"), "an idle, fully read chat is off the rail even with its tab open: {:?}", groups[0].chats.iter().map(|c| &c.id).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_running_chat_is_on_the_rail() {
+    // Arrange: a turn is in flight (`time.busy` newer than `time.idle`).
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 29, busy: Some(29), idle: Some(20), ..Default::default() },
+        ..Default::default()
+    });
+
+    // Act
+    let groups = a.fleet_groups();
+
+    // Assert
+    let chat = groups[0].chats.iter().find(|c| c.id == "ses_test").expect("a running chat is on the rail");
+    assert!(chat.status.busy, "the row carries the spinner");
+}
+
+#[test]
+fn an_unread_finished_chat_stays_on_the_rail_until_it_is_read() {
+    // Arrange: finished, never looked at (`idle` newer than `viewed`) — the one thing that keeps a
+    // finished chat on the rail, so it shows up once and then clears itself.
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, idle: Some(30), viewed: Some(10), ..Default::default() },
+        ..Default::default()
+    });
+
+    // Act
+    let before = a.fleet_groups();
+
+    // Assert: unread, so present.
+    assert!(before[0].chats.iter().any(|c| c.id == "ses_test"), "a finished, unread chat stays until it is read: {:?}", before[0].chats.iter().map(|c| &c.id).collect::<Vec<_>>());
+
+    // Act: the user opens it, which records the view (`idle <= viewed`).
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, idle: Some(30), viewed: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+    let after = a.fleet_groups();
+
+    // Assert: read, so gone — no special case needed.
+    assert!(!after[0].chats.iter().any(|c| c.id == "ses_test"), "reading it takes it off the rail: {:?}", after[0].chats.iter().map(|c| &c.id).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_chat_with_a_pending_permission_stays_on_the_rail_even_when_idle() {
+    // Arrange: nothing is running and the turn is read, but a permission request is waiting on the
+    // user — that is the rail's whole job.
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, idle: Some(30), viewed: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+    a.store.permissions.insert(
+        "ses_test".into(),
+        vec![PermissionRequest { id: "per_1".into(), action: "bash".into(), resources: vec!["rm -rf build".into()], ..Default::default() }],
+    );
+
+    // Act
+    let groups = a.fleet_groups();
+
+    // Assert
+    let chat = groups[0].chats.iter().find(|c| c.id == "ses_test").expect("a waiting chat is on the rail");
+    assert_eq!(chat.status.attention, Some("permission"), "the row carries the attention dot");
+    assert!(!chat.status.busy && chat.status.unread.is_none(), "attention alone keeps it there");
 }
 
 #[test]
@@ -881,7 +1051,7 @@ fn only_active_chats_are_on_the_rail() {
     let all = a.fleet_groups_from(a.fleet.snapshot.as_ref());
     assert_eq!(all[1].chats.len(), 4, "`fleet_groups_from` stays unfiltered");
 
-    // A local chat open in a tab is active even when it is idle and read.
+    // An open tab is not a reason on its own: idle and read, it is history even in a tab here.
     let mut quiet = fleet_app();
     quiet.size = (120, 30);
     quiet.store.remember(SessionInfo {
@@ -892,7 +1062,7 @@ fn only_active_chats_are_on_the_rail() {
     });
     assert!(quiet.fleet_groups()[0].chats.is_empty(), "not open, not active");
     quiet.tabs = vec!["ses_open".into()];
-    assert_eq!(quiet.fleet_groups()[0].chats.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["ses_open"], "an open tab keeps its chat on the rail");
+    assert!(quiet.fleet_groups()[0].chats.is_empty(), "an open tab does not keep a finished, read chat on the rail: {:?}", quiet.fleet_groups()[0].chats.iter().map(|c| &c.id).collect::<Vec<_>>());
 }
 
 #[test]
@@ -1066,6 +1236,14 @@ fn the_picker_counts_the_same_chats_the_rail_shows() {
         id: "ses_b".into(),
         title: Some("ses_b".into()),
         time: SessionTime { updated: 10, idle: Some(10), viewed: Some(10), ..Default::default() },
+        ..Default::default()
+    });
+    // The fixture's own `ses_test` is unread (that is what `seeded` makes it): make it read so the
+    // count below is about `ses_a` alone.
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 5, idle: Some(5), viewed: Some(5), ..Default::default() },
         ..Default::default()
     });
     let rail_chats = a.fleet_groups()[0].chats.len();
@@ -1251,7 +1429,15 @@ fn a_draft_typed_but_never_sent_survives_a_switch() {
 #[test]
 fn alt_n_jumps_to_the_nth_active_chat_across_machines() {
     let (mut a, _) = switcher();
-    // The rail numbers chats in draw order: the local chat first, then each machine's.
+    // The rail numbers chats in draw order: the local chat first, then each machine's. `ses_test` is
+    // marked as running first: opening an unread chat reads it and it leaves the rail, and this test
+    // is about crossing to another machine, not about the rail shrinking mid-jump.
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 20, busy: Some(20), idle: Some(10), viewed: Some(0), ..Default::default() },
+        ..Default::default()
+    });
     let groups = a.fleet_groups();
     let local_chats = groups[0].chats.iter().filter(|c| c.machine.is_none()).count();
     assert_eq!(local_chats, 1, "the fixture's local chat");
@@ -1315,4 +1501,48 @@ fn the_jump_keys_are_alt_digits_so_they_never_shadow_local_tabs() {
         assert_eq!(kb.shortcut(&format!("session.tab.select.{n}")), format!("ctrl+x {n}"));
         assert_eq!(kb.shortcut_all(&format!("session.tab.select.{n}")), format!("ctrl+x {n}, ctrl+{n}"));
     }
+}
+
+
+#[test]
+fn a_turn_that_is_running_after_a_switch_keeps_its_spinner_from_the_persisted_pair() {
+    // Arrange: the state an environment switch leaves behind — the store was replaced, so the
+    // in-memory active map `session.execution.*` events fill is empty, and only the session list
+    // from the new server has arrived. Its `time` pair still says the turn is running.
+    let mut a = seeded();
+    a.store.active.clear();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 29, busy: Some(29), idle: Some(20), viewed: Some(20), ..Default::default() },
+        ..Default::default()
+    });
+    assert!(!a.store.is_running("ses_test"), "the live map is empty right after a switch");
+
+    // Act: ask the tab for its status, the way the tab strip draws it.
+    let st = a.tab_status("ses_test");
+
+    // Assert: the persisted pair alone is enough to keep the spinner, so the tab does not lie
+    // about being idle while the turn is still running on the other machine.
+    assert!(st.busy, "a running turn stays busy from time.busy > time.idle with an empty active map");
+}
+
+#[test]
+fn a_finished_turn_is_not_busy_from_the_persisted_pair_after_a_switch() {
+    // Arrange: the mirror case. Same empty active map, but the turn has finished — `idle` is newer
+    // than `busy` — so the spinner must not stick.
+    let mut a = seeded();
+    a.store.active.clear();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, busy: Some(20), idle: Some(30), viewed: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+
+    // Act
+    let st = a.tab_status("ses_test");
+
+    // Assert: finished, so no spinner — the same pair, read the other way round.
+    assert!(!st.busy, "a finished turn is not busy just because a tab is open");
 }

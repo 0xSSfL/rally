@@ -2,6 +2,7 @@
 //! resizing (`src/component/session-tabs.tsx`, `src/context/session-tabs-model.ts`).
 
 use super::{App, Route, Toast};
+use crate::api::types::SessionInfo;
 use crate::theme::{Rgba, Theme, tint};
 use crate::ui::text::*;
 use crate::util::locale::{self, width as sw};
@@ -35,6 +36,21 @@ pub struct TabStatus {
     pub attention: Option<&'static str>,
     pub busy: bool,
     pub unread: Option<&'static str>,
+}
+
+/// Does the persisted timestamps pair say a turn is running right now?
+///
+/// A turn runs while its last start (`time_busy`) is newer than its last finish (`time_idle`) —
+/// the same rule the server itself uses. It is one function so the places that decide "busy"
+/// cannot drift: an open tab ([`App::tab_status`]), this machine's rail row (`App::local_chat`)
+/// and another machine's chat (`fleet::remote_status`).
+///
+/// This matters after an environment switch: `Store::active` — the live source — is filled only by
+/// `session.execution.*` events and the `server.connected` active sync, and the switch replaces the
+/// whole store, so that map is empty until the new server's first sync lands. The persisted pair is
+/// what keeps a genuinely running chat showing its spinner in between.
+pub fn is_turn_running(s: &SessionInfo) -> bool {
+    s.time.busy.is_some_and(|busy| busy > s.time.idle.unwrap_or(0))
 }
 
 /// `sessionTabDetail(project, current, default, worktree)`.
@@ -169,6 +185,25 @@ impl App {
         self.config.tabs_enabled() && (!self.tabs.is_empty() || self.fleet_rail()) && !matches!(self.route, Route::Plugin(_))
     }
 
+    /// Is this one session — a tab's root, or a member of its family — working right now?
+    ///
+    /// Three sources decide, OR'd so that any one saying "running" wins and none can make a running
+    /// session look idle:
+    /// - the in-memory `Store::active` map, fed only by live `session.execution.*` events and the
+    ///   `server.connected` active sync,
+    /// - pending work that is not synthetic (a turn about to run; parked context such as user
+    ///   shells or plan reminders is not work),
+    /// - the persisted `time_busy > time_idle` pair, via [`is_turn_running`].
+    ///
+    /// The third one is what survives an environment switch: the switch replaces the whole store, so
+    /// `active` starts empty and stays empty until that server's first active sync lands. Without it
+    /// a genuinely running tab in the new environment would draw the idle dot forever.
+    fn is_session_busy(&self, id: &str) -> bool {
+        self.store.is_running(id)
+            || self.store.pending.get(id).is_some_and(|p| p.iter().any(|i| i.kind != "synthetic"))
+            || self.store.session(id).is_some_and(is_turn_running)
+    }
+
     pub fn tab_status(&self, root: &str) -> TabStatus {
         let mut fam = self.store.family_of(root);
         if !fam.iter().any(|f| f == root) {
@@ -182,7 +217,7 @@ impl App {
             None
         };
         // Parked synthetic context (user shells, plan reminders) stays pending without execution; only work counts as busy.
-        let busy = fam.iter().any(|id| self.store.is_running(id) || self.store.pending.get(id).is_some_and(|p| p.iter().any(|i| i.kind != "synthetic")));
+        let busy = fam.iter().any(|id| self.is_session_busy(id));
         let current = self.session_id().map(|s| self.store.root(s));
         let unread = self.store.session(root).and_then(|s| {
             let idle = s.time.idle?;
