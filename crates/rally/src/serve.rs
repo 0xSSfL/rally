@@ -51,6 +51,8 @@ fn server_options(
         cwd: None,
         web_ui: Some(web_ui.clone()),
         ready: false,
+        // Registered by `rally_backend::start`, which owns the engine that implements it.
+        rally: None,
     }
 }
 

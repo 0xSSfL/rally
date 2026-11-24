@@ -7,7 +7,6 @@
 //! same images. Nothing upstream has such a bound, so this is a deliberate difference (see
 //! `docs/COMPATIBILITY.md`).
 
-use crate::media::MediaKind;
 use crate::types::{ContentPart, Message, ToolContent, ToolResultValue};
 
 /// Images kept per request when a model declares no [`crate::types::Compatibility::max_images`].
@@ -19,86 +18,82 @@ pub const DEFAULT_MAX_IMAGES: u32 = 8;
 
 /// Text an elided image is replaced with. It names the file so the model knows what it lost and
 /// that it can read it again; an image must never silently disappear.
-pub fn omitted_image(filename: Option<&str>, media_type: &str) -> String {
+fn omitted_image(filename: Option<&str>, media_type: &str) -> String {
     match filename {
         Some(name) => format!("[image omitted: {name}]"),
         None => format!("[image omitted: {media_type}]"),
     }
 }
 
-/// Whether a media part is an image. Non-image media (PDF, video, audio) is never counted or elided.
+/// Whether a media type is an image, as [`crate::media::kind_of`] decides it.
+///
+/// Kept as a byte prefix test because this runs over the whole history on every request and
+/// `kind_of` lowercases into a fresh `String` first. MIME types are ASCII, so comparing the first
+/// six bytes is the same answer without the allocation.
 fn is_image(media_type: &str) -> bool {
-    crate::media::kind_of(media_type) == MediaKind::Image
+    media_type.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
 }
 
-/// One image in the request: where it lives and what to call it in its stub.
-struct ImageRef {
-    /// Index of the message it belongs to.
-    message: usize,
-    /// Index of the part inside that message.
-    part: usize,
-    /// Index of the file item, for a tool-result image; `None` for a media part.
-    item: Option<usize>,
-    filename: Option<String>,
-    media_type: String,
+/// Images in one message. Non-image media (PDF, video, audio) is never counted or elided.
+fn count_images(message: &Message) -> usize {
+    message
+        .content
+        .iter()
+        .map(|part| match part {
+            ContentPart::Media(media) => usize::from(is_image(media.media.media_type_ref())),
+            ContentPart::ToolResult(result) => match &result.result {
+                ToolResultValue::Content(items) => {
+                    items.iter().filter(|item| matches!(item, ToolContent::File { mime, .. } if is_image(mime))).count()
+                }
+                _ => 0,
+            },
+            _ => 0,
+        })
+        .sum()
 }
 
 /// `limitImages`: keep the newest `max` images in `messages` and replace every older one with a
 /// text stub. The order of messages and parts is preserved, and nothing but images is touched, so a
 /// text-only request comes back unchanged.
+///
+/// A request already within the cap allocates nothing: the count comes first, and the walk that
+/// rewrites parts only runs when it has to.
 pub fn limit_images(messages: &mut [Message], max: u32) {
-    let mut images: Vec<ImageRef> = Vec::new();
-    for (m, message) in messages.iter().enumerate() {
-        for (p, part) in message.content.iter().enumerate() {
+    let total: usize = messages.iter().map(count_images).sum();
+    // Compare through `TryFrom` rather than an `as` cast: a `u32` cap always fits, and the count is
+    // never narrowed.
+    let keep = usize::try_from(max).unwrap_or(usize::MAX);
+    let Some(excess) = total.checked_sub(keep).filter(|n| *n > 0) else { return };
+    let mut seen = 0usize;
+    for message in messages.iter_mut() {
+        for part in message.content.iter_mut() {
             match part {
                 ContentPart::Media(media) => {
-                    let media_type = media.media.media_type_ref();
-                    if is_image(media_type) {
-                        images.push(ImageRef {
-                            message: m,
-                            part: p,
-                            item: None,
-                            filename: media.filename.clone(),
-                            media_type: media_type.to_string(),
-                        });
+                    if !is_image(media.media.media_type_ref()) {
+                        continue;
                     }
+                    if seen < excess {
+                        let stub = omitted_image(media.filename.as_deref(), media.media.media_type_ref());
+                        *part = ContentPart::text(stub);
+                    }
+                    seen += 1;
                 }
                 ContentPart::ToolResult(result) => {
-                    let ToolResultValue::Content(items) = &result.result else { continue };
-                    for (i, item) in items.iter().enumerate() {
+                    let ToolResultValue::Content(items) = &mut result.result else { continue };
+                    for item in items.iter_mut() {
                         let ToolContent::File { mime, name, .. } = item else { continue };
-                        if is_image(mime) {
-                            images.push(ImageRef {
-                                message: m,
-                                part: p,
-                                item: Some(i),
-                                filename: name.clone(),
-                                media_type: mime.clone(),
-                            });
+                        if !is_image(mime) {
+                            continue;
                         }
+                        if seen < excess {
+                            let stub = omitted_image(name.as_deref(), mime);
+                            *item = ToolContent::Text { text: stub };
+                        }
+                        seen += 1;
                     }
                 }
                 _ => {}
             }
-        }
-    }
-    // Compare through `TryFrom` rather than an `as` cast: a `u32` cap always fits, and the count is
-    // never narrowed.
-    let keep = usize::try_from(max).unwrap_or(usize::MAX);
-    let Some(excess) = images.len().checked_sub(keep).filter(|n| *n > 0) else { return };
-    for image in &images[..excess] {
-        let stub = omitted_image(image.filename.as_deref(), &image.media_type);
-        let Some(part) = messages[image.message].content.get_mut(image.part) else { continue };
-        match (image.item, part) {
-            (Some(item), ContentPart::ToolResult(result)) => {
-                if let ToolResultValue::Content(items) = &mut result.result
-                    && let Some(slot) = items.get_mut(item)
-                {
-                    *slot = ToolContent::Text { text: stub };
-                }
-            }
-            (None, slot @ ContentPart::Media(_)) => *slot = ContentPart::text(stub),
-            _ => {}
         }
     }
 }
@@ -227,7 +222,9 @@ mod tests {
                 let mut messages: Vec<Message> =
                     (0..n).map(|i| Message::user(vec![image_part(Some(&format!("{i}.png")), "image/png")])).collect();
                 limit_images(&mut messages, cap);
-                assert!(image_count(&messages) <= cap as usize, "{n} images, cap {cap}");
+                // `usize -> u32` through `TryFrom`: the count is compared in the cap's own domain.
+                let count = u32::try_from(image_count(&messages)).unwrap_or(u32::MAX);
+                assert!(count <= cap, "{n} images, cap {cap}");
             }
         }
     }

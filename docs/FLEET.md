@@ -93,16 +93,30 @@ with its chats, so you can see other machines' agents from your own machine.
 `ctrl+x e` opens the picker, the switching surface: `enter` there switches the
 client's endpoint, and the rail's first header becomes that machine's name.
 `enter` on a remote chat in the rail uses the same switch path. The switch
-adopts a directory the target machine reported (the chat being entered, else its
-newest chat, else the server's default location), so later requests — a new
-chat, `ctrl+x l`, the catalogs — never carry this machine's launch directory to a
+adopts a directory the target machine reported (the folder that environment was
+last working in when the peer still has a chat there, else the chat being entered,
+else its newest chat, else the server's default location), so later requests — a
+new chat, `ctrl+x l`, the catalogs — never carry this machine's launch directory to a
 peer that does not have it.
+
+Each environment has its own **workspace**, remembered across switches: its open
+tabs in order, the open chat, each tab's scroll position, prompt drafts and the
+rail's cursor and scroll. Switching saves the workspace you are leaving and
+restores the one you are entering, so `scraping` looks the way you left it and
+this machine looks the way you left it, with nothing shared between them. The
+workspace is local UI state — written to `rally`'s own
+`<state>/<channel>/tui/environments.json`, keyed by the machine's relay device id,
+never sent to a peer (`App::save_workspace` / `App::restore_workspace`). The
+server is the authority: a tab whose chat that machine no longer has is dropped
+on restore, and an environment you never opened starts cleared.
 
 Keys (keyboard only, no mouse):
 
 | Key | Action |
 |---|---|
 | `ctrl+x e` | open the centered environment picker |
+| `ctrl+n` | next **active** chat of any machine — this one or a peer's — wrapping at the end |
+| `ctrl+1` … `ctrl+9` | jump straight to entry 1–9 of that same list (out of range: nothing) |
 | `up` / `down` or `j` / `k` | move the picker selection |
 | `enter` | switch the environment to the selected machine (current row just closes) |
 | `esc` | dismiss the picker without switching |
@@ -113,6 +127,12 @@ Keys (keyboard only, no mouse):
 | `a` | approve the pending permission of the selected chat |
 | `A` | always-approve it |
 | `r` | reject |
+
+`ctrl+n` and `ctrl+1`…`ctrl+9` are the fleet's own keys only in the base view:
+a dialog, an autocomplete, a permission or form prompt, the composer and a
+focused panel all keep them while they are open (the worktrees dialog keeps
+`ctrl+n` for a new worktree, for instance). `<leader>1`…`<leader>9` are a separate
+key and still select a session tab.
 
 ## Wire contract (frozen — both sides build against this)
 
@@ -317,6 +337,8 @@ and chat count; it is the switching surface. Keys, all keyboard:
 | Key | Action |
 |---|---|
 | `ctrl+x e` | open the environment picker |
+| `ctrl+n` | next active chat of any machine, wrapping at the end |
+| `ctrl+1` … `ctrl+9` | jump to entry 1–9 of that same active-chat list |
 | `↑` / `↓` or `j` / `k` | move the picker selection |
 | `enter` | switch to the selected machine (current row just closes the picker) |
 | `esc` | dismiss the picker without switching |
@@ -324,6 +346,31 @@ and chat count; it is the switching surface. Keys, all keyboard:
 | `A` | approve and remember it |
 | `r` | reject |
 | `ctrl+x shift+e` / `R` | refresh the fleet |
+
+`ctrl+n` is the one-key way across machines. It walks the **same** list the rail
+draws, filtered to active chats: this machine's chats first (newest first), then
+each other machine in snapshot order with its chats in the order the rail shows
+them. A machine with nothing active contributes no entries, and a
+finished-and-read chat is history, so neither is ever a stop. Landing on one of
+this machine's chats opens it as a session (and its tab, if it has none); landing
+on another machine's chat switches this TUI to that machine through the same path
+as `enter` on the same rail row — including the environment switch and the
+directory it adopts. Past the last entry it wraps to the first, so from a chat here
+`ctrl+n` walks everything that needs you and comes back.
+
+After a switch the list is the machine you landed on (its chats are now the first
+group), which is exactly what the rail shows too: `ctrl+n` always numbers what you
+can see, never a stale snapshot of the machine you left.
+
+`ctrl+1` … `ctrl+9` number that same list and jump straight to it. A slot past the
+end does nothing at all: the digits never wrap and never fall through to the
+single-machine session tabs, because that is a different ordering. `<leader>1` …
+`<leader>9` are untouched and still select a session tab, so the two numberings
+stay separate keys.
+
+With no other machine in the fleet the list is only this machine's chats, so
+`ctrl+n` and `ctrl+1`…`ctrl+9` keep their previous meaning and nothing a
+single-machine user relies on changes.
 
 ## Why this beats tmux
 

@@ -62,23 +62,59 @@ impl Conn {
 #[derive(Clone)]
 pub struct Client {
     conn: Arc<RwLock<Conn>>,
+    /// How many times this client has been moved to another server. Replacing [`Conn`] redirects
+    /// every *new* request, but a request already in flight keeps reading from the server it was
+    /// sent to — the event stream in particular stays attached to the old environment until its
+    /// socket ends. The counter is how that long-lived stream notices the move; see
+    /// [`Client::generation_rx`].
+    generation: tokio::sync::watch::Sender<u64>,
     /// Default location directory (`x-opencode-directory` / `location[directory]`).
     pub directory: String,
 }
 
 impl Client {
     pub fn new(base: &str, password: Option<&str>, directory: &str) -> Client {
-        Client { conn: Arc::new(RwLock::new(Conn::new(base, password))), directory: directory.to_string() }
+        Client {
+            conn: Arc::new(RwLock::new(Conn::new(base, password))),
+            generation: tokio::sync::watch::channel(0).0,
+            directory: directory.to_string(),
+        }
     }
 
     fn conn(&self) -> std::sync::RwLockReadGuard<'_, Conn> {
         self.conn.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Point this client and every clone of it at another server.
+    /// Point this client and every clone of it at another server, and bump the [`Client::generation`]
+    /// so an event stream opened against the previous server re-attaches instead of living on.
     pub fn set_endpoint(&self, endpoint: &Endpoint) {
         let next = Conn::new(&endpoint.url, endpoint.password.as_deref());
-        *self.conn.write().unwrap_or_else(|e| e.into_inner()) = next;
+        {
+            let mut conn = self.conn.write().unwrap_or_else(|e| e.into_inner());
+            *conn = next;
+        }
+        // No lock is held here: waking the stream must not wait on the connection lock.
+        self.generation.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// How many times this client has been moved to another server (see [`Client::set_endpoint`]).
+    ///
+    /// A loop that resolved an endpoint once can compare this against the value it started with to
+    /// tell "the server failed" from "the user switched environments under me".
+    pub fn generation(&self) -> u64 {
+        *self.generation.borrow()
+    }
+
+    /// Watch this client's endpoint generation.
+    ///
+    /// [`Client::set_endpoint`] replaces the shared [`Conn`] under an event stream that is already
+    /// open, and an established HTTP response keeps reading from the socket it was opened on. The
+    /// stream therefore waits on this receiver as well, so a switch ends the current connection
+    /// at once instead of after the idle watchdog — otherwise the TUI would show no live events
+    /// (and apply the old environment's events to the new environment's store) until the socket
+    /// happened to close.
+    pub fn generation_rx(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.generation.subscribe()
     }
 
     /// Current server base URL (no trailing slash).

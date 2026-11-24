@@ -54,15 +54,11 @@ pub fn truthy(value: &Value) -> bool {
 /// `mergeJsonRecords`: later wins, nested records merged recursively, `null`-as-undefined is NOT skipped
 /// (JSON has no `undefined`); returns `None` if all inputs are `None` or the result is empty.
 pub fn merge_records(items: &[Option<&Object>]) -> Option<Object> {
-    let defined: Vec<&Object> = items.iter().filter_map(|item| *item).collect();
-    if defined.is_empty() {
-        return None;
-    }
-    if defined.len() == 1 {
-        return if defined[0].is_empty() { Some(defined[0].clone()) } else { Some(defined[0].clone()) };
-    }
+    // One path for every input count, including a single record: the merge of one non-empty
+    // record is that record (same keys, same `preserve_order` insertion order), and one empty
+    // record merges to nothing, which is the `None` the contract above promises.
     let mut result = Object::new();
-    for item in defined {
+    for item in items.iter().filter_map(|item| *item) {
         merge_into(&mut result, item);
     }
     if result.is_empty() { None } else { Some(result) }
@@ -233,5 +229,55 @@ mod tests {
         let b = json!({"a": {"y": 3}, "c": 4}).as_object().unwrap().clone();
         let merged = merge_records(&[Some(&a), Some(&b)]).unwrap();
         assert_eq!(Value::Object(merged), json!({"a": {"x": 1, "y": 3}, "b": 1, "c": 4}));
+    }
+
+    #[test]
+    fn merge_records_single_empty_record_is_none() {
+        // Arrange: one caller-supplied record that happens to hold no keys. The old single-input
+        // branch returned `Some({})` here, so callers treated an empty body as a real merge base.
+        let empty = Object::new();
+
+        // Act: merge exactly that one record.
+        let merged = merge_records(&[Some(&empty)]);
+
+        // Assert: the documented contract ("None if ... the result is empty") holds.
+        assert_eq!(merged, None);
+    }
+
+    #[test]
+    fn merge_records_single_non_empty_record_is_unchanged() {
+        // Arrange: one non-empty record with a nested object, so key order and nesting are observable.
+        let record: Object = json!({"a": {"x": 1}, "b": 2}).as_object().unwrap().clone();
+
+        // Act: merge exactly that one record.
+        let merged = merge_records(&[Some(&record)]).unwrap();
+
+        // Assert: same keys, same insertion order, same nested value.
+        assert_eq!(Value::Object(merged), Value::Object(record));
+    }
+
+    #[test]
+    fn merge_records_all_none_is_none() {
+        // Arrange: callers with no provider options at either tier.
+        let items: [Option<&Object>; 2] = [None, None];
+
+        // Act: merge regardless of the missing inputs.
+        let merged = merge_records(&items);
+
+        // Assert: nothing defined means no merge base at all.
+        assert_eq!(merged, None);
+    }
+
+    #[test]
+    fn merge_records_multi_record_merge_that_ends_empty_is_none() {
+        // Arrange: two records whose only merged outcome leaves nothing behind.
+        let a = Object::new();
+        let b = Object::new();
+
+        // Act: merge them through the multi-input path.
+        let merged = merge_records(&[Some(&a), Some(&b)]);
+
+        // Assert: an empty result is still `None`, as the doc comment promises.
+        assert_eq!(merged, None);
     }
 }

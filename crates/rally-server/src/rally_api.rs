@@ -28,8 +28,11 @@ use crate::error::ApiError;
 
 /// One importable app, as the server's machine sees it. Plain wire data: `rally-server` has no dependency on
 /// `rally-core`, so the binary maps its own types onto these.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+///
+/// Every field defaults when decoding: the TUI ships with the binary, but a forwarded or recorded body from a
+/// different build must not fail to parse over a field that was added or removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ImportSource {
     pub id: String,
     pub name: String,
@@ -45,7 +48,7 @@ pub struct ImportSource {
 /// What an import did, counted the same way the CLI counts it: `skipped_*` are rows that were already present,
 /// never rows that were invented.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ImportSummary {
     pub imported_sessions: u64,
     pub skipped_sessions: u64,
@@ -57,7 +60,12 @@ pub struct ImportSummary {
 /// The two operations, implemented by the binary (`rally-backend`), not by the generated [`crate::Backend`].
 ///
 /// Errors are plain strings: the handler serves them as `500 ImportFailed{message}`, which the TUI shows as the
-/// reason an import could not start (an unavailable source, an unreadable database, …).
+/// reason an import could not start (an unavailable source, an unreadable database, …). They are lowercase and
+/// carry no trailing period so they compose under the TUI's own title ("Could not import from opencode: …").
+///
+/// A future operation is a breaking change for any implementation outside this workspace, so the trait is not
+/// sealed; it is also not `#[non_exhaustive]`-able (that applies to enums/structs, not traits), and a default
+/// method would let a peer silently answer `501`-shaped `Ok`, so every method stays required.
 #[async_trait]
 pub trait RallyApi: Send + Sync + 'static {
     /// Every known source on this machine, present or not (an unavailable one carries its reason).
@@ -109,17 +117,19 @@ async fn sources(State(app): State<Arc<App>>) -> Response {
 
 /// `POST /api/rally/import`.
 ///
-/// The body is decoded through `Result<Json<_>, JsonRejection>` so a malformed body is the usual
-/// `400 InvalidRequestError` JSON rather than axum's default plain-text rejection.
+/// Registration is checked before the body is decoded, so a server with no importer answers `501` ("this machine
+/// cannot import") whatever the body looks like — a `400` there would be read by the TUI as a genuine failure.
+/// The body is decoded through `Result<Json<_>, JsonRejection>` so a malformed body is the usual `400
+/// InvalidRequestError` JSON rather than axum's default plain-text rejection.
 async fn run(
     State(app): State<Arc<App>>,
     body: Result<axum::Json<ImportBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let Some(rally) = app.rally().cloned() else { return unsupported().into_response() };
     let axum::Json(body) = match body {
         Ok(body) => body,
         Err(rejection) => return ApiError::invalid_request(rejection.body_text()).into_response(),
     };
-    let Some(rally) = app.rally().cloned() else { return unsupported().into_response() };
     match rally.import_run(&body.source).await {
         Ok(summary) => crate::router::respond::json(StatusCode::OK, &summary),
         Err(e) => failed(e).into_response(),

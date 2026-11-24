@@ -8,8 +8,6 @@
 //! Everything here is a thin mapping: [`rally_core::import::detect_sources`] →
 //! [`rally_server::ImportSource`], [`rally_core::import::import`] → [`rally_server::ImportSummary`].
 
-use std::path::PathBuf;
-
 use async_trait::async_trait;
 
 use crate::engine::Engine;
@@ -25,33 +23,34 @@ impl rally_server::RallyApi for Engine {
         tokio::task::spawn_blocking(rally_core::import::detect_sources)
             .await
             .map(|sources| sources.iter().map(source).collect())
-            .map_err(|e| format!("Could not look for chat history: {e}"))
+            .map_err(|e| format!("could not look for chat history: {e}"))
     }
 
     async fn import_run(&self, source: &str) -> Result<rally_server::ImportSummary, String> {
-        let dest = dest();
+        // The destination is this server's own database, taken from the `Global` it was built with rather than
+        // re-resolved from the environment: the import must write the file the server has open.
+        let dest = self.app.global.database(rally_util::version::CHANNEL);
         let id = source.to_string();
         tokio::task::spawn_blocking(move || rally_core::import::import(&id, &dest))
             .await
-            .map_err(|e| format!("Could not import chats: {e}"))?
+            .map_err(|e| format!("could not import chats: {e}"))?
             .map(|outcome| summary(&outcome))
             .map_err(|e| e.to_string())
     }
 }
 
-/// This process's rally database: the same file the server reads and writes.
-pub fn dest() -> PathBuf {
-    rally_util::Global::resolve().database(rally_util::version::CHANNEL)
-}
-
-/// [`rally_core::import::SourceInfo`] → the wire type (`usize` counts become `u64`).
+/// [`rally_core::import::SourceInfo`] → the wire type.
+///
+/// `path` is rendered lossily: it is only ever shown to the user (the import itself is keyed by `id`, which is a
+/// fixed name), and JSON has no encoding for a non-UTF-8 path, so a replacement character beats refusing to list
+/// the source at all.
 pub fn source(info: &rally_core::import::SourceInfo) -> rally_server::ImportSource {
     rally_server::ImportSource {
         id: info.id.clone(),
         name: info.name.clone(),
-        path: info.path.display().to_string(),
-        sessions: info.sessions as u64,
-        messages: info.messages as u64,
+        path: info.path.to_string_lossy().into_owned(),
+        sessions: count(info.sessions),
+        messages: count(info.messages),
         available: info.available,
         reason: info.reason.clone(),
     }
@@ -60,18 +59,25 @@ pub fn source(info: &rally_core::import::SourceInfo) -> rally_server::ImportSour
 /// [`rally_core::import::ImportOutcome`] → the wire type.
 pub fn summary(outcome: &rally_core::import::ImportOutcome) -> rally_server::ImportSummary {
     rally_server::ImportSummary {
-        imported_sessions: outcome.imported_sessions as u64,
-        skipped_sessions: outcome.skipped_sessions as u64,
-        imported_messages: outcome.imported_messages as u64,
-        skipped_messages: outcome.skipped_messages as u64,
-        skipped_events: outcome.skipped_events as u64,
+        imported_sessions: count(outcome.imported_sessions),
+        skipped_sessions: count(outcome.skipped_sessions),
+        imported_messages: count(outcome.imported_messages),
+        skipped_messages: count(outcome.skipped_messages),
+        skipped_events: count(outcome.skipped_events),
     }
+}
+
+/// `usize` → `u64` for the wire. Explicit rather than `as`: it saturates on a target where `usize` is wider than
+/// `u64` (none rally builds for) instead of silently truncating a count.
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rally_core::import::{ImportOutcome, SourceInfo};
+    use std::path::PathBuf;
 
     #[test]
     fn a_source_maps_to_every_wire_field() {
@@ -130,6 +136,29 @@ mod tests {
         );
     }
 
+    /// A path that is not valid UTF-8 must not panic and must not come back empty: `Path::display()` would insert
+    /// replacement characters too, so `to_string_lossy` is the honest rendering — the path is only ever shown.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_path_is_rendered_without_panicking() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let info = SourceInfo {
+            id: "opencode".into(),
+            name: "opencode".into(),
+            path: PathBuf::from(OsString::from_vec(b"/home/u/\xff\xfe/opencode.db".to_vec())),
+            sessions: 1,
+            messages: 2,
+            available: true,
+            reason: None,
+        };
+        let wire = source(&info);
+        assert!(wire.path.starts_with("/home/u/"), "{:?}", wire.path);
+        assert!(wire.path.ends_with("/opencode.db"), "{:?}", wire.path);
+        assert!(!wire.path.contains('\0'));
+    }
+
     /// The TUI deserialises these keys; a rename on either side must fail here first.
     #[test]
     fn the_wire_shape_is_camel_case() {
@@ -148,7 +177,7 @@ mod tests {
                 "skippedMessages": 4, "skippedEvents": 5
             })
         );
-        let source = serde_json::to_value(source(&SourceInfo {
+        let source_json = serde_json::to_value(source(&SourceInfo {
             id: "codex".into(),
             name: "codex".into(),
             path: "/home/u/.codex/sessions".into(),
@@ -159,7 +188,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            source,
+            source_json,
             serde_json::json!({
                 "id": "codex", "name": "codex", "path": "/home/u/.codex/sessions",
                 "sessions": 2, "messages": 7, "available": false, "reason": "no sessions found"

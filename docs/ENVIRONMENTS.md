@@ -184,14 +184,35 @@ and per-session view state from the machine you left are dropped, then the new
 machine's session list is fetched (`Client::session_list`, following cursors so
 a large fleet is not cut at the server's default page size) into the store.
 
+A switch also remembers **the workspace you left and restores the one you enter**
+(`App::save_workspace` / `App::restore_workspace`). Each environment has its own
+workspace — open tabs in order, the open chat, per-tab scroll position, prompt
+drafts, the rail's cursor and scroll — so `scraping`'s tabs and drafts never mix
+with this machine's. The workspace is **local UI state**: it is written to
+`<state>/<channel>/tui/environments.json` (the same keyed store `layout` lives in,
+under `rally`'s own state directory) on the machine running the TUI, keyed by the
+machine's relay device id (`fleet.snapshot.machines[].id`), with the fixed key
+`local` for this machine and for a plain `--server`. It is never sent to a peer
+and never written into another machine's storage.
+
+The server stays the authority: after the target's session list is adopted, a
+tab or open chat whose session the server did not report is dropped silently
+(debug log, no toast), so a chat deleted on that machine cannot be reopened and a
+session id from one environment can never open in another. An environment with
+nothing saved behaves exactly as before — cleared, then adopted. User
+preferences (models, pins, prompt history, keybinds, config, theme) are global
+and survive every switch.
+
 A switch also replaces the **directory**: the launch directory belongs to the
 machine running the TUI, and sending it to a peer that does not have it makes
 `ctrl+x l`, a new chat and the catalogs answer `404 LocationNotFoundError`. The
-app therefore adopts a path the target reported — the folder of the chat being
-entered, else of its newest chat (`App::switch_directory`) — and re-reads the
-location and catalogs there. A machine with no chats is asked for its own
+app therefore adopts a path the target reported — the folder the environment was
+last working in when the peer still has a chat there, else the folder of the chat
+being entered, else of its newest chat (`App::switch_directory`) — and re-reads
+the location and catalogs there. A machine with no chats is asked for its own
 default location (`Client::location_default`, no directory parameter). Switching
-back to this machine keeps the launch directory, which is already local. As a
+back to this machine puts its launch directory back, since the peer's path
+adopted on the way out means nothing here. As a
 last resort, if a scoped location lookup still fails, `ctrl+x l` lists every
 project on that machine instead of showing "Could not load sessions.". The
 rail's `agents` section and `ctrl+x l` therefore show the machine you switched

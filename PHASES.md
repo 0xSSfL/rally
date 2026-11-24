@@ -1402,6 +1402,21 @@ Files: `crates/rally-tui/src/app/fleet.rs` (`FleetChat::is_active`, `FleetRow::C
 loading `verticalTabsWidthAuto`), `crates/rally-connect/src/chat.rs` (`ChatOp::Fleet` responder),
 `crates/rally-tui/src/app/fleet_tests.rs`, `docs/FLEET.md`, `docs/ENVIRONMENTS.md`.
 
+Performance of the per-frame path (the rail is redrawn continuously, so both `fleet_rows` and
+`fleet_content_width` run every frame):
+
+- `App::fleet_groups()` filters **while building** rather than retaining afterwards, through one
+  shared merge (`fleet_groups_where`). The active test is the free function `chat_is_active`,
+  which `FleetChat::is_active` also calls, so the "one definition" rule still holds — but a chat
+  that is history never has its title, model or pending permissions cloned first. `remote_status`
+  is computed once and handed to `remote_chat` instead of being recomputed inside it.
+- `fleet_content_width` measures `&str` and never formats: the meta row's width comes from
+  `meta_width` (model width + cost width + separator) instead of a `fleet_suffix` string per chat.
+- `fleet_rows` sizes its `Vec` up front (`2 + machines*2 + chats*2`) and pushes in one pass;
+  `selectable_rows`/`chat_rows` stay lazy `collect`s of indices.
+- `is_active` takes `&[String]` and compares `&String` against `&str` by deref; `fleet_groups`
+  borrows `self.tabs` (`as_slice`) instead of cloning it.
+
 Tests: all in `crates/rally-tui/src/app/fleet_tests.rs` unless noted.
 - Updated: `the_rail_shows_local_first_then_every_machine_and_the_picker_lists_them_all` (expects
   the `ChatMeta` rows, the 6 selectable rows), `the_picker_counts_the_same_chats_the_rail_shows`
@@ -1411,17 +1426,413 @@ Tests: all in `crates/rally-tui/src/app/fleet_tests.rs` unless noted.
   carry `viewed`).
 - New: `only_active_chats_are_on_the_rail`, `the_rail_never_shows_an_empty_agents_section`,
   `the_model_subline_is_under_the_title_and_never_selectable`,
+  `the_model_subline_counts_toward_the_rail_width`,
   `the_rail_width_fits_the_content_and_is_clamped`,
   `a_remote_chat_is_unread_only_while_viewed_lags_idle`.
 
 Tests run (`TMPDIR=/var/tmp/rally-tmp CARGO_TARGET_DIR=$HOME/.cache/rally-target`):
-- `cargo test -p rally-tui --lib -- fleet` — **39 passed**, 0 failed.
-- `cargo test -p rally-tui --lib` — **612 passed**, 1 failed, 5 ignored. The one failure,
-  `app::perf::perf_frame_cost_independent_of_transcript_length` (a timing budget: 67 ms against
-  40 ms), is a load-dependent flake in an unrelated benchmark-style test — it passes when run
-  alone (`cargo test -p rally-tui --lib -- app::perf` — 2 passed, 5 ignored) and touches no code
-  from this phase.
-- `cargo test -p rally-connect --lib` — **68 passed**, 0 failed.
-- `cargo check -p rally-tui --lib --tests` — no warnings from `fleet.rs`, `tabs.rs`, `app/mod.rs`
-  or `fleet_tests.rs`.
+- `cargo test -p rally-tui --lib -- fleet` — **50 passed**, 0 failed (the file also carries the
+  env-workspace tests of the phase above, hence more than this phase's own count).
+- `cargo test -p rally-tui --lib` — **634 passed**, 0 failed, 5 ignored.
+- `cargo test -p rally-connect --lib` — passed for every chat/fleet test; the two `http::tests::*`
+  streaming tests fail on another agent's in-flight `http.rs` cursor work in this same worktree,
+  not on this phase's single `"viewed"` key.
+- `cargo clippy -p rally-tui --all-targets --no-deps` — no warnings whose span is in this phase's
+  code. The warnings still reported in `fleet.rs` (`SwitchHook`'s `Arc<dyn Fn …>` type, line 159)
+  and in `fleet_tests.rs` (`assert_eq!(x, true)`, line 802) predate this phase.
 - NOT committed/pushed — pending human validation.
+
+## Phase 41 — the usage dashboard tells the truth (feat/fleet-session-dir)
+
+**Done.** Three reports against the Usage view, all of them "the number is right but the
+picture lies".
+
+- **The cost column printed tokens.** `render_table` passed `money(*value)` in *both* metric
+  branches, so a cost cell showed a token count and a token cell showed money. The two value
+  columns are now independent of the sort metric: `COST` is always `money(row.cost)` and
+  `TOKENS` is always `compact(row.tokens)`, while `share` alone follows `Metric`. `Row::value`
+  stays the only place the metric chooses a series.
+- **"Past 24h" was bucketed by day.** `Range::past_24h` collected a day series, so the 24h view
+  showed one or two fat bars and hid the whole point of the range. `usage::buckets` now builds
+  **hourly** buckets when the range is one day (`hourly()`, 24 slots, oldest first, labelled
+  `YYYY-MM-DD HH:00`) and day buckets otherwise; `UsageView.hourly` records which, the panel
+  title follows it ("Hourly processed tokens" / "Daily processed tokens"), the x-axis ticks read
+  `14:00` instead of `11-22`, and the day drill-down lists hour rows for that range.
+- **The chart drew as a striped slab.** `chart::grid` gave every bucket exactly one column, so a
+  24-bucket series was a solid block of `█` with no readable height. Each bucket now owns an equal
+  column *slot*: when there is room for a gutter (`width >= 2 * buckets`) the bar is centred and
+  capped at `MAX_BAR` (4) columns, so 2, 3 or 7 buckets read as separate bars; with more buckets
+  than half the width every column samples a bucket and the bars touch, like a dense area chart.
+  A bar is a `▀` cap over a `█` body, so height is what the eye reads, and `axis_max` still
+  rounds the top to a readable 1/2/2.5/5 × 10^n value.
+
+Files: `crates/rally-tui/src/ui/usage_view.rs` (`render_table`, `x_label`, `render_chart`,
+`rows_of`, `Row::value`), `crates/rally-tui/src/app/usage.rs` (`buckets`), `crates/rally-tui/src/ui/chart.rs`
+(`grid`, `MAX_BAR`), `crates/rally-core/src/provider_usage.rs` (`hourly`), `crates/rally-core/src/usage.rs`.
+
+Tests (`TMPDIR=/var/tmp/rally-tmp CARGO_TARGET_DIR=$HOME/.cache/rally-target`):
+- `cargo test -p rally-tui --lib -- usage` — **37 passed**, 0 failed. New/updated:
+  `the_breakdown_cost_column_shows_cost_in_tokens_mode`,
+  `a_breakdown_row_keeps_its_own_cost_and_tokens_under_every_metric`,
+  `an_hourly_series_renders_clock_ticks_and_hourly_day_rows`,
+  `dump_dashboard_at_120x40` (the golden frame).
+- `cargo test -p rally-tui --lib` — **621 passed**, 0 failed, 5 ignored.
+
+## Phase 42 — import runs on the connected environment, over the relay (feat/fleet-session-dir)
+
+**Done.** `/import-app` imported the *wrong machine's* chats after an environment switch, because
+the gate that decided "is the import local?" read `opts.local_server` — a launch flag that stays
+`true` after a switch.
+
+- **Two rally-owned endpoints.** `GET /api/rally/import/sources` lists the importable apps on the
+  machine that serves the request; `POST /api/rally/import` runs the import there. Both live under
+  `/api/rally/*`, outside the upstream-compatible spec routes, so they cannot collide with a
+  future upstream endpoint; a test asserts the spec routes are untouched.
+- **The `local_server` gate is deleted, not patched.** There is one transport for every
+  environment: the TUI's ordinary HTTP client, which already goes through the relay-backed
+  loopback proxy for a remote environment. `import.rs` therefore has no local-special branch —
+  the same code imports this machine's history when you are local and `scraping`'s when you have
+  switched.
+- **The server side is pluggable.** `RallyApi` in `rally-server` is a small trait; `rally-backend`
+  implements it with `Engine` and the real importer. A server that registers no importer answers
+  **501**, not 404, and an older build with no route answers **404**; both are read by
+  `too_old_message()` as "that machine's rally is too old to import chats — upgrade it", which is
+  a different thing from a genuine `500`.
+- **Local-only actions stay local.** `App::on_this_machine()` = `opts.local_server &&
+  fleet.env.is_none()` — neither half is enough alone — and `input.rs` uses it to decide whether a
+  pasted attachment may advertise its path (a peer cannot read this terminal's filesystem).
+- **The import writes the database the server has open.** `Engine::import_run` takes the
+  destination from `self.app.global`, the `Global` the server was built with, instead of
+  re-resolving `Global::resolve()` from the environment (that helper, `rally_import::dest`, is gone
+  with its last caller). A path is rendered with `to_string_lossy` rather than `display()`: it is
+  only ever shown, and a non-UTF-8 path must not fail the listing.
+
+Files: `crates/rally-server/src/rally_api.rs` (new), `crates/rally-backend/src/rally_import.rs` (new),
+`crates/rally-server/tests/rally_api.rs` (new), `crates/rally-server/src/{app,lib,router,server}.rs`,
+`crates/rally-backend/src/lib.rs`, `crates/rally/src/serve.rs`,
+`crates/rally-tui/src/api/{mod,types}.rs`,
+`crates/rally-tui/src/app/{import.rs,import_tests.rs,input.rs,mod.rs}`, `docs/USAGE.md`
+("Importing chats from another app").
+
+Tests:
+- `cargo test -p rally-server --test rally_api` — **6 passed**: the camel-case wire shape, auth,
+  a failure carrying the implementation's reason, 501-not-404 when no importer is registered,
+  `a_malformed_body_is_400_when_an_importer_exists_and_501_when_it_does_not` (a peer with no
+  importer must never answer `400`), and the spec routes undisturbed. The whole crate passes too
+  (57 lib, 35 `api`, 6 `rally_api`, 5 `schema`, 8 `stream`), so `/api/missing` is still an empty
+  `404` beside the extras.
+- `cargo test -p rally-backend --lib -- rally_import` — **5 passed**: both mappings, the camel-case
+  wire shape (`reason` omitted, not `null`), and `a_non_utf8_path_is_rendered_without_panicking`.
+- `cargo test -p rally-tui --lib -- import` — **12 passed**, including
+  `on_this_machine_is_false_after_a_switch` and `a_pasted_attachment_advertises_its_path_only_on_this_machine`.
+- `cargo build -p rally` — clean, which is what proves the `ServerOptions.rally` site in
+  `serve.rs` (and every other initializer) still compiles.
+
+## Phase 43 — a request can never carry more images than the provider allows (feat/fleet-session-dir)
+
+**Done.** A chat could wedge itself permanently: every turn replays the whole transcript, so once
+a session had read nine screenshots, a gateway answering `400 too_many_images — At most 8 images
+per request` rejected it on every turn, forever, with no way out but `/compact`.
+
+- **One seam, before protocol lowering.** `images::limit_images()` runs inside
+  `compile::prepare_request`, which every protocol lowers afterwards (chat, responses, anthropic
+  messages, mistral, bedrock converse, gemini, the AI SDK bridge). The cap is therefore enforced
+  once, not in each `lower_media`. It runs **before** the cache policy places breakpoints, so a
+  marker never lands on a part that is about to be replaced.
+- **The newest images survive.** The oldest `n - cap` images are replaced in place with
+  `[image omitted: <name>]` (or the media type when there is no name), so the model knows what it
+  lost and that it can read the file again. Order is preserved and nothing but images is touched.
+- **Both image shapes are covered**: a `ContentPart::Media` becomes a text part, and an image
+  inside a `ToolResult` becomes a text item *within* the result, so the tool result keeps its
+  text and its identity.
+- **Default 8, overridable per model.** `Compatibility::max_images` (serde-defaulted, merged like
+  every other field, carried through `catalog_compatibility`) overrides
+  `images::DEFAULT_MAX_IMAGES`. Eight is the strictest limit seen in the wild; a model that
+  allows more raises it in config.
+- Non-image media (PDF, video, audio) is never counted or elided.
+
+Files: `crates/rally-ai/src/images.rs` (new), `crates/rally-ai/src/{compile,lib,media,types}.rs`,
+`crates/rally-ai/src/catalog/types.rs`, `crates/rally-ai/tests/media_recorded.rs`,
+`docs/COMPATIBILITY.md`.
+
+Tests:
+- `cargo test -p rally-ai --lib -- image` — **14 passed**: under the cap is a no-op, 10 images
+  keep the newest 8 and name the oldest two, a mixed message keeps its text, tool-result images
+  are stubbed in place, a stub falls back to the media type, non-image media is untouched, a zero
+  cap elides everything, the count never exceeds the cap for any combination, and
+  `prepare_request` honours both the declared and the default cap.
+- `cargo test -p rally-ai --lib` — **108 passed**, 0 failed, 1 ignored.
+
+## Phase 44 — a relayed stream is one continuous SSE body (feat/fleet-session-dir)
+
+**Done.** `event stream disconnected error="error decoding response body"`: a relayed
+`ChatOp::Http` stream was answered in batches, so an event that arrived between two chunk requests
+was dropped and the consumer's SSE decoder saw a malformed body.
+
+- **The requester owns a cursor, not a batch.** `HttpReply` gained `done`, `stream_id` and
+  `cursor`, all serde-defaulted so a pre-streaming peer still reads as "this reply is the whole
+  answer" (`done` defaults to `true`, which is exactly what such a peer meant).
+- **The responder keeps unread bytes, not history.** `StreamState` tracks `base` plus the unread
+  buffer; `take_chunk` drops an acknowledged prefix, so the buffer tracks what has not been read
+  rather than everything since the stream began.
+- **A bogus cursor is refused, never clamped.** A cursor past the end, or one before `base` (the
+  buffer trimmed past it, so events would be skipped invisibly), is an error; the requester then
+  restarts the stream and re-reads from `server.connected` instead of losing frames. Cursor
+  arithmetic goes through `saturating_add`/`checked_sub`, never an `as` cast.
+- **A vanished requester releases the socket.** `close_stream` drops the session when the TUI goes
+  away for good, so a dead TUI cannot leak an upstream connection on the peer.
+- **The requester never holds a lock across an await** in the session/cursor map: the guard is
+  taken, the map is touched, the guard is dropped, and only then does the code wait on
+  `rx.changed()` with a deadline.
+
+Files: `crates/rally-connect/src/chat.rs` (`ChatOp::Http` fields, `chat.fleet` `viewed`),
+`crates/rally-connect/src/http.rs` (`StreamState`, `take_chunk`, `HttpReply`, `close_stream`, the
+responder loop), `crates/rally-connect/Cargo.toml`.
+
+Tests:
+- `cargo test -p rally-connect --lib` — **78 passed**, 0 failed. The decisive one is
+  `http::tests::an_event_between_chunks_is_not_lost` (an event emitted while the requester is
+  between two chunk requests is still delivered, and every chunk is a slice of one continuous
+  `text/event-stream` body), alongside `a_large_body_is_sliced_at_the_frame_cap`,
+  `a_closed_stream_releases_the_responder_session`, `http_op_without_a_bridge_answers_with_an_error`
+  and `proxy_round_trips_a_request_through_the_relay` (the real `ChatOp::Http` sealing and poll
+  loop through a live relay).
+
+## Phase 45 — every environment keeps its own workspace (feat/fleet-session-dir)
+
+**Done.** Switching environments used to *destroy* the workspace you left. `apply_switch` called
+`clear_switched_state()`, which reset tabs, the open route, scroll, drafts and the rail's cursor,
+and nothing ever put them back: coming back to `scraping` gave you an empty, Home-only screen, so
+the two machines could not really be worked as two environments.
+
+- **Snapshot out, restore in.** `clear_switched_state()` still does what it always did (it is the
+  fallback for an environment with nothing saved), and two new halves sit around it:
+  `App::save_workspace()` reads the workspace of the environment being left *before* the endpoint
+  moves, and `App::restore_workspace()` puts back the one being entered *after* the target's
+  session page is adopted (`adopt_switched_sessions`). The saved value waits in `Fleet::restore`
+  between the two.
+- **`EnvWorkspace`** (`crates/rally-tui/src/app/fleet.rs`) holds tabs (ids, in order), the open
+  chat, drafts by session id (`""` is the Home composer), scroll per session, the rail's cursor by
+  chat id and the rail scroll, plus the directory the environment was working in. Every field is
+  `#[serde(default)]` (the struct carries `#[serde(default)]` too), so a file from an older build —
+  or one written when the struct had fewer fields — loads as "this much is remembered", never as a
+  parse failure. `saved` is deliberately not stored: rendered rows are large, and a cache from
+  another server is the bug the reset prevents.
+- **Keyed by identity, not position.** The entry key is the machine's relay device id
+  (`Fleet::env_key`), with the fixed key `local` for this machine and for a plain `--server`. A
+  rename does not strand a workspace, an index never points at a different machine, and each key is
+  written independently — a machine that has gone away, or a corrupt entry, cannot damage the rest.
+  `Fleet::local_key` keeps this machine's device id from every snapshot that named one, so a
+  refresh without `local_id` cannot re-key the local environment under its device id. The id is run
+  through `env_store_key`, because `KeyedStore` **silently ignores** a key its regex rejects — an
+  unusual hostname in a device id would otherwise disable the feature with no error anywhere.
+- **Local UI state, on this machine only.** Stored in `<state>/<channel>/tui/environments.json` via
+  the existing `KeyedStore` (`self.keyed.update(ENV_STORE, …)`), the same store `layout` uses. It is
+  never sent to the peer and never written into another machine's storage. `save_tabs` now skips
+  the directory-keyed `tabs` store whenever the app is on a switched environment
+  (`env_key() != LOCAL_ENV_KEY`), so a peer's session ids are not keyed by a peer path where a local
+  project at that path could open them.
+- **The server is the authority.** `restore_workspace` collects the ids the target server just
+  reported and keeps a tab, an open chat, a draft or a scroll position only when its session is in
+  that set (children resolve to their root). Anything else is dropped with a `debug` log and no
+  toast — a chat deleted on that machine is not an error. That is also what makes a stale id from
+  another environment unopenable here.
+- **Nothing is saved over a restore that has not landed.** If the peer's session page never arrives
+  (or the user quits first), `fleet.restore` is still pending and `save_workspace` returns without
+  writing: the cleared screen belongs to nobody and would otherwise erase the workspace waiting to
+  be restored.
+- **The prompt never travels.** `clear_switched_state` now resets the editor, prompt history and
+  autocomplete, so a draft typed on one machine cannot be submitted to another. The restored
+  workspace's Home draft is put back explicitly.
+- **A stale async result cannot cross.** `Fleet::switch_epoch` is bumped on every switch and the
+  session-page callback only adopts when the epoch still matches, so switching A → B → C while B's
+  page is in flight cannot put B's sessions into C's store.
+- **The remembered directory is checked before reuse.** A saved folder is only adopted for a peer
+  when that peer still reports a chat there (`peer_has_directory`): this machine cannot stat a peer
+  path, so that report is the only proof the folder exists, and adopting a gone one would leave the
+  location screen stuck on "Choose directory". Coming back to this machine puts the **launch
+  directory** back (`Fleet::launch_dir`), because the peer's path adopted on the way out means
+  nothing here — whether or not a workspace was saved.
+- **Saved on switch and on exit.** `apply_switch` saves before it mutates the endpoint;
+  `Tui::run` saves once after the event loop when a fleet is configured, so a plain quit keeps the
+  current environment's workspace too.
+
+Files: `crates/rally-tui/src/app/fleet.rs` (`EnvWorkspace`, `ENV_STORE`, `LOCAL_ENV_KEY`,
+`Fleet::{restore, local_key, launch_dir, switch_epoch}`, `env_key`, `local_env_id`, `workspace`,
+`save_workspace`, `load_workspace`, `restore_workspace`, `clear_switched_state`,
+`apply_switch`, `peer_has_directory`), `crates/rally-tui/src/app/mod.rs` (`save_tabs`,
+`App::new`), `crates/rally-tui/src/lib.rs` (save on exit),
+`crates/rally-tui/src/app/fleet_tests.rs`, `docs/FLEET.md`, `docs/ENVIRONMENTS.md`.
+
+Tests (`TMPDIR=/var/tmp/rally-tmp CARGO_TARGET_DIR=$HOME/.cache/rally-target`):
+- `cargo test -p rally-tui --lib -- fleet` — **52 passed**, 0 failed. New:
+  `switching_away_and_back_restores_the_tabs_open_chat_scroll_and_drafts`,
+  `each_environment_keeps_its_own_workspace_and_nothing_bleeds`,
+  `a_tab_the_target_server_no_longer_has_is_dropped_and_the_rest_restore`,
+  `a_fresh_environment_with_nothing_saved_is_cleared_then_adopted`,
+  `switching_environments_keeps_every_user_preference`,
+  `an_unreadable_workspace_degrades_to_nothing_saved`,
+  `a_workspace_is_keyed_by_machine_id_not_name_or_index`,
+  `switching_inside_an_environment_never_writes_tabs_keyed_by_a_peer_directory`,
+  `a_pending_restore_is_never_overwritten_by_the_workspace_it_is_waiting_for`,
+  `coming_back_to_this_machine_restores_its_own_launch_directory`,
+  `a_hostile_device_id_still_produces_a_key_the_store_accepts`,
+  `a_corrupt_environment_store_is_not_overwritten_with_one_entry`.
+- `cargo test -p rally-tui --lib` — **634 passed**, 0 failed, 5 ignored. One run in three hit the
+  known timing flake `app::perf::perf_flood_keys_responsive` (a frame-budget test, unrelated to
+  this work); it passes alone and in the following full run.
+- `cargo clippy -p rally-tui --all-targets` — no warnings or errors from `fleet.rs`,
+  `fleet_tests.rs`, `app/mod.rs` or `lib.rs`. (The workspace-wide `rally-codemode` lint error in
+  `stdlib/math.rs` is pre-existing and untouched here.)
+- NOT committed/pushed — pending human validation.
+
+## Phase 46 — ctrl+N and ctrl+1…9 reach active chats on any machine (feat/fleet-session-dir)
+
+**Done.** The last piece of the cross-machine story: `ctrl+N` cycled local tabs only, so an
+active chat on `scraping` was unreachable without going through the rail by hand.
+
+- **One numbered list.** `App::fleet_targets()` flattens `fleet_groups()` — the same filtered,
+  active-only list the rail draws — into `FleetTarget { chat, machine }`, this machine's active
+  chats first (newest first), then each remote machine in snapshot order with the rail's own chat
+  order. It is built **once per keypress**, not per chat, and it is derived from `fleet_groups()`
+  rather than merged a second time, so the rail and the numbered keys cannot disagree about what
+  is active or in what order.
+- **`ctrl+N` cycles, `ctrl+1…9` jump.** Both address that one list. The action is chosen by
+  `chat.machine.is_none()`: a local chat goes through `navigate(Route::Session(id))` (open the
+  tab, exactly like the rail's `enter`); a remote chat goes through
+  `apply_switch(&machine, Some(&chat))` — the same path `enter` uses, including the environment
+  switch, the per-environment workspace save/restore from Phase 45, and directory adoption.
+  `fleet_activate()` is shared by all three, so there is no second switch implementation.
+- **A stroke layer, not a keybinding.** `fleet_shortcut(&Stroke)` runs in `on_key` *after* every
+  modal layer (dialog, autocomplete, permission, form, composer, tab menu, panel, rail) and
+  *before* the keybinding table, so each of those keeps its key while open and the fleet only
+  claims a bare `ctrl+N` / `ctrl+digit` that nothing else matched. `keymap/defs.rs` already bound
+  `ctrl+n` to three different things and `session.tab.select.N` to `<leader>N,ctrl+N`; adding a
+  fourth binding there would have been a conflict, so nothing was rebound and **no existing action
+  moved**. `<leader>1…9` and `ctrl+0` still select session tabs, keeping the two numberings
+  separate.
+- **Nothing is taken when it would be wrong.** The layer returns "not mine" unless ctrl is held
+  with no alt/super/hyper, the fleet is on *with another machine present*, the route is not a
+  plugin's, and nothing modal is up. A fleet with no other machine leaves `ctrl+n` and the digits
+  exactly as they were, which is why the old behaviour still has a test.
+- **Wrapping and bounds cannot panic.** `cycle_next()` is a pure function with three cases: `None`
+  for an empty list, `0` for a position that has gone stale, else `i + 1` or wrap to `0`. The wrap
+  is a boundary test rather than `(i + 1) % len`, so there is no addition that can overflow and no
+  modulo with a divisor to argue about. `ctrl+digit` uses `checked_sub(1)` + `nth`, so an
+  out-of-range slot is a silent no-op instead of a panic.
+- **The list after a switch is the machine you landed on.** A switch clears the store, so the next
+  `ctrl+N` is computed from that machine's freshly adopted chats — never from a stale snapshot.
+
+Files: `crates/rally-tui/src/app/fleet.rs` (`FleetTarget`, `fleet_targets`, `fleet_current_target`,
+`fleet_next`, `fleet_jump`, `fleet_shortcut`, `fleet_activate`, pure `cycle_next`,
+`fleet_has_other_machine`, `fleet_open` reusing `navigate`), `crates/rally-tui/src/app/input.rs`
+(the one `fleet_shortcut` layer in `on_key`), `crates/rally-tui/src/app/fleet_tests.rs`,
+`docs/FLEET.md`.
+
+Tests (`TMPDIR=/var/tmp/rally-tmp CARGO_TARGET_DIR=$HOME/.cache/rally-target`):
+- `cargo test -p rally-tui --lib -- fleet` — **62 passed**, 0 failed. New:
+  `ctrl_n_reaches_the_next_active_chat_on_another_machine`,
+  `ctrl_n_wraps_from_the_last_entry_back_to_the_first`,
+  `ctrl_n_never_targets_a_history_chat`,
+  `a_machine_with_no_active_chats_contributes_nothing_to_the_numbering`,
+  `ctrl_digits_address_the_same_list_ctrl_n_cycles_and_out_of_range_is_a_no_op`,
+  `with_only_local_chats_ctrl_n_and_the_digits_keep_todays_behaviour`,
+  `cycle_next_wraps_and_never_indexes_out_of_range`,
+  `the_fleet_keys_never_take_ctrl_n_from_an_open_dialog`,
+  `leader_digits_still_select_session_tabs_and_ctrl_0_is_still_tab_ten`,
+  `with_the_fleet_off_ctrl_n_and_the_digits_are_untouched`.
+- `cargo test -p rally-tui --lib` — **644 passed**, 0 failed, 5 ignored.
+- `cargo clippy -p rally-tui --all-targets` — 0 errors, and no new warnings from `fleet.rs`,
+  `input.rs` or `fleet_tests.rs` (the `SwitchHook` type-complexity and `assert_eq!(…, true)` hits
+  are pre-existing, unchanged lines).
+
+## Phase 47 — the rail is live only, the stream follows a switch, and a finish actually notifies (feat/fleet-session-dir)
+
+**Done.** Four defects the user hit while using the fleet for real work, each reproduced before it
+was fixed.
+
+- **The rail lists only what is live.** `chat_is_active` ended with
+  `machine.is_none() && open_local.iter().any(|id| id == id)`, so *any* local chat with a tab open
+  stayed on the rail forever, however long ago it finished. The rule is now busy **or** waiting
+  (a pending permission) **or** unread, and the open-tab clause is gone. Because `unread` is
+  `idle > viewed`, a finished chat removes itself the moment it is read — "I finished with it, so
+  it disappears" needs no special case — while a chat that just finished still shows once, so a
+  completion is never swallowed. Everything parked is reachable from `session.list` (`ctrl+x l`).
+  Signatures narrowed with the rule: `FleetChat::is_active()` and `chat_is_active(status)` no
+  longer take `open_local`, `id` or `machine`, and `fleet_groups_where`'s `keep` is now
+  `Fn(&TabStatus) -> bool`. A rail with no live chat at all keeps its environments and gains one
+  muted, never-selectable `FleetRow::Hint` ("nothing running · ctrl+x l for all chats");
+  `sync_fleet_selection` clamps before its id lookup so a chat that just left cannot leave the
+  cursor past the end.
+- **A finished chat keeps its spinner after an environment switch.** `tab_status` read
+  `store.is_running` — the in-memory `active` map — which `clear_switched_state` empties. The
+  persisted pair is now authoritative too: `is_turn_running(s)` (`time.busy > time.idle`) is one
+  shared predicate used by `tab_status`, `local_status` and `remote_status`, so the three sites
+  cannot drift, and `apply_switch` re-fetches the new server's active set (`sync_switched_active`,
+  epoch-guarded like its sibling) to repopulate the map. The fallback is strictly additive: an
+  in-memory "running" is never downgraded.
+- **`GET /api/event` never followed a switch.** The stream was spawned once in `lib.rs` and its
+  handle dropped; `set_endpoint` moved every *new* request but the established SSE socket stayed
+  on the server we had left, and a busy server never trips the 45 s idle watchdog. The TUI was
+  proven to hold exactly one connection — to the *local* service — while the rail claimed
+  `scraping`. `Client` now carries a `watch` generation bumped inside `set_endpoint`, `connect`
+  `select!`s on it beside the watchdog and the socket, and a new `Outcome::EndpointChanged`
+  reconnects immediately with no backoff and no fabricated error. The loop also records the
+  generation it resolved the local service hook for and skips that hook once a switch has moved
+  the stream, which previously would have dragged the client back to the local machine.
+- **A finish produced no desktop notification, locally or remotely.** Two independent causes.
+  Delivery was only an OSC 777 / OSC 9 escape written to stdout, and the user's terminal (`st`)
+  has no handler for either — proven by writing both to a live pane's tty and observing dunst's
+  history unchanged, while `notify-send` incremented it at once. Separately `should_raise` was
+  `focused != Some(true)`: `st` does report focus (`CSI ?1004`, tmux `focus-events on`), so every
+  alert was suppressed while the window had focus. `desktop()` now spawns `notify-send` (urgency
+  `critical` for errors) and OSC remains the fallback for terminals without a notifier, skipping
+  it when the spawn succeeded so a capable terminal does not ring twice. `should_raise` gained a
+  `viewing` flag: silent only when focused **and** the finished session is the one on screen, so
+  a focused window showing another chat notifies. `notify` takes the event's session id for that.
+  A test-only guard (`cfg!(test)` plus `RALLY_NO_DESKTOP_NOTIFY`) keeps the suite from spawning
+  real notifications, which the fuzz fixtures had started doing: `dbus-monitor` saw 31
+  `org.freedesktop.Notifications.Notify` calls during `cargo test -p rally-tui fuzz` before the
+  guard and 0 after.
+- **Two hot-path costs found by the `rust-skills` audit.** The relay reply-poll loop re-fetched the
+  account's whole device list once per iteration (~27 round trips for one 8 s request), and
+  `rally-connect` built a fresh `reqwest::Client` per call (a TLS handshake per poll); the list is
+  now fetched once before the loop — a hard failure stays a hard failure, since no frame can be
+  verified without keys — and one `OnceLock<reqwest::Client>` is shared. `marked.rs` compiled five
+  regexes per table cell on every incremental lex; they are `Lazy` statics now. `parse::json`'s
+  single-input branch had two identical arms, returning `Some({})` for an empty record where its
+  doc promises `None`; the branch is gone and the general path answers both.
+
+Files changed (this phase): `crates/rally-tui/src/app/fleet.rs`,
+`crates/rally-tui/src/app/fleet_tests.rs`, `crates/rally-tui/src/app/tabs.rs`,
+`crates/rally-tui/src/app/mod.rs`, `crates/rally-tui/src/attention.rs`,
+`crates/rally-tui/src/api/mod.rs`, `crates/rally-tui/src/api/sse.rs`,
+`crates/rally-tui/src/mini/marked.rs`, `crates/rally-ai/src/json.rs`,
+`crates/rally-connect/src/chat.rs`, `crates/rally-connect/src/client.rs`,
+`docs/FLEET.md`.
+
+Tests (`TMPDIR=/var/tmp/rally-tmp CARGO_TARGET_DIR=$HOME/.cache/rally-target`):
+- `cargo test -p rally-tui` — **664 passed**, 0 failed, 5 ignored. New: the live-only rail
+  (`a_finished_read_chat_is_not_on_the_rail_even_with_a_tab_open`,
+  `an_unread_finished_chat_stays_on_the_rail_until_it_is_read`,
+  `a_chat_with_a_pending_permission_stays_on_the_rail_even_when_idle`,
+  `every_environment_is_still_listed_when_nothing_is_running`,
+  `sync_fleet_selection_clamps_when_the_chat_it_was_on_disappears`), the switch
+  (`a_running_chat_open_as_a_tab_stays_busy_after_an_environment_switch`,
+  `the_switched_servers_active_set_repopulates_a_tabs_spinner`), the stream
+  (`a_connection_switch_reconnects_without_waiting_for_the_idle_watchdog`,
+  `a_normal_disconnect_still_takes_the_retry_backoff_path`,
+  `the_local_reconnect_hook_is_skipped_once_a_switch_moved_the_stream`,
+  `a_silent_stream_is_still_reported_as_stalled`) and attention
+  (`a_focused_window_still_notifies_for_another_chat`,
+  `a_focused_window_showing_the_finished_chat_stays_silent`,
+  `desktop_notifications_are_always_suppressed_in_tests`).
+- `cargo test -p rally-connect` — 80 passed, 0 failed. `cargo test -p rally-ai` — lib 112 passed,
+  0 failed, plus integration suites green.
+- `cargo test --workspace --no-fail-fast` — **3366 passed, 6 failed, 14 ignored**. The six are the
+  pre-existing upstream/golden failures already recorded for this branch and unchanged by this
+  work: `cli::wizard::tests::upstream_transcripts`, `rally-codemode`'s `math`,
+  `sampled_formatting_and_math`, `upstream_2_3_0_executions_replay`,
+  `upstream_2_3_1_executions_replay`, `upstream_executions_replay_exactly`.
+- Each new regression test was proved to fail with its fix reverted, and the file restored
+  byte-for-byte afterwards.

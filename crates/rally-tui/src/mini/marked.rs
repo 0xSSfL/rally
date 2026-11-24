@@ -93,6 +93,12 @@ static LIST_REPLACE_TASK: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(r"
 static LIST_TASK_CHECKBOX: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(r"\[[ xX]\]").unwrap());
 static DOUBLE_BLANK: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(r"\n[ \t]*\n[ \t]*$").unwrap());
 static ANY_LINE: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(r"\n.*\n").unwrap());
+// Table helpers, hoisted out of `Lexer::table` so a streaming lex does not recompile them per cell.
+static TABLE_ALIGN_EDGES: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(r"^\||\| *$").unwrap());
+static TABLE_ROW_TRAILING_NEWLINE: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(r"\n[ \t]*$").unwrap());
+static TABLE_ALIGN_RIGHT: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(r"^ *-+: *$").unwrap());
+static TABLE_ALIGN_CENTER: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(r"^ *:-+: *$").unwrap());
+static TABLE_ALIGN_LEFT: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(r"^ *:-+ *$").unwrap());
 
 fn exec<'a>(r: &Regex, src: &'a str) -> Option<fancy_regex::Captures<'a>> {
     r.captures(src).ok().flatten()
@@ -578,10 +584,10 @@ impl Lexer {
             return None;
         }
         let headers = split_cells(cap(&c, 1)?, None);
-        let aligns_src = regex::Regex::new(r"^\||\| *$").unwrap().replace_all(c2, "").to_string();
+        let aligns_src = TABLE_ALIGN_EDGES.replace_all(c2, "").to_string();
         let aligns: Vec<&str> = aligns_src.split('|').collect();
         let rows: Vec<String> = match cap(&c, 3) {
-            Some(r) if !js_trim(r).is_empty() => regex::Regex::new(r"\n[ \t]*$").unwrap().replace(r, "").split('\n').map(|s| s.to_string()).collect(),
+            Some(r) if !js_trim(r).is_empty() => TABLE_ROW_TRAILING_NEWLINE.replace(r, "").split('\n').map(|s| s.to_string()).collect(),
             _ => vec![],
         };
         if headers.len() != aligns.len() {
@@ -590,11 +596,11 @@ impl Lexer {
         let align = aligns
             .iter()
             .map(|a| {
-                if regex::Regex::new(r"^ *-+: *$").unwrap().is_match(a) {
+                if TABLE_ALIGN_RIGHT.is_match(a) {
                     Some("right")
-                } else if regex::Regex::new(r"^ *:-+: *$").unwrap().is_match(a) {
+                } else if TABLE_ALIGN_CENTER.is_match(a) {
                     Some("center")
-                } else if regex::Regex::new(r"^ *:-+ *$").unwrap().is_match(a) {
+                } else if TABLE_ALIGN_LEFT.is_match(a) {
                     Some("left")
                 } else {
                     None

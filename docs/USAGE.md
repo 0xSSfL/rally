@@ -11,6 +11,7 @@ covers what's specific to rally.
 - [Your other machines](#your-other-machines)
 - [Sharing a project with another machine](#sharing-a-project-with-another-machine)
 - [Reading another machine's chats](#reading-another-machines-chats)
+- [Importing chats from another app](#importing-chats-from-another-app)
 - [Notifications and sounds](#notifications-and-sounds)
 - [The background service](#the-background-service)
 - [Try it safely](#try-it-safely)
@@ -269,6 +270,28 @@ directions come from the relay's device list, never from a frame's claimed sende
 If this machine runs the background service (`rally service status`), its own `rally serve` heartbeat polls the
 same device queue and can ack the reply first. The command warns about this up front; if a request times out,
 run `rally service stop` and try again.
+
+
+## Importing chats from another app
+
+`/import-app` in the TUI imports chat history that another coding app left on **the machine you are connected
+to** — opencode's `opencode.db`, Codex's `~/.codex`, or Claude's transcripts. The import always runs on that
+server, so after switching to another environment (`scraping`, say) the picker lists *that* machine's apps, its
+paths and its counts, and the chats land in *its* rally database. Nothing crosses the network except the list and
+the result: the import is one HTTP call to `GET /api/rally/import/sources` and one to `POST /api/rally/import`,
+carried over the same relay-backed link as every other request.
+
+```sh
+rally session import-app                    # list the sources on this machine
+rally session import-app opencode           # import from opencode into this machine's database
+```
+
+The CLI form is local by design: it reads this machine's history and writes this machine's database, so use it
+when the terminal and the server are the same box. Importing into a machine whose rally predates these routes
+(the picker answers `404`, or `501` when the route exists but no importer is registered) reports that the machine's
+rally is too old and asks you to upgrade it — a remote environment needs a binary built with the importer before
+`/import-app` can write into it. Re-running an import is safe: rows already present are counted as skipped, so
+`0 imported` means everything was already there.
 
 
 ## Notifications and sounds

@@ -285,6 +285,12 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<i32> {
     let mut events = app::escape::JoinEscapes::new(EventStream::new());
     let mut hooks = TermHooks { screen: &screen, term: &mut term, title: String::new(), cursor: Default::default() };
     let result = app::event_loop::run(&mut app, &mut events, &mut rx, &mut hooks).await;
+    // Remember what this terminal was looking at on the environment it is on, so switching away and
+    // back (even across a restart) restores the same tabs, chat, scroll and drafts. Only when a
+    // fleet is configured: without one there is a single environment and nothing to switch between.
+    if app.fleet.hook.is_some() {
+        app.save_workspace();
+    }
     {
         // Terminals drop working and blocked records when the process exits; the root is cleared.
         let mut out = std::io::stdout();

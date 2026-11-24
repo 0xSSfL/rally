@@ -553,7 +553,7 @@ impl App {
             integration: Default::default(),
             goal: Default::default(),
             usage_warned: HashSet::new(),
-            fleet: fleet::Fleet { hook: opts.fleet.clone(), ..Default::default() },
+            fleet: fleet::Fleet { hook: opts.fleet.clone(), launch_dir: Some(opts.directory.clone()), ..Default::default() },
             config,
             opts,
         };
@@ -884,6 +884,12 @@ impl App {
     }
 
     pub fn save_tabs(&self) {
+        // A switched environment's tabs are remembered per environment (`App::save_workspace`), not
+        // in this directory-keyed store: writing them here would key a peer's session ids by a peer
+        // path, and a local project at the same path would then open ids it never had.
+        if self.env_key() != fleet::LOCAL_ENV_KEY {
+            return;
+        }
         let tabs: Vec<Value> = self.tabs.iter().map(|id| serde_json::json!({ "sessionID": id })).collect();
         let global = self.config.tabs_scope() == "global";
         let dir = self.opts.directory.clone();
@@ -1333,12 +1339,12 @@ impl App {
                     let c = self.client.clone();
                     self.spawn(async move { c.permission_reply(&sid, &rid, "once", None).await }, |_, _| {});
                 } else {
-                    crate::attention::notify(self, "permission", "Permission needs input", None);
+                    crate::attention::notify(self, "permission", "Permission needs input", ev.session_id(), None);
                 }
             }
             "form.created" => {
                 let title = ev.data.pointer("/form/title").and_then(|t| t.as_str()).map(|s| s.to_string());
-                crate::attention::notify(self, "question", "Input needs response", title.as_deref());
+                crate::attention::notify(self, "question", "Input needs response", ev.session_id(), title.as_deref());
             }
             "session.execution.succeeded" | "session.execution.interrupted" => {
                 if ev.kind == "session.execution.succeeded"
@@ -1359,14 +1365,14 @@ impl App {
                 {
                     return;
                 }
-                crate::attention::notify(self, if child { "subagent_done" } else { "done" }, "Session done", None);
+                crate::attention::notify(self, if child { "subagent_done" } else { "done" }, "Session done", ev.session_id(), None);
             }
             "session.execution.failed" => {
                 let msg = ev.data.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or("Session failed").to_string();
                 // The free-limit and Go-limit notices in the transcript replace the toast and the notification.
                 let free_limit = matches!(ev.data.pointer("/error/type").and_then(|t| t.as_str()), Some("provider.free-limit" | "provider.go-limit"));
                 if !free_limit {
-                    crate::attention::notify(self, "error", &msg, None);
+                    crate::attention::notify(self, "error", &msg, ev.session_id(), None);
                     if ev.session_id().and_then(|s| self.store.session(s)).is_none_or(|s| s.parent_id.is_none()) {
                         self.toast(Toast::new("error", msg).title("Session failed"));
                     }

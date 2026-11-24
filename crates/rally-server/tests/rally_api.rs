@@ -143,6 +143,23 @@ async fn an_import_failure_carries_the_implementation_reason() {
 }
 
 #[tokio::test]
+async fn a_malformed_body_is_400_when_an_importer_exists_and_501_when_it_does_not() {
+    // The TUI reads `400` as a genuine failure and `501` as "upgrade that machine", so an unregistered server must
+    // never answer `400` — not even for a body it has no reason to look at.
+    let h = harness(Some(PASSWORD));
+    let r = h.req("POST", "/api/rally/import", Some(json!({ "nope": 1 }))).await;
+    assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(r.json()["_tag"], "ServiceUnavailable");
+
+    let fake = Arc::new(Fake { asked: parking_lot::Mutex::new(Vec::new()) });
+    let h = harness_with(fake.clone());
+    let r = h.req("POST", "/api/rally/import", Some(json!({ "nope": 1 }))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["_tag"], "InvalidRequestError");
+    assert!(fake.asked.lock().is_empty(), "the implementation is never called");
+}
+
+#[tokio::test]
 async fn the_extras_do_not_disturb_the_spec_routes() {
     // The extras are mounted beside the generated routes; the fallback must still be the empty 404, and a wrong
     // method on an extra must not answer 405 either (the generated routes answer empty 404 for that).

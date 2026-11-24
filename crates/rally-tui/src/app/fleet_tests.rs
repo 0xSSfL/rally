@@ -2,8 +2,8 @@
 //! with its chats, while the centered `ctrl+x e` picker is the switching surface. Also covers
 //! failures that stay contained, the attention dot, the wire contract and the rail's width gate.
 
-use super::fleet::{chat_rows, fleet_rows, fleet_content_width, selectable_rows, parse_fleet_machine, remote_status, Fleet, FleetChat, FleetRow, FleetSnapshot, FleetSource, MachineGroup, LOCAL_MACHINE, FLEET_RAIL_MIN_WIDTH, PendingPermission, RemoteMachine, RemoteSession, SwitchHook};
-use super::tabs::{TabStatus, SESSION_CONTENT_MIN_WIDTH, SESSION_SIDEBAR_MAX_WIDTH};
+use super::fleet::{chat_rows, cycle_next, fleet_rows, fleet_content_width, selectable_rows, parse_fleet_machine, remote_status, Fleet, FleetChat, FleetRow, FleetSnapshot, FleetSource, MachineGroup, LOCAL_MACHINE, FLEET_RAIL_MIN_WIDTH, PendingPermission, RemoteMachine, RemoteSession, SwitchHook};
+use super::tabs::{TabStatus, SESSION_CONTENT_MIN_WIDTH, SESSION_SIDEBAR_MAX_WIDTH, SESSION_TABS_COMPACT_WIDTH};
 use super::tests::{app, render, session};
 use super::*;
 use crate::api::types::{ModelRef, SessionTime};
@@ -73,6 +73,12 @@ fn seeded() -> App {
     let mut a = fleet_app();
     session(&mut a);
     a.tabs = vec!["ses_test".into()];
+    // The fixture session is finished and not read yet: that is what keeps it on the rail now that
+    // an open tab alone is not a reason. Older than the two remote chats so the ordering the
+    // assertions read stays "newest first".
+    let mut local = a.store.session("ses_test").cloned().expect("the fixture session");
+    local.time = SessionTime { updated: 10, idle: Some(10), viewed: Some(0), ..Default::default() };
+    a.store.remember(local);
     a.fleet.snapshot = Some(snapshot());
     // The terminal the tests render at (they pass 120x30 to `render`): the rail only exists when
     // `vertical_tabs_fit` sees that width, so the fixture must describe it. And these tests start
@@ -502,6 +508,80 @@ fn an_open_tab_keeps_tab_status() {
 }
 
 #[test]
+fn a_running_chat_open_as_a_tab_stays_busy_after_an_environment_switch() {
+    // Arrange: a switch replaced the whole store, so the live `active` map is empty and only the
+    // persisted timestamps are left. `ses_test` is an open tab with a turn in flight.
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, busy: Some(29), idle: Some(20), viewed: Some(0), ..Default::default() },
+        ..Default::default()
+    });
+
+    // Act
+    let status = a.tab_status("ses_test");
+    let groups = a.fleet_groups();
+    let chat = groups[0].chats.iter().find(|c| c.id == "ses_test").expect("the running tab is on the rail");
+
+    // Assert
+    assert!(a.store.active.is_empty(), "the post-switch store has no live active entry");
+    assert!(!a.store.is_running("ses_test"));
+    assert!(status.busy, "tab_status falls back to time.busy > time.idle");
+    assert!(chat.is_active(), "a running chat belongs on the rail");
+    assert!(chat.status.busy, "the rail row shows the spinner, not the idle dot");
+}
+
+#[test]
+fn a_finished_read_chat_open_as_a_tab_is_not_on_the_rail_after_a_switch() {
+    // Arrange: an open tab whose last turn finished after it started and which was read. This used
+    // to stay on the rail (an open tab was its own reason to be there), so the rail never shrank.
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, busy: Some(20), idle: Some(30), viewed: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+
+    // Act
+    let status = a.tab_status("ses_test");
+    let groups = a.fleet_groups();
+    let chat = groups[0].chats.iter().find(|c| c.id == "ses_test");
+
+    // Assert
+    assert!(a.store.active.is_empty(), "the post-switch store has no live active entry");
+    assert!(!status.busy, "time.idle >= time.busy means the turn is over");
+    assert_eq!(status.unread, None, "idle <= viewed means it was read");
+    assert!(chat.is_none(), "a finished, read chat is history even with its tab open: {:?}", groups[0].chats.iter().map(|c| &c.id).collect::<Vec<_>>());
+    assert!(!FleetChat { id: "ses_test".into(), machine: None, title: "Fix parser bug".into(), model: None, cost: 0.0, status, pending: vec![] }.is_active(), "nothing is running, waiting or unread");
+}
+
+#[test]
+fn the_switched_servers_active_set_repopulates_a_tabs_spinner() {
+    // Arrange: post-switch, with a finished-looking persisted pair and no live entry, the tab is
+    // idle — only the new server's active set can say otherwise.
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, busy: Some(20), idle: Some(30), viewed: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+    assert!(!a.tab_status("ses_test").busy, "no live entry yet, and the timestamps say finished");
+
+    // Act: what `Effect::ActiveSync` / the post-switch read hands the store.
+    a.adopt_switched_active(&json!({ "ses_test": { "type": "running" } }));
+
+    // Assert
+    assert!(a.store.is_running("ses_test"), "the active set is the live source again");
+    assert!(a.tab_status("ses_test").busy, "and the tab shows its spinner");
+    let groups = a.fleet_groups();
+    let chat = groups[0].chats.iter().find(|c| c.id == "ses_test").expect("the running tab is on the rail");
+    assert!(chat.status.busy);
+}
+
+#[test]
 fn enter_on_a_remote_rail_chat_switches_through_fleet_switch() {
     let mut a = seeded();
     let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -725,8 +805,9 @@ fn the_rail_paints_under_horizontal_tabs() {
 }
 
 #[test]
-fn the_rail_never_shows_an_empty_agents_section() {
-    // Nothing is running, waiting or unread on either machine: only the environment list is left.
+fn every_environment_is_still_listed_when_nothing_is_running() {
+    // Arrange: nothing is running, waiting or unread on any machine. The rail used to be an empty
+    // environments list with no explanation of where the chats went.
     let mut a = seeded();
     let read = |id: &str, title: &str| {
         let mut s = remote(id, title, vec![]);
@@ -737,34 +818,102 @@ fn the_rail_never_shows_an_empty_agents_section() {
         local_id: Some("dev_local".into()),
         machines: vec![machine("dev_b", "scraping", vec![read("ses_r1", "Done and read")]), machine("dev_c", "build box", vec![])],
     });
-    // The local fixture tab is open, so `ses_test` stays active; drop it to test an all-quiet rail.
+    // The local fixture chat is finished and read too, and its tab is closed.
     a.tabs.clear();
     a.store.remember(SessionInfo {
         id: "ses_test".into(),
         title: Some("Fix parser bug".into()),
-        // Finished and read: inactive.
         time: SessionTime { updated: 3, idle: Some(3), viewed: Some(3), ..Default::default() },
         ..Default::default()
     });
 
+    // Act
     let groups = a.fleet_groups();
-    assert!(groups.iter().all(|g| g.chats.is_empty()), "{groups:?}");
     let rows = fleet_rows(&groups);
-    assert_eq!(rows, vec![FleetRow::Section("environments"), FleetRow::Machine(0), FleetRow::Machine(1), FleetRow::Machine(2)], "no agents heading and no machine headers");
+    let selectable = selectable_rows(&rows);
+
+    // Assert: the environments survive, and the hint explains the empty agents list.
+    assert!(groups.iter().all(|g| g.chats.is_empty()), "{groups:?}");
+    assert_eq!(
+        rows,
+        vec![
+            FleetRow::Section("environments"),
+            FleetRow::Machine(0),
+            FleetRow::Machine(1),
+            FleetRow::Machine(2),
+            FleetRow::Section("agents"),
+            FleetRow::Hint("nothing running · ctrl+x l for all chats"),
+        ],
+        "no machine headers, one hint: {rows:?}"
+    );
+    // It is drawn, muted, and never selectable — the environments stay the only cursor targets.
+    let hint = rows.iter().position(|r| matches!(r, FleetRow::Hint(_))).expect("the hint row");
+    assert!(!selectable.contains(&hint), "the hint is never a selection");
+    assert_eq!(selectable.len(), 3, "three environments, no chats: {rows:?}");
+    assert!(selectable.iter().all(|&i| matches!(rows[i], FleetRow::Machine(_))), "only environments are selectable: {rows:?}");
     let joined = render(&mut a, 120, 30).join("\n");
     assert!(joined.contains("environments"), "{joined}");
-    assert!(!joined.contains("agents ─"), "an empty agents section is not drawn:\n{joined}");
+    assert!(joined.contains("nothing running · ctrl+x l for all chats"), "the hint is drawn:\n{joined}");
     assert!(!joined.contains("Done and read"), "a read chat is not on the rail:\n{joined}");
 
-    // One chat starts waiting: the heading and only that machine's header come back.
+    // Moving the cursor never lands on the hint, and does not panic on a chat-less rail.
+    a.fleet.focus = true;
+    for _ in 0..8 {
+        a.on_key(Stroke::key("down"));
+        let rows = fleet_rows(&a.fleet_groups());
+        let index = selectable_rows(&rows)[a.fleet.selected];
+        assert!(matches!(rows[index], FleetRow::Machine(_)), "landed on {:?}", rows[index]);
+    }
+
+    // One chat starts waiting: the hint is gone and only that machine's header comes back.
     a.fleet.snapshot = Some(FleetSnapshot {
         local_id: Some("dev_local".into()),
         machines: vec![machine("dev_b", "scraping", vec![remote("ses_r1", "Needs a look", vec![PendingPermission { id: "per_1".into(), action: "bash".into(), resources: vec![], agent: None }])])],
     });
     let rows = fleet_rows(&a.fleet_groups());
     assert!(rows.contains(&FleetRow::Section("agents")), "{rows:?}");
+    assert!(!rows.iter().any(|r| matches!(r, FleetRow::Hint(_))), "a live chat replaces the hint: {rows:?}");
     assert!(rows.contains(&FleetRow::AgentMachine(1)), "only the machine with an active chat: {rows:?}");
     assert!(!rows.contains(&FleetRow::AgentMachine(2)), "{rows:?}");
+}
+
+#[test]
+fn sync_fleet_selection_clamps_when_the_chat_it_was_on_disappears() {
+    // Arrange: the cursor sits on the local chat because its turn is running. The turn then ends and
+    // is read, so the chat leaves the rail and the rail shrinks under the cursor. Only this machine
+    // is in the fleet, so the chat is the last selectable row — the position a stale cursor would
+    // fall off.
+    let mut a = seeded();
+    a.fleet.snapshot = None;
+    a.fleet.focus = true;
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 20, busy: Some(20), idle: Some(10), viewed: Some(0), ..Default::default() },
+        ..Default::default()
+    });
+    a.route = Route::Session("ses_test".into());
+    a.sync_fleet_selection();
+    let on_chat = a.fleet.selected;
+    assert!(on_chat > 0, "the cursor is on a chat, past the environments");
+
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, busy: Some(20), idle: Some(30), viewed: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+    assert!(a.fleet_groups()[0].chats.is_empty(), "the chat left the rail with nothing running");
+
+    // Act
+    a.sync_fleet_selection();
+
+    // Assert: clamped to the last selectable row, never past the end.
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    let selectable = selectable_rows(&rows);
+    assert!(a.fleet.selected < selectable.len(), "the cursor stays on a real row: {} of {}", a.fleet.selected, selectable.len());
+    assert_eq!(a.fleet.selected, selectable.len() - 1, "clamped to the last row");
 }
 
 #[test]
@@ -865,7 +1014,7 @@ fn only_active_chats_are_on_the_rail() {
     let all = a.fleet_groups_from(a.fleet.snapshot.as_ref());
     assert_eq!(all[1].chats.len(), 4, "`fleet_groups_from` stays unfiltered");
 
-    // A local chat open in a tab is active even when it is idle and read.
+    // An open tab is not a reason on its own: idle and read, it is history even in a tab here.
     let mut quiet = fleet_app();
     quiet.size = (120, 30);
     quiet.store.remember(SessionInfo {
@@ -876,7 +1025,102 @@ fn only_active_chats_are_on_the_rail() {
     });
     assert!(quiet.fleet_groups()[0].chats.is_empty(), "not open, not active");
     quiet.tabs = vec!["ses_open".into()];
-    assert_eq!(quiet.fleet_groups()[0].chats.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["ses_open"], "an open tab keeps its chat on the rail");
+    assert!(quiet.fleet_groups()[0].chats.is_empty(), "an open tab does not keep a finished, read chat on the rail: {:?}", quiet.fleet_groups()[0].chats.iter().map(|c| &c.id).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_finished_read_chat_is_not_on_the_rail_even_with_a_tab_open() {
+    // Arrange: the exact bug — a chat left open in a tab whose turn finished and which was read.
+    // The old rule added "open in a tab here" as a reason of its own, so it never left the rail.
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, busy: Some(20), idle: Some(30), viewed: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+    assert!(a.tabs.iter().any(|t| t == "ses_test"), "its tab is open here");
+
+    // Act
+    let groups = a.fleet_groups();
+
+    // Assert: not busy, not unread, so history — the open tab is not a reason.
+    assert!(!groups[0].chats.iter().any(|c| c.id == "ses_test"), "an idle, fully read chat is off the rail even with its tab open: {:?}", groups[0].chats.iter().map(|c| &c.id).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_running_chat_is_on_the_rail() {
+    // Arrange: a turn is in flight (`time.busy` newer than `time.idle`).
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 29, busy: Some(29), idle: Some(20), ..Default::default() },
+        ..Default::default()
+    });
+
+    // Act
+    let groups = a.fleet_groups();
+
+    // Assert
+    let chat = groups[0].chats.iter().find(|c| c.id == "ses_test").expect("a running chat is on the rail");
+    assert!(chat.status.busy, "the row carries the spinner");
+}
+
+#[test]
+fn an_unread_finished_chat_stays_on_the_rail_until_it_is_read() {
+    // Arrange: finished, never looked at (`idle` newer than `viewed`) — the one thing that keeps a
+    // finished chat on the rail, so it shows up once and then clears itself.
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, idle: Some(30), viewed: Some(10), ..Default::default() },
+        ..Default::default()
+    });
+
+    // Act
+    let before = a.fleet_groups();
+
+    // Assert: unread, so present.
+    assert!(before[0].chats.iter().any(|c| c.id == "ses_test"), "a finished, unread chat stays until it is read: {:?}", before[0].chats.iter().map(|c| &c.id).collect::<Vec<_>>());
+
+    // Act: the user opens it, which records the view (`idle <= viewed`).
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, idle: Some(30), viewed: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+    let after = a.fleet_groups();
+
+    // Assert: read, so gone — no special case needed.
+    assert!(!after[0].chats.iter().any(|c| c.id == "ses_test"), "reading it takes it off the rail: {:?}", after[0].chats.iter().map(|c| &c.id).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_chat_with_a_pending_permission_stays_on_the_rail_even_when_idle() {
+    // Arrange: nothing is running and the turn is read, but a permission request is waiting on the
+    // user — that is the rail's whole job.
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, idle: Some(30), viewed: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+    a.store.permissions.insert(
+        "ses_test".into(),
+        vec![PermissionRequest { id: "per_1".into(), action: "bash".into(), resources: vec!["rm -rf build".into()], ..Default::default() }],
+    );
+
+    // Act
+    let groups = a.fleet_groups();
+
+    // Assert
+    let chat = groups[0].chats.iter().find(|c| c.id == "ses_test").expect("a waiting chat is on the rail");
+    assert_eq!(chat.status.attention, Some("permission"), "the row carries the attention dot");
+    assert!(!chat.status.busy && chat.status.unread.is_none(), "attention alone keeps it there");
 }
 
 #[test]
@@ -916,6 +1160,34 @@ fn the_model_subline_is_under_the_title_and_never_selectable() {
     let bare = FleetChat { id: "ses_bare".into(), machine: Some("dev_b".into()), title: "No model".into(), model: None, cost: 0.0, status: TabStatus { busy: true, ..Default::default() }, pending: vec![] };
     let groups = vec![MachineGroup { machine: RemoteMachine { id: "dev_b".into(), name: "scraping".into(), online: true, error: None }, chats: vec![bare] }];
     assert_eq!(fleet_rows(&groups), vec![FleetRow::Section("environments"), FleetRow::Machine(0), FleetRow::Section("agents"), FleetRow::AgentMachine(0), FleetRow::Chat(0, 0)], "no meta row without a model or cost");
+
+    // Nor does a peer that reports an empty model id: the line would be blank, which is the same
+    // as having none.
+    let blank = FleetChat { id: "ses_blank".into(), machine: Some("dev_b".into()), title: "Blank model".into(), model: Some(String::new()), cost: 0.0, status: TabStatus { busy: true, ..Default::default() }, pending: vec![] };
+    let groups = vec![MachineGroup { machine: RemoteMachine { id: "dev_b".into(), name: "scraping".into(), online: true, error: None }, chats: vec![blank] }];
+    assert_eq!(fleet_rows(&groups), vec![FleetRow::Section("environments"), FleetRow::Machine(0), FleetRow::Section("agents"), FleetRow::AgentMachine(0), FleetRow::Chat(0, 0)], "an empty model id draws no blank line");
+}
+
+#[test]
+fn the_model_subline_counts_toward_the_rail_width() {
+    // If the subline were left out of the measurement the rail would size itself to the title and
+    // then clip the model, so the very thing the extra line exists for would be cut off.
+    let remote = |model: Option<&str>| MachineGroup {
+        machine: RemoteMachine { id: "dev_b".into(), name: "m".into(), online: true, error: None },
+        chats: vec![FleetChat {
+            id: "ses_1".into(),
+            machine: Some("dev_b".into()),
+            title: "t".into(),
+            model: model.map(String::from),
+            cost: 0.0,
+            status: TabStatus { busy: true, ..Default::default() },
+            pending: vec![],
+        }],
+    };
+    let measure = |g: MachineGroup| fleet_content_width(std::slice::from_ref(&g), &fleet_rows(std::slice::from_ref(&g)));
+    let without = measure(remote(None));
+    let with = measure(remote(Some("a-model-name-longer-than-any-title")));
+    assert!(with > without, "the longest subline sets the width: {without} -> {with}");
 }
 
 #[test]
@@ -955,6 +1227,13 @@ fn the_rail_width_fits_the_content_and_is_clamped() {
     tight.size = (74, 30);
     assert_eq!(tight.rail_width(), 74 - SESSION_CONTENT_MIN_WIDTH, "content keeps its minimum");
     assert!(tight.fleet_rail(), "the rail stays visible at 74 columns");
+
+    // A terminal narrower than the rail's own floor: `clamp_rail`'s `term_w - 44` would underflow
+    // plainly, so it must stay saturating and keep the much smaller compact floor.
+    let mut tiny = seeded();
+    tiny.size = (20, 30);
+    assert!(!tiny.fleet_rail(), "the rail hides below the 74-column gate");
+    assert!(tiny.rail_width() >= SESSION_TABS_COMPACT_WIDTH, "no underflow at 20 columns: {}", tiny.rail_width());
 
     // Once dragged, the width is the user's and auto-sizing stops; a double-click returns to auto.
     a.rail_auto = false;
@@ -1052,6 +1331,13 @@ fn the_picker_counts_the_same_chats_the_rail_shows() {
         time: SessionTime { updated: 10, idle: Some(10), viewed: Some(10), ..Default::default() },
         ..Default::default()
     });
+    // The fixture's own `ses_test` is a third chat: finished, read and not open, so inactive.
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 5, idle: Some(5), viewed: Some(5), ..Default::default() },
+        ..Default::default()
+    });
     let rail_chats = a.fleet_groups()[0].chats.len();
     assert_eq!(rail_chats, 1, "only the unread one is active: {:?}", a.fleet_groups()[0].chats);
     assert!(a.run_command("fleet.focus", None));
@@ -1062,3 +1348,631 @@ fn the_picker_counts_the_same_chats_the_rail_shows() {
     assert!(rows[0].1.contains("current"), "{rows:?}");
 }
 
+
+// ---- per-environment workspace ---------------------------------------------------------------
+//
+// Switching environments used to *destroy* the workspace being left: tabs, the open chat, scroll and
+// drafts were reset and never came back. Each environment is now its own workspace, saved on the
+// machine running the TUI (never on the peer) and restored when you return to it.
+
+/// A machine's chat as its own server reports it, in that machine's folder.
+fn target_session(id: &str, title: &str, directory: &str, updated: i64) -> SessionInfo {
+    SessionInfo {
+        id: id.into(),
+        title: Some(title.into()),
+        location: LocationRef { directory: directory.into(), workspace_id: None },
+        time: SessionTime { created: 1, updated, idle: Some(updated), viewed: Some(updated), ..Default::default() },
+        ..Default::default()
+    }
+}
+
+/// A fleet of three machines where *this* one is listed too (as the relay reports it), so both
+/// directions of a switch are real: local → scraping, and scraping → the machine we came from.
+fn workspace_app() -> App {
+    let mut a = seeded();
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![
+            machine("dev_local", "laptop", vec![remote("ses_l1", "Laptop chat", vec![])]),
+            machine("dev_b", "scraping", vec![remote("ses_r1", "Index the crawl", vec![])]),
+            machine("dev_c", "build box", vec![remote("ses_r2", "Ship the release", vec![])]),
+        ],
+    });
+    a.size = (120, 30);
+    a
+}
+
+/// Leave the connected environment for `machine`, the way the picker's `enter` does.
+fn switch_to(a: &mut App, machine: &str) {
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    let selectable = selectable_rows(&rows);
+    let pos = selectable
+        .iter()
+        .position(|&r| matches!(rows[r], FleetRow::Machine(g) if groups[g].machine.name == machine))
+        .unwrap_or_else(|| panic!("environment {machine} is not on the rail: {rows:?}"));
+    a.fleet.selected = pos;
+    a.fleet_switch();
+}
+
+/// The page the target server would answer with, applied the way the switch's async callback does.
+fn adopt(a: &mut App, sessions: Vec<SessionInfo>) {
+    a.adopt_switched_sessions(sessions);
+}
+
+/// A switch hook that resolves every machine; the tests never reach a network.
+fn any_hook() -> SwitchHook {
+    switch_hook(None, &std::sync::Arc::new(std::sync::Mutex::new(Vec::new())))
+}
+
+#[test]
+fn switching_away_and_back_restores_the_tabs_open_chat_scroll_and_drafts() {
+    let mut a = workspace_app();
+    a.opts.switch_env = Some(any_hook());
+    // This machine's workspace: an open chat, a second tab, a draft, and a scrolled transcript.
+    a.tabs = vec!["ses_test".into(), "ses_l1".into()];
+    a.route = Route::Session("ses_test".into());
+    a.editor.insert("half a thought");
+    a.view("ses_l1").scroll_from_bottom = 7;
+    a.fleet.scroll = 3;
+
+    switch_to(&mut a, "scraping");
+    assert_eq!(a.fleet.env.as_deref(), Some("scraping"));
+    assert!(a.tabs.is_empty(), "the workspace of the machine we left is not shown on the new one");
+    assert_eq!(a.route, Route::Home);
+    assert!(a.editor.is_empty(), "a draft belongs to the environment it was typed on");
+
+    // Scraping's own workspace, as the user leaves it.
+    adopt(&mut a, vec![target_session("ses_r1", "Index the crawl", "/srv/app", 20)]);
+    a.tabs = vec!["ses_r1".into()];
+    a.navigate(Route::Session("ses_r1".into()));
+    a.editor.insert("crawl notes");
+    a.view("ses_r1").scroll_from_bottom = 11;
+
+    // Back to this machine: the same tabs, chat, draft, scroll and rail cursor as when we left.
+    switch_to(&mut a, "laptop");
+    assert_eq!(a.fleet.env.as_deref(), Some("laptop"));
+    adopt(&mut a, vec![target_session("ses_l1", "Laptop chat", "/work/proj", 30), target_session("ses_test", "Fix parser bug", "/work/proj", 29)]);
+    assert_eq!(a.tabs, vec!["ses_test".to_string(), "ses_l1".to_string()], "the same tabs, in the same order");
+    assert_eq!(a.route, Route::Session("ses_test".into()), "the same chat is open");
+    assert_eq!(a.editor.text, "half a thought", "and its draft is back in the prompt");
+    assert_eq!(a.views.get("ses_l1").map(|v| v.scroll_from_bottom), Some(7), "the transcript is where it was");
+    assert_eq!(a.fleet.scroll, 3, "and so is the rail's own scroll");
+
+    // And scraping kept its own workspace all along: nothing leaked into it.
+    let scraping = a.keyed.get(super::fleet::ENV_STORE).and_then(|v| v.get("dev_b").cloned()).expect("scraping's workspace");
+    assert_eq!(scraping["tabs"], json!(["ses_r1"]));
+    assert_eq!(scraping["active"], json!("ses_r1"));
+    assert_eq!(scraping["scroll"]["ses_r1"], json!(11));
+    assert_eq!(scraping["drafts"]["ses_r1"]["text"], json!("crawl notes"));
+}
+
+#[test]
+fn each_environment_keeps_its_own_workspace_and_nothing_bleeds() {
+    let mut a = workspace_app();
+    a.opts.switch_env = Some(any_hook());
+    a.tabs = vec!["ses_test".into()];
+
+    switch_to(&mut a, "scraping");
+    adopt(&mut a, vec![target_session("ses_r1", "Index the crawl", "/srv/app", 20)]);
+    a.tabs = vec!["ses_r1".into()];
+    a.navigate(Route::Session("ses_r1".into()));
+
+    switch_to(&mut a, "build box");
+    adopt(&mut a, vec![target_session("ses_r2", "Ship the release", "/srv/build", 21)]);
+    a.tabs = vec!["ses_r2".into()];
+    a.navigate(Route::Session("ses_r2".into()));
+    assert_eq!(a.tabs, vec!["ses_r2".to_string()], "build box only ever shows build box's tabs");
+
+    // Back to scraping: its own tab and chat, never build box's.
+    switch_to(&mut a, "scraping");
+    adopt(&mut a, vec![target_session("ses_r1", "Index the crawl", "/srv/app", 20)]);
+    assert_eq!(a.tabs, vec!["ses_r1".to_string()]);
+    assert_eq!(a.route, Route::Session("ses_r1".into()));
+    assert!(!a.tabs.iter().any(|t| t == "ses_r2"), "a build box tab cannot open on scraping");
+    assert!(a.store.session("ses_r2").is_none(), "…and its session is not even in the store");
+
+    // Three workspaces, three keys, all still readable independently.
+    let store = a.keyed.get(super::fleet::ENV_STORE).expect("the environment store");
+    assert_eq!(store["dev_b"]["tabs"], json!(["ses_r1"]));
+    assert_eq!(store["dev_c"]["tabs"], json!(["ses_r2"]));
+    assert_eq!(store[super::fleet::LOCAL_ENV_KEY]["tabs"], json!(["ses_test"]));
+}
+
+#[test]
+fn a_tab_the_target_server_no_longer_has_is_dropped_and_the_rest_restore() {
+    let mut a = workspace_app();
+    a.opts.switch_env = Some(any_hook());
+    a.tabs = vec!["ses_test".into(), "ses_deleted".into()];
+    a.route = Route::Session("ses_test".into());
+    a.view("ses_test").scroll_from_bottom = 4;
+    a.view("ses_deleted").scroll_from_bottom = 9;
+
+    switch_to(&mut a, "scraping");
+    adopt(&mut a, vec![target_session("ses_r1", "Index the crawl", "/srv/app", 20)]);
+    a.tabs.clear();
+    switch_to(&mut a, "laptop");
+
+    // The server answers with `ses_test` but not `ses_deleted`: the server is the authority.
+    adopt(&mut a, vec![target_session("ses_test", "Fix parser bug", "/work/proj", 29)]);
+    assert_eq!(a.tabs, vec!["ses_test".to_string()], "the vanished tab is gone, the rest restored");
+    assert_eq!(a.route, Route::Session("ses_test".into()));
+    assert_eq!(a.views.get("ses_test").map(|v| v.scroll_from_bottom), Some(4));
+    assert_eq!(a.views.get("ses_deleted").map(|v| v.scroll_from_bottom), None, "no view state for a session the server does not have");
+    assert!(a.toast.is_none(), "a deleted chat is not an error to report");
+}
+
+#[test]
+fn a_fresh_environment_with_nothing_saved_is_cleared_then_adopted() {
+    let mut a = workspace_app();
+    a.opts.switch_env = Some(any_hook());
+    a.tabs = vec!["ses_test".into()];
+    a.route = Route::Session("ses_test".into());
+    a.drafts.insert("ses_test".into(), Default::default());
+    a.views.insert("ses_test".into(), Default::default());
+
+    switch_to(&mut a, "scraping");
+    // Exactly today's behavior: everything from the old server is dropped before anything of the
+    // new one arrives, and nothing is invented in its place.
+    assert!(a.store.session("ses_test").is_none(), "no session of the old server survives");
+    assert!(a.tabs.is_empty());
+    assert!(a.drafts.is_empty());
+    assert!(a.views.is_empty());
+    assert_eq!(a.route, Route::Home);
+    assert!(a.tcache.is_empty(), "no stale transcript can render under a new session id");
+    assert!(a.fleet.restore.is_none(), "a fresh environment has no saved workspace");
+
+    let before = (a.tabs.clone(), a.route.clone(), a.drafts.len());
+    adopt(&mut a, vec![target_session("ses_r1", "Index the crawl", "/srv/app", 20)]);
+    assert_eq!((a.tabs.clone(), a.route.clone(), a.drafts.len()), before, "adopting a page restores nothing when nothing was saved");
+    assert_eq!(a.store.session_list().len(), 1, "the new server's page is in the store");
+}
+
+#[test]
+fn switching_environments_keeps_every_user_preference() {
+    let mut a = workspace_app();
+    a.opts.switch_env = Some(any_hook());
+    // Preferences live on this machine and belong to no environment.
+    a.models.add_recent("anthropic", "claude-sonnet");
+    a.pins.toggle("ses_test");
+    a.keyed.update("layout", |v| v["verticalTabsWidth"] = json!(41));
+    let config = a.config.raw.clone();
+    let keybinds = a.keybinds.clone();
+
+    switch_to(&mut a, "scraping");
+    adopt(&mut a, vec![target_session("ses_r1", "Index the crawl", "/srv/app", 20)]);
+    switch_to(&mut a, "laptop");
+    adopt(&mut a, vec![target_session("ses_test", "Fix parser bug", "/work/proj", 29)]);
+
+    assert_eq!(a.models.recent.first().map(|m| m.model_id.as_str()), Some("claude-sonnet"));
+    assert_eq!(a.pins.pinned, vec!["ses_test".to_string()]);
+    assert_eq!(a.config.raw, config);
+    assert_eq!(a.keyed.get("layout").unwrap()["verticalTabsWidth"], json!(41), "the rail width is global, not per environment");
+    assert_eq!(a.keybinds.leader, keybinds.leader, "the same keybinds");
+}
+
+#[test]
+fn an_unreadable_workspace_degrades_to_nothing_saved() {
+    let mut a = workspace_app();
+    a.opts.switch_env = Some(any_hook());
+    // A file written by an older build, or one that got mangled on disk.
+    a.keyed.update(super::fleet::ENV_STORE, |v| {
+        *v = json!({ "dev_b": "not a workspace", super::fleet::LOCAL_ENV_KEY: { "tabs": 7 } });
+    });
+    a.tabs = vec!["ses_test".into()];
+
+    switch_to(&mut a, "scraping");
+    adopt(&mut a, vec![target_session("ses_r1", "Index the crawl", "/srv/app", 20)]);
+    // No panic, and no half-applied workspace: a fresh environment, as if nothing were stored.
+    assert!(a.tabs.is_empty());
+    assert_eq!(a.route, Route::Home);
+}
+
+#[test]
+fn a_workspace_is_keyed_by_machine_id_not_name_or_index() {
+    let mut a = workspace_app();
+    a.opts.switch_env = Some(any_hook());
+    a.tabs = vec!["ses_test".into()];
+    switch_to(&mut a, "scraping");
+    adopt(&mut a, vec![target_session("ses_r1", "Index the crawl", "/srv/app", 20)]);
+    a.tabs = vec!["ses_r1".into()];
+    // The same machine, renamed: the workspace is still found, because the key is the device id.
+    a.save_workspace();
+    let before = a.keyed.get(super::fleet::ENV_STORE).unwrap();
+    assert!(before.get("dev_b").is_some(), "keyed by device id, not by name");
+    a.fleet.env = Some("scraping (renamed)".into());
+    a.fleet.restore = a.load_workspace();
+    assert!(a.fleet.restore.is_some(), "a rename does not strand the workspace");
+}
+
+#[test]
+fn switching_inside_an_environment_never_writes_tabs_keyed_by_a_peer_directory() {
+    let mut a = workspace_app();
+    a.opts.switch_env = Some(any_hook());
+    switch_to(&mut a, "scraping");
+    adopt(&mut a, vec![target_session("ses_r1", "Index the crawl", "/srv/app", 20)]);
+    a.tabs = vec!["ses_r1".into()];
+    a.navigate(Route::Session("ses_r1".into()));
+    // `open_tab` saves the tab list; the peer's session ids must not land in the local, directory
+    // keyed `tabs` store, where a local project at the same path could open them.
+    assert_eq!(a.keyed.get("tabs"), None, "a peer's tabs stay in its own workspace entry");
+}
+
+#[test]
+fn a_pending_restore_is_never_overwritten_by_the_workspace_it_is_waiting_for() {
+    // Switching clears the screen and then waits for the target's session page. If that page never
+    // arrives (the peer is down) and the user quits, saving what is on screen — nothing — would
+    // erase the workspace we were about to restore. It must stay untouched instead.
+    let mut a = workspace_app();
+    a.opts.switch_env = Some(any_hook());
+    a.tabs = vec!["ses_test".into(), "ses_l1".into()];
+    a.route = Route::Session("ses_test".into());
+    a.editor.insert("keep me");
+
+    switch_to(&mut a, "scraping");
+    adopt(&mut a, vec![target_session("ses_r1", "Index the crawl", "/srv/app", 20)]);
+    a.tabs = vec!["ses_r1".into()];
+    a.navigate(Route::Session("ses_r1".into()));
+    switch_to(&mut a, "laptop");
+    // The page never lands: the stored workspace is still pending.
+    assert!(a.fleet.restore.is_some(), "scraping's workspace is waiting to be applied");
+    a.save_workspace();
+    let store = a.keyed.get(super::fleet::ENV_STORE).expect("the environment store");
+    assert_eq!(store["local"]["tabs"], json!(["ses_test", "ses_l1"]), "the workspace being restored is untouched");
+    assert_eq!(store["dev_b"]["tabs"], json!(["ses_r1"]), "and so is the one we left");
+}
+
+#[test]
+fn coming_back_to_this_machine_restores_its_own_launch_directory() {
+    // A switch to a peer replaces the working directory with one that peer reported. Coming back
+    // with nothing saved must not leave the peer's path in place: this machine's server would be
+    // asked about a folder it does not have. The launch directory is put back instead.
+    let mut a = workspace_app();
+    a.opts.switch_env = Some(any_hook());
+    a.opts.directory = "/home/me/local-project".into();
+    a.client.directory = "/home/me/local-project".into();
+    a.fleet.launch_dir = Some("/home/me/local-project".into());
+
+    switch_to(&mut a, "scraping");
+    adopt(&mut a, vec![target_session("ses_r1", "Index the crawl", "/srv/app", 20)]);
+    assert_eq!(a.opts.directory, "/srv/app", "the peer's folder is adopted on the way in");
+    assert_eq!(a.client.directory, "/srv/app");
+
+    // Never opened a tab here, so returning leaves nothing saved for `local`.
+    a.tabs.clear();
+    switch_to(&mut a, "laptop");
+    adopt(&mut a, vec![target_session("ses_l1", "Laptop chat", "/home/me/local-project", 30)]);
+    assert_eq!(a.opts.directory, "/home/me/local-project", "this machine's own folder, not the peer's");
+    assert_eq!(a.client.directory, "/home/me/local-project", "and the client asks about it, not the peer's path");
+}
+
+#[test]
+fn a_hostile_device_id_still_produces_a_key_the_store_accepts() {
+    // `KeyedStore` silently ignores a key its regex rejects, so a device id with a space, a slash or
+    // a leading dash would mean "this environment never remembers anything" with no error anywhere.
+    let mut a = workspace_app();
+    a.opts.switch_env = Some(any_hook());
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![
+            machine("dev_local", "laptop", vec![]),
+            machine("box/one: two", "odd host", vec![remote("ses_o1", "Odd", vec![])]),
+        ],
+    });
+    a.fleet.env = Some("odd host".into());
+    a.fleet.env_id = Some("box/one: two".into());
+    a.tabs = vec!["ses_o1".into()];
+    a.save_workspace();
+    let store = a.keyed.get(super::fleet::ENV_STORE).expect("the store was written");
+    assert!(store.get("box_one__two").is_some(), "sanitised into a valid key: {store}");
+    // And it round-trips: the same id finds the same entry again.
+    assert!(a.load_workspace().is_some(), "the entry is readable under the same key");
+}
+
+#[test]
+fn a_corrupt_environment_store_is_not_overwritten_with_one_entry() {
+    // `KeyedStore::get` answers `None` for an unreadable file just as for a missing one, so a plain
+    // `update` would start from `{}` and wipe every other environment's workspace. The file is left
+    // exactly as it was instead, so the other environments survive to be repaired.
+    let mut a = workspace_app();
+    a.opts.switch_env = Some(any_hook());
+    let path = a.keyed.dir.join(format!("{}.json", super::fleet::ENV_STORE));
+    std::fs::create_dir_all(&a.keyed.dir).unwrap();
+    std::fs::write(&path, "{ not json at all").unwrap();
+    a.tabs = vec!["ses_test".into()];
+    a.save_workspace();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json at all", "the unreadable file is untouched");
+    // And loading degrades to "nothing saved" rather than panicking.
+    assert!(a.load_workspace().is_none());
+}
+
+// ---- ctrl+n / ctrl+1..ctrl+9: one numbered list across every machine ----
+
+/// The numbered list, as `(machine id, session id)` with `""` for this machine — the same shape the
+/// assertions below read, so ordering is checked by identity and never by an index guess.
+fn numbered(a: &App) -> Vec<(String, String)> {
+    a.fleet_targets().into_iter().map(|t| (t.machine.map(|m| m.id).unwrap_or_default(), t.chat.id)).collect()
+}
+
+fn ids(entries: &[(String, String)]) -> Vec<&str> {
+    entries.iter().map(|(_, id)| id.as_str()).collect()
+}
+
+/// A fleet with two active chats here and one on each of two remote machines, plus one finished and
+/// read chat on a machine of its own — the history row that must never be a target.
+fn numbered_app() -> App {
+    let mut a = fleet_app();
+    a.size = (120, 30);
+    // This machine: two active chats. `ses_l1` is busy (a turn is running), `ses_l2` finished unread.
+    a.store.remember(SessionInfo {
+        id: "ses_l1".into(),
+        title: Some("Busy here".into()),
+        time: SessionTime { updated: 40, busy: Some(40), idle: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+    a.store.remember(SessionInfo {
+        id: "ses_l2".into(),
+        title: Some("Done here".into()),
+        time: SessionTime { updated: 30, idle: Some(30), viewed: Some(0), ..Default::default() },
+        ..Default::default()
+    });
+    // `ses_l3`: finished and read — history, so it is on no list.
+    a.store.remember(SessionInfo {
+        id: "ses_l3".into(),
+        title: Some("Read here".into()),
+        location: LocationRef { directory: "/work/proj".into(), workspace_id: None },
+        time: SessionTime { updated: 20, idle: Some(20), viewed: Some(20), ..Default::default() },
+        ..Default::default()
+    });
+    // The rail draws newest first: `ses_l1` (40) then `ses_l2` (30), then the read one is dropped.
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![
+            // Empty on purpose: a machine with no active chat contributes nothing to the numbering.
+            machine("dev_quiet", "quiet box", vec![]),
+            machine("dev_b", "scraping", vec![remote("ses_r1", "Index the crawl", vec![])]),
+            machine("dev_c", "build box", vec![remote("ses_r2", "Ship the release", vec![]), remote("ses_r3", "Read elsewhere", vec![])]),
+        ],
+    });
+    // The last remote chat is finished and read on its own machine: history, not a target.
+    let build_box = &mut a.fleet.snapshot.as_mut().unwrap().machines[2].1;
+    build_box[1].session.time = SessionTime { updated: 5, idle: Some(5), viewed: Some(5), ..Default::default() };
+    a.route = Route::Session("ses_l1".into());
+    a.tabs = vec!["ses_l1".into()];
+    a
+}
+
+#[test]
+fn ctrl_n_reaches_the_next_active_chat_on_another_machine() {
+    let mut a = numbered_app();
+    let listed = numbered(&a);
+    assert_eq!(ids(&listed), vec!["ses_l1", "ses_l2", "ses_r1", "ses_r2"], "this machine first, then each machine's in rail order: {listed:?}");
+    assert_eq!(listed[0].0, "", "the first two are this machine's");
+    assert_eq!(listed[1].0, "");
+    assert_eq!(listed[2].0, "dev_b");
+    assert_eq!(listed[3].0, "dev_c");
+
+    let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    a.opts.switch_env = Some(switch_hook(Some("secret"), &requested));
+
+    // From the first local chat, `ctrl+n` opens the second one here. Both are marked as running:
+    // opening an unread chat reads it and it leaves the rail, and this test is about crossing to
+    // another machine, not about the rail shrinking mid-cycle.
+    a.store.remember(SessionInfo {
+        id: "ses_l2".into(),
+        title: Some("Done here".into()),
+        time: SessionTime { updated: 30, busy: Some(30), idle: Some(20), viewed: Some(0), ..Default::default() },
+        ..Default::default()
+    });
+    a.on_key(Stroke::ctrl("n"));
+    assert_eq!(a.route, Route::Session("ses_l2".into()), "a local chat is opened as a session");
+    assert_eq!(a.fleet.env, None, "still on this machine");
+
+    a.on_key(Stroke::ctrl("n"));
+    assert_eq!(a.fleet.env.as_deref(), Some("scraping"), "the next active chat lives on another machine");
+    assert_eq!(a.client.base(), "http://scraping:4096");
+    assert_eq!(requested.lock().unwrap().as_slice(), &["dev_b".to_string()][..], "it went through the rail's own switch path");
+    assert_eq!(a.route, Route::Home, "a switch lands on Home, exactly like `enter` on the same rail row");
+}
+
+#[test]
+fn ctrl_n_wraps_from_the_last_entry_back_to_the_first() {
+    let mut a = numbered_app();
+    let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    a.opts.switch_env = Some(switch_hook(None, &requested));
+    // Four entries: [l1, l2, r1, r2]. From the second-to-last (`r1`) `ctrl+n` reaches the last.
+    a.fleet_jump(3);
+    assert_eq!(a.fleet.env.as_deref(), Some("scraping"));
+
+    // A list that ends on a chat of this machine: quiet remotes contribute nothing, so `ctrl+n` from
+    // the last entry comes back to the first instead of running off the end.
+    let mut b = numbered_app();
+    // Nothing active on any remote machine any more: every chat is history there.
+    for (_, sessions) in &mut b.fleet.snapshot.as_mut().unwrap().machines {
+        for s in sessions.iter_mut() {
+            s.session.time = SessionTime { updated: 5, idle: Some(5), viewed: Some(5), ..Default::default() };
+        }
+    }
+    let listed = numbered(&b);
+    assert_eq!(ids(&listed), vec!["ses_l1", "ses_l2"], "the local chats are the whole list: {listed:?}");
+    b.route = Route::Session("ses_l2".into());
+    b.on_key(Stroke::ctrl("n"));
+    assert_eq!(b.route, Route::Session("ses_l1".into()), "past the last entry it wraps to the first");
+}
+
+#[test]
+fn ctrl_n_never_targets_a_history_chat() {
+    let a = numbered_app();
+    let listed = numbered(&a);
+    assert!(!ids(&listed).contains(&"ses_l3"), "a finished-and-read chat here is history: {listed:?}");
+    assert!(!ids(&listed).contains(&"ses_r3"), "…and so is one on another machine: {listed:?}");
+
+    // Every slot of the list, visited on a fresh app (a switch renumbers the list), lands on one of
+    // the four active chats — never on the read one, never on the quiet machine.
+    let allowed = ["ses_l1", "ses_l2", "ses_r1", "ses_r2"];
+    for slot in 1..=9 {
+        let mut b = numbered_app();
+        let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        b.opts.switch_env = Some(switch_hook(None, &requested));
+        let before = (b.fleet.env.clone(), b.session_id().map(str::to_string), requested.lock().unwrap().len());
+        b.fleet_jump(slot);
+        let landed = b.session_id().map(str::to_string).unwrap_or_default();
+        let switched = b.fleet.env.clone();
+        // A slot inside the list either opened a local chat or switched to the machine it lives on.
+        assert!(
+            allowed.contains(&landed.as_str()) || switched.is_some(),
+            "slot {slot} landed on something that is not an active chat: {landed:?} / {switched:?}"
+        );
+        assert_ne!(landed.as_str(), "ses_l3", "slot {slot} must never open the read chat");
+        assert!(requested.lock().unwrap().iter().all(|id| id != "dev_quiet"), "slot {slot}: a machine with no active chat is never a target");
+        // Slots past the end did nothing at all.
+        if slot > 4 {
+            assert_eq!((b.fleet.env.clone(), b.session_id().map(str::to_string), requested.lock().unwrap().len()), before, "slot {slot} is past the end");
+        }
+    }
+}
+
+#[test]
+fn a_machine_with_no_active_chats_contributes_nothing_to_the_numbering() {
+    let a = numbered_app();
+    // `quiet box` is in the snapshot but has no chats at all.
+    let listed = numbered(&a);
+    assert!(!listed.iter().any(|(machine, _)| machine == "dev_quiet"), "{listed:?}");
+    assert_eq!(listed.len(), 4, "two here plus one on each of two machines: {listed:?}");
+
+    // The slots are contiguous: each `ctrl+N` lands on the Nth real chat, with no gap where the
+    // quiet machine would have been. Each slot is checked on a fresh app, because a switch to a
+    // remote machine (intentionally) drops the connected server's chats and so renumbers the list.
+    for (slot, expected) in [(3usize, "dev_b"), (4, "dev_c")] {
+        let mut b = numbered_app();
+        let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        b.opts.switch_env = Some(switch_hook(None, &requested));
+        b.fleet_jump(slot);
+        assert_eq!(requested.lock().unwrap().as_slice(), &[expected.to_string()][..], "slot {slot}");
+    }
+}
+
+#[test]
+fn ctrl_digits_address_the_same_list_ctrl_n_cycles_and_out_of_range_is_a_no_op() {
+    let mut a = numbered_app();
+    let listed = numbered(&a);
+    // The same ordering, entry for entry: `fleet_jump` and `fleet_next` read one list.
+    let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    a.opts.switch_env = Some(switch_hook(None, &requested));
+    a.fleet_jump(3);
+    assert_eq!(a.fleet.env.as_deref(), Some("scraping"), "slot 3 is the third entry: {listed:?}");
+    assert_eq!(requested.lock().unwrap().as_slice(), &["dev_b".to_string()][..]);
+
+    // `ctrl+1` from the same start lands on the first entry (this machine's chat) through the real
+    // key path, not just the method.
+    let mut b = numbered_app();
+    b.opts.switch_env = Some(switch_hook(None, &std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))));
+    b.on_key(Stroke::ctrl("1"));
+    assert_eq!(b.route, Route::Session("ses_l1".into()), "ctrl+1 is entry 1");
+
+    // Out of range: consumed, and nothing happens — no switch, no wrap, no panic.
+    let before = (a.fleet.env.clone(), a.route.clone(), requested.lock().unwrap().len());
+    for slot in [6usize, 9, 10, usize::MAX] {
+        a.fleet_jump(slot);
+    }
+    a.fleet_jump(0);
+    assert_eq!((a.fleet.env.clone(), a.route.clone(), requested.lock().unwrap().len()), before, "out of range never moves the app");
+    // …and through the key path, `ctrl+9` on a four-entry list changes nothing either.
+    let mut c = numbered_app();
+    c.opts.switch_env = Some(switch_hook(None, &std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))));
+    let before = (c.fleet.env.clone(), c.route.clone());
+    c.on_key(Stroke::ctrl("9"));
+    assert_eq!((c.fleet.env.clone(), c.route.clone()), before, "ctrl+9 past the end is a no-op");
+}
+
+#[test]
+fn with_only_local_chats_ctrl_n_and_the_digits_keep_todays_behaviour() {
+    // No snapshot, or one that holds only this machine: there is nothing cross-machine to number, so
+    // `ctrl+n` and `ctrl+1`…`ctrl+9` are exactly what they were — the local tab list, untouched.
+    for snapshot in [None, Some(FleetSnapshot { local_id: Some("dev_local".into()), machines: vec![machine("dev_local", "laptop", vec![])] })] {
+        let mut a = fleet_app();
+        a.size = (120, 30);
+        for (id, updated) in [("ses_a", 30), ("ses_b", 20)] {
+            a.store.remember(SessionInfo {
+                id: id.into(),
+                title: Some(id.into()),
+                time: SessionTime { updated, idle: Some(updated), viewed: Some(0), ..Default::default() },
+                ..Default::default()
+            });
+        }
+        a.tabs = vec!["ses_a".into(), "ses_b".into()];
+        a.route = Route::Session("ses_a".into());
+        a.fleet.snapshot = snapshot;
+        assert!(!a.fleet_has_other_machine(), "nothing beyond this machine");
+
+        // Today's tabs both stay reachable by the same keys.
+        a.on_key(Stroke::ctrl("2"));
+        assert_eq!(a.route, Route::Session("ses_b".into()), "ctrl+2 is still tab 2");
+        // `ctrl+n` did not cycle the fleet list (that would have moved to some other chat); the
+        // key is left exactly as it was before this feature.
+        let route = a.route.clone();
+        a.on_key(Stroke::ctrl("n"));
+        assert_eq!(a.route, route, "with no other machine, ctrl+n does not cycle the fleet list");
+    }
+}
+
+#[test]
+fn cycle_next_wraps_and_never_indexes_out_of_range() {
+    assert_eq!(cycle_next(None, 0), None, "an empty list has no target");
+    assert_eq!(cycle_next(Some(0), 0), None, "…and a stale position does not resurrect one");
+    assert_eq!(cycle_next(None, 3), Some(0), "no current chat starts at the top");
+    assert_eq!(cycle_next(Some(0), 3), Some(1));
+    assert_eq!(cycle_next(Some(2), 3), Some(0), "wraps past the end");
+    // A position from a list that has since shrunk is treated as "no current chat", never an index.
+    assert_eq!(cycle_next(Some(9), 3), Some(0));
+    assert_eq!(cycle_next(Some(usize::MAX), 3), Some(0));
+}
+
+#[test]
+fn the_fleet_keys_never_take_ctrl_n_from_an_open_dialog() {
+    // `dialog.select.next` owns `ctrl+n` while a select dialog is up. The fleet is on and has another
+    // machine, so only the dialog layer's priority keeps the key: the cursor moves, nothing switches.
+    let mut a = numbered_app();
+    a.opts.switch_env = Some(switch_hook(None, &std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))));
+    a.run_command("open.menu", None);
+    assert!(!a.dialogs.is_empty(), "the open dialog is up");
+    let before = picker_selected(&a);
+    a.on_key(Stroke::ctrl("n"));
+    assert_eq!(a.fleet.env, None, "no environment switch while a dialog owns the keyboard");
+    assert_eq!(a.route, Route::Session("ses_l1".into()), "…and the open chat did not change");
+    assert_eq!(picker_selected(&a), before.map(|i| i + 1), "the dialog's own `select.next` ran");
+}
+
+#[test]
+fn leader_digits_still_select_session_tabs_and_ctrl_0_is_still_tab_ten() {
+    // The numbered fleet list is `ctrl+N` only. `<leader>N` is a different key on the same id, and it
+    // must keep selecting a session tab — the two numberings stay separate.
+    let mut a = numbered_app();
+    a.tabs = vec!["ses_l1".into(), "ses_l2".into()];
+    a.opts.switch_env = Some(switch_hook(None, &std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))));
+    a.on_key(Stroke::ctrl("x"));
+    a.on_key(Stroke::key("2"));
+    assert_eq!(a.route, Route::Session("ses_l2".into()), "<leader>2 is still session tab 2");
+    assert_eq!(a.fleet.env, None, "and it did not switch machines");
+
+    // `ctrl+0` is tab 10, outside the 1–9 fleet list: it keeps its old meaning too.
+    let mut b = numbered_app();
+    b.tabs = (1..=10).map(|i| format!("ses_l{i}")).collect();
+    b.opts.switch_env = Some(switch_hook(None, &std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))));
+    b.on_key(Stroke::ctrl("0"));
+    assert_eq!(b.fleet.env, None, "ctrl+0 never jumps in the fleet list");
+}
+
+#[test]
+fn with_the_fleet_off_ctrl_n_and_the_digits_are_untouched() {
+    // `tabs.fleet` off (the default): no fleet rail, no numbered fleet list, and `ctrl+n` is the
+    // unbound key it always was.
+    let mut a = numbered_app();
+    a.config = crate::config::Config::from_value(json!({ "tabs": { "mode": "on" }, "animations": false }));
+    a.fleet.hook = None;
+    assert!(!a.fleet_enabled());
+    let before = (a.fleet.env.clone(), a.route.clone());
+    a.on_key(Stroke::ctrl("n"));
+    a.on_key(Stroke::ctrl("1"));
+    assert_eq!((a.fleet.env.clone(), a.route.clone()), before, "with the fleet off nothing moves");
+}

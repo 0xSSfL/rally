@@ -1287,3 +1287,45 @@ fn v2_2_config_keys() {
         r#"{"local":{"type":"local","command":["x"],"disabled":true,"codemode":false,"timeout":{"startup":10,"catalog":10,"execution":10}},"remote":{"type":"remote","url":"https://x","codemode":true}}"#
     );
 }
+
+/// `compatibility.maxImages` is the per-model image cap rally-ai enforces at request assembly
+/// (`crates/rally-ai/src/images.rs`). Normalization decodes `compatibility` key by key, so without an
+/// entry here the documented `rally.json` setting would be dropped silently and every model would
+/// fall back to the default cap of 8.
+#[test]
+fn model_max_images_survives_decode() {
+    let (encoded, diagnostics) = normalized(json!({ "providers": {
+        "custom": {
+            "package": "@ai-sdk/openai-compatible",
+            "models": { "m": { "compatibility": { "maxImages": 32, "reasoningField": "thinking" } } },
+        },
+    }}));
+    assert_eq!(
+        encoded["providers"]["custom"]["models"]["m"]["compatibility"],
+        json!({ "reasoningField": "thinking", "maxImages": 32 })
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+/// A negative cap cannot mean "unlimited", so it must be reported rather than silently dropped.
+/// This is the established decode rule for every `compatibility` field (a value that fails its
+/// schema invalidates the whole provider entry), reached here the same way as a bad `streamUsage`.
+#[test]
+fn a_negative_max_images_is_reported_rather_than_silently_dropped() {
+    let (encoded, diagnostics) = normalized(json!({ "providers": {
+        "custom": { "package": "@ai-sdk/openai-compatible", "models": { "m": { "compatibility": { "maxImages": -1 } } } },
+    }}));
+    assert_eq!(encoded["providers"], json!({}));
+    assert_eq!(paths(&diagnostics, DiagnosticKind::Invalid), pv(&[&["providers", "custom"]]));
+}
+
+/// The cap is a `u32` in rally-ai (`Compatibility::max_images`); a value above that must be rejected
+/// by config rather than accepted here and then failing to deserialize at request time.
+#[test]
+fn a_max_images_beyond_u32_is_rejected() {
+    let (encoded, diagnostics) = normalized(json!({ "providers": {
+        "custom": { "package": "@ai-sdk/openai-compatible", "models": { "m": { "compatibility": { "maxImages": 5_000_000_000u64 } } } },
+    }}));
+    assert_eq!(encoded["providers"], json!({}));
+    assert_eq!(paths(&diagnostics, DiagnosticKind::Invalid), pv(&[&["providers", "custom"]]));
+}

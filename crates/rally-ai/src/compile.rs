@@ -809,8 +809,10 @@ pub fn prepare_request(request: &LLMRequest) -> LLMRequest {
         req.messages = strip_effort_updates(&req.messages);
     }
     // Bound the images before the cache policy places breakpoints, so a marker never lands on a
-    // part that is about to be replaced.
-    crate::images::limit_images(&mut req.messages, max_images(&req));
+    // part that is about to be replaced. The cap is read first so the message list can be borrowed
+    // mutably on its own.
+    let image_cap = max_images(&req);
+    crate::images::limit_images(&mut req.messages, image_cap);
     apply_cache_policy(&mut req);
     if let Some(headers_fn) = req.model.route.headers.clone() {
         let headers = headers_fn(&req);
@@ -940,5 +942,65 @@ mod tests {
             "dependencies": { "items": ["cart"], "prefixItems": { "required": ["items"] } },
         });
         assert_eq!(Value::Object(moonshot_schema(schema.as_object().unwrap())), expected);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Image cap (the seam)
+    // ---------------------------------------------------------------------------------------
+
+    fn image_message(i: usize) -> Message {
+        let name = format!("before-light-{i}.png");
+        Message::user(vec![ContentPart::Media(crate::types::MediaPart {
+            media: MediaAsset::base64("AAAA", "image/png".to_string()),
+            filename: Some(name),
+            cache: None,
+            metadata: None,
+            provider_metadata: None,
+        })])
+    }
+
+    fn chat_model(compat: Compatibility) -> crate::route::LanguageModel {
+        crate::protocols::openai_chat::compatible_route()
+            .provider("hms10")
+            .base_url(Some("https://100milionseek.top/v1".into()))
+            .auth(auth::none())
+            .model("deepseek-v4.1-flash-free")
+            .unwrap()
+            .with_compatibility(compat)
+    }
+
+    /// `prepare_request` is the seam every protocol lowers from, so bounding there covers all of them.
+    #[test]
+    fn prepare_request_bounds_images_to_the_default_cap() {
+        let mut request = LLMRequest::new(chat_model(Compatibility::default()));
+        request.messages = (0..12).map(image_message).collect();
+        let prepared = prepare_request(&request);
+        assert_eq!(prepared.messages.iter().filter(|m| matches!(m.content[0], ContentPart::Media(_))).count(), 8);
+        assert_eq!(prepared.messages[0].content[0], ContentPart::text("[image omitted: before-light-0.png]"));
+        assert_eq!(prepared.messages[11].content[0], image_message(11).content[0]);
+    }
+
+    #[test]
+    fn prepare_request_honours_a_declared_max_images() {
+        let compat = Compatibility { max_images: Some(2), ..Default::default() };
+        let mut request = LLMRequest::new(chat_model(compat));
+        request.messages = (0..5).map(image_message).collect();
+        let prepared = prepare_request(&request);
+        assert_eq!(prepared.messages.iter().filter(|m| matches!(m.content[0], ContentPart::Media(_))).count(), 2);
+        assert_eq!(max_images(&prepared), 2);
+    }
+
+    #[test]
+    fn prepare_request_leaves_a_text_only_request_alone() {
+        let mut request = LLMRequest::new(chat_model(Compatibility::default()));
+        request.messages = vec![Message::user_text("hi"), Message::system("update")];
+        assert_eq!(prepare_request(&request).messages, request.messages);
+    }
+
+    #[test]
+    fn a_model_without_a_configured_cap_uses_the_default() {
+        let request = LLMRequest::new(chat_model(Compatibility::default()));
+        assert_eq!(max_images(&request), crate::images::DEFAULT_MAX_IMAGES);
+        assert_eq!(max_images(&request), 8);
     }
 }

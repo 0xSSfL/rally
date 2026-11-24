@@ -1297,6 +1297,12 @@ impl Decode for VariantSettings {
     }
 }
 
+/// `NonNegativeInt` that must also fit in 32 bits: the cap is a `u32` in rally-ai, so a larger value
+/// is rejected here rather than silently saturating or failing to deserialize there.
+fn image_cap(value: &Value) -> Option<u32> {
+    u32::try_from(crate::decode::non_negative_int(value)?).ok()
+}
+
 /// `Model.Compatibility`
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct Compatibility {
@@ -1327,7 +1333,7 @@ pub struct Compatibility {
     /// OpenAI-compatible gateways answer `400 too_many_images`) wedge a long session otherwise, so an
     /// unset value falls back to a conservative cap. Raise it for a provider that allows more.
     #[serde(rename = "maxImages", skip_serializing_if = "Option::is_none")]
-    pub max_images: Option<u64>,
+    pub max_images: Option<u32>,
 }
 
 impl Decode for Compatibility {
@@ -1344,7 +1350,7 @@ impl Decode for Compatibility {
             cache_format: opt(o, "cacheFormat")?,
             supports_thinking_block_binding: opt(o, "supportsThinkingBlockBinding")?,
             supports_effort_updates: opt(o, "supportsEffortUpdates")?,
-            max_images: opt_with(o, "maxImages", non_negative_int)?,
+            max_images: opt_with(o, "maxImages", image_cap)?,
         })
     }
 }

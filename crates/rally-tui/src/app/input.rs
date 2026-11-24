@@ -322,6 +322,15 @@ impl App {
         if self.pending_keys.is_empty() && self.dialogs.is_empty() && self.fleet_key(&s) {
             return;
         }
+        // `ctrl+n` / `ctrl+1`…`ctrl+9`: the numbered active-chat list across *every* machine — this
+        // one's chats first, then each peer's (`App::fleet_shortcut`, `App::fleet_targets`). Placed
+        // here, after the dialog, autocomplete, permission, composer and rail layers, so each of
+        // them keeps the key while it is open, and before the keybinding table so a bare
+        // `ctrl+digit` can mean the fleet: see the method's comment for why the table is not the
+        // place to add them.
+        if self.pending_keys.is_empty() && self.dialogs.is_empty() && self.fleet_shortcut(&s) {
+            return;
+        }
         // Keybinding dispatch.
         let mut ids: Vec<&str> = GLOBAL.to_vec();
         if self.dialogs.is_empty() {

@@ -289,3 +289,43 @@ async fn events_before_a_failing_frame_in_the_same_read_survive() {
     assert_eq!(types(&events), vec!["step-start", "text-start", "text-delta"]);
     assert_eq!(failure.unwrap().message, "Provider reported an error (finish_reason: error)");
 }
+
+/// The real failure this bounds: a session whose history holds nine tool-result screenshots, sent
+/// to an OpenAI-compatible endpoint that rejects more than eight images per request
+/// (`400 too_many_images`, "At most 8 images per request"). Every turn used to resend all nine.
+#[tokio::test]
+async fn nine_tool_result_images_lower_to_eight_plus_a_stub() {
+    let model = compat_model("hms10", "https://100milionseek.top/v1", "deepseek-v4.1-flash-free", Compatibility::default());
+    let mut req = LLMRequest::new(model).prompt("look at the screenshots");
+    for i in 0..9 {
+        req.messages.push(Message::tool(ToolResultPart {
+            id: format!("call_{i}"),
+            name: "read".into(),
+            namespace: None,
+            result: ToolResultValue::Content(vec![
+                rally_ai::types::ToolContent::Text { text: "Image read successfully".into() },
+                rally_ai::types::ToolContent::File {
+                    uri: "data:image/png;base64,AAAA".into(),
+                    mime: "image/png".into(),
+                    name: Some(format!("before-light-{i}.png")),
+                },
+            ]),
+            provider_executed: None,
+            cache: None,
+            metadata: None,
+            provider_metadata: None,
+        }));
+    }
+    let body = compile_body(&req).await.unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    let images: Vec<&serde_json::Value> = messages
+        .iter()
+        .flat_map(|m| m["content"].as_array().into_iter().flatten())
+        .filter(|c| c["type"] == "image_url")
+        .collect();
+    assert_eq!(images.len(), 8, "the provider's limit");
+    // The oldest screenshot is stubbed in place, the other eight are sent.
+    let stub = body.to_string();
+    assert!(stub.contains("[image omitted: before-light-0.png]"), "{stub}");
+    assert!(!stub.contains("before-light-0.png\",\"file_data"), "the oldest image must not be inlined");
+}

@@ -343,3 +343,37 @@ fn aws_region_placeholders_take_the_region_setting() {
     let runtime = from_catalog_model(&model, None, &options).unwrap();
     assert_eq!(runtime.route.endpoint.base_url.as_deref(), Some("https://bedrock-mantle.us-east-1.api.aws/v1"));
 }
+
+/// The documented `rally.json` knob for the image cap must survive the two whitelists between the
+/// file and the model: `parse_providers` decodes into `ConfigModel`, then `catalog_compatibility`
+/// copies field by field. A miss here would drop `maxImages` silently and every model would fall
+/// back to `DEFAULT_MAX_IMAGES`, so the session wedge this cap exists to prevent would return.
+#[test]
+fn a_configured_max_images_reaches_the_model_compatibility() {
+    use rally_ai::catalog::config::parse_providers;
+    let providers = parse_providers(&json!({
+        "custom": {
+            "package": "@ai-sdk/openai-compatible",
+            "models": { "m": { "compatibility": { "maxImages": 32 } } },
+        }
+    }));
+    let (_, provider) = &providers[0];
+    let model = &provider.models.as_ref().expect("models")["m"];
+    assert_eq!(model.compatibility.as_ref().and_then(|c| c.max_images), Some(32));
+}
+
+/// Absent stays absent rather than becoming zero, so `max_images()` can tell "not configured" from
+/// "a model that genuinely allows no images" and apply the default only to the former.
+#[test]
+fn an_absent_max_images_stays_unset() {
+    use rally_ai::catalog::config::parse_providers;
+    let providers = parse_providers(&json!({
+        "custom": {
+            "package": "@ai-sdk/openai-compatible",
+            "models": { "m": { "compatibility": { "reasoningField": "thinking" } } },
+        }
+    }));
+    let (_, provider) = &providers[0];
+    let model = &provider.models.as_ref().expect("models")["m"];
+    assert_eq!(model.compatibility.as_ref().and_then(|c| c.max_images), None);
+}
