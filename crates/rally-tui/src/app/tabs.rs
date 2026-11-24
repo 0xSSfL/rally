@@ -100,8 +100,38 @@ pub fn tab_layout(n: usize, active: usize, avail: usize) -> (usize, Vec<usize>) 
 }
 
 impl App {
+    /// The rail's width this frame: its content width while the rail auto-sizes (the fleet rail's
+    /// default), or the width the user dragged (`rail_pref`) once they have touched the handle.
+    /// Either way it is clamped to the terminal, so content always keeps
+    /// [`SESSION_CONTENT_MIN_WIDTH`]. The plain tab rail (no fleet) keeps the user's width: only
+    /// the fleet rail fits itself to its content.
     pub fn rail_width(&self) -> u16 {
+        if self.rail_auto
+            && self.fleet_rail()
+            && let Some(w) = self.fleet_auto_width()
+        {
+            return w;
+        }
         clamp_rail(self.rail_pref, self.size.0)
+    }
+
+    /// The width the fleet rail's content asks for, clamped: the longest visible line (machine
+    /// names, section headings, chat titles, model sublines) raised to [`FLEET_RAIL_MIN_WIDTH`] so
+    /// a quiet fleet does not collapse, and capped by [`clamp_rail`] so the transcript keeps
+    /// [`SESSION_CONTENT_MIN_WIDTH`]. `None` when there is no fleet rail to size (the tab rail keeps
+    /// its own width). Computed from the content, never from the last frame's drawn geometry, so
+    /// two consecutive frames cannot disagree and the rail cannot oscillate.
+    pub fn fleet_auto_width(&self) -> Option<u16> {
+        if !self.fleet_enabled() {
+            return None;
+        }
+        let groups = self.fleet_groups();
+        if groups.is_empty() {
+            return None;
+        }
+        let rows = super::fleet::fleet_rows(&groups);
+        let natural = super::fleet::fleet_content_width(&groups, &rows).max(super::fleet::FLEET_RAIL_MIN_WIDTH);
+        Some(clamp_rail(natural, self.size.0))
     }
 
     /// Whether the *tab* rail is shown (`tabs.layout == vertical` and it fits). The fleet rail has
@@ -650,6 +680,8 @@ impl App {
                 MouseEventKind::Down(MouseButton::Left) if x + 1 >= w && x <= w => {
                     let now = std::time::Instant::now();
                     if self.last_handle_click.is_some_and(|t| now.duration_since(t).as_millis() < 300) {
+                        // Double-click: back to auto-sizing from the content.
+                        self.rail_auto = true;
                         self.rail_pref = SESSION_SIDEBAR_WIDTH;
                         self.save_rail_width();
                         self.last_handle_click = None;
@@ -661,6 +693,9 @@ impl App {
                     return true;
                 }
                 MouseEventKind::Drag(MouseButton::Left) if self.resizing == Some(Resizing::Rail) => {
+                    // A dragged width is a manual preference: auto-sizing stops until the handle
+                    // is double-clicked again.
+                    self.rail_auto = false;
                     self.rail_pref = clamp_rail(x + 1, self.size.0);
                     self.dirty = true;
                     return true;
@@ -707,11 +742,14 @@ impl App {
 
     pub fn save_rail_width(&self) {
         let w = self.rail_pref;
+        let auto = self.rail_auto;
         self.keyed.update("layout", move |v| {
             if !v.is_object() {
                 *v = serde_json::json!({});
             }
             v["verticalTabsWidth"] = serde_json::json!(w);
+            // `true` means "size to the content"; a stored `false` keeps the dragged width.
+            v["verticalTabsWidthAuto"] = serde_json::json!(auto);
         });
     }
 }

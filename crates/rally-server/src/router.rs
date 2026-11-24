@@ -345,6 +345,10 @@ pub(crate) fn api_router(app: Arc<App>) -> Router {
         })
         .fallback(not_found),
     );
+    // rally-owned extras (chat-history import). They are not spec operations, so they are mounted here rather than
+    // in `generated.rs`; `rally_api::routes` sets no router-level fallback, so the `404` below still covers
+    // everything else (and an unknown `/api/missing` stays an empty `404`).
+    router = router.merge(crate::rally_api::routes());
     router.fallback(not_found).with_state(app)
 }
 

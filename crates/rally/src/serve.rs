@@ -51,6 +51,9 @@ fn server_options(
         cwd: None,
         web_ui: Some(web_ui.clone()),
         ready: false,
+        // `/api/rally/*` is not a server option here: `rally_backend::start` registers the engine as the
+        // `RallyApi` implementation (the import must run in this process, next to the database).
+        rally: None,
     }
 }
 

@@ -594,8 +594,9 @@ mod tests {
         let ev = stroke_from_event(&KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT)).unwrap();
         assert_eq!(kb.match_command("diff.last", &[ev]), Match::Full);
         // 245 upstream definitions plus the two the fleet rail adds (`fleet.focus`, `fleet.refresh`),
-        // `session.import` (rally's import picker), `provider.add` (a custom provider in one key) and
-        // `copy.mode` (keyboard copy mode).
-        assert_eq!(defs::DEFINITIONS.len(), 250);
+        // `session.import` (rally's import picker), `provider.add` (a custom provider in one key),
+        // `copy.mode` (keyboard copy mode) and the nine `fleet.jump.N` (`alt+1…9`, an active chat on
+        // any machine).
+        assert_eq!(defs::DEFINITIONS.len(), 259);
     }
 }

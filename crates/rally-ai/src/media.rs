@@ -131,10 +131,14 @@ impl MediaAsset {
 
     /// Declared media type, else sniffed from bytes, else `application/octet-stream`.
     pub fn media_type(&self) -> String {
+        self.media_type_ref().to_string()
+    }
+    /// [`MediaAsset::media_type`] without the allocation, for per-request walks.
+    pub fn media_type_ref(&self) -> &str {
         match &self.source {
-            MediaSource::Bytes { media_type, .. } | MediaSource::Base64 { media_type, .. } => media_type.clone(),
+            MediaSource::Bytes { media_type, .. } | MediaSource::Base64 { media_type, .. } => media_type,
             MediaSource::Url { media_type, .. } | MediaSource::Ref { media_type, .. } => {
-                media_type.clone().unwrap_or_else(|| OCTET_STREAM.into())
+                media_type.as_deref().unwrap_or(OCTET_STREAM)
             }
         }
     }

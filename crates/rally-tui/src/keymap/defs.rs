@@ -75,6 +75,19 @@ pub const DEFINITIONS: &[(&str, &str, &str)] = &[
     ("session.tab.reopen", "ctrl+shift+t", "Reopen last closed session tab"),
     ("fleet.focus", "<leader>e", "Open the environment picker"),
     ("fleet.refresh", "<leader>shift+e", "Refresh the fleet rail"),
+    // `alt+N`, not `ctrl+N`: `ctrl+1…9` already switch *local* tabs (`session.tab.select.N`), and
+    // the fleet rail itself needs tabs on, so a second `ctrl+N` family would shadow them in the
+    // only configuration that can show the rail. `alt+N` numbers the same active-chat list the
+    // rail draws, across every machine; `docs/KEYMAP.md` says so.
+    ("fleet.jump.1", "alt+1", "Jump to active chat 1, any machine"),
+    ("fleet.jump.2", "alt+2", "Jump to active chat 2, any machine"),
+    ("fleet.jump.3", "alt+3", "Jump to active chat 3, any machine"),
+    ("fleet.jump.4", "alt+4", "Jump to active chat 4, any machine"),
+    ("fleet.jump.5", "alt+5", "Jump to active chat 5, any machine"),
+    ("fleet.jump.6", "alt+6", "Jump to active chat 6, any machine"),
+    ("fleet.jump.7", "alt+7", "Jump to active chat 7, any machine"),
+    ("fleet.jump.8", "alt+8", "Jump to active chat 8, any machine"),
+    ("fleet.jump.9", "alt+9", "Jump to active chat 9, any machine"),
     ("session.timeline", "<leader>shift+g", "Show session timeline"),
     ("session.fork", "none", "Fork session from message"),
     ("session.rename", "<leader>r", "Rename session"),

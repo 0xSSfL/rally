@@ -88,8 +88,15 @@ pub enum ChatOp {
     #[serde(rename = "chat.reply")]
     Reply { session: String, request: String, decision: Decision, message: Option<String> },
     /// One HTTP request for the answering machine's own `rally serve`, tunnelled
-    /// through the relay. `body` is base64 (binary-safe) and `stream` marks an
-    /// SSE request, whose answer is cut short and buffered (see `crate::http`).
+    /// through the relay. `body` is base64 (binary-safe); `stream` marks an SSE
+    /// request (see `crate::http`).
+    ///
+    /// A streaming request is answered in **chunks**: the requester names a
+    /// `stream_id` and sends the `cursor` (bytes it already has), and the
+    /// answering machine replies with the bytes after it, `done: false` while
+    /// more follows. Every field after `stream` is additive and defaults to the
+    /// pre-streaming behaviour, so an older peer parses the frame and simply
+    /// gets the old single-batch answer.
     #[serde(rename = "chat.http")]
     Http {
         method: String,
@@ -104,6 +111,16 @@ pub enum ChatOp {
         body: String,
         #[serde(default)]
         stream: bool,
+        /// The stream to read, chosen by the requester. Absent: one batched answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_id: Option<String>,
+        /// Bytes of this stream the requester already has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<u64>,
+        /// Stop the stream and release its upstream connection. The requester's
+        /// client went away; without this the session would linger until it idled out.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        close: bool,
     },
 }
 
@@ -259,13 +276,27 @@ pub struct Machine {
 /// `fleet` is `None` on a build that has no live app to answer permissions from; `List` and
 /// `Read` still work then, so an old deployment keeps serving the ops it always had.
 /// `http` is the answering machine's local `rally serve` bridge; it is required only
-/// for [`ChatOp::Http`].
+/// for [`ChatOp::Http`]. `requester` is the device that asked (the frame's `from`), used
+/// to key a stream buffer so two clients never share a cursor.
 pub async fn answer(
     db: &Database,
     fleet: Option<&dyn Fleet>,
     machine: &Machine,
     op: &ChatOp,
     http: Option<&HttpBridge>,
+) -> std::result::Result<Value, String> {
+    answer_as(db, fleet, machine, op, http, None).await
+}
+
+/// [`answer`] with the requesting device named, so a streaming request's buffer
+/// is keyed by who asked and two clients can never share a cursor.
+pub async fn answer_as(
+    db: &Database,
+    fleet: Option<&dyn Fleet>,
+    machine: &Machine,
+    op: &ChatOp,
+    http: Option<&HttpBridge>,
+    requester: Option<&str>,
 ) -> std::result::Result<Value, String> {
     match op {
         ChatOp::List { limit } => {
@@ -333,6 +364,11 @@ pub async fn answer(
                             // number so a client can compare it without null checks.
                             "busy": s.time.busy.unwrap_or(0),
                             "idle": s.time.idle.unwrap_or(0),
+                            // When the user last read this chat. Without it a client can only see
+                            // that a turn finished, never whether it was read — and a remote chat
+                            // would stay "unread" forever. 0 means "never viewed", the same
+                            // number-not-null convention as `idle`.
+                            "viewed": s.time.viewed.unwrap_or(0),
                         },
                         "outcome": s.outcome,
                         "directory": s.location.directory,
@@ -358,8 +394,27 @@ pub async fn answer(
             fleet.reply(request, *decision, message.clone()).await?;
             Ok(json!({ "ok": true }))
         }
-        ChatOp::Http { method, path, query, headers, body, stream } => {
+        ChatOp::Http { method, path, query, headers, body, stream, stream_id, cursor, close } => {
             let bridge = http.ok_or("this machine has no local HTTP bridge")?;
+            // The requester is the device that asked; a stream buffer is keyed by
+            // it so two clients never share a cursor. `respond` supplies the live
+            // sender id; `answer` on its own has no requester (a test or a one-shot
+            // read), so the stream id alone addresses it.
+            let requester = requester.unwrap_or("");
+            if let Some(stream_id) = stream_id {
+                if *close {
+                    crate::http::close_stream(requester, stream_id);
+                    return Ok(json!({ "ok": true }));
+                }
+                let bytes = B64.decode(body).map_err(|e| format!("bad request body: {e}"))?;
+                let reply = crate::http::answer_stream(
+                    bridge, requester, stream_id, method, path, query, headers, &bytes, *cursor,
+                )
+                .await?;
+                return serde_json::to_value(reply).map_err(|e| format!("encoding http reply: {e}"));
+            }
+            // No stream id: an older requester, or a plain request. Keep the old
+            // single-batch behaviour byte for byte.
             let bytes = B64.decode(body).map_err(|e| format!("bad request body: {e}"))?;
             let reply: HttpReply = forward_local(bridge, method, path, query, headers, &bytes, *stream).await?;
             serde_json::to_value(reply).map_err(|e| format!("encoding http reply: {e}"))
@@ -400,7 +455,7 @@ pub async fn respond(
         return None;
     };
     let recipient = devices.iter().find(|d| d.id == requester)?;
-    let frame = response(id.clone(), answer(db, fleet, machine, op, http).await);
+    let frame = response(id.clone(), answer_as(db, fleet, machine, op, http, Some(requester)).await);
     let plain = serde_json::to_vec(&frame).ok()?;
     let ciphertext = keypair.encrypt(&recipient.public_key, &plain).ok()?;
     Some(Frame { from: local_device.to_string(), to: recipient.id.clone(), ciphertext, id: String::new(), time: 0 })

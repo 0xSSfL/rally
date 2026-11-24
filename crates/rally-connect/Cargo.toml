@@ -18,6 +18,7 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 aes-gcm = "0.10"
 axum = { workspace = true }
 ignore.workspace = true
+futures.workspace = true
 # The responder answers chat requests against the serving machine's own database.
 rally-backend = { path = "../rally-backend" }
 rally-server = { path = "../rally-server" }

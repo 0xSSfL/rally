@@ -289,10 +289,12 @@ pub fn resolve(info: &Value, terminal_suspend: bool, herdr_env: Option<&str>) ->
             keybinds.insert("input.undo".into(), Value::String(unique.join(",")));
         }
     }
+    // Desktop notifications are on unless turned off, so a config without an `attention` block
+    // still alerts. Sound stays opt-in.
     out.insert(
         "attention".into(),
         serde_json::json!({
-            "notifications": get(&["attention", "notifications"]).cloned().unwrap_or(Value::Bool(false)),
+            "notifications": get(&["attention", "notifications"]).cloned().unwrap_or(Value::Bool(true)),
             "sound": get(&["attention", "sound"]).cloned().unwrap_or(Value::Bool(false)),
             "volume": get(&["attention", "volume"]).cloned().unwrap_or(serde_json::json!(0.4)),
             "sound_pack": get(&["attention", "sound_pack"]).cloned().unwrap_or(Value::String("opencode.default".into())),

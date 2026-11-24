@@ -206,8 +206,10 @@ impl Config {
     pub fn scroll_acceleration(&self) -> bool {
         self.bool("scroll.acceleration").unwrap_or(false)
     }
+    /// Desktop notifications are on unless the user turns them off: a missing setting is not an
+    /// opt-out. Only raised while the terminal is not known to be focused (`attention.rs`).
     pub fn notifications(&self) -> bool {
-        self.bool("attention.notifications").unwrap_or(false)
+        self.bool("attention.notifications").unwrap_or(true)
     }
     pub fn sound(&self) -> bool {
         self.bool("attention.sound").unwrap_or(false)
@@ -344,6 +346,23 @@ mod tests {
         assert_eq!(c.theme_name(), Some("nord"));
         c.set("theme.name", None);
         assert_eq!(c.theme_name(), None);
+    }
+
+    /// Alerts must work out of the box: a config with no `attention` block still notifies. Sound
+    /// stays opt-in, so nobody gets audio they did not ask for.
+    #[test]
+    fn attention_defaults() {
+        let c = Config::from_value(serde_json::json!({}));
+        assert!(c.notifications(), "notifications default to on");
+        assert!(!c.sound(), "sound stays opt-in");
+        assert_eq!(c.volume(), 0.4);
+        assert!(c.remote_notifications(), "remote alerts default to on");
+
+        let off = Config::from_value(serde_json::json!({"attention": {"notifications": false}}));
+        assert!(!off.notifications(), "an explicit false is respected");
+        let on = Config::from_value(serde_json::json!({"attention": {"notifications": true, "sound": true}}));
+        assert!(on.notifications());
+        assert!(on.sound());
     }
 }
 
