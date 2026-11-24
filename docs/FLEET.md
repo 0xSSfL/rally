@@ -292,11 +292,15 @@ Enable the machine source in `~/.config/rally/cli.json`:
 
 The left rail then shows the connected environment first, then every other machine
 with its **active** chats. A chat is active when a turn is running, something waits on
-you (an approval or a question), it finished and has not been read, or it is a local
-chat open in a tab here; a finished-and-read chat is history and leaves the rail. A
-machine with nothing active gets no header under `agents`, and if no machine has
-anything active the `agents` heading is omitted entirely — the `environments` list
-always stays, because that is how you switch. Rows carry real state, not scraped text:
+you (an approval or a question), or it finished and has not been read. Having a tab
+open does *not* keep it there: a finished-and-read chat is history and leaves the rail,
+so the rail always shows what is live rather than everything you ever opened. Reading a
+chat is what removes it, which is why one that has just finished still shows once. Every
+chat remains reachable from the session list (`ctrl+x l`). A machine with nothing active
+gets no header under `agents`, and if no machine has anything active the `agents`
+heading stays with a single muted line, `nothing running · ctrl+x l for all chats`, which
+cannot be selected — the `environments` list always stays, because that is how you
+switch. Rows carry real state, not scraped text:
 
 | Indicator | Meaning | Source |
 |---|---|---|

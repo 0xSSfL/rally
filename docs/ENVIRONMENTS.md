@@ -128,9 +128,11 @@ chats beneath it. So while you work on your local machine you can still see the
 other machines' agents and chats at a glance. The first header names where you
 are (the machine's name after a switch, or "this machine" locally); every other
 machine gets its own header and its active agent chats. A chat is active when a
-turn is running, an approval or a question waits, it finished and has not been
-read, or it is a local chat open in a tab here — a finished-and-read chat is
-history and is not drawn. Each chat carries a status dot — `!` waiting for an
+turn is running, an approval or a question waits, or it finished and has not been
+read — a finished-and-read chat is history and is not drawn. An open tab is not a
+reason: the rail shows what is live, not everything you ever opened, and reading a
+finished chat is what removes it. Everything parked stays reachable from the session
+list (`ctrl+x l`). Each chat carries a status dot — `!` waiting for an
 approval, `?` waiting for an answer, the busy spinner while a turn runs, `✗` a
 failed chat, `•` a finished one, `·` idle — and shows its title, with its model
 and cost (`deepseek-v4.1-flash-free · $0.42`) on a muted line of its own beneath

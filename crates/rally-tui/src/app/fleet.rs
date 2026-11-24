@@ -10,7 +10,7 @@
 //! A machine that cannot answer is one muted row carrying its reason ("offline", "too old"): a
 //! peer being down must never blank the rest of the rail.
 
-use super::tabs::{SESSION_CONTENT_MIN_WIDTH, SESSION_SIDEBAR_WIDTH, TabStatus};
+use super::tabs::{SESSION_CONTENT_MIN_WIDTH, SESSION_SIDEBAR_WIDTH, TabStatus, is_turn_running};
 use super::{App, Route, Toast};
 use crate::api::types::{ModelRef, SessionInfo};
 use crate::theme::{Rgba, Theme, tint};
@@ -239,14 +239,15 @@ impl FleetChat {
     /// A chat is active when any of these holds:
     /// - a turn is running now (`status.busy`),
     /// - something waits on the user (`status.attention` — an approval or a question),
-    /// - it finished and has not been read yet (`status.unread`),
-    /// - it is a local chat open in a tab here (`open_local`).
+    /// - it finished and has not been read yet (`status.unread`).
     ///
     /// Everything else is history: finished, answered, read. The rail is a board of what needs you
-    /// or is working, not an archive, so those rows are not drawn. One definition, shared by the
-    /// rail, the picker's active count and the tests.
-    pub fn is_active(&self, open_local: &[String]) -> bool {
-        self.status.busy || self.status.attention.is_some() || self.status.unread.is_some() || (self.machine.is_none() && open_local.iter().any(|id| id == &self.id))
+    /// or is working, not an archive, so those rows are not drawn — an open tab does not keep a
+    /// finished chat on it, because that turns the rail into a tab list that never self-cleans.
+    /// Everything parked stays reachable through `ctrl+x l`. One definition, shared by the rail,
+    /// the picker's active count and the tests.
+    pub fn is_active(&self) -> bool {
+        self.status.busy || self.status.attention.is_some() || self.status.unread.is_some()
     }
 }
 
@@ -257,8 +258,8 @@ pub struct MachineGroup {
     pub chats: Vec<FleetChat>,
 }
 
-/// One rail row. Section, machine and meta rows are drawn but never selected; chats are the only
-/// selection.
+/// One rail row. Section, machine, meta and hint rows are drawn but never selected; chats are the
+/// only selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FleetRow {
     /// An environment row: the `environments` section, selecting it switches the TUI to it.
@@ -270,6 +271,9 @@ pub enum FleetRow {
     Chat(usize, usize),
     /// The chat's model and cost, on its own line under the title. Drawn, never selectable.
     ChatMeta(usize, usize),
+    /// A muted note under the `agents` heading when nothing is running anywhere. Drawn, never
+    /// selectable: it explains the empty rail, it is not an entry in it.
+    Hint(&'static str),
 }
 
 /// The wire shape of a `chat.fleet` answer (`docs/FLEET.md`, "Wire contract"). Unknown fields are
@@ -334,7 +338,7 @@ pub fn model_short(m: &ModelRef) -> String {
 pub fn remote_status(rs: &RemoteSession) -> TabStatus {
     let s = &rs.session;
     // A turn is running while the last execution start is newer than the last finish.
-    let busy = s.time.busy.is_some_and(|b| b > s.time.idle.unwrap_or(0));
+    let busy = is_turn_running(s);
     let attention = if rs.pending.is_empty() { None } else { Some("permission") };
     let unread = if busy {
         None
@@ -433,35 +437,48 @@ pub fn remote_alerts(old: &[MachineGroup], new: &[MachineGroup]) -> Vec<RemoteAl
 ///
 /// Only chats [`FleetChat::is_active`] accepts are in `groups` by the time this is called
 /// (`App::fleet_groups` filters), so a machine with nothing running, waiting or unread gets no
-/// header, and a fleet with no active chat anywhere gets no `agents` heading at all. The one
-/// exception is a machine that did not answer: its row carries the reason (`offline`, `too old`),
-/// which is not an empty chat list and must stay visible.
+/// header. When no machine has a chat at all, the `agents` heading stays and carries one muted
+/// [`FleetRow::Hint`] ("nothing running · ctrl+x l for all chats") — never selectable, so the rail
+/// still says what happened without becoming an entry. The environments stay above it, so the rail
+/// is never blank and every machine remains a switch target. The one exception among machines is
+/// one that did not answer: its row carries the reason (`offline`, `too old`), which is not an
+/// empty chat list and must stay visible.
 pub fn fleet_rows(groups: &[MachineGroup]) -> Vec<FleetRow> {
-    let mut rows = Vec::with_capacity(groups.len() * 2 + 2);
+    // One row per machine plus a heading, then per active machine its header plus its chats and
+    // their model lines (an upper bound: a chat need not have one). Sized up front so the common
+    // path never reallocates while the rail is redrawn.
+    let chats: usize = groups.iter().map(|g| g.chats.len()).sum();
+    let mut rows = Vec::with_capacity(2 + groups.len() * 2 + chats * 2);
     // Environments: where you can be.
     if !groups.is_empty() {
         rows.push(FleetRow::Section("environments"));
     }
-    for g in 0..groups.len() {
-        rows.push(FleetRow::Machine(g));
-    }
+    rows.extend((0..groups.len()).map(FleetRow::Machine));
     // Agents: what you can open, each under its machine's name so a chat is never ambiguous about
-    // which machine it runs on.
-    if groups.iter().any(|g| !g.chats.is_empty() || g.machine.error.is_some()) {
+    // which machine it runs on. A fleet with nothing running anywhere still gets the heading, so
+    // the empty-state hint below has somewhere to sit.
+    let quiet = groups.iter().all(|g| g.chats.is_empty());
+    if !groups.is_empty() {
         rows.push(FleetRow::Section("agents"));
         for (g, group) in groups.iter().enumerate() {
             if group.chats.is_empty() && group.machine.error.is_none() {
                 continue;
             }
             rows.push(FleetRow::AgentMachine(g));
-            for c in 0..group.chats.len() {
+            for (c, chat) in group.chats.iter().enumerate() {
                 rows.push(FleetRow::Chat(g, c));
                 // The model and cost sit on their own line under the title, so a long model name
                 // does not squeeze the title out. Drawn, never selectable.
-                if !fleet_suffix(&group.chats[c]).is_empty() {
+                if !fleet_suffix(chat).is_empty() {
                     rows.push(FleetRow::ChatMeta(g, c));
                 }
             }
+        }
+        // Nothing is running anywhere: say where the rest of the chats went. A `Hint` row is drawn
+        // muted and is never selectable, so the empty rail still explains itself instead of
+        // looking broken. The environments above stay, so every machine is still a switch target.
+        if quiet {
+            rows.push(FleetRow::Hint("nothing running · ctrl+x l for all chats"));
         }
     }
     rows
@@ -483,6 +500,8 @@ pub fn fleet_content_width(groups: &[MachineGroup], rows: &[FleetRow]) -> u16 {
             // `• title`: the dot at x+3, the title two cells later.
             FleetRow::Chat(g, c) => (5, groups[g].chats[c].title.clone(), 0),
             FleetRow::ChatMeta(g, c) => (5, fleet_suffix(&groups[g].chats[c]), 0),
+            // The empty-state note sits where a chat title would, at the same indent.
+            FleetRow::Hint(label) => (5, label.to_string(), 0),
         };
         widest = widest.max(indent + sw(&text) + tail);
     }
@@ -490,8 +509,8 @@ pub fn fleet_content_width(groups: &[MachineGroup], rows: &[FleetRow]) -> u16 {
     (widest + 2).min(u16::MAX as usize) as u16
 }
 
-/// Indices of the selectable rows — environments and chats — the arrow keys move through. Section
-/// and in-section machine labels are headings, never selections.
+/// Indices of the selectable rows — environments and chats — the arrow keys move through. Section,
+/// in-section machine labels and the empty-state hint are not entries: they are never selections.
 pub fn selectable_rows(rows: &[FleetRow]) -> Vec<usize> {
     rows.iter()
         .enumerate()
@@ -565,16 +584,15 @@ impl App {
     /// whole point of the rail; `ctrl+x e` opens the picker as the switching surface.
     ///
     /// This is the *live board*, so only active chats survive ([`FleetChat::is_active`]): a chat
-    /// that finished and was read, or never ran, is history and does not belong on the rail. The
-    /// filter lives here rather than in [`App::fleet_groups_from`] because that merge also feeds
-    /// `remote_alerts`, which has to see a chat the moment it finishes — including the poll where
-    /// it stops being active.
+    /// that finished and was read, or never ran, is history and does not belong on the rail. An
+    /// open tab does not keep it there — the rail is not a tab list. The filter lives here rather
+    /// than in [`App::fleet_groups_from`] because that merge also feeds `remote_alerts`, which has
+    /// to see a chat the moment it finishes — including the poll where it stops being active.
     pub fn fleet_groups(&self) -> Vec<MachineGroup> {
-        let open = self.tabs.clone();
         self.fleet_groups_from(self.fleet.snapshot.as_ref())
             .into_iter()
             .map(|mut g| {
-                g.chats.retain(|c| c.is_active(&open));
+                g.chats.retain(FleetChat::is_active);
                 g
             })
             .collect()
@@ -625,7 +643,7 @@ impl App {
         } else if let Some(s) = s {
             // A turn is running while its last start is newer than the last finish, the same
             // rule `remote_status` uses for another machine's chat.
-            let busy = s.time.busy.is_some_and(|b| b > s.time.idle.unwrap_or(0));
+            let busy = is_turn_running(s);
             let unread = if busy {
                 None
             } else if let Some(idle) = s.time.idle {
@@ -698,7 +716,9 @@ impl App {
                         let old = app.fleet_groups_from(Some(prev));
                         let new = app.fleet_groups_from(Some(&snapshot));
                         for a in remote_alerts(&old, &new) {
-                            crate::attention::notify(app, a.kind, &format!("{} · {}", a.machine, a.chat), Some("rally"));
+                            // A remote alert lives on another machine, so it is never the session on
+                            // screen here: `None` says "cannot tell" and notifies.
+                            crate::attention::notify(app, a.kind, &format!("{} · {}", a.machine, a.chat), None, Some("rally"));
                         }
                     }
                     app.fleet.snapshot = Some(snapshot);
@@ -713,11 +733,20 @@ impl App {
 
     /// Keep the rail's cursor on the active session. `ctrl+tab` and the tab-select keys change the
     /// route directly; without this the panel keeps highlighting the previous chat.
+    ///
+    /// The rail can also shrink under the cursor: the chat it was on may have just finished and been
+    /// read, so it is no longer a row. `selected` is clamped to the last selectable row — the same
+    /// clamp [`App::fleet_move`] uses — so it never points past the end.
     pub fn sync_fleet_selection(&mut self) {
-        let Some(id) = self.session_id().map(|s| self.store.root(s)) else { return };
         let groups = self.fleet_groups();
         let rows = fleet_rows(&groups);
         let selectable = selectable_rows(&rows);
+        let clamped = self.fleet.selected.min(selectable.len().saturating_sub(1));
+        if clamped != self.fleet.selected {
+            self.fleet.selected = clamped;
+            self.dirty = true;
+        }
+        let Some(id) = self.session_id().map(|s| self.store.root(s)) else { return };
         let pos = selectable.iter().position(|&r| match rows[r] {
             FleetRow::Chat(g, c) => groups[g].chats[c].id == id,
             _ => false,
@@ -786,7 +815,7 @@ impl App {
                 }
                 self.apply_switch(&machine, None);
             }
-            FleetRow::Section(_) | FleetRow::AgentMachine(_) | FleetRow::ChatMeta(..) => {}
+            FleetRow::Section(_) | FleetRow::AgentMachine(_) | FleetRow::ChatMeta(..) | FleetRow::Hint(_) => {}
         }
     }
 
@@ -853,7 +882,7 @@ impl App {
         // switch, hence "0 chats" beside a rail listing four).
         let local = self.local_chats();
         let local_chats = local.len();
-        let local_active = local.iter().filter(|c| c.is_active(&self.tabs)).count();
+        let local_active = local.iter().filter(|c| c.is_active()).count();
         if let Some(snapshot) = &self.fleet.snapshot {
             // The connected environment has its own "current" row above; showing its snapshot row
             // again is a duplicate, not a second environment to switch to.
@@ -872,9 +901,8 @@ impl App {
                 } else {
                     "offline".to_string()
                 };
-                // A remote chat is opened in no tab here, so the tab clause of `is_active` cannot
-                // apply: only what the peer reports counts.
-                let active = sessions.iter().map(|rs| remote_chat(m, rs)).filter(|c| c.is_active(&[])).count();
+                // Remote chats are opened in no tab here, so only what the peer reports counts.
+                let active = sessions.iter().map(|rs| remote_chat(m, rs)).filter(|c| c.is_active()).count();
                 (status, sessions.len(), active)
             };
             let count = if chats == 1 { "1 chat".to_string() } else { format!("{chats} chats") };
@@ -1371,6 +1399,14 @@ impl App {
                     let tw = (w as usize).saturating_sub(6);
                     let st = fg(tint(t.text.muted, bg, 0.4)).bg(bg.tui());
                     put(buf, area.x + 5, y, &locale::take_width(&meta, tw), st, tw);
+                }
+                FleetRow::Hint(label) => {
+                    // The rail is empty of chats: a muted note where the first title would be,
+                    // telling the user where they went. Never bold, never highlighted, never a
+                    // target — `selectable_rows` does not name it.
+                    let tw = (w as usize).saturating_sub(6);
+                    let st = fg(tint(t.text.muted, bg, 0.4)).bg(bg.tui());
+                    put(buf, area.x + 5, y, &locale::take_width(label, tw), st, tw);
                 }
             }
         }
