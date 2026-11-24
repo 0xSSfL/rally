@@ -285,12 +285,24 @@ impl App {
             .collect()
     }
 
-    /// Per-model prices, including the cache-read price the TUI's compact `ModelCost` drops on decode.
-    fn usage_prices(&self) -> HashMap<String, rally_core::usage::Cost> {
+    /// Per-model prices for the cache-savings figure.
+    ///
+    /// The compact API model type carries `cost[].input`/`output` only: `cost[].cache.read` is dropped on
+    /// decode, so a cache price is only usable when it really arrives (in `extra`). Rather than treat a
+    /// missing cache price as `0`, which would claim the whole input price as saved, this function is
+    /// explicit about what it knows:
+    ///
+    /// - a model with no `cost` entry at all is omitted, so the figure is unknown (`—`);
+    /// - a free model (a declared zero price) is kept, so it honestly saves `$0.00`;
+    /// - a paid model with no readable cache price is omitted as well (`—`), never priced at `input − 0`.
+    pub(super) fn usage_prices(&self) -> HashMap<String, rally_core::usage::Cost> {
         self.models_ref()
             .iter()
-            .map(|m| {
-                let cost = m.cost.first().cloned().unwrap_or_default();
+            .filter_map(|m| {
+                let cost = m.cost.first()?;
+                if m.free() {
+                    return Some((format!("{}/{}", m.provider_id, m.id), rally_core::usage::Cost::default()));
+                }
                 let cache_read = m
                     .extra
                     .get("cost")
@@ -298,12 +310,8 @@ impl App {
                     .and_then(|a| a.first())
                     .and_then(|tier| tier.get("cache"))
                     .and_then(|c| c.get("read"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                (
-                    format!("{}/{}", m.provider_id, m.id),
-                    rally_core::usage::Cost { input: cost.input, cache_read, ..Default::default() },
-                )
+                    .and_then(Value::as_f64)?;
+                Some((format!("{}/{}", m.provider_id, m.id), rally_core::usage::Cost { input: cost.input, cache_read, ..Default::default() }))
             })
             .collect()
     }
@@ -316,8 +324,16 @@ impl App {
         let prices = self.usage_prices();
         let mut report = rally_core::provider_usage::aggregate(records.clone(), &self.usage_accounts(), &self.usage_quotas());
         report.cache_savings = rally_core::provider_usage::cache_savings(&records, &prices);
-        let buckets = rally_core::provider_usage::daily(&records, since, now + 1, self.usage_timezone());
-        UsageView::new(report, buckets, records, prices)
+        // A single day is "Past 24h": a daily series would cut that window at local midnight and show a
+        // two-day slab, so the short range is bucketed per hour instead. Longer ranges stay daily.
+        let hourly = range <= 1;
+        let tz = self.usage_timezone();
+        let buckets = if hourly {
+            rally_core::provider_usage::hourly(&records, since, now + 1, tz)
+        } else {
+            rally_core::provider_usage::daily(&records, since, now + 1, tz)
+        };
+        UsageView::new(report, buckets, hourly, records, prices)
     }
 
     fn dialog_width(&self) -> usize {

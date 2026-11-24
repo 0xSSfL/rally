@@ -14,6 +14,7 @@ fn is_dispatchable(id: &str) -> bool {
         || input::INPUT.contains(&id)
         || id.starts_with("session.tab.select.")
         || id.starts_with("session.quick_switch.")
+        || id.starts_with("fleet.jump.")
 }
 
 /// Every `<leader>…` binding in the shipped table, as `(id, raw binding, parsed sequence)`.
@@ -206,5 +207,7 @@ fn help_scrolls_through_every_binding() {
 #[test]
 fn the_count_guard_matches_the_table() {
     // `keymap::tests::matching` asserts the same number; this keeps the failure message local.
-    assert_eq!(defs::DEFINITIONS.len(), 250);
+    // 245 upstream definitions plus `fleet.focus`, `fleet.refresh`, `session.import`,
+    // `provider.add`, `copy.mode` and the nine `fleet.jump.N` (`alt+1…9`).
+    assert_eq!(defs::DEFINITIONS.len(), 259);
 }

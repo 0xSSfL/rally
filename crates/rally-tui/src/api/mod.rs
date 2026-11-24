@@ -141,6 +141,28 @@ impl Client {
         self.json(self.loc(self.request(Method::GET, "/api/location"), dir)).await
     }
 
+    /// The server's own default location, without asking it about a directory from this machine.
+    /// Used after switching environments, where the launch directory may not exist on the peer.
+    pub async fn location_default(&self) -> anyhow::Result<LocationInfo> {
+        self.json(self.request(Method::GET, "/api/location")).await
+    }
+
+    // ---- rally extras: chat-history import (`/api/rally/*`) -----------------
+
+    /// The importable apps on the *server's* machine (`GET /api/rally/import/sources`).
+    ///
+    /// A peer running an older rally has no such route and answers `404`; the caller turns that into an upgrade
+    /// notice (`import::too_old_message`), so it must not be reported as a generic failure.
+    pub async fn rally_import_sources(&self) -> anyhow::Result<Vec<ImportSource>> {
+        let body: ImportSources = self.json(self.request(Method::GET, "/api/rally/import/sources")).await?;
+        Ok(body.sources)
+    }
+
+    /// Import `source` into the *server's* machine (`POST /api/rally/import`).
+    pub async fn rally_import(&self, source: &str) -> anyhow::Result<ImportSummary> {
+        self.json(self.request(Method::POST, "/api/rally/import").json(&json!({ "source": source }))).await
+    }
+
     pub async fn location_reload(&self) -> anyhow::Result<()> {
         self.empty(self.request(Method::POST, "/api/location/reload")).await
     }

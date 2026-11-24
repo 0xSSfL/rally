@@ -7,6 +7,7 @@ pub mod error;
 pub mod media;
 pub mod types;
 pub mod compile;
+pub mod images;
 pub mod response;
 pub mod route;
 pub mod protocols;

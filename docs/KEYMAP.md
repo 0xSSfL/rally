@@ -11,6 +11,7 @@ lists every binding, and `j`/`k`/`/` move and filter in it. Definitions live in
 |---|---|
 | `ctrl+x e` | Open the environment picker (`fleet.focus`) |
 | `ctrl+x shift+e` | Refresh the fleet (`fleet.refresh`) |
+| `alt+1` … `alt+9` | Jump to active chat 1–9 on any machine (`fleet.jump.N`) |
 
 The left rail is always on and shows the connected environment first, then
 every other machine with its open chats — so you can see other machines' agents
@@ -20,6 +21,22 @@ surface, with every machine, its status and chat count: `↑`/`↓` or `j`/`k` m
 that machine through the same path. New sessions come from `ctrl+x n`
 (`session.new`) or the command palette — the rail does not carry a
 `+ New session` row.
+
+`alt+1` … `alt+9` number the rail's active chats top to bottom, across every
+machine, and jump straight to the one you name — the keyboard twin of pointing
+at a rail row, without moving the cursor there first. A local chat opens in
+place; a remote one switches to its machine. If that machine cannot be reached
+from here (no switch path) you get a toast rather than a silent no-op, and a
+number past the end of the list is a toast too. `alt+N`, not `ctrl+N`:
+`ctrl+1…9` already select local tabs (`session.tab.select.N`), and the rail
+needs tabs on, so a second `ctrl+N` family would shadow them.
+
+Each environment remembers its own workspace — the tabs you left open, which
+chat was in front, the scroll position of each and any unsent draft — and
+switching back restores it, instead of landing on an empty Home. That state is
+in memory only; it is not written to disk. A remembered chat the new server
+does not have is dropped, so a switch never routes to an id that belongs to a
+different server.
 
 ## Sessions
 

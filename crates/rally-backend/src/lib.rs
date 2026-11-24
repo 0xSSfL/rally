@@ -12,6 +12,7 @@ pub mod locations;
 pub mod notify;
 pub mod persistent;
 pub mod plugins;
+pub mod rally_import;
 pub mod sessions;
 pub mod shells;
 pub mod stats;
@@ -66,6 +67,10 @@ pub async fn start(
     // binary is available), so the next server takes back the ones a restart handoff leaves running.
     let pty = engine.persistent().await.clone();
     engine.shell().attach_daemon(pty);
+    // `/api/rally/import/*` runs on this process, so the import reads *this* machine's history and writes *this*
+    // machine's database — which is what a TUI connected here expects, local or over the relay.
+    let mut opts = opts;
+    opts.rally = Some(rally_server::RallyApiRef(engine.clone()));
     let server = rally_server::serve(engine.clone() as Arc<dyn rally_server::Backend>, opts).await?;
     server.set_ready();
     start_v1_import(&engine);
@@ -161,7 +166,8 @@ fn start_v1_import(engine: &Engine) {
     importer.start(engine.app.db.clone(), engine.app.global.data.clone());
 }
 
-/// Build the router without binding (tests / embedding).
+/// Build the router without binding (tests / embedding). `/api/rally/*` is registered like [`start`] does, so a
+/// test can round-trip the import endpoints against a real engine.
 pub fn router(
     app: Arc<App>,
     runner: Option<Arc<rally_core::runner::Engine>>,
@@ -169,5 +175,7 @@ pub fn router(
 ) -> anyhow::Result<(axum::Router, rally_server::RouterHandle)> {
     let engine = engine(app, runner);
     plugins::install(&engine, opts);
-    rally_server::router(engine as Arc<dyn rally_server::Backend>, opts)
+    let mut opts = opts.clone();
+    opts.rally = Some(rally_server::RallyApiRef(engine.clone()));
+    rally_server::router(engine as Arc<dyn rally_server::Backend>, &opts)
 }

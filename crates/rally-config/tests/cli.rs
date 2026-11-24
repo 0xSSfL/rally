@@ -437,6 +437,8 @@ fn resolve_applies_defaults() {
     assert_eq!(resolved["cursor"], json!({ "style": "block", "blinking": true }));
     assert_eq!(resolved["session"], json!({ "new_location": "launch", "permissions": "prompt", "tps": true }));
     assert_eq!(resolved["attention"]["volume"], json!(0.4));
+    assert_eq!(resolved["attention"]["notifications"], json!(true));
+    assert_eq!(resolved["attention"]["sound"], json!(false));
     assert_eq!(resolved["keybinds"]["terminal.suspend"], json!("none"));
     assert!(resolved["keybinds"]["input.undo"].as_str().unwrap().starts_with("ctrl+z"));
     let auto = rally_config::cli::schema::resolve(&json!({}), true, Some("1"));

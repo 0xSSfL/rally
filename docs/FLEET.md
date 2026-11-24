@@ -92,7 +92,18 @@ The left rail shows the connected environment first, then every other machine
 with its chats, so you can see other machines' agents from your own machine.
 `ctrl+x e` opens the picker, the switching surface: `enter` there switches the
 client's endpoint, and the rail's first header becomes that machine's name.
-`enter` on a remote chat in the rail uses the same switch path.
+`enter` on a remote chat in the rail uses the same switch path. The switch
+adopts a directory the target machine reported (the chat being entered, else its
+newest chat, else the server's default location), so later requests — a new
+chat, `ctrl+x l`, the catalogs — never carry this machine's launch directory to a
+peer that does not have it.
+
+Each environment keeps its own workspace: the tabs you left open, which chat was
+in front, the scroll position of each and any unsent draft. Switching back
+restores all of it instead of landing on an empty Home, and a remembered chat the
+server no longer has is dropped rather than routed to — an id belongs to one
+machine's server, so a workspace is only ever restored for the environment it was
+saved from. The state is in memory: it is not written to disk.
 
 Keys (keyboard only, no mouse):
 
@@ -102,6 +113,7 @@ Keys (keyboard only, no mouse):
 | `up` / `down` or `j` / `k` | move the picker selection |
 | `enter` | switch the environment to the selected machine (current row just closes) |
 | `esc` | dismiss the picker without switching |
+| `alt+1` … `alt+9` | jump to active chat 1–9 on any machine |
 | `ctrl+x shift+e` / `R` | refresh the fleet |
 | `up` / `down` or `j` / `k` (rail) | move the rail's chat selection |
 | `enter` (rail) | open a local chat, or switch to a remote chat's machine |
@@ -109,6 +121,13 @@ Keys (keyboard only, no mouse):
 | `a` | approve the pending permission of the selected chat |
 | `A` | always-approve it |
 | `r` | reject |
+
+`alt+1…9` number the rail's active chats top to bottom, across every machine, and
+jump straight to the one you name — the keyboard twin of pointing at a rail row
+without moving the cursor there first. A local chat opens in place, a remote one
+switches to its machine. A number past the list, or a machine with no switch path,
+is a toast rather than a silent no-op. `alt+N` and not `ctrl+N`: `ctrl+1…9`
+already select local tabs, and the rail needs tabs on.
 
 ## Wire contract (frozen — both sides build against this)
 
@@ -141,7 +160,7 @@ pub enum Decision { Once, Always, Reject }
       "model": { "providerID": "100milionseek", "id": "deepseek-v4.1-flash-free" },
       "cost": 0.42,
       "tokens": { "input": 100, "output": 20, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
-      "time": { "created": 0, "updated": 0, "busy": 0, "idle": 0 },
+      "time": { "created": 0, "updated": 0, "busy": 0, "idle": 0, "viewed": 0 },
       "outcome": "succeeded",
       "directory": "/srv/app",
       "pending": [
@@ -165,6 +184,11 @@ Rules the implementation must hold:
   and do not draw it twice.
 - `pending` is `[]` when nothing waits; never omitted, so a client can distinguish
   "no permission" from "old peer".
+- `time.viewed` is the last time the user read the session, `0` when never. It is what lets a
+  client tell a finished-and-read chat from a finished-and-unread one; both are numbers, like
+  `busy` and `idle`, so a comparison needs no null checks. An older peer sends no `viewed` at
+  all, which a client reads as `null` — "cannot tell" — and treats as unread, so a finished
+  chat does not vanish off a newer client's rail just because the peer is old.
 - `Fleet` on an old relay/peer that does not know the op returns a normal `ok:false`
   error string; the client shows the machine as "too old", never as empty.
 - `Reply` answers `{ "ok": true }`, or `ok:false` with the permission layer's error
@@ -267,7 +291,12 @@ Enable the machine source in `~/.config/rally/cli.json`:
 ```
 
 The left rail then shows the connected environment first, then every other machine
-with its open chats. Rows carry real state, not scraped text:
+with its **active** chats. A chat is active when a turn is running, something waits on
+you (an approval or a question), it finished and has not been read, or it is a local
+chat open in a tab here; a finished-and-read chat is history and leaves the rail. A
+machine with nothing active gets no header under `agents`, and if no machine has
+anything active the `agents` heading is omitted entirely — the `environments` list
+always stays, because that is how you switch. Rows carry real state, not scraped text:
 
 | Indicator | Meaning | Source |
 |---|---|---|
@@ -276,6 +305,26 @@ with its open chats. Rows carry real state, not scraped text:
 | question | the agent asked something | pending form |
 | done / failed | the last turn finished | `idle_outcome` |
 | unread | finished since you last looked | `time_idle` > `time_viewed` |
+
+Each chat draws its title, then — on a line of its own under the title — its model and
+cost (`deepseek-v4.1-flash-free · $0.42`), muted and indented to the title's column.
+That line is context, never a selection: the arrow keys and the mouse both go to the
+chat above it, and it is omitted when the peer reported neither.
+
+The rail sizes itself to its content: the default width is the longest visible line
+(machine names, headings, titles, model sublines) plus its margins, so a quiet fleet is
+narrow and a chat with a long title gets the room it needs. It never goes below 22
+columns and never past 72 or `terminal − 44`, so the transcript keeps a readable minimum.
+Dragging the handle stores a width of your own and stops the auto-sizing; double-clicking
+the handle returns to auto. The mode is remembered in the `layout` keyed store alongside
+`verticalTabsWidth`, so it survives a restart.
+
+Rows that need you or finish also raise a **desktop notification** for the other machine's chat
+("rally · `<machine>` · `<chat>`"), using the same `attention.notifications` setting as local
+sessions. `attention.remote` (default `true`) turns the cross-machine half off; alerts only fire on a
+transition between two fleet polls, so the first snapshot does not ring for every chat at once. Setup
+and the terminal/sound requirements are in
+[Notifications and sounds](USAGE.md#notifications-and-sounds).
 
 The centered `ctrl+x e` picker lists the same machines, one row each with status
 and chat count; it is the switching surface. Keys, all keyboard:

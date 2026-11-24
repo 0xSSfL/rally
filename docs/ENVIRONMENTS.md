@@ -123,16 +123,19 @@ Online-first, then by name; `*` marks this machine's own devices.
 ## The environment rail and picker (TUI)
 
 The **left rail is always on** and shows the environment you are connected to
-first, then every other machine from the fleet snapshot with its agents' chats
-beneath it. So while you work on your local machine you can still see the
+first, then every other machine from the fleet snapshot with its agents' **active**
+chats beneath it. So while you work on your local machine you can still see the
 other machines' agents and chats at a glance. The first header names where you
 are (the machine's name after a switch, or "this machine" locally); every other
-machine gets its own header and its open agent chats. Each chat carries a
-status dot — `!` waiting for an approval, `?` waiting for an answer, the busy
-spinner while a turn runs, `✗` a failed chat, `•` a finished one, `·` idle —
-and shows its title plus the model and cost when the peer reported them. There
-is no `+ New session` row — start new chats with `ctrl+x n` (`session.new`) or
-the command palette.
+machine gets its own header and its active agent chats. A chat is active when a
+turn is running, an approval or a question waits, it finished and has not been
+read, or it is a local chat open in a tab here — a finished-and-read chat is
+history and is not drawn. Each chat carries a status dot — `!` waiting for an
+approval, `?` waiting for an answer, the busy spinner while a turn runs, `✗` a
+failed chat, `•` a finished one, `·` idle — and shows its title, with its model
+and cost (`deepseek-v4.1-flash-free · $0.42`) on a muted line of its own beneath
+the title. There is no `+ New session` row — start new chats with `ctrl+x n`
+(`session.new`) or the command palette.
 
 **`ctrl+x e` opens the centered environment picker**, the switching surface.
 Enable the machine source
@@ -143,17 +146,25 @@ in `~/.config/rally/cli.json`:
 ```
 
 It is independent of the tab layout; the **rail** needs a wide-enough terminal —
-at least 74 columns, its preferred 30 beside 44 of content
+at least 74 columns, the rail's preferred 30 beside 44 of content
 (`crates/rally-tui/src/app/fleet.rs`, `fleet_rail()`). Below that the rail stays
 hidden. The `ctrl+x e` picker is a centered modal and is **not** width-gated:
 it works in any window size, exactly like `ctrl+p`.
 
+The rail is not a fixed 30 columns: it fits the longest line it draws (machine
+names, headings, chat titles, model sublines), with a floor of 22 columns and a
+ceiling of 72 or the terminal minus 44, so the transcript always keeps a readable
+minimum. Dragging its right edge stores a width of your own and stops the fitting;
+double-clicking the edge returns to it. The choice is remembered in the `layout`
+keyed store with `verticalTabsWidth`.
+
 `ctrl+x e` (`fleet.focus`) opens a centered **Select environment** dialog. One
 row per machine: the connected environment first, then every machine in the
 fleet snapshot, each showing its status (`current`, `online`, `offline`, or the
-error reason such as `too old`) and its chat count. A machine that cannot be
-reached keeps its own row with the reason beside it — a failing machine never
-blanks the rest.
+error reason such as `too old`) and its chat count — the machine's real total
+with the active figure beside it (`online · 12 chats · 3 active`), so the number
+reconciles with the shorter rail. A machine that cannot be reached keeps its own
+row with the reason beside it — a failing machine never blanks the rest.
 
 - `↑`/`↓` or `j`/`k` move the selection.
 - `enter` switches the whole app to that machine's environment — the session
@@ -171,7 +182,18 @@ The picker remains the dedicated switching surface.
 A switch replaces the data as well as the endpoint: sessions, tabs, transcripts
 and per-session view state from the machine you left are dropped, then the new
 machine's session list is fetched (`Client::session_list`, following cursors so
-a large fleet is not cut at the server's default page size) into the store. The
+a large fleet is not cut at the server's default page size) into the store.
+
+A switch also replaces the **directory**: the launch directory belongs to the
+machine running the TUI, and sending it to a peer that does not have it makes
+`ctrl+x l`, a new chat and the catalogs answer `404 LocationNotFoundError`. The
+app therefore adopts a path the target reported — the folder of the chat being
+entered, else of its newest chat (`App::switch_directory`) — and re-reads the
+location and catalogs there. A machine with no chats is asked for its own
+default location (`Client::location_default`, no directory parameter). Switching
+back to this machine keeps the launch directory, which is already local. As a
+last resort, if a scoped location lookup still fails, `ctrl+x l` lists every
+project on that machine instead of showing "Could not load sessions.". The
 rail's `agents` section and `ctrl+x l` therefore show the machine you switched
 to, and no stale session id can be opened. The relay still lists your own device
 as a remote entry after the switch; the rail skips the environment row matching
@@ -188,16 +210,21 @@ order:
  ● this machine            ●  the environment this TUI is connected to
  ▾ scraping                ▾  another machine, `enter` switches to it
  agents ─────────────────────
-   this machine               chats of the connected environment
-   · TUI
-   · GUI
-   scraping                   chats of each other machine
+   this machine               active chats of the connected environment
+   · TUI                      (the model line sits under each title)
+     claude-sonnet · $0.12
+   scraping                   active chats of each other machine
    ✗ 13-provider …
    • Fix the Reswip Deploy
 ```
 
-Arrow keys move through environments *and* chats (headings are never
-selectable), so an environment is switched to directly with `enter` — no round
+Only *active* chats are listed: a turn running, something waiting on you, a finish you
+have not read, or a local chat open in a tab. A machine with none gets no header under
+`agents`, and if no machine has any, the `agents` heading is omitted and only the
+`environments` list remains.
+
+Arrow keys move through environments *and* chats (headings and the model sublines are
+never selectable), so an environment is switched to directly with `enter` — no round
 trip through `ctrl+x e` needed — while `enter` on a chat opens it (this machine)
 or switches to that machine. `ctrl+x e` still opens the centered picker.
 

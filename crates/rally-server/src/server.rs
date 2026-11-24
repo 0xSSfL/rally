@@ -22,6 +22,19 @@ use crate::webui::{WebUi, WebUiSource};
 /// First port tried when no port is given.
 pub const DEFAULT_PORT: u16 = 4096;
 
+/// A [`RallyApi`](crate::rally_api::RallyApi) implementation in [`ServerOptions`].
+///
+/// `Arc<dyn Trait>` is not `Debug`, and `ServerOptions` is `Debug + Clone`, so the reference is wrapped and its
+/// `Debug` impl names the type instead of the value.
+#[derive(Clone)]
+pub struct RallyApiRef(pub Arc<dyn crate::rally_api::RallyApi>);
+
+impl std::fmt::Debug for RallyApiRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RallyApi")
+    }
+}
+
 /// Server configuration.
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -45,6 +58,8 @@ pub struct ServerOptions {
     pub web_ui: Option<WebUiSource>,
     /// Start in the `ready` state (otherwise call [`RunningServer::set_ready`]).
     pub ready: bool,
+    /// rally's own API extras behind `/api/rally/*` ([`crate::rally_api`]); `None` answers them `501`.
+    pub rally: Option<RallyApiRef>,
 }
 
 impl Default for ServerOptions {
@@ -59,6 +74,7 @@ impl Default for ServerOptions {
             cwd: None,
             web_ui: None,
             ready: false,
+            rally: None,
         }
     }
 }
@@ -332,7 +348,11 @@ fn make_app(backend: Arc<dyn Backend>, opts: &ServerOptions) -> anyhow::Result<A
         None => None,
     };
     let password = opts.password.clone().filter(|p| !p.is_empty());
-    Ok(App::new(backend, Arc::new(meta), Auth::new(password), opts.cors.clone(), web_ui))
+    let mut app = App::new(backend, Arc::new(meta), Auth::new(password), opts.cors.clone(), web_ui);
+    if let Some(rally) = &opts.rally {
+        app.set_rally(rally.0.clone());
+    }
+    Ok(app)
 }
 
 /// Bind the listener and start serving. The server answers immediately (readiness-gated:

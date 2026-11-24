@@ -6,6 +6,7 @@ use super::tests::{app, render};
 use super::*;
 use crate::keymap::Stroke;
 use crate::store::{Catalog, Effect};
+use crate::ui::dialog::Body;
 use serde_json::json;
 
 fn contains(lines: &[String], needle: &str) -> bool {
@@ -163,10 +164,17 @@ fn usage_dashboard_shows_every_provider_and_the_limits_view() {
     a.run_command("usage.show", None);
     let lines = render(&mut a, 120, 40);
     let joined = lines.join("\n");
-    // A single large dashboard with the analytics chrome.
-    for label in ["All providers", "All accounts", "Past 24h", "7 days", "30 days", "90 days", "Cost", "Tokens", "Limits", "Daily processed tokens", "Processed tokens", "Cached input", "Uncached input", "Cache savings", "Tokens by type", "Breakdown", "Model", "Day"] {
+    // A single large dashboard with the analytics chrome. The default range is "Past 24h", which is an
+    // hourly series; the day ranges switch to "Daily processed tokens".
+    for label in ["All providers", "All accounts", "Past 24h", "7 days", "30 days", "90 days", "Cost", "Tokens", "Limits", "Hourly processed tokens", "Processed tokens", "Cached input", "Uncached input", "Cache savings", "Tokens by type", "Breakdown", "Model", "Hour"] {
         assert!(contains(&lines, label), "missing {label}: {joined}");
     }
+    // The day ranges are bucketed per day, so their toggle says Day again.
+    a.on_key(Stroke::key("2"));
+    let days = render(&mut a, 120, 40);
+    assert!(contains(&days, "Day"), "{}", days.join("\n"));
+    assert!(contains(&days, "Daily processed tokens"), "{}", days.join("\n"));
+    a.on_key(Stroke::key("1"));
     assert!(!joined.contains("All environments"), "the header must not promise a dimension the data lacks: {joined}");
     assert!(contains(&lines, "OpenCode Console") && contains(&lines, "Anthropic"), "{joined}");
     // The status bar also prints `$6.50` (the open session's cost), so assert the totals inside
@@ -293,6 +301,106 @@ fn the_usage_dashboard_cycles_the_provider_and_account_filters() {
     assert!(contains(&lines, "All providers ▾ / All accounts ▾"), "{joined}");
     let view = dashboard(&lines);
     assert!(view.contains("$6.50") && view.contains("$2.50"), "{view}");
+}
+
+#[test]
+fn the_breakdown_cost_column_shows_cost_in_tokens_mode() {
+    // The defect: in Tokens mode the COST column printed the token count with a `$` in front
+    // (`$1500.00` for a 1.5k-token row). It must print the row's real cost, always.
+    let (mut a, _) = console_app(true);
+    a.run_command("usage.show", None);
+    let lines = render(&mut a, 120, 40);
+    let view = dashboard(&lines);
+    assert!(view.contains("$6.50") && view.contains("$2.50"), "the rows keep their real cost: {view}");
+    assert!(!view.contains("$1500.00") && !view.contains("$1.5k") && !view.contains("$1700.00"), "no token count in the cost column: {view}");
+    assert!(view.contains("1.5k") && view.contains("500"), "the token column still holds tokens: {view}");
+    // Cost mode prints the same numbers; only the sort and the share basis change.
+    a.on_key(Stroke::key("tab"));
+    a.on_key(Stroke::key("tab"));
+    let lines = render(&mut a, 120, 40);
+    let view = dashboard(&lines);
+    assert!(view.contains("$6.50") && view.contains("$2.50"), "{view}");
+    // The day view keeps cost in the cost column as well.
+    a.on_key(Stroke::key("d"));
+    let lines = render(&mut a, 120, 40);
+    let view = dashboard(&lines);
+    assert!(view.contains("$6.50") && view.contains("$2.50"), "{view}");
+    assert!(!view.contains("$1500.00"), "{view}");
+}
+
+/// `(hourly, bucket labels)` of the open dashboard, copied out of the dialog body.
+fn series_of(a: &App) -> (bool, Vec<String>) {
+    match a.dialogs.last().map(|d| &d.body) {
+        Some(Body::Usage(v)) => (v.hourly, v.buckets.iter().map(|b| b.date.clone()).collect()),
+        _ => panic!("no usage dialog open"),
+    }
+}
+
+#[test]
+fn the_24h_range_is_bucketed_per_hour_and_longer_ranges_per_day() {
+    let (mut a, _) = console_app(true);
+    // A second session two hours back, still inside the 24h window.
+    let now = now_ms();
+    a.store.remember(SessionInfo {
+        id: "ses_earlier_today".into(),
+        title: Some("Earlier".into()),
+        model: Some(ModelRef { id: "claude-sonnet".into(), provider_id: "anthropic".into(), variant: None }),
+        cost: 0.5,
+        tokens: TokenUsage { input: 300.0, output: 20.0, ..Default::default() },
+        time: SessionTime { created: now - 2 * 3_600_000, updated: now - 2 * 3_600_000, ..Default::default() },
+        location: LocationRef { directory: "/work/proj".into(), workspace_id: None },
+        ..Default::default()
+    });
+    a.run_command("usage.show", None);
+    let (hourly, labels) = series_of(&a);
+    assert!(hourly, "Past 24h is an hourly series");
+    assert!(labels.len() > 1 && labels.len() <= 25, "one bucket per hour of the window: {labels:?}");
+    assert!(labels.iter().all(|l| l.len() == 16 && l.ends_with(":00")), "{labels:?}");
+    // A 7-day range goes back to daily buckets.
+    a.on_key(Stroke::key("2"));
+    let (hourly, labels) = series_of(&a);
+    assert!(!hourly);
+    assert!(labels.len() >= 7 && labels.len() <= 8, "{labels:?}");
+    assert!(labels.iter().all(|l| l.len() == 10), "{labels:?}");
+}
+
+#[test]
+fn an_unpriced_model_makes_the_cache_saving_unknown_not_zero() {
+    let (mut a, _) = console_app(true);
+    let cached = |id: &str| SessionInfo {
+        id: id.into(),
+        title: Some("cached".into()),
+        model: Some(ModelRef { id: "gpt-5.6-sol".into(), provider_id: "opencode".into(), variant: None }),
+        cost: 0.0,
+        tokens: TokenUsage { input: 10.0, cache: CacheUsage { read: 1_000_000.0, write: 0.0 }, ..Default::default() },
+        time: SessionTime { created: now_ms(), updated: now_ms(), ..Default::default() },
+        location: LocationRef { directory: "/work/proj".into(), workspace_id: None },
+        ..Default::default()
+    };
+    a.store.remember(cached("ses_cached"));
+    // A model with no price at all cannot be priced: the saving is unknown (`—`), never `$0.00`.
+    a.store.location_mut("/work/proj").models = Some(vec![ModelInfo { id: "gpt-5.6-sol".into(), provider_id: "opencode".into(), name: "GPT 5.6 Sol".into(), cost: vec![], ..Default::default() }]);
+    a.run_command("usage.show", None);
+    // The value sits on the line under the `Cache savings` label; read that line alone so another
+    // column's `$` value cannot satisfy the assertion.
+    let savings = |lines: &[String]| {
+        let i = lines.iter().position(|l| l.contains("Cache savings")).unwrap_or_else(|| panic!("no strip:\n{}", lines.join("\n")));
+        // The labels share a row and their values the row under it; cache savings is the last column.
+        lines[i + 1].split_whitespace().last().unwrap_or("").to_string()
+    };
+    let lines = render(&mut a, 120, 40);
+    assert_ne!(savings(&lines), "$0.00", "an unpriced model must not report zero savings");
+    // A free model (a declared zero price) honestly saves $0.00.
+    a.store.location_mut("/work/proj").models = Some(vec![ModelInfo {
+        id: "gpt-5.6-sol".into(),
+        provider_id: "opencode".into(),
+        name: "GPT 5.6 Sol".into(),
+        cost: vec![ModelCost { input: 0.0, output: 0.0 }],
+        ..Default::default()
+    }]);
+    a.refresh_usage_dialog();
+    let lines = render(&mut a, 120, 40);
+    assert_eq!(savings(&lines), "$0.00", "a free model honestly saves nothing");
 }
 
 #[test]
@@ -438,4 +546,31 @@ fn toast_click_runs_its_action() {
     a.on_click(hit.1);
     assert!(a.toast.is_none());
     assert_eq!(a.dialogs.last().map(|d| d.purpose.as_str()), Some(super::usage::PURPOSE));
+}
+
+#[test]
+fn the_usage_price_table_never_invents_a_cache_price() {
+    // Defect 4: the dashboard said "Cache savings $0.00" for 13M cached tokens on
+    // `deepseek-v4.1-flash-free`. Two different situations must not look the same:
+    let (mut a, _) = console_app(false);
+    let json = |cost: serde_json::Value| -> ModelInfo {
+        serde_json::from_value(json!({
+            "id": "m", "modelID": "m", "providerID": "hms3", "name": "M",
+            "cost": cost, "limit": {"context": 1000000, "output": 64000}
+        }))
+        .unwrap()
+    };
+    // A model the catalog calls free (a declared zero price) is priced at zero, honestly.
+    a.store.location_mut("/work/proj").models = Some(vec![json(json!([{"input": 0, "output": 0, "cache": {"read": 0, "write": 0}}]))]);
+    let prices = a.usage_prices();
+    let free = prices.get("hms3/m").expect("a free model is priced");
+    assert_eq!((free.input, free.cache_read), (0.0, 0.0));
+    // A paid model whose cache-read price the TUI's compact `ModelCost` drops must not be treated as
+    // `input − 0` (that would claim the whole input price as saved). It is left out, so the figure
+    // reads `—` (unknown) rather than a made-up number.
+    a.store.location_mut("/work/proj").models = Some(vec![json(json!([{"input": 0.12, "output": 0.48, "cache": {"read": 0.0024, "write": 0}}]))]);
+    assert!(a.usage_prices().get("hms3/m").is_none(), "no invented cache price");
+    // A model with no cost entry at all is unknown too.
+    a.store.location_mut("/work/proj").models = Some(vec![json(json!([]))]);
+    assert!(a.usage_prices().is_empty());
 }

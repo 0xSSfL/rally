@@ -11,6 +11,7 @@ covers what's specific to rally.
 - [Your other machines](#your-other-machines)
 - [Sharing a project with another machine](#sharing-a-project-with-another-machine)
 - [Reading another machine's chats](#reading-another-machines-chats)
+- [Notifications and sounds](#notifications-and-sounds)
 - [The background service](#the-background-service)
 - [Try it safely](#try-it-safely)
 - [Environment variables](#environment-variables)
@@ -85,6 +86,35 @@ format, so an existing config can be copied in as-is:
 `opencode.json` / `opencode.jsonc` in the same directory, in project directories and inside `.opencode/` directories
 are still read as **fallbacks**, so upstream-format configs keep working. rally never writes back to them; all edits
 go to `rally.json`. As before, a project file outranks the global one and `.jsonc` outranks `.json` within a directory.
+
+### One compatibility knob rally adds: `maxImages`
+
+A session replays its whole history every turn, so a provider that enforces a hard per-request image limit answers
+`400 too_many_images` ("At most 8 images per request") on *every* turn once the transcript holds more screenshots
+than it allows — the session wedges permanently. rally bounds the images one request carries: the oldest are
+replaced with `[image omitted: <file>]` (named, so the model knows what it lost and can read it again) and the
+newest are kept.
+
+A model that declares nothing gets the conservative default, `8` (`DEFAULT_MAX_IMAGES` in
+`crates/rally-ai/src/images.rs` — the strictest limit seen in the wild). Raise it for a provider that allows more:
+
+```jsonc
+// ~/.config/rally/rally.json
+{
+  "providers": {
+    "my-endpoint": {
+      "models": {
+        "my-vision-model": { "compatibility": { "maxImages": 32 } }
+      }
+    }
+  }
+}
+```
+
+`maxImages` may be set on a provider's `compatibility` too, where its models inherit it. `0` elides every image.
+`/compact` also clears a wedged session, since it summarises the images away — but the cap is what stops the wedge
+from happening at all. This is a deliberate difference from upstream, which has no such bound
+([details](COMPATIBILITY.md)).
 
 ## Usage
 
@@ -303,6 +333,55 @@ If this machine runs the background service (`rally service status`), its own `r
 same device queue and can ack the reply first. The command warns about this up front; if a request times out,
 run `rally service stop` and try again.
 
+
+## Notifications and sounds
+
+The TUI raises a desktop notification when a session needs you: a permission request, a question, a
+finished turn, or an error. It is **on by default**; `/settings` → **Alerts** (or `cli.json`) changes it:
+
+```json
+{
+  "attention": {
+    "notifications": true,      // desktop notifications (default: true)
+    "remote": true,             // also alert for chats on other machines (default: true)
+    "sound": false,             // attention sounds (default: false, opt-in)
+    "volume": 0.4               // 0..1, used by the sound players (default: 0.4)
+  }
+}
+```
+
+| Key | Default | What it does |
+|---|---|---|
+| `attention.notifications` | `true` | Raise a terminal desktop notification |
+| `attention.remote` | `true` | Include the fleet's other machines (`tabs.fleet`), not only local sessions |
+| `attention.sound` | `false` | Play a sound instead of staying silent |
+| `attention.volume` | `0.4` | Volume for the sound players, `0`–`1` |
+
+A notification is written to the terminal as **OSC 777** (`\e]777;notify;title;message\a`) plus **OSC 9**
+(`\e]9;message\a`), which is what rxvt, foot, ghostty, WezTerm, iTerm2, kitty and most desktop terminals
+understand. A terminal that understands neither shows nothing but is not harmed — one that also ignores OSC
+silently drops the sequence. On Linux, GNOME Terminal and several others route these to the desktop
+notification daemon; in a bare `screen`/`tmux` session the notification goes to the multiplexer's owner, which
+may or may not forward it. `terminal-features` / `allow-passthrough` (tmux) or enabling OSC passthrough in
+your emulator makes it arrive.
+
+Notifications are suppressed while the terminal is **known** to be focused, so a window you are looking at
+does not beep at you. Focus reporting (`CSI ?1004h`) is not universal: tmux only forwards it with
+`set -g focus-events on`, and some emulators never send it. When rally has not been told anything it treats
+the focus as *unknown* and notifies anyway, so a terminal without focus reporting still works.
+
+Sound is deliberately **opt-in** and needs a player on `PATH`:
+
+- macOS: `afplay`
+- Linux: `paplay` (PulseAudio/PipeWire), then `ffplay`, then `aplay` — the first one found is used
+- None found: rally falls back to the terminal bell (`\a`)
+
+`attention.sounds.<kind>` (with `attention.sounds.default` as the fallback) points at a file for a specific
+kind: `question`, `permission`, `error`, `done`, `subagent_done`. A subagent session never raises a desktop
+notification; it shows up only in the rail and the transcript.
+
+The whole feature is also a built-in plugin: `/plugins` → `opencode.notifications` turns it off for the
+running TUI without touching the config file.
 
 ## The background service
 

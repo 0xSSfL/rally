@@ -59,14 +59,15 @@ pub struct UsageRecord {
     pub cost: f64,
 }
 
-/// One day of processed tokens. Days with no activity are still present so a chart's x-axis is continuous.
+/// One bucket of processed tokens: a local day ([`daily`]) or a local hour ([`hourly`]). Buckets with
+/// no activity are still present so a chart's x-axis is continuous.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DayBucket {
-    /// `YYYY-MM-DD` in the selected timezone.
+    /// `YYYY-MM-DD` for a day, `YYYY-MM-DD HH:00` for an hour, in the selected timezone.
     pub date: String,
-    /// Epoch ms of local midnight.
+    /// Epoch ms of the local day (or hour) start.
     pub start: i64,
-    /// Epoch ms of the next local midnight (or the range end).
+    /// Epoch ms of the next local day (or hour) start, or the range end for the last bucket.
     pub end: i64,
     pub sessions: u64,
     pub tokens: TokenTotals,
@@ -473,9 +474,9 @@ pub fn daily(records: &[UsageRecord], from: i64, to: i64, tz: chrono_tz::Tz) -> 
     if from >= to {
         return vec![];
     }
-    let date_of = |ms: i64| tz.timestamp_millis_opt(ms).single().map(|d| d.date_naive());
-    let Some(first) = date_of(from) else { return vec![] };
-    let Some(last) = date_of(to.saturating_sub(1)) else { return vec![] };
+    let local = |ms: i64| tz.timestamp_millis_opt(ms).single();
+    let Some(first) = local(from).map(|d| d.date_naive()) else { return vec![] };
+    let Some(last) = local(to.saturating_sub(1)).map(|d| d.date_naive()) else { return vec![] };
     let midnight = |day: chrono::NaiveDate| -> Option<i64> {
         tz.from_local_datetime(&day.and_hms_opt(0, 0, 0)?).single().map(|d| d.timestamp_millis())
     };
@@ -494,21 +495,66 @@ pub fn daily(records: &[UsageRecord], from: i64, to: i64, tz: chrono_tz::Tz) -> 
         });
         day += Duration::days(1);
     }
-    let mut sessions_by_day: Vec<std::collections::HashSet<String>> = buckets.iter().map(|_| Default::default()).collect();
+    fill(&mut buckets, records, from, to);
+    buckets
+}
+
+/// Bucket records into one entry per local hour, including empty hours, for a short range (the TUI's
+/// "Past 24h"). Same timezone convention as [`daily`]: the window is floored to a local hour boundary and
+/// every bucket covers one wall-clock hour, keyed `YYYY-MM-DD HH:00`, so the axis reads `14:00`. Days with a
+/// DST change simply hold 23 or 25 buckets; the labels stay local.
+pub fn hourly(records: &[UsageRecord], from: i64, to: i64, tz: chrono_tz::Tz) -> Vec<DayBucket> {
+    use chrono::{Datelike, TimeZone, Timelike};
+    const HOUR: i64 = 3_600_000;
+    if from >= to {
+        return vec![];
+    }
+    // Floor `from` to the start of its local hour; when the local hour does not exist (a DST jump), keep
+    // the raw instant so the series still starts at `from`.
+    let start = tz
+        .timestamp_millis_opt(from)
+        .single()
+        .and_then(|d| d.with_minute(0)?.with_second(0)?.with_nanosecond(0))
+        .and_then(|d| tz.from_local_datetime(&d.naive_local()).single())
+        .map(|d| d.timestamp_millis())
+        .unwrap_or(from);
+    let mut buckets: Vec<DayBucket> = Vec::new();
+    let mut at = start;
+    while at < to {
+        let end = (at + HOUR).min(to);
+        let label = tz
+            .timestamp_millis_opt(at)
+            .single()
+            .map(|d| format!("{:04}-{:02}-{:02} {:02}:00", d.year(), d.month(), d.day(), d.hour()))
+            .unwrap_or_else(|| at.to_string());
+        buckets.push(DayBucket { date: label, start: at, end, sessions: 0, tokens: TokenTotals::default(), cost: 0.0 });
+        at += HOUR;
+    }
+    fill(&mut buckets, records, from, to);
+    buckets
+}
+
+/// Sum `records` into contiguous, ordered `buckets` (a binary search on `start`); a record outside every
+/// bucket is dropped. Shared by [`daily`] and [`hourly`] so both count sessions the same way.
+fn fill(buckets: &mut [DayBucket], records: &[UsageRecord], from: i64, to: i64) {
+    use std::collections::HashSet;
+    let mut sessions: Vec<HashSet<&str>> = buckets.iter().map(|_| HashSet::new()).collect();
     for r in records {
         if r.time_created < from || r.time_created >= to {
             continue;
         }
-        let Some(date) = date_of(r.time_created) else { continue };
-        let Some(i) = buckets.iter().position(|b| b.date == date.format("%Y-%m-%d").to_string()) else { continue };
-        buckets[i].tokens.add(&r.tokens);
-        buckets[i].cost += r.cost;
-        sessions_by_day[i].insert(r.session_id.clone());
+        let i = buckets.partition_point(|b| b.start <= r.time_created);
+        let Some(bucket) = i.checked_sub(1).and_then(|i| buckets.get_mut(i)) else { continue };
+        if r.time_created >= bucket.end {
+            continue;
+        }
+        bucket.tokens.add(&r.tokens);
+        bucket.cost += r.cost;
+        sessions[i - 1].insert(r.session_id.as_str());
     }
-    for (b, ids) in buckets.iter_mut().zip(sessions_by_day) {
+    for (b, ids) in buckets.iter_mut().zip(sessions) {
         b.sessions = ids.len() as u64;
     }
-    buckets
 }
 
 /// The tightest Console budget that still has money left, else the Go allowance with the least remaining.
@@ -809,6 +855,68 @@ mod tests {
         assert_eq!(buckets[2].tokens.input, 50);
         assert!((buckets[2].cost - 0.5).abs() < 1e-12);
         assert_eq!(buckets[0].end, buckets[1].start);
+    }
+
+    #[test]
+    fn hourly_buckets_cover_each_hour_contiguously_and_label_the_clock() {
+        use chrono::TimeZone;
+        let tz: chrono_tz::Tz = "UTC".parse().unwrap();
+        let hour = 3_600_000;
+        // 24 whole hours ending at 2026-11-23 12:00 UTC, floored to 11-22 12:00.
+        let to = tz.with_ymd_and_hms(2026, 11, 23, 12, 0, 0).unwrap().timestamp_millis();
+        let from = to - 24 * hour;
+        let mut hit = rec("hms3", "deepseek-v4.1-flash-free", "s1", 100, 10, 0.0);
+        hit.time_created = from + 3 * hour + 60_000;
+        let mut later = rec("hms3", "deepseek-v4.1-flash-free", "s1", 50, 5, 0.0);
+        later.time_created = from + 3 * hour + 120_000;
+        let buckets = hourly(&[hit, later], from, to, tz);
+        assert_eq!(buckets.len(), 24, "one bucket per hour of the window");
+        assert_eq!(buckets.first().unwrap().date, "2026-11-22 12:00");
+        assert_eq!(buckets[3].date, "2026-11-22 15:00", "labels read as a clock time");
+        assert_eq!(buckets.last().unwrap().date, "2026-11-23 11:00");
+        // Contiguous: every end is the next start, and the last end is the range end.
+        for pair in buckets.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+        }
+        assert_eq!(buckets.last().unwrap().end, to);
+        assert_eq!(buckets[3].tokens.input, 150, "both rows land in their local hour");
+        assert_eq!(buckets[3].sessions, 1, "one session counted once");
+        assert!(buckets[2].tokens.total() == 0 && buckets[4].tokens.total() == 0, "empty hours stay in the series");
+        // A window shorter than a day is still cut at the hour, never at local midnight.
+        assert!(hourly(&[], from, from, tz).is_empty());
+    }
+
+    #[test]
+    fn hourly_buckets_use_the_local_clock_in_a_non_utc_timezone() {
+        use chrono::TimeZone;
+        let tz: chrono_tz::Tz = "Europe/Berlin".parse().unwrap();
+        let hour = 3_600_000;
+        let to = tz.with_ymd_and_hms(2026, 11, 23, 12, 0, 0).unwrap().timestamp_millis();
+        let from = to - 6 * hour;
+        let buckets = hourly(&[], from, to, tz);
+        assert_eq!(buckets.len(), 6);
+        assert_eq!(buckets[0].date, "2026-11-23 06:00", "local hour, not UTC");
+        assert_eq!(buckets[5].date, "2026-11-23 11:00");
+    }
+
+    #[test]
+    fn filter_provider_rebuckets_an_hourly_series_too() {
+        let accounts = vec![account("hms1", &["Acme"]), account("hms3", &["personal"])];
+        let mut a = rec("hms1", "deepseek-v4.1-flash-free", "s1", 100, 0, 0.0);
+        a.time_created = 1_000;
+        let mut b = rec("hms3", "deepseek-v4.1-flash-free", "s2", 50, 0, 0.0);
+        b.time_created = 2_000;
+        let report = aggregate(vec![a.clone(), b.clone()], &accounts, &HashMap::new());
+        let buckets = vec![
+            DayBucket { date: "2026-11-22 23:00".into(), start: 0, end: 1_500, sessions: 1, tokens: a.tokens, cost: a.cost },
+            DayBucket { date: "2026-11-23 00:00".into(), start: 1_500, end: 3_000, sessions: 1, tokens: b.tokens, cost: b.cost },
+        ];
+        let (filtered, hours) = filter_usage(&report, &buckets, &[a, b], Some("hms1"), None);
+        assert_eq!(filtered.tokens.input, 100);
+        assert_eq!(hours.len(), 2, "an hourly series keeps its hours");
+        assert_eq!(hours[0].tokens.input, 100);
+        assert_eq!(hours[1].tokens.total(), 0);
+        assert_eq!(hours[0].date, "2026-11-22 23:00");
     }
 
     #[test]

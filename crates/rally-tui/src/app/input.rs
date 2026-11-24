@@ -342,6 +342,11 @@ impl App {
             for i in 1..=9 {
                 ids.push(Box::leak(format!("session.quick_switch.{i}").into_boxed_str()));
             }
+            // `alt+N`: the Nth active chat on any machine (`fleet.jump.N`). Synthesized like the
+            // tab-select family, so the nine ids need no registry of their own.
+            for i in 1..=9 {
+                ids.push(Box::leak(format!("fleet.jump.{i}").into_boxed_str()));
+            }
             if self.prompt_active() {
                 ids.extend_from_slice(INPUT);
             }
@@ -541,6 +546,7 @@ impl App {
             }
             _ if id.starts_with("session.tab.select.") => self.config.tabs_enabled() && self.run_command(id, None),
             _ if id.starts_with("session.quick_switch.") => !self.config.tabs_enabled() && self.run_command(id, None),
+            _ if id.starts_with("fleet.jump.") => self.run_command(id, None),
             _ => self.run_command(id, None),
         }
     }
@@ -1249,7 +1255,7 @@ impl App {
         let mut entry = self.editor.info();
         entry.mode = Some(if shell { "shell".into() } else { "normal".into() });
         let (files, agents, skills) = self.editor.api_parts();
-        let files = crate::util::paths::prompt_files_for_server(files, self.opts.local_server);
+        let files = crate::util::paths::prompt_files_for_server(files, self.on_this_machine());
         self.history.append(entry);
         self.editor = crate::ui::prompt::Editor::new();
         self.autocomplete = None;

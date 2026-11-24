@@ -339,6 +339,11 @@ pub struct Compatibility {
     /// `compatibility.media_input`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_input: Option<String>,
+    /// Most inline images a request may carry. Endpoints that enforce a hard limit (many
+    /// OpenAI-compatible gateways reject a request with `too_many_images`) wedge a long session
+    /// otherwise, because the whole history is replayed every turn. Unset uses [`crate::images::DEFAULT_MAX_IMAGES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_images: Option<u32>,
 }
 
 impl Compatibility {
@@ -363,7 +368,8 @@ impl Compatibility {
             require_signature,
             supports_thinking_block_binding,
             supports_effort_updates,
-            media_input
+            media_input,
+            max_images
         )
     }
 }
