@@ -1725,7 +1725,7 @@ Tests run (`TMPDIR=/var/tmp/rally-tmp CARGO_TARGET_DIR=$HOME/.cache/rally-target
 ## Next
 
 - Optional, not yet agreed: a non-overflow HTTP `400` (an image-count rejection, for instance) must
-  not be able to wedge a session. The cap in Phase 43 prevents the case we know of; this would be
+  not be able to wedge a session. The cap in Phase 44 prevents the case we know of; this would be
   the general guard.
 - Live testing of streaming and import against `scraping` (`host-1071b0fd`) is blocked until it gets
   a binary built elsewhere: no Rust toolchain there, glibc 2.39 against 2.44 here, no musl target
