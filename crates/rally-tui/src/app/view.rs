@@ -402,7 +402,7 @@ impl App {
         if let Some(m) = last {
             let tokens = m.tokens.as_ref().unwrap().total();
             let mr = m.model.clone().unwrap_or_default();
-            let ctx = self.models_ref().iter().find(|x| x.provider_id == mr.provider_id && x.id == mr.id).map(|x| x.limit.context).filter(|c| *c > 0.0);
+            let ctx = self.model_info(&mr.provider_id, &mr.id).map(|x| x.limit.context).filter(|c| *c > 0.0);
             let value = locale::number(tokens);
             out.push(match ctx {
                 Some(c) => format!("{value} ({}%)", ((tokens / c) * 100.0).round() as i64),
@@ -941,7 +941,7 @@ impl App {
                 let tokens = m.tokens.as_ref().unwrap().total();
                 lines.push(SLine::new(vec![s(format!("{} tokens", locale::grouped(tokens as i64)), t.text.muted)]));
                 let mr = m.model.clone().unwrap_or_default();
-                if let Some(c) = self.models_ref().iter().find(|x| x.provider_id == mr.provider_id && x.id == mr.id).map(|x| x.limit.context).filter(|c| *c > 0.0) {
+                if let Some(c) = self.model_info(&mr.provider_id, &mr.id).map(|x| x.limit.context).filter(|c| *c > 0.0) {
                     lines.push(SLine::new(vec![s(format!("{}% used", ((tokens / c) * 100.0).round() as i64), t.text.muted)]));
                 }
             }

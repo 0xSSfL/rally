@@ -21,6 +21,7 @@ pub mod util;
 pub use app::update::{UpdateCheck, UpdateNotice, UpdaterHooks};
 pub use app::{App, AppMsg, EndpointHook, Route, ServiceHooks, TuiOptions};
 pub use app::fleet::{FleetSnapshot, FleetSource, PendingPermission, RemoteMachine, RemoteSession, SwitchHook, parse_fleet_machine};
+pub use app::local_models::LocalModels;
 pub use mini::{MiniOptions, run_mini};
 
 use crossterm::event::{

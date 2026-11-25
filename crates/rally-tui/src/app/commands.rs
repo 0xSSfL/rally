@@ -2,8 +2,7 @@
 
 use super::{App, Route, Toast};
 use crate::api::types::*;
-use crate::state::cycle_variant;
-use crate::ui::dialog::{Action, Body, DIALOG_INSET, Dialog, Footer, FooterItem, Opt, PromptDialog, Select, Size, TextDialog};
+use crate::state::cycle_variant;use crate::ui::dialog::{Action, Body, DIALOG_INSET, Dialog, Footer, FooterItem, Opt, PromptDialog, Select, Size, TextDialog};
 use crate::util::locale::{self, titlecase};
 use serde_json::{Value, json};
 
@@ -284,7 +283,9 @@ impl App {
 
     pub fn current_model_info(&self) -> Option<ModelInfo> {
         let m = self.current_model()?;
-        self.model_list().into_iter().find(|x| x.provider_id == m.provider_id && x.id == m.id)
+        // `model_info` reads this PC's models too on a remote session, so a choice made there still
+        // reports its variants and limits. On this machine it is the env's list, unchanged.
+        self.model_info(&m.provider_id, &m.id)
     }
 
     pub fn queued_prompts(&self) -> Vec<InboxItem> {
@@ -379,7 +380,7 @@ impl App {
                 self.open_dialog(Dialog::select("variant", s, Size::Medium));
             }
             "model.cycle_recent" | "model.cycle_recent_reverse" => {
-                let list = self.model_list();
+                let list = self.picker_models();
                 let recent: Vec<ModelRef> = self
                     .models
                     .recent
@@ -1103,25 +1104,39 @@ impl App {
     pub fn open_model_dialog(&mut self, provider: Option<String>) {
         let priority: Vec<String> = self.models.favorite.iter().map(|f| format!("{}/{}", f.provider_id, f.model_id)).collect();
         self.model_dialog(provider, priority);
+        // On another machine, ask this PC for its own catalog so the list is this PC ∪ the env
+        // (the answer rebuilds the dialog in place through `adopt_local_models`).
+        self.local_models_refresh();
     }
 
     /// `DialogModel` (legacy layout): Favorites and Recent sections while not searching, then every
     /// model in the server's order (grouped by provider when connected, free first). Without a connection the flat
     /// list puts the favorites of `priority` (the snapshot taken when the picker opened) first.
+    ///
+    /// On another machine the list is [`App::picker_models`]: this PC's models are appended, marked
+    /// `· from this PC`. A model both sides have appears once, with the env's metadata.
     pub(super) fn model_dialog(&mut self, provider: Option<String>, priority: Vec<String>) {
-        let models: Vec<ModelInfo> = self.model_list().into_iter().filter(|m| m.status != "deprecated" && provider.as_ref().is_none_or(|p| &m.provider_id == p)).collect();
+        let models: Vec<ModelInfo> = self.picker_models().into_iter().filter(|m| m.status != "deprecated" && provider.as_ref().is_none_or(|p| &m.provider_id == p)).collect();
         let providers = self.providers();
         let pname = |id: &str| providers.iter().find(|p| p.id == id).map(|p| p.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| id.to_string());
         let connected = self.has_connected_provider();
         let show_extra = connected && provider.is_none();
         let key = |m: &ModelInfo| format!("{}/{}", m.provider_id, m.id);
+        // `hms1` versus `hms1 · from this PC`: only a model this PC alone has carries the marker.
+        // A model both sides have is one row with the env's metadata, so there is nothing to tell apart.
+        let from_pc = |m: &ModelInfo| super::local_models::is_from_this_pc(m);
+        let marker = "· from this PC";
         let mut opts: Vec<Opt> = Vec::new();
         let mut sectioned: Vec<String> = Vec::new();
         if show_extra {
             let favorites = self.models.favorite.clone();
             for f in &favorites {
                 if let Some(m) = models.iter().find(|m| m.provider_id == f.provider_id && m.id == f.model_id) {
-                    let mut o = Opt::new(m.name.clone(), format!("section:{}", key(m))).cat("Favorites").desc(pname(&m.provider_id));
+                    let mut desc = pname(&m.provider_id);
+                    if from_pc(m) {
+                        desc = format!("{desc} {marker}");
+                    }
+                    let mut o = Opt::new(m.name.clone(), format!("section:{}", key(m))).cat("Favorites").desc(desc);
                     if m.free() {
                         o.footer = Some("Free".into());
                     }
@@ -1134,7 +1149,11 @@ impl App {
                     continue;
                 }
                 if let Some(m) = models.iter().find(|m| m.provider_id == r.provider_id && m.id == r.model_id) {
-                    let mut o = Opt::new(m.name.clone(), format!("section:{}", key(m))).cat("Recent").desc(pname(&m.provider_id));
+                    let mut desc = pname(&m.provider_id);
+                    if from_pc(m) {
+                        desc = format!("{desc} {marker}");
+                    }
+                    let mut o = Opt::new(m.name.clone(), format!("section:{}", key(m))).cat("Recent").desc(desc);
                     if m.free() {
                         o.footer = Some("Free".into());
                     }
@@ -1162,8 +1181,12 @@ impl App {
             if connected {
                 o.category = Some(pname(&m.provider_id));
             }
-            if self.models.is_favorite(&m.provider_id, &m.id) {
-                o.description = Some("(Favorite)".into());
+            match (self.models.is_favorite(&m.provider_id, &m.id), from_pc(m)) {
+                (true, true) => o.description = Some(format!("(Favorite) {marker}")),
+                (true, false) => o.description = Some("(Favorite)".into()),
+                // Only when the row is not already described as a favorite: one description slot.
+                (false, true) => o.description = Some(marker.into()),
+                (false, false) => {}
             }
             if m.free() {
                 o.footer = Some("Free".into());

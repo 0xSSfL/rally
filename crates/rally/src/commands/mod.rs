@@ -155,7 +155,47 @@ fn tui_options(input: &Input, server: &connection::Resolved, requested_server: b
         fleet: Some(fleet_hook()),
         // The fleet rail's environment switch (`ctrl+x e` + `enter` in the rail).
         switch_env: Some(switch_env_hook()),
+        // This PC's own models, so a remote session's picker can offer them too.
+        local_models: Some(local_models_hook(&server.endpoint, requested_server)),
     }
+}
+
+/// This PC's own model catalog, for the picker while the TUI is on another machine.
+///
+/// The picker's normal source is `GET /api/model` on whatever server the TUI is pointed at, and
+/// after an environment switch that is the peer. This hook answers with **this** machine's catalog
+/// instead: the local endpoint the TUI was launched against (still a separate, live client after
+/// the switch, because the switch moves the TUI's own connection, not the server), or, when the
+/// TUI was pointed at a remote server with `--server`, this machine's registered background server.
+/// No local server means no extra rows — the picker then shows exactly what it showed before.
+///
+/// It asks on every call rather than caching, so a provider added or signed in while the TUI sits
+/// on a peer shows up the next time the picker opens. It lives here for the same reason the fleet
+/// hook does: the catalog is built by `rally-core` from config and credentials, which the TUI does
+/// not link.
+fn local_models_hook(endpoint: &crate::client::Endpoint, requested_server: bool) -> rally_tui::LocalModels {
+    let launch = endpoint.clone();
+    // The launch directory, not `opts.directory`: after a switch the latter is the peer's path,
+    // which this machine may not have.
+    let directory = cwd();
+    rally_tui::LocalModels::new(move || {
+        let launch = launch.clone();
+        let directory = directory.clone();
+        Box::pin(async move {
+            let endpoint = if requested_server {
+                // `--server <remote>`: the launch endpoint is the peer, so this machine's catalog,
+                // when it has a server of its own, comes from its service registration.
+                let file = ServiceConfig::new(&Global::resolve()).options(false).file;
+                rally_server::service::read_registration(&file)
+                    .map(|r| crate::client::Endpoint { url: r.url, password: r.password })
+            } else {
+                Some(launch)
+            };
+            let Some(endpoint) = endpoint else { return Ok(Vec::new()) };
+            let client = rally_tui::api::Client::new(&endpoint.url, endpoint.password.as_deref(), &directory);
+            client.models(Some(&directory)).await
+        })
+    })
 }
 
 /// The fleet source for the rail (`docs/FLEET.md`, phase B): ask every other device on this

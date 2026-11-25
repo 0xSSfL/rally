@@ -1088,6 +1088,10 @@ impl App {
         // A fetch started before the switch must not block the one that repopulates the machine we
         // just left; its own completion is harmless (the snapshot is machine-level, not per-server).
         self.fleet.loading = false;
+        // This PC's models are keyed to this machine, not to the server we are leaving, so they
+        // survive the move. `loading` is cleared because a fetch that started before the switch
+        // belongs to the previous dialog; the next picker open asks again.
+        self.local_models.loading = false;
     }
 
     /// Completion of the post-switch session fetch: put the new server's sessions in the store so

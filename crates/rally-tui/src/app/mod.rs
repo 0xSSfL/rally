@@ -19,6 +19,7 @@ pub mod highlights;
 pub mod import;
 pub mod integration;
 pub mod location;
+pub mod local_models;
 pub mod media;
 pub mod session_list;
 pub mod sidebar_todo;
@@ -99,6 +100,10 @@ pub struct TuiOptions {
     /// The fleet rail's environment switch (`App::fleet_switch`): resolves a machine the rail
     /// names to the endpoint the TUI moves to. Same injection reason as [`fleet::FleetSource`].
     pub switch_env: Option<fleet::SwitchHook>,
+    /// This PC's own model catalog (`App::picker_models`), asked for when a remote session opens the
+    /// picker. Injected by the `rally` crate for the same reason as [`fleet::FleetSource`]: the
+    /// catalog is built from core's config/credentials, which the TUI does not link.
+    pub local_models: Option<local_models::LocalModels>,
 }
 
 /// An async endpoint resolution (`Service.ensure` behind a managed-service control).
@@ -413,6 +418,8 @@ pub struct App {
     pub usage_warned: HashSet<String>,
     /// The fleet rail (`tabs.fleet`): the injected source, the last snapshot and the cursor.
     pub fleet: fleet::Fleet,
+    /// This PC's own models when the TUI is on another machine (`picker_models`).
+    pub local_models: local_models::LocalCatalog,
 }
 
 impl App {
@@ -555,6 +562,7 @@ impl App {
             goal: Default::default(),
             usage_warned: HashSet::new(),
             fleet: fleet::Fleet { hook: opts.fleet.clone(), ..Default::default() },
+            local_models: local_models::LocalCatalog { hook: opts.local_models.clone(), ..Default::default() },
             config,
             opts,
         };
@@ -739,7 +747,9 @@ impl App {
     }
 
     pub fn model_valid(&self, m: &ModelRef) -> bool {
-        let list = self.models_ref();
+        // The picker offers this PC's models on a remote session, so a choice made there must not be
+        // rejected at send time. Locally the list is the env's own, so this is unchanged.
+        let list = self.picker_models();
         list.is_empty() || list.iter().any(|x| x.provider_id == m.provider_id && x.id == m.id)
     }
 
@@ -1637,3 +1647,5 @@ mod prefix_tests;
 mod remote_notify_tests;
 #[cfg(test)]
 mod health_tests;
+#[cfg(test)]
+mod local_models_tests;
