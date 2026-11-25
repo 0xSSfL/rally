@@ -2,7 +2,7 @@
 //! with its chats, while the centered `ctrl+x e` picker is the switching surface. Also covers
 //! failures that stay contained, the attention dot, the wire contract and the rail's width gate.
 
-use super::fleet::{chat_rows, fleet_rows, fleet_content_width, selectable_rows, parse_fleet_machine, remote_status, Fleet, FleetChat, FleetRow, FleetSnapshot, FleetSource, MachineGroup, LOCAL_MACHINE, FLEET_RAIL_MIN_WIDTH, PendingPermission, RemoteMachine, RemoteSession, SwitchHook};
+use super::fleet::{chat_rows, fleet_rows, fleet_content_width, selectable_rows, parse_fleet_machine, remote_status, Fleet, FleetChat, FleetRow, FleetSnapshot, FleetSource, MachineGroup, LOCAL_MACHINE, FLEET_EMPTY_HINT, FLEET_RAIL_MIN_WIDTH, PendingPermission, RemoteMachine, RemoteSession, SwitchHook};
 use super::tabs::{TabStatus, SESSION_CONTENT_MIN_WIDTH, SESSION_SIDEBAR_MAX_WIDTH, SESSION_SIDEBAR_WIDTH};
 use super::tests::{app, render, session};
 use super::*;
@@ -73,9 +73,8 @@ fn seeded() -> App {
     let mut a = fleet_app();
     session(&mut a);
     a.tabs = vec!["ses_test".into()];
-    // The fixture session is finished and not read yet: that is what keeps it on the rail now that
-    // an open tab alone is not a reason. Older than the two remote chats so the ordering the
-    // assertions read stays "newest first".
+    // The fixture session is finished and not read yet: an open tab alone no longer keeps a chat on
+    // the rail, so the fixture has to be genuinely live (unread) for the tests that expect it there.
     let mut local = a.store.session("ses_test").cloned().expect("the fixture session");
     local.time = SessionTime { updated: 10, idle: Some(10), viewed: Some(0), ..Default::default() };
     a.store.remember(local);
@@ -185,7 +184,7 @@ fn the_rail_shows_local_first_then_every_machine_and_the_picker_lists_them_all()
 }
 
 #[test]
-fn the_picker_shows_a_failed_machine_with_its_reason() {
+fn the_picker_shows_a_failed_machine_but_the_rail_does_not() {
     let mut a = seeded();
     a.fleet.snapshot = Some(FleetSnapshot {
         local_id: Some("dev_local".into()),
@@ -193,15 +192,22 @@ fn the_picker_shows_a_failed_machine_with_its_reason() {
     });
     a.run_command("fleet.focus", None);
     let rows = picker_rows(&a);
+    // The picker is the switching surface and still names every device with its status, so the
+    // reason is not lost — it is just not on the rail.
     assert!(rows.iter().any(|(t, d)| t == "offline box" && d.contains("offline")), "{rows:?}");
     assert!(rows.iter().any(|(t, _)| t == "scraping"), "{rows:?}");
-    // A failure in the snapshot cannot blank the other rows or the rail.
+    assert_eq!(rows.len(), 3, "the picker still lists every machine: {rows:?}");
+    // The rail, though, is only places you can be: the offline machine is not on it at all.
     let groups = a.fleet_groups();
-    assert_eq!(groups.len(), 3, "local plus both machines, even the offline one");
-    assert!(groups[1].machine.error.is_some());
-    assert!(groups[1].chats.is_empty(), "a machine that did not answer has no chats");
-    assert_eq!(groups[2].machine.name, "scraping");
-    assert_eq!(rows.len(), 3);
+    assert_eq!(groups.len(), 2, "the connected env plus the one machine that answers");
+    assert_eq!(groups[0].machine.name, LOCAL_MACHINE);
+    assert_eq!(groups[1].machine.name, "scraping");
+    assert!(!groups.iter().any(|g| g.machine.name == "offline box"), "{groups:?}");
+    // The unfiltered merge still carries it, so the picker's own row and the alert diff are intact.
+    let all = a.fleet_groups_from(a.fleet.snapshot.as_ref());
+    assert_eq!(all.len(), 3, "fleet_groups_from stays unfiltered: {all:?}");
+    assert!(all[1].machine.error.is_some());
+    assert!(all[1].chats.is_empty(), "a machine that did not answer has no chats");
 }
 
 #[test]
@@ -747,9 +753,9 @@ fn the_rail_paints_under_horizontal_tabs() {
 }
 
 #[test]
-fn every_environment_is_still_listed_when_nothing_is_running() {
-    // Arrange: nothing is running, waiting or unread on any machine. The rail used to be an empty
-    // environments list with no explanation of where the chats went.
+fn every_environment_stays_listed_when_nothing_is_live() {
+    // Nothing is running, waiting or unread on either machine: the environments stay, and one muted
+    // hint explains where the chats went instead of leaving the rail looking broken.
     let mut a = seeded();
     let read = |id: &str, title: &str| {
         let mut s = remote(id, title, vec![]);
@@ -784,20 +790,15 @@ fn every_environment_is_still_listed_when_nothing_is_running() {
             FleetRow::Machine(1),
             FleetRow::Machine(2),
             FleetRow::Section("agents"),
-            FleetRow::Hint("nothing running · ctrl+x l for all chats"),
+            FleetRow::Hint(FLEET_EMPTY_HINT),
         ],
-        "no machine headers, one hint: {rows:?}"
+        "no machine headers, one hint"
     );
     // It is drawn, muted, and never selectable — the environments stay the only cursor targets.
     let hint = rows.iter().position(|r| matches!(r, FleetRow::Hint(_))).expect("the hint row");
     assert!(!selectable.contains(&hint), "the hint is never a selection");
     assert_eq!(selectable.len(), 3, "three environments, no chats: {rows:?}");
     assert!(selectable.iter().all(|&i| matches!(rows[i], FleetRow::Machine(_))), "only environments are selectable: {rows:?}");
-    let joined = render(&mut a, 120, 30).join("\n");
-    assert!(joined.contains("environments"), "{joined}");
-    assert!(joined.contains("nothing running · ctrl+x l for all chats"), "the hint is drawn:\n{joined}");
-    assert!(!joined.contains("Done and read"), "a read chat is not on the rail:\n{joined}");
-
     // Moving the cursor never lands on the hint, and does not panic on a chat-less rail.
     a.fleet.focus = true;
     for _ in 0..8 {
@@ -806,6 +807,10 @@ fn every_environment_is_still_listed_when_nothing_is_running() {
         let index = selectable_rows(&rows)[a.fleet.selected];
         assert!(matches!(rows[index], FleetRow::Machine(_)), "landed on {:?}", rows[index]);
     }
+    let joined = render(&mut a, 120, 30).join("\n");
+    assert!(joined.contains("environments"), "{joined}");
+    assert!(joined.contains(FLEET_EMPTY_HINT), "the hint is drawn:\n{joined}");
+    assert!(!joined.contains("Done and read"), "a read chat is not on the rail:\n{joined}");
 
     // One chat starts waiting: the hint is gone and only that machine's header comes back.
     a.fleet.snapshot = Some(FleetSnapshot {
@@ -1051,7 +1056,7 @@ fn only_active_chats_are_on_the_rail() {
     let all = a.fleet_groups_from(a.fleet.snapshot.as_ref());
     assert_eq!(all[1].chats.len(), 4, "`fleet_groups_from` stays unfiltered");
 
-    // An open tab is not a reason on its own: idle and read, it is history even in a tab here.
+    // A local chat open in a tab is not active on that alone: idle and read, it is history.
     let mut quiet = fleet_app();
     quiet.size = (120, 30);
     quiet.store.remember(SessionInfo {
@@ -1063,6 +1068,414 @@ fn only_active_chats_are_on_the_rail() {
     assert!(quiet.fleet_groups()[0].chats.is_empty(), "not open, not active");
     quiet.tabs = vec!["ses_open".into()];
     assert!(quiet.fleet_groups()[0].chats.is_empty(), "an open tab does not keep a finished, read chat on the rail: {:?}", quiet.fleet_groups()[0].chats.iter().map(|c| &c.id).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_finished_read_local_chat_with_a_tab_open_is_not_on_the_rail() {
+    // The reported bug: a local chat whose turn finished and which was read, still open in a tab.
+    // It used to stay on the rail forever because "open in a tab here" was a reason of its own.
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        // Started, finished, and read: idle >= busy, and viewed covers idle.
+        time: SessionTime { updated: 30, busy: Some(20), idle: Some(30), viewed: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+    assert!(a.tabs.iter().any(|t| t == "ses_test"), "its tab is open here");
+    let status = a.tab_status("ses_test");
+    assert!(!status.busy, "the turn is over");
+    assert_eq!(status.unread, None, "and it was read");
+
+    let groups = a.fleet_groups();
+    assert!(
+        !groups[0].chats.iter().any(|c| c.id == "ses_test"),
+        "an idle, read chat is history even with its tab open: {:?}",
+        groups[0].chats.iter().map(|c| &c.id).collect::<Vec<_>>()
+    );
+    // The predicate itself, independent of how the row was built.
+    let row = FleetChat { id: "ses_test".into(), machine: None, title: "Fix parser bug".into(), model: None, cost: 0.0, status, pending: vec![] };
+    assert!(!row.is_active(), "busy, attention and unread are the only reasons");
+}
+
+#[test]
+fn a_busy_local_chat_is_on_the_rail() {
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 29, busy: Some(29), idle: Some(20), ..Default::default() },
+        ..Default::default()
+    });
+    // An open tab takes its status from the live active map, which is what a running turn fills.
+    a.store.active.insert("ses_test".into(), true);
+    let chat = a.fleet_groups()[0].chats.iter().find(|c| c.id == "ses_test").cloned().expect("a running chat is on the rail");
+    assert!(chat.status.busy, "the row carries the spinner");
+    assert!(chat.is_active(), "a running chat belongs on the rail");
+}
+
+#[test]
+fn a_just_finished_unread_local_chat_is_on_the_rail_exactly_once() {
+    // A completion must never be swallowed: the turn ended after the chat was last read, so it is
+    // unread and shows once. Reading it (`viewed` catching up to `idle`) removes it with no special
+    // case — there is no "recently finished" timer anywhere.
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, idle: Some(30), viewed: Some(10), ..Default::default() },
+        ..Default::default()
+    });
+    let before = a.fleet_groups();
+    let rows = fleet_rows(&before);
+    assert_eq!(before[0].chats.iter().filter(|c| c.id == "ses_test").count(), 1, "on the rail once");
+    assert_eq!(chat_rows(&rows).into_iter().filter(|&i| matches!(rows[i], FleetRow::Chat(0, _) if before[0].chats[0].id == "ses_test")).count(), 1, "exactly one Chat row for it");
+    assert_eq!(before[0].chats[0].status.unread, Some("activity"));
+
+    // The user opens it: `viewed` catches up, and it leaves the rail on its own.
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, idle: Some(30), viewed: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+    assert!(a.fleet_groups()[0].chats.is_empty(), "reading it takes it off the rail, no special case");
+}
+
+#[test]
+fn a_local_chat_waiting_on_attention_is_on_the_rail() {
+    // Nothing is running and the turn was read, but a permission request is waiting on the user —
+    // that is the rail's whole job.
+    let mut a = seeded();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 30, idle: Some(30), viewed: Some(30), ..Default::default() },
+        ..Default::default()
+    });
+    a.store.permissions.insert(
+        "ses_test".into(),
+        vec![crate::api::types::PermissionRequest { id: "per_1".into(), action: "bash".into(), resources: vec!["rm -rf build".into()], ..Default::default() }],
+    );
+    let chat = a.fleet_groups()[0].chats.iter().find(|c| c.id == "ses_test").cloned().expect("a waiting chat is on the rail");
+    assert_eq!(chat.status.attention, Some("permission"), "the row carries the attention dot");
+    assert!(!chat.status.busy && chat.status.unread.is_none(), "attention alone keeps it there");
+    assert!(chat.is_active());
+}
+
+#[test]
+fn an_inactive_environment_gets_no_row_and_no_agent_group() {
+    // An environment you cannot reach is not a place you can be. It must hold no row in the
+    // `environments` section and no `agents` sub-group, even if its peers below it are busy.
+    let mut a = seeded();
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![
+            failed("dev_x", "offline box", "offline"),
+            (RemoteMachine { id: "dev_t".into(), name: "too old box".into(), online: true, error: Some("too old".into()) }, vec![]),
+            machine("dev_b", "scraping", vec![remote("ses_r1", "Index the crawl", vec![])]),
+        ],
+    });
+    let groups = a.fleet_groups();
+    assert_eq!(groups.iter().map(|g| g.machine.name.as_str()).collect::<Vec<_>>(), vec![LOCAL_MACHINE, "scraping"], "the inactive machines are gone: {groups:?}");
+    assert!(!groups.iter().any(|g| g.machine.name == "offline box" || g.machine.name == "too old box"));
+    let rows = fleet_rows(&groups);
+    // Neither section mentions them: no `Machine` row, no `AgentMachine` row.
+    assert!(!rows.iter().any(|r| matches!(r, FleetRow::Machine(g) if groups[*g].machine.name == "offline box")), "{rows:?}");
+    assert!(!rows.iter().any(|r| matches!(r, FleetRow::AgentMachine(g) if groups[*g].machine.name == "too old box")), "{rows:?}");
+    // And nothing on the drawn rail says "offline" or "too old" — no count of hidden machines either.
+    let joined = render(&mut a, 120, 30).join("\n");
+    assert!(!joined.contains("offline box"), "{joined}");
+    assert!(!joined.contains("too old box"), "{joined}");
+    assert!(joined.contains("environments"), "{joined}");
+    assert!(joined.contains("Index the crawl"), "the reachable machine is still listed:\n{joined}");
+}
+
+#[test]
+fn an_active_environment_with_a_live_chat_keeps_both_rows() {
+    // The positive half of the filter: nothing is dropped just because filtering is on.
+    let mut a = seeded();
+    let groups = a.fleet_groups();
+    assert_eq!(groups.len(), 3, "all three answer: {groups:?}");
+    let rows = fleet_rows(&groups);
+    assert_eq!(rows.iter().filter(|r| matches!(r, FleetRow::Machine(_))).count(), 3, "one environments row each");
+    assert_eq!(rows.iter().filter(|r| matches!(r, FleetRow::AgentMachine(_))).count(), 3, "and one agents sub-group each");
+    assert_eq!(chat_rows(&rows).len(), 3, "{rows:?}");
+    assert!(!rows.iter().any(|r| matches!(r, FleetRow::Hint(_))), "a live rail has no hint: {rows:?}");
+}
+
+#[test]
+fn the_connected_environment_is_shown_even_if_its_snapshot_entry_is_unhappy() {
+    // You are *in* the connected environment, so it is by definition a place you can be. Its
+    // snapshot row may look offline (a stale poll, a relay hiccup); the rail's first row is built
+    // from the connected server, not from that entry, and must survive.
+    let mut a = seeded();
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        // Our own device, as the relay lists it, unreachable-looking.
+        machines: vec![failed("dev_local", "laptop", "offline"), machine("dev_b", "scraping", vec![remote("ses_r1", "Index the crawl", vec![])])],
+    });
+    let groups = a.fleet_groups();
+    let connected = &groups[0];
+    assert_eq!(connected.machine.name, LOCAL_MACHINE, "the connected env is still first");
+    assert!(connected.is_active(), "and it is active by construction: online, no error");
+    assert!(connected.machine.online && connected.machine.error.is_none());
+    let rows = fleet_rows(&groups);
+    assert_eq!(rows[0], FleetRow::Section("environments"));
+    assert_eq!(rows[1], FleetRow::Machine(0), "its row is the first environment: {rows:?}");
+    // Its snapshot duplicate is still dropped, so it appears once.
+    assert_eq!(groups.iter().filter(|g| g.machine.name == LOCAL_MACHINE).count(), 1, "{groups:?}");
+}
+
+#[test]
+fn with_every_machine_inactive_the_rail_has_no_headings_and_one_hint() {
+    // Every environment unreachable, nothing live anywhere: headings with nothing under them would
+    // look broken, so the rail is one muted, never-selectable note.
+    let mut a = seeded();
+    a.tabs.clear();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 3, idle: Some(3), viewed: Some(3), ..Default::default() },
+        ..Default::default()
+    });
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![failed("dev_b", "scraping", "offline"), failed("dev_c", "build box", "too old")],
+    });
+
+    // `fleet_groups_from` keeps them (the alerts need every machine); `fleet_groups` drops them.
+    assert_eq!(a.fleet_groups_from(a.fleet.snapshot.as_ref()).len(), 3, "the raw merge is unfiltered");
+    let groups = a.fleet_groups();
+    assert_eq!(groups.len(), 1, "only the connected environment survives: {groups:?}");
+
+    // The rail still has a real row (the environment you are on), so it is *not* headingless — but
+    // the point of this test is the headingless case, which is `fleet_rows(&[])`.
+    let rows = fleet_rows(&groups);
+    assert_eq!(rows.iter().filter(|r| matches!(r, FleetRow::Section(_))).count(), 2, "both headings survive with one active env: {rows:?}");
+    assert!(rows.iter().any(|r| matches!(r, FleetRow::Hint(_))), "and a quiet fleet says so: {rows:?}");
+
+    // No environment at all: no headings, one hint — never a rule with nothing under it.
+    let empty = fleet_rows(&[]);
+    assert_eq!(empty, vec![FleetRow::Hint(FLEET_EMPTY_HINT)], "no headings with no rows: {empty:?}");
+    assert!(selectable_rows(&empty).is_empty(), "nothing to select: {empty:?}");
+    let joined = render(&mut a, 120, 30).join("\n");
+    assert!(joined.contains(FLEET_EMPTY_HINT), "the quiet rail explains itself:\n{joined}");
+    assert!(!joined.contains("offline"), "no reason is printed for a hidden machine:\n{joined}");
+    assert!(!joined.contains("too old"), "{joined}");
+}
+
+#[test]
+fn a_selection_on_a_machine_that_goes_away_clamps_instead_of_panicking() {
+    // The rail can shrink under the cursor in two ways now: a chat finishing and being read, and a
+    // whole environment dropping off. The stored index is a position into the selectable list, so it
+    // must be clamped to the new end.
+    let mut a = seeded();
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![machine("dev_b", "scraping", vec![remote("ses_r1", "Index the crawl", vec![])]), machine("dev_c", "build box", vec![remote("ses_r2", "Ship the release", vec![])])],
+    });
+    a.fleet.focus = true;
+    let before = selectable_rows(&fleet_rows(&a.fleet_groups()));
+    assert_eq!(before.len(), 6, "three environments and three chats");
+    // Put the cursor on the last row — a chat of the last machine.
+    a.fleet.selected = before.len() - 1;
+
+    // That machine stops answering: its rows are gone, so the rail is two rows shorter.
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![machine("dev_b", "scraping", vec![remote("ses_r1", "Index the crawl", vec![])])],
+    });
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    let selectable = selectable_rows(&rows);
+    assert_eq!(selectable.len(), 4, "two environments and two chats left: {rows:?}");
+
+    // Act: the clamp `sync_fleet_selection` performs on every route change.
+    a.sync_fleet_selection();
+
+    // Assert: no panic above, and the cursor is a real row.
+    assert!(a.fleet.selected < selectable.len(), "the cursor stays on a real row: {} of {}", a.fleet.selected, selectable.len());
+    assert_eq!(a.fleet.selected, selectable.len() - 1, "clamped to the last row");
+    // Moving it from there is still safe, and never lands on a heading or past the end.
+    for _ in 0..6 {
+        a.on_key(Stroke::key("down"));
+        let rows = fleet_rows(&a.fleet_groups());
+        let index = selectable_rows(&rows)[a.fleet.selected];
+        assert!(matches!(rows[index], FleetRow::Machine(_) | FleetRow::Chat(..)), "landed on {:?}", rows[index]);
+    }
+    // And drawing it does not panic on the shrunken list.
+    let _ = render(&mut a, 120, 30);
+}
+
+#[test]
+fn a_scrolled_rail_that_shrinks_pulls_its_offset_back_into_view() {
+    // Scrolling is kept as a row offset. When machines drop off the rail the list gets shorter
+    // than that offset, and a stale one would draw an empty panel. The draw pass pulls the offset
+    // back to the cursor, which `sync_fleet_selection` has already clamped to a real row.
+    let mut a = seeded();
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![machine("dev_b", "scraping", vec![remote("ses_r1", "Index the crawl", vec![])]), machine("dev_c", "build box", vec![remote("ses_r2", "Ship the release", vec![])])],
+    });
+    a.fleet.focus = true;
+    let rows = fleet_rows(&a.fleet_groups());
+    assert!(rows.len() > 4, "enough rows to scroll: {rows:?}");
+    a.fleet.scroll = (rows.len() - 1) as u16;
+    a.fleet.selected = selectable_rows(&rows).len() - 1;
+
+    // Both remote machines stop answering; the local unread chat is all that is left.
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![failed("dev_b", "scraping", "offline"), failed("dev_c", "build box", "too old")],
+    });
+    a.sync_fleet_selection();
+    let lines = render(&mut a, 120, 30);
+    assert_eq!(a.fleet.scroll, 0, "the offset was pulled back to the list");
+    let joined = lines.join("\n");
+    assert!(joined.contains("environments"), "{joined}");
+    assert!(joined.contains("Fix parser bug"), "the chat that is still live is drawn:\n{joined}");
+    assert!(!joined.contains("Index the crawl") && !joined.contains("Ship the release"), "the hidden machines took their chats:\n{joined}");
+}
+
+#[test]
+fn alt_n_renumbers_after_an_environment_drops_off() {
+    // The numbered list is the rail's chat rows in draw order. When the first machine disappears,
+    // chat 2 must be the *next drawn* chat, not a stale index into the old groups.
+    let mut a = seeded();
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![machine("dev_b", "scraping", vec![remote("ses_r1", "Index the crawl", vec![])]), machine("dev_c", "build box", vec![remote("ses_r2", "Ship the release", vec![])])],
+    });
+    let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    a.opts.switch_env = Some(switch_hook(None, &requested));
+    // Chat 1 is local, chat 2 is scraping's, chat 3 is build box's.
+    assert_eq!(chat_rows(&fleet_rows(&a.fleet_groups())).len(), 3);
+
+    // scraping goes offline: chat 2 is now build box's.
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![failed("dev_b", "scraping", "offline"), machine("dev_c", "build box", vec![remote("ses_r2", "Ship the release", vec![])])],
+    });
+    assert_eq!(chat_rows(&fleet_rows(&a.fleet_groups())).len(), 2, "the hidden machine took its chat with it");
+    assert!(a.run_command("fleet.jump.2", None));
+    assert_eq!(requested.lock().unwrap().as_slice(), &["dev_c".to_string()][..], "chat 2 is build box's now, not the vanished one");
+    assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_r2"));
+    // Chat 3 no longer exists, and says so instead of jumping somewhere wrong.
+    assert!(!a.run_command("fleet.jump.3", None));
+    assert_eq!(a.toast.as_ref().map(|t| t.message.contains('3')), Some(true));
+}
+
+#[test]
+fn a_remote_completion_still_alerts_when_its_machine_is_filtered_from_the_rail() {
+    // Constraint: the environment filter lives in `fleet_groups()` only. `remote_alerts` diffs the
+    // *unfiltered* merge (`fleet_groups_from`), so a finish is seen even on a poll where the chat,
+    // or its whole machine, no longer qualifies for the rail. If the filter had been put in
+    // `fleet_groups_from`, both snapshots would be missing the chat and the completion would be
+    // swallowed.
+    let before = FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![machine("dev_b", "scraping", vec![RemoteSession {
+            session: SessionInfo {
+                id: "ses_r1".into(),
+                title: Some("Index the crawl".into()),
+                time: SessionTime { created: 1, updated: 5, busy: Some(5), idle: Some(2), ..Default::default() },
+                ..Default::default()
+            },
+            pending: vec![],
+        }])],
+    };
+    let after = FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![machine("dev_b", "scraping", vec![RemoteSession {
+            session: SessionInfo {
+                id: "ses_r1".into(),
+                title: Some("Index the crawl".into()),
+                // Finished, and still unread (`viewed` behind `idle`): the rail keeps it, and the
+                // alert diff sees busy -> not busy.
+                time: SessionTime { created: 1, updated: 9, busy: Some(5), idle: Some(9), viewed: Some(2), ..Default::default() },
+                ..Default::default()
+            },
+            pending: vec![],
+        }])],
+    };
+    let mut a = seeded();
+    let old = a.fleet_groups_from(Some(&before));
+    let new = a.fleet_groups_from(Some(&after));
+    let alerts = super::fleet::remote_alerts(&old, &new);
+    assert_eq!(alerts.len(), 1, "the completion is not swallowed: {alerts:?}");
+    assert_eq!(alerts[0].kind, "done");
+    assert_eq!(alerts[0].machine, "scraping");
+    assert_eq!(alerts[0].chat, "Index the crawl");
+
+    // The rail itself has a different job in the same poll: `fleet_groups()` filters, and a chat
+    // that has since been read is gone from it — yet the alert above still fired, because the diff
+    // read the unfiltered merge. That combination is the whole point of the split.
+    let mut read = after.clone();
+    if let Some((_, sessions)) = read.machines.first_mut()
+        && let Some(rs) = sessions.first_mut()
+    {
+        rs.session.time.viewed = Some(rs.session.time.idle.unwrap_or(0));
+    }
+    a.fleet.snapshot = Some(read.clone());
+    assert!(a.fleet_groups()[1].chats.is_empty(), "a read finish leaves the rail: {:?}", a.fleet_groups()[1].chats);
+    let alerts = super::fleet::remote_alerts(&old, &a.fleet_groups_from(Some(&read)));
+    assert_eq!(alerts.len(), 1, "and the completion alert still fires: {alerts:?}");
+
+    // …and it still fires when the poll is the one where the machine also drops off the rail: the
+    // diff input is unfiltered, so the machine's chats are compared either way.
+    let mut offline = after.clone();
+    offline.machines = vec![failed("dev_b", "scraping", "offline")];
+    let gone = a.fleet_groups_from(Some(&offline));
+    a.fleet.snapshot = Some(offline);
+    assert!(a.fleet_groups().iter().all(|g| g.machine.name != "scraping"), "the rail hides it");
+    let alerts = super::fleet::remote_alerts(&new, &gone);
+    assert!(alerts.is_empty(), "a machine vanishing is not a completion — and it is still *seen*: {alerts:?}");
+}
+
+#[test]
+fn an_empty_rail_keeps_its_environments_and_one_muted_hint_that_cannot_be_selected() {
+    // Requirement 3, on its own: an environment header with no live chats must not look broken.
+    let mut a = seeded();
+    a.tabs.clear();
+    let quiet = |id: &str, title: &str| {
+        let mut s = remote(id, title, vec![]);
+        s.session.time = SessionTime { created: 1, updated: 2, idle: Some(2), viewed: Some(2), ..Default::default() };
+        s
+    };
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![machine("dev_b", "scraping", vec![quiet("ses_r1", "Done and read")])],
+    });
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 3, idle: Some(3), viewed: Some(3), ..Default::default() },
+        ..Default::default()
+    });
+
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    assert_eq!(rows.iter().filter(|r| matches!(r, FleetRow::Hint(_))).count(), 1, "exactly one hint: {rows:?}");
+    assert_eq!(rows.iter().filter(|r| matches!(r, FleetRow::Section("agents"))).count(), 1, "the heading is still there so the hint has a home: {rows:?}");
+    let hint = rows.iter().position(|r| matches!(r, FleetRow::Hint(_))).unwrap();
+    assert!(!selectable_rows(&rows).contains(&hint), "the hint is never selectable: {rows:?}");
+    assert_eq!(chat_rows(&rows).len(), 0, "no chat rows at all: {rows:?}");
+    assert_eq!(selectable_rows(&rows).len(), groups.len(), "only the environments: {rows:?}");
+    // Arrow keys move over the environments and never reach the hint.
+    a.fleet.focus = true;
+    for _ in 0..6 {
+        a.on_key(Stroke::key("down"));
+        let rows = fleet_rows(&a.fleet_groups());
+        let index = selectable_rows(&rows)[a.fleet.selected];
+        assert!(matches!(rows[index], FleetRow::Machine(_)), "landed on {:?}", rows[index]);
+    }
+    // And it is drawn, exactly once, under the agents heading.
+    let lines = render(&mut a, 120, 30);
+    assert_eq!(lines.iter().filter(|l| l.contains(FLEET_EMPTY_HINT)).count(), 1, "{}", lines.join("\n"));
+    let heading = lines.iter().position(|l| l.contains("agents")).expect("the agents heading");
+    let hint_row = lines.iter().position(|l| l.contains(FLEET_EMPTY_HINT)).unwrap();
+    assert!(hint_row > heading, "the hint sits under the heading:\n{}", lines.join("\n"));
 }
 
 #[test]
@@ -1238,8 +1651,8 @@ fn the_picker_counts_the_same_chats_the_rail_shows() {
         time: SessionTime { updated: 10, idle: Some(10), viewed: Some(10), ..Default::default() },
         ..Default::default()
     });
-    // The fixture's own `ses_test` is unread (that is what `seeded` makes it): make it read so the
-    // count below is about `ses_a` alone.
+    // The fixture's own `ses_test` is a third chat. It arrives unread from `seeded()`, so mark it
+    // finished and read here: inactive, which is what keeps "3 chats" and "1 active" apart.
     a.store.remember(SessionInfo {
         id: "ses_test".into(),
         title: Some("Fix parser bug".into()),
@@ -1250,7 +1663,6 @@ fn the_picker_counts_the_same_chats_the_rail_shows() {
     assert_eq!(rail_chats, 1, "only the unread one is active: {:?}", a.fleet_groups()[0].chats);
     assert!(a.run_command("fleet.focus", None));
     let rows = picker_rows(&a);
-    // The fixture's own `ses_test` is a third chat: finished, read and not open, so inactive.
     assert!(rows[0].1.contains("3 chats"), "the machine's real total: {rows:?}");
     assert!(rows[0].1.contains("1 active"), "and how many of those the rail lists: {rows:?}");
     assert!(rows[0].1.contains("current"), "{rows:?}");
@@ -1429,15 +1841,10 @@ fn a_draft_typed_but_never_sent_survives_a_switch() {
 #[test]
 fn alt_n_jumps_to_the_nth_active_chat_across_machines() {
     let (mut a, _) = switcher();
-    // The rail numbers chats in draw order: the local chat first, then each machine's. `ses_test` is
-    // marked as running first: opening an unread chat reads it and it leaves the rail, and this test
-    // is about crossing to another machine, not about the rail shrinking mid-jump.
-    a.store.remember(SessionInfo {
-        id: "ses_test".into(),
-        title: Some("Fix parser bug".into()),
-        time: SessionTime { updated: 20, busy: Some(20), idle: Some(10), viewed: Some(0), ..Default::default() },
-        ..Default::default()
-    });
+    // A running local chat, so it stays on the rail after the first jump: jumping to a chat makes
+    // it the current session, and a read chat is history on the live rail.
+    a.store.active.insert("ses_test".into(), true);
+    // The rail numbers chats in draw order: the local chat first, then each machine's.
     let groups = a.fleet_groups();
     let local_chats = groups[0].chats.iter().filter(|c| c.machine.is_none()).count();
     assert_eq!(local_chats, 1, "the fixture's local chat");

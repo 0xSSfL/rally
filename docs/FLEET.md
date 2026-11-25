@@ -64,39 +64,45 @@ The rail is built from `self.tabs`, i.e. chats opened in this client, and there 
 no way to choose another machine.
 
 **Fix**: the rail becomes a two-level list: a header for the connected environment
-first, then a header per machine in the fleet snapshot with that machine's chats
-beneath it (status dots computed from what each peer reports). `ctrl+x e` opens a
-centered picker — the switching surface — where choosing a machine switches the
-client's endpoint, after which the first rail header names the new environment.
-`enter` on a remote rail chat uses the same switch path. There is no
-`+ New session` row — new chats come from `session.new`.
+first, then a header per reachable machine in the fleet snapshot with that machine's
+**active** chats beneath it (status dots computed from what each peer reports; a chat
+that finished and was read is history and is not drawn). `ctrl+x e` opens a centered
+picker — the switching surface — where choosing a machine switches the client's
+endpoint, after which the first rail header names the new environment. `enter` on a
+remote rail chat uses the same switch path. There is no `+ New session` row — new
+chats come from `session.new`.
 
 ## Design
 
 ```
    left rail (always on)          centered picker (ctrl+x e)        relay (E2E)
    +--------------------+         +----------------------+        +--------------+
-   | ▾ this machine     |         | Select environment   |        | sealed frames|
-   |   * fix parser  3m |         | * this machine       |<------>| chat.fleet   |
+   | environments ----- |         | Select environment   |        | sealed frames|
+   | ● this machine     |         | * this machine       |<------>| chat.fleet   |
    | ▾ scraping         |         |   scraping   online  |        | chat.reply   |
-   |   ! index crawl    |         |   build box  offline |        +--------------+
-   | ▾ build box        |         +----------------------+              |
-   |   · ship release   |                    | enter                    v
-   +--------------------+                    v                 +----------+ +----------+
-                                  first header becomes        | rally    | | rally    |
-                                  the chosen machine          | serve    | | serve    |
-                                                              +----------+ +----------+
+   | agents ----------- |         |   build box  offline |        +--------------+
+   | scraping           |         +----------------------+              |
+   |   ! index crawl    |                    | enter                    v
+   |   • ship release   |                    v                 +----------+ +----------+
+   +--------------------+       first header becomes          | rally    | | rally    |
+                                the chosen machine             | serve    | | serve    |
+                                                               +----------+ +----------+
 ```
 
 The left rail shows the connected environment first, then every other machine
-with its chats, so you can see other machines' agents from your own machine.
-`ctrl+x e` opens the picker, the switching surface: `enter` there switches the
-client's endpoint, and the rail's first header becomes that machine's name.
-`enter` on a remote chat in the rail uses the same switch path. The switch
-adopts a directory the target machine reported (the chat being entered, else its
-newest chat, else the server's default location), so later requests — a new
-chat, `ctrl+x l`, the catalogs — never carry this machine's launch directory to a
-peer that does not have it.
+that answers, with its **live** chats — running, waiting on you, or finished and
+not yet read. A chat that finished and was read leaves the rail; so does a
+machine that is offline or too old to answer, since it is not a place you can be.
+Both are still reachable through `ctrl+x e`, which lists every device with its
+status (that is the switching surface, and the one place a machine's `offline` /
+`too old` reason is shown). With nothing live anywhere the rail keeps its
+headings and shows one muted hint instead of looking broken.
+`alt+1…9` numbers the chats exactly as they are drawn, so hiding a machine
+renumbers them. `enter` on a remote chat in the rail uses the same switch path.
+The switch adopts a directory the target machine reported (the chat being
+entered, else its newest chat, else the server's default location), so later
+requests — a new chat, `ctrl+x l`, the catalogs — never carry this machine's
+launch directory to a peer that does not have it.
 
 Each environment keeps its own workspace: the tabs you left open, which chat was
 in front, the scroll position of each and any unsent draft. Switching back
@@ -204,10 +210,11 @@ Tests: status of a busy/idle session, status carries pending permission ids, rep
 forwards to `permissions.reply`, unknown session errors cleanly.
 
 **Phase B — fleet catalog in the TUI.** Hook-based machine source, an always-on rail
-showing the connected environment first and then every machine with its chats, and a
-centered picker listing the same machines. Tests: the rail shows every machine with
-its chats, `ctrl+x e` opens the picker, a failing machine keeps its own row with a
-reason.
+showing the connected environment first and then every reachable machine with its
+live chats, and a centered picker listing every device with its status. Tests: the
+rail shows every reachable machine with its live chats, `ctrl+x e` opens the picker
+(where a failing machine keeps its row and its reason), and a chat that finished and
+was read leaves the rail.
 
 **Phase C — act remotely.** `a`/`A`/`r` reply to a permission on another machine; the row
 clears its warning when the reply lands.

@@ -258,6 +258,30 @@ pub struct MachineGroup {
     pub chats: Vec<FleetChat>,
 }
 
+impl MachineGroup {
+    /// Is this environment *active*, i.e. does it belong on the rail at all?
+    ///
+    /// An environment is a place you can be, so it is active only when it answers. Two fields say
+    /// that, and both must be happy:
+    ///
+    /// - `online` — the relay saw the device inside its online window (the hook derives it from
+    ///   `last_seen`, then narrows it once the request comes back);
+    /// - `error` — why the machine could not be read (`offline`, `too old`, a transport error).
+    ///
+    /// In practice they agree: the binary's fleet hook builds every machine with
+    /// `online: error.is_none()`, and a peer that answers is built by [`parse_fleet_machine`] with
+    /// `online: true, error: None`. Requiring both keeps a hand-built or future snapshot honest —
+    /// either field being unhappy means "not a place you can be", and a machine you cannot switch
+    /// to must not hold a row in either rail section.
+    ///
+    /// The *connected* environment is the exception, and it is not special-cased here: it is built
+    /// by [`App::current_env_group`] with `online: true, error: None`, because you are in it and it
+    /// is by definition a place you can be.
+    pub fn is_active(&self) -> bool {
+        self.machine.online && self.machine.error.is_none()
+    }
+}
+
 /// One rail row. Section, machine, meta and hint rows are drawn but never selected; chats are the
 /// only selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,6 +299,10 @@ pub enum FleetRow {
     /// selectable: it explains the empty rail, it is not an entry in it.
     Hint(&'static str),
 }
+
+/// What an empty `agents` section says: the rail is not broken, it is quiet, and where the rest of
+/// the chats are. Drawn muted, never selectable.
+pub const FLEET_EMPTY_HINT: &str = "nothing running · ctrl+x l for all chats";
 
 /// The wire shape of a `chat.fleet` answer (`docs/FLEET.md`, "Wire contract"). Unknown fields are
 /// ignored and `pending` defaults to empty, so a newer peer stays readable.
@@ -444,42 +472,44 @@ pub fn remote_alerts(old: &[MachineGroup], new: &[MachineGroup]) -> Vec<RemoteAl
 /// one that did not answer: its row carries the reason (`offline`, `too old`), which is not an
 /// empty chat list and must stay visible.
 pub fn fleet_rows(groups: &[MachineGroup]) -> Vec<FleetRow> {
-    // One row per machine plus a heading, then per active machine its header plus its chats and
-    // their model lines (an upper bound: a chat need not have one). Sized up front so the common
-    // path never reallocates while the rail is redrawn.
-    let chats: usize = groups.iter().map(|g| g.chats.len()).sum();
-    let mut rows = Vec::with_capacity(2 + groups.len() * 2 + chats * 2);
-    // Environments: where you can be.
-    if !groups.is_empty() {
-        rows.push(FleetRow::Section("environments"));
+    // Indices are kept into `groups` (never renumbered), because `FleetRow::Machine(g)` /
+    // `Chat(g, c)` and `fleet_content_width` both address the slice the caller passed in.
+    let shown: Vec<(usize, &MachineGroup)> = groups.iter().enumerate().filter(|(_, g)| g.is_active()).collect();
+    if shown.is_empty() {
+        // Nothing to show at all: a heading with nothing under it would look broken, so the rail is
+        // one muted, never-selectable note.
+        return vec![FleetRow::Hint(FLEET_EMPTY_HINT)];
     }
-    rows.extend((0..groups.len()).map(FleetRow::Machine));
+    let mut rows = Vec::with_capacity(shown.len() * 2 + 3);
+    // Environments: where you can be.
+    rows.push(FleetRow::Section("environments"));
+    for &(g, _) in &shown {
+        rows.push(FleetRow::Machine(g));
+    }
     // Agents: what you can open, each under its machine's name so a chat is never ambiguous about
-    // which machine it runs on. A fleet with nothing running anywhere still gets the heading, so
-    // the empty-state hint below has somewhere to sit.
-    let quiet = groups.iter().all(|g| g.chats.is_empty());
-    if !groups.is_empty() {
-        rows.push(FleetRow::Section("agents"));
-        for (g, group) in groups.iter().enumerate() {
-            if group.chats.is_empty() && group.machine.error.is_none() {
-                continue;
-            }
-            rows.push(FleetRow::AgentMachine(g));
-            for (c, chat) in group.chats.iter().enumerate() {
-                rows.push(FleetRow::Chat(g, c));
-                // The model and cost sit on their own line under the title, so a long model name
-                // does not squeeze the title out. Drawn, never selectable.
-                if !fleet_suffix(chat).is_empty() {
-                    rows.push(FleetRow::ChatMeta(g, c));
-                }
+    // which machine it runs on. A quiet fleet still gets the heading, so the hint below has
+    // somewhere to sit.
+    rows.push(FleetRow::Section("agents"));
+    let mut quiet = true;
+    for &(g, group) in &shown {
+        if group.chats.is_empty() {
+            continue;
+        }
+        quiet = false;
+        rows.push(FleetRow::AgentMachine(g));
+        for c in 0..group.chats.len() {
+            rows.push(FleetRow::Chat(g, c));
+            // The model and cost sit on their own line under the title, so a long model name
+            // does not squeeze the title out. Drawn, never selectable.
+            if !fleet_suffix(&group.chats[c]).is_empty() {
+                rows.push(FleetRow::ChatMeta(g, c));
             }
         }
-        // Nothing is running anywhere: say where the rest of the chats went. A `Hint` row is drawn
-        // muted and is never selectable, so the empty rail still explains itself instead of
-        // looking broken. The environments above stay, so every machine is still a switch target.
-        if quiet {
-            rows.push(FleetRow::Hint("nothing running · ctrl+x l for all chats"));
-        }
+    }
+    // Nothing is live anywhere: say where the rest of the chats went. Drawn muted and never
+    // selectable, so the empty rail explains itself without becoming an entry.
+    if quiet {
+        rows.push(FleetRow::Hint(FLEET_EMPTY_HINT));
     }
     rows
 }
@@ -591,6 +621,7 @@ impl App {
     pub fn fleet_groups(&self) -> Vec<MachineGroup> {
         self.fleet_groups_from(self.fleet.snapshot.as_ref())
             .into_iter()
+            .filter(MachineGroup::is_active)
             .map(|mut g| {
                 g.chats.retain(FleetChat::is_active);
                 g
@@ -1297,6 +1328,13 @@ impl App {
             } else if visible > 0 && row >= scroll + visible {
                 self.fleet.scroll = (row + 1 - visible) as u16;
             }
+        }
+        // The rail can shrink under a stale offset: environments are filtered out unless they
+        // answer, so a machine that goes offline takes its rows with it and the offset may now
+        // point past the end, drawing an empty panel below the headings. Clamp it into view.
+        let max_scroll = rows.len().saturating_sub(visible.max(1));
+        if self.fleet.scroll as usize > max_scroll {
+            self.fleet.scroll = max_scroll as u16;
         }
         let scroll = self.fleet.scroll as usize;
         let lw = (w as usize).saturating_sub(2);
