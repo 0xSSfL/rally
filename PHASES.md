@@ -86,6 +86,8 @@ number), so two branches touch one line each and a rebase resolves in seconds.
 | 50 | `alt+↑` selects the transcript, not the left rail | 2026-11-25 |  | [50-alt-up-selects-the-transcript.md](docs/phases/50-alt-up-selects-the-transcript.md) |
 | 51 | the rail hides inactive environments too | 2026-11-25 |  | [51-the-rail-hides-inactive-environments-too.md](docs/phases/51-the-rail-hides-inactive-environments-too.md) |
 | 52 | one build location and a fast profile | 2026-11-25 |  | [52-one-build-location-and-a-fast-profile.md](docs/phases/52-one-build-location-and-a-fast-profile.md) |
+| 53 | the model picker tells the truth | 2026-11-25 |  | [53-the-model-picker-tells-the-truth.md](docs/phases/53-the-model-picker-tells-the-truth.md) |
+| 54 | a remote chat keeps its model choice local | 2026-11-25 |  | [54-a-remote-chat-keeps-its-model-choice-local.md](docs/phases/54-a-remote-chat-keeps-its-model-choice-local.md) |
 
 ---
 
