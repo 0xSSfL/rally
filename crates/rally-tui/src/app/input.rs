@@ -1323,7 +1323,12 @@ impl App {
                 if created {
                     set("Creating a session failed");
                     let mut body = json!({ "id": sid2, "agent": agent_id, "location": { "directory": dir } });
-                    if let Some(m) = &model2 {
+                    // Same rule as the switch below: a session on another machine must not be
+                    // pinned to this PC's model. A new remote chat therefore runs on the peer's own
+                    // default model for its first turn, until Phase A carries the choice per turn.
+                    if let Some(m) = &model2
+                        && persist_model
+                    {
                         body["model"] = serde_json::to_value(m)?;
                     }
                     c.session_create(body).await?;
@@ -2769,17 +2774,39 @@ mod remote_model_tests {
     /// `local_server` is the launch flag (`--standalone`/managed service); `fleet.env` is set by a
     /// rail switch. `on_this_machine` needs both halves.
     async fn prepared(local_server: bool) -> (App, tokio::sync::mpsc::UnboundedReceiver<AppMsg>, Log, String) {
-        let (mut a, rx, log) = flow(routes()).await;
+        let (mut a, rx, log) = pc(local_server).await;
         let sid = session(&mut a);
+        pick(&mut a);
+        (a, rx, log, sid)
+    }
+
+    /// The same PC, but on Home: no session selected, so `submit` takes the `created` path and the
+    /// model would be pinned by the **create** body rather than by a switch.
+    async fn prepared_home(local_server: bool) -> (App, tokio::sync::mpsc::UnboundedReceiver<AppMsg>, Log) {
+        let (mut a, rx, log) = pc(local_server).await;
+        assert!(a.session_id().is_none(), "Home is the create path");
+        pick(&mut a);
+        (a, rx, log)
+    }
+
+    /// The PC and its catalog, with a prompt typed — no model picked yet, because
+    /// `model_selection` is keyed by the session (`{session}:{agent}`) and the key does not exist
+    /// until the route does.
+    async fn pc(local_server: bool) -> (App, tokio::sync::mpsc::UnboundedReceiver<AppMsg>, Log) {
+        let (mut a, rx, log) = flow(routes()).await;
         a.opts.local_server = local_server;
         a.fleet.env = None;
         let loc = a.store.location_mut("/work/proj");
         for id in ["gpt-5", "o3"] {
             loc.models.get_or_insert_with(Vec::new).push(ModelInfo { id: id.into(), provider_id: "openai".into(), name: id.into(), status: "active".into(), enabled: true, ..Default::default() });
         }
-        a.set_model(ModelRef { provider_id: "openai".into(), id: "gpt-5".into(), variant: None }, false);
         a.editor.insert("hello");
-        (a, rx, log, sid)
+        (a, rx, log)
+    }
+
+    /// This PC's pick, recorded the way the picker records it.
+    fn pick(a: &mut App) {
+        a.set_model(ModelRef { provider_id: "openai".into(), id: "gpt-5".into(), variant: None }, false);
     }
 
     /// Drain queued results until `call` shows up in the request log. The switch (when there is one)
@@ -2859,5 +2886,38 @@ mod remote_model_tests {
         // The picks stayed apart and stayed here.
         assert_eq!(work.current_model().map(|m| m.id), Some("gpt-5".to_string()));
         assert_eq!(home.current_model().map(|m| m.id), Some("o3".to_string()));
+    }
+
+    /// The switch path was only half of it: a prompt typed on Home *creates* the session, and the
+    /// create body pinned the model too. `created` is `true` exactly when no session is selected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_remote_session_does_not_pin_its_model_either() {
+        let (mut a, mut rx, log) = prepared_home(false).await;
+        assert!(a.session_id().is_none(), "Home: the submit creates the session");
+        assert!(!a.on_this_machine());
+        a.submit("steer");
+        wait_for(&mut a, &mut rx, &log, "POST /api/session").await;
+        let creates = log.bodies("POST /api/session");
+        assert_eq!(creates.len(), 1, "one create: {:?}", log.calls());
+        assert!(creates[0].get("model").is_none(), "no model on a new remote session: {:?}", creates[0]);
+        // The rest of the create body is untouched, so this cannot pass by sending nothing.
+        assert_eq!(creates[0]["agent"], json!("build"));
+        assert_eq!(creates[0]["location"]["directory"], json!("/work/proj"));
+        // The pick stays local, and no follow-up switch is sent for the brand-new session either.
+        assert_eq!(a.current_model().map(|m| m.id), Some("gpt-5".to_string()));
+        assert!(!log.calls().iter().any(|c| c.contains("/model")), "{:?}", log.calls());
+    }
+
+    /// The same create on this machine still carries the model, exactly as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_local_session_still_pins_its_model() {
+        let (mut a, mut rx, log) = prepared_home(true).await;
+        assert!(a.session_id().is_none());
+        assert!(a.on_this_machine());
+        a.submit("steer");
+        wait_for(&mut a, &mut rx, &log, "POST /api/session").await;
+        let creates = log.bodies("POST /api/session");
+        assert_eq!(creates.len(), 1, "one create: {:?}", log.calls());
+        assert_eq!(creates[0]["model"], json!({ "providerID": "openai", "id": "gpt-5" }), "{:?}", creates[0]);
     }
 }
