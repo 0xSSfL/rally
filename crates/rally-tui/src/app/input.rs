@@ -1291,6 +1291,13 @@ impl App {
         let session_model = self.store.session(&sid).and_then(|s| s.model.clone());
         let env = self.opts.environment.clone();
         let dir = self.location_dir();
+        // A model switch is persisted on the server's session row, so it follows the last PC that
+        // touched the chat. For a session on another machine the choice stays here instead: the
+        // picker already wrote it to `model_selection` (`set_model`), and `current_model` reads that
+        // key first, so the turn still uses what this PC chose. A remote chat whose server-side
+        // model differs must not be rewritten from this machine — even when the server has a model
+        // it could fall back on, re-picking costs one keystroke and is not ours to persist.
+        let persist_model = self.on_this_machine();
         // Server command?
         let server_cmd = trimmed.strip_prefix('/').and_then(|r| {
             let name = r.split_whitespace().next().unwrap_or("");
@@ -1339,6 +1346,7 @@ impl App {
                     c.switch_agent(&sid2, &agent_id).await?;
                 }
                 if let Some(m) = &model2
+                    && persist_model
                     && session_model.as_ref() != Some(m)
                     && !created
                 {
@@ -2728,5 +2736,128 @@ mod tests {
         assert_eq!(ac.items[0].display.trim(), "/open");
         a.on_key(Stroke::key("return"));
         assert_eq!(a.dialogs.last().map(|d| d.purpose.as_str()), Some("open"));
+    }
+}
+
+// ---- A remote session's model choice never leaves this PC (Phase C) -----------------------------
+//
+// `switch_model` persists `ModelSelected` on the server's session row, so a chat's model used to
+// follow the last PC that touched it. Everything below runs through `submit`, which is where the
+// only send-site this task owns lives (`input.rs`, before the prompt).
+#[cfg(test)]
+mod remote_model_tests {
+    use crate::api::types::{ModelInfo, ModelRef};
+    use crate::app::App;
+    use crate::app::AppMsg;
+    use crate::app::catchup225_tests::{Handler, Log, flow};
+    use crate::app::tests::session;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    /// Every request answers 200; `/prompt` answers with a well-formed inbox item so the call itself
+    /// succeeds. Nothing here mutates server state — the log is the evidence.
+    fn routes() -> Handler {
+        Arc::new(|method: &str, path: &str| match (method, path) {
+            ("POST", p) if p.ends_with("/prompt") => (200, json!({ "data": { "id": "msg_1", "sessionID": "ses_test", "type": "user", "payload": {}, "delivery": "steer" } })),
+            _ => (200, json!({ "data": null })),
+        })
+    }
+
+    /// A session pinned to `anthropic/claude-sonnet` on the server, a PC that picks `openai/gpt-5`
+    /// locally — so the two differ and the guard is the only thing that can stop the POST.
+    ///
+    /// `local_server` is the launch flag (`--standalone`/managed service); `fleet.env` is set by a
+    /// rail switch. `on_this_machine` needs both halves.
+    async fn prepared(local_server: bool) -> (App, tokio::sync::mpsc::UnboundedReceiver<AppMsg>, Log, String) {
+        let (mut a, rx, log) = flow(routes()).await;
+        let sid = session(&mut a);
+        a.opts.local_server = local_server;
+        a.fleet.env = None;
+        let loc = a.store.location_mut("/work/proj");
+        for id in ["gpt-5", "o3"] {
+            loc.models.get_or_insert_with(Vec::new).push(ModelInfo { id: id.into(), provider_id: "openai".into(), name: id.into(), status: "active".into(), enabled: true, ..Default::default() });
+        }
+        a.set_model(ModelRef { provider_id: "openai".into(), id: "gpt-5".into(), variant: None }, false);
+        a.editor.insert("hello");
+        (a, rx, log, sid)
+    }
+
+    /// Drain queued results until `call` shows up in the request log. The switch (when there is one)
+    /// is sent before the prompt, so once the prompt lands the absence of a switch is conclusive.
+    async fn wait_for(a: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppMsg>, log: &Log, call: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(3000);
+        while !log.calls().iter().any(|c| c == call) {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(AppMsg::Apply(f))) => f(a),
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remote_session_keeps_its_model_choice_local() {
+        let (mut a, mut rx, log, sid) = prepared(false).await;
+        assert!(!a.on_this_machine(), "`--server` is another machine");
+        a.submit("steer");
+        wait_for(&mut a, &mut rx, &log, &format!("POST /api/session/{sid}/prompt")).await;
+        assert!(log.calls().iter().any(|c| c == &format!("POST /api/session/{sid}/prompt")), "the prompt was sent: {:?}", log.calls());
+        assert!(
+            !log.calls().iter().any(|c| c == &format!("POST /api/session/{sid}/model")),
+            "no model POST for a remote session: {:?}",
+            log.calls()
+        );
+        // The choice still drives the turn: `current_model` reads `model_selection` first.
+        assert_eq!(a.current_model(), Some(ModelRef { provider_id: "openai".into(), id: "gpt-5".into(), variant: None }));
+        // And that is the whole conversation with the server: the prompt, and nothing about a model.
+        assert_eq!(log.calls(), vec![format!("POST /api/session/{sid}/prompt")]);
+    }
+
+    /// The remote rule must not leak into the local case: a session on this machine persists its
+    /// switch exactly as it did before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_local_session_still_persists_its_model_switch() {
+        let (mut a, mut rx, log, sid) = prepared(true).await;
+        assert!(a.on_this_machine());
+        a.submit("steer");
+        wait_for(&mut a, &mut rx, &log, &format!("POST /api/session/{sid}/prompt")).await;
+        assert_eq!(log.bodies(&format!("POST /api/session/{sid}/model")), vec![json!({ "model": { "providerID": "openai", "id": "gpt-5" } })], "{:?}", log.calls());
+    }
+
+    /// A rail switch keeps `local_server` true, so the launch flag alone would call a peer local.
+    /// The second half of the predicate is what saves it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_switched_environment_is_remote_even_though_local_server_stayed_true() {
+        let (mut a, mut rx, log, sid) = prepared(true).await;
+        a.fleet.env = Some("scraping".into());
+        assert!(!a.on_this_machine(), "a switch leaves the launch flag stale");
+        a.submit("steer");
+        wait_for(&mut a, &mut rx, &log, &format!("POST /api/session/{sid}/prompt")).await;
+        assert!(log.calls().iter().any(|c| c == &format!("POST /api/session/{sid}/prompt")), "the prompt was sent: {:?}", log.calls());
+        assert!(!log.calls().iter().any(|c| c == &format!("POST /api/session/{sid}/model")), "{:?}", log.calls());
+    }
+
+    /// Two PCs, one remote chat: each keeps its own pick and neither writes to the server, so work
+    /// and home no longer inherit each other's model.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_pcs_choosing_different_models_leave_the_server_untouched() {
+        let (mut work, mut wrx, wlog, sid) = prepared(false).await;
+        let (mut home, mut hrx, hlog, sid2) = prepared(false).await;
+        assert_eq!(sid, sid2, "the same remote chat");
+        home.set_model(ModelRef { provider_id: "openai".into(), id: "o3".into(), variant: None }, false);
+        assert_ne!(work.current_model(), home.current_model());
+
+        work.submit("steer");
+        home.submit("steer");
+        for (a, rx, log) in [(&mut work, &mut wrx, &wlog), (&mut home, &mut hrx, &hlog)] {
+            wait_for(a, rx, log, &format!("POST /api/session/{sid}/prompt")).await;
+        }
+        for log in [&wlog, &hlog] {
+            assert!(log.calls().iter().any(|c| c == &format!("POST /api/session/{sid}/prompt")), "{:?}", log.calls());
+            assert!(!log.calls().iter().any(|c| c == &format!("POST /api/session/{sid}/model")), "{:?}", log.calls());
+        }
+        // The picks stayed apart and stayed here.
+        assert_eq!(work.current_model().map(|m| m.id), Some("gpt-5".to_string()));
+        assert_eq!(home.current_model().map(|m| m.id), Some("o3".to_string()));
     }
 }

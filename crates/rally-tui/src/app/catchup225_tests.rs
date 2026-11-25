@@ -8,19 +8,25 @@ use crate::keymap::Stroke;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
-type Handler = Arc<dyn Fn(&str, &str) -> (u16, Value) + Send + Sync>;
+pub(super) type Handler = Arc<dyn Fn(&str, &str) -> (u16, Value) + Send + Sync>;
 
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<(String, String, Value)>>>);
+pub(super) struct Log(Arc<Mutex<Vec<(String, String, Value)>>>);
 
 impl Log {
-    fn calls(&self) -> Vec<String> {
+    pub(super) fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().iter().map(|(m, p, _)| format!("{m} {p}")).collect()
+    }
+
+    /// The JSON bodies sent to one `METHOD path`, in order.
+    pub(super) fn bodies(&self, call: &str) -> Vec<Value> {
+        let (m, p) = call.split_once(' ').unwrap_or((call, ""));
+        self.0.lock().unwrap().iter().filter(|(rm, rp, _)| rm == m && rp == p).map(|(_, _, b)| b.clone()).collect()
     }
 }
 
 /// A one-request-per-connection HTTP server answering with `route(method, path)` and logging every request.
-async fn serve(route: Handler, log: Log) -> String {
+pub(super) async fn serve(route: Handler, log: Log) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -66,7 +72,7 @@ async fn serve(route: Handler, log: Log) -> String {
     url
 }
 
-async fn flow(route: Handler) -> (App, tokio::sync::mpsc::UnboundedReceiver<AppMsg>, Log) {
+pub(super) async fn flow(route: Handler) -> (App, tokio::sync::mpsc::UnboundedReceiver<AppMsg>, Log) {
     let log = Log::default();
     let url = serve(route, log.clone()).await;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
