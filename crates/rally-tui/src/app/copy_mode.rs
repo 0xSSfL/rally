@@ -206,7 +206,7 @@ impl App {
         let Some(cm) = self.copy_mode.as_ref() else { return };
         let (visual, anchor, cursor) = (cm.visual, cm.anchor, cm.cursor);
         self.selection = if visual {
-            Some(Selection { anchor, focus: cursor, dragged: true, active: false })
+            Some(Selection { anchor, focus: cursor, dragged: true, active: false, bounds: None })
         } else {
             None
         };
@@ -460,7 +460,7 @@ mod tests {
     #[test]
     fn entering_puts_the_cursor_at_the_bottom_left_and_clears_the_selection() {
         let mut a = with_lines(&["hello", "world"], 10);
-        a.selection = Some(Selection { anchor: (0, 0), focus: (1, 0), dragged: true, active: false });
+        a.selection = Some(Selection { anchor: (0, 0), focus: (1, 0), dragged: true, active: false, bounds: None });
         a.enter_copy_mode();
         let cm = a.copy_mode.clone().expect("copy mode");
         assert_eq!(cm.cursor, (0, 1));

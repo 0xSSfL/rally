@@ -228,7 +228,7 @@ fn copying_a_prompt_selection_expands_pastes_by_position() {
     let lines = render(&mut a, 100, 30);
     let (x, y) = at(&lines, "[Pasted ~3 lines] and");
     let copy = |a: &mut App, from: u16, to: u16| {
-        a.selection = Some(super::selection::Selection { anchor: (from, y), focus: (to, y), dragged: true, active: false });
+        a.selection = Some(super::selection::Selection { anchor: (from, y), focus: (to, y), dragged: true, active: false, bounds: None });
         crate::clipboard::TEST_CLIPBOARD.with(|c| *c.borrow_mut() = None);
         assert!(a.copy_selection());
         crate::clipboard::TEST_CLIPBOARD.with(|c| c.borrow().clone()).unwrap()
