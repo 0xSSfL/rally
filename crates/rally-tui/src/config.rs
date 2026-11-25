@@ -207,12 +207,24 @@ impl Config {
         self.bool("scroll.acceleration").unwrap_or(false)
     }
     /// Desktop notifications are on unless the user turns them off: a missing setting is not an
-    /// opt-out. Only raised while the terminal is not known to be focused (`attention.rs`).
+    /// opt-out. Raised whether or not the terminal is focused; `attention.viewing: "silent"` is the
+    /// opt-in way to stay quiet for a focused window already showing the finished chat
+    /// (`attention.rs`).
     pub fn notifications(&self) -> bool {
         self.bool("attention.notifications").unwrap_or(true)
     }
     pub fn sound(&self) -> bool {
         self.bool("attention.sound").unwrap_or(false)
+    }
+    /// Whether a finished chat still alerts while the terminal is focused *and* showing it.
+    ///
+    /// `true` (the default) is the honest answer to "tell me when the agent finishes": the user
+    /// asked for the alert, so sitting in that chat is not a reason to withhold it — the popup and
+    /// the sound both still fire. `attention.viewing: "silent"` restores the old rule, where a
+    /// focused window already showing the result stays quiet. Only that one case changes; an
+    /// unfocused or unknown-focus window notifies either way.
+    pub fn viewing_alerts(&self) -> bool {
+        self.str("attention.viewing") != Some("silent")
     }
     /// Alert for changes on the fleet's other machines (`chat.fleet`), not just local sessions.
     pub fn remote_notifications(&self) -> bool {
@@ -363,6 +375,21 @@ mod tests {
         let on = Config::from_value(serde_json::json!({"attention": {"notifications": true, "sound": true}}));
         assert!(on.notifications());
         assert!(on.sound());
+    }
+
+    /// Being in the chat that finished is not a reason to withhold the alert the user asked for, so
+    /// viewing alerts are on unless the user opts out with `"attention": {"viewing": "silent"}`.
+    #[test]
+    fn viewing_alerts_default_to_on_and_honour_silent() {
+        // Arrange: no config at all, then the explicit opt-out.
+        let default = Config::from_value(serde_json::json!({}));
+        let silent = Config::from_value(serde_json::json!({"attention": {"viewing": "silent"}}));
+        let notify = Config::from_value(serde_json::json!({"attention": {"viewing": "notify"}}));
+
+        // Act / Assert
+        assert!(default.viewing_alerts(), "viewing alerts default to on");
+        assert!(!silent.viewing_alerts(), "\"silent\" withholds the alert while viewing");
+        assert!(notify.viewing_alerts(), "\"notify\" is the explicit form of the default");
     }
 }
 

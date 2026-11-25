@@ -407,6 +407,7 @@ finished turn, or an error. It is **on by default**; `/settings` → **Alerts** 
   "attention": {
     "notifications": true,      // desktop notifications (default: true)
     "remote": true,             // also alert for chats on other machines (default: true)
+    "viewing": "notify",        // "notify" alerts even while viewing the chat; "silent" withholds (default: "notify")
     "sound": false,             // attention sounds (default: false, opt-in)
     "volume": 0.4               // 0..1, used by the sound players (default: 0.4)
   }
@@ -415,8 +416,9 @@ finished turn, or an error. It is **on by default**; `/settings` → **Alerts** 
 
 | Key | Default | What it does |
 |---|---|---|
-| `attention.notifications` | `true` | Raise a terminal desktop notification |
+| `attention.notifications` | `true` | Raise a terminal desktop notification (independent of `attention.sound`) |
 | `attention.remote` | `true` | Include the fleet's other machines (`tabs.fleet`), not only local sessions |
+| `attention.viewing` | `"notify"` | `"silent"` withholds the alert only when the terminal is focused **and** showing the chat that finished |
 | `attention.sound` | `false` | Play a sound instead of staying silent |
 | `attention.volume` | `0.4` | Volume for the sound players, `0`–`1` |
 
@@ -428,10 +430,20 @@ notification daemon; in a bare `screen`/`tmux` session the notification goes to 
 may or may not forward it. `terminal-features` / `allow-passthrough` (tmux) or enabling OSC passthrough in
 your emulator makes it arrive.
 
-Notifications are suppressed while the terminal is **known** to be focused, so a window you are looking at
-does not beep at you. Focus reporting (`CSI ?1004h`) is not universal: tmux only forwards it with
+Notifications are raised whether or not the terminal is **known** to be focused, including while you are
+sitting in the chat that just finished — being on that chat is not a reason to withhold the alert you asked
+for. Set `attention.viewing: "silent"` to restore the older rule, where a focused window already showing the
+finished chat stays quiet. Focus reporting (`CSI ?1004h`) is not universal: tmux only forwards it with
 `set -g focus-events on`, and some emulators never send it. When rally has not been told anything it treats
 the focus as *unknown* and notifies anyway, so a terminal without focus reporting still works.
+
+The popup and the sound are one decision: whenever an alert is raised, both channels fire (subject to
+`attention.notifications` / `attention.sound`), and whenever it is withheld, neither does. A subagent session
+is silent on both channels.
+
+`attention.notifications` and `attention.sound` are **independent**: `{"notifications": false, "sound": true}`
+is a valid "sound but no popups" setup and plays the sound without raising a notification (and vice versa).
+Only turning *both* off disables the feature entirely.
 
 Sound is deliberately **opt-in** and needs a player on `PATH`:
 
@@ -442,6 +454,13 @@ Sound is deliberately **opt-in** and needs a player on `PATH`:
 `attention.sounds.<kind>` (with `attention.sounds.default` as the fallback) points at a file for a specific
 kind: `question`, `permission`, `error`, `done`, `subagent_done`. A subagent session never raises a desktop
 notification; it shows up only in the rail and the transcript.
+
+When a kind is not configured, rally plays the desktop's own sound theme instead of only ringing the bell:
+`done` → `complete.oga`, `error` → `dialog-error.oga`, `question`/`permission` → `message.oga`, from
+`/usr/share/sounds/freedesktop/stereo`, with `bell.oga` as the fallback. The bell alone is not a reliable
+default — it is a compile-time option, and a terminal built with it off (dwm's `st` ships `bellvolume = 0`)
+swallows the `\a` byte silently, so `attention.sound: true` produced no audible feedback at all. Only a file
+that actually exists is chosen, so a machine with no sound theme still reaches the bell.
 
 The whole feature is also a built-in plugin: `/plugins` → `opencode.notifications` turns it off for the
 running TUI without touching the config file.

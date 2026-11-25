@@ -15,7 +15,8 @@ pub fn notification_sequence(title: &str, message: &str) -> String {
     format!("\x1b]777;notify;{title};{message}\x07\x1b]9;{message}\x07")
 }
 
-fn play(path: &str, volume: f64) {
+/// Play `path`, returning whether a player was actually started.
+fn play(path: &str, volume: f64) -> bool {
     let vol = volume.clamp(0.0, 1.0);
     let candidates: Vec<(&str, Vec<String>)> = if cfg!(target_os = "macos") {
         vec![("afplay", vec!["-v".into(), format!("{vol}"), path.into()])]
@@ -35,9 +36,36 @@ fn play(path: &str, volume: f64) {
             .spawn()
             .is_ok()
         {
-            return;
+            return true;
         }
     }
+    false
+}
+
+/// The freedesktop sound theme's directory, present on most Linux desktops.
+const FREEDESKTOP_SOUNDS: &str = "/usr/share/sounds/freedesktop/stereo";
+
+/// A sound file to use for `kind` when `attention.sounds.<kind>` is not configured.
+///
+/// Falling back to the terminal bell alone is not enough: the bell is a compile-time option, and a
+/// terminal built with it off (dwm's `st` defaults to `bellvolume = 0`) swallows the `BEL` byte
+/// silently, so `attention.sound: true` produced no audible feedback at all. A themed `.oga` played
+/// through `paplay`/`ffplay`/`aplay` works regardless of what the terminal thinks of `BEL`.
+///
+/// Only a file that exists is returned, so a machine without the theme still reaches the bell.
+fn default_sound(kind: &str) -> Option<String> {
+    let name = match kind {
+        "error" => "dialog-error.oga",
+        "permission" | "question" => "message.oga",
+        _ => "complete.oga",
+    };
+    for candidate in [name, "bell.oga"] {
+        let path = format!("{FREEDESKTOP_SOUNDS}/{candidate}");
+        if std::path::Path::new(&path).is_file() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// Environment variable that silences every attention notification when set to a non-empty value.
@@ -56,11 +84,11 @@ fn is_opt_out_value(value: Option<&std::ffi::OsStr>) -> bool {
 
 /// Whether notification delivery must be suppressed for the current process.
 ///
-/// Suppression is checked in two places on purpose. [`desktop`] consults this itself so it can
-/// never spawn a notifier, and [`notify`] consults it before the OSC fallback so a suppressed run
-/// raises no notification at all. The OSC fallback writes to raw file descriptor 1, which the
-/// libtest capture mechanism does not intercept, so letting it run would leak escape sequences —
-/// and, in a terminal that understands OSC 777/9, real popups — out of `cargo test`.
+/// Suppression is checked in two places on purpose, and each has its own job. [`desktop`] consults
+/// this itself so it can never spawn a notifier, whatever calls it. [`notify`] consults it *once*,
+/// up front, and returns before either the popup or the sound channel runs — so the OSC fallback
+/// (which writes to raw file descriptor 1, outside libtest's capture, leaking escape sequences and
+/// real popups out of `cargo test`) and the sound player are both unreachable in a suppressed run.
 fn is_notification_delivery_suppressed() -> bool {
     if cfg!(test) {
         return true;
@@ -107,17 +135,67 @@ fn desktop(title: &str, message: &str, kind: &str) -> bool {
         .is_ok()
 }
 
-/// Whether a desktop notification should be raised.
+/// Whether a notification should be raised at all — the single gate both the popup and the sound
+/// obey.
 ///
 /// A focused window is not a reason to stay silent: the user may be looking at a different chat
 /// while this one finishes. Only a focused window *showing the session that just finished*
-/// (`viewing`) means the user already sees the result. Focus reporting is also optional — it needs
-/// the terminal to send `CSI ?1004h` focus events, which tmux only forwards with `focus-events on`
-/// and some emulators never send at all — so `focused` stays `None` when we have not been told
-/// anything, and `None` means "unknown", not "unfocused", which notifies. Only a subagent session
-/// (`child`) is silent regardless.
-fn should_raise(focused: Option<bool>, viewing: bool, child: bool, enabled: bool) -> bool {
-    enabled && !child && !(focused == Some(true) && viewing)
+/// (`viewing`) could mean the user already sees the result, and `viewing_alerts` decides whether
+/// even that suppresses the alert. It is `true` by default — a user who asked to be told when an
+/// agent finishes should be told, including when they are sitting in that chat — and `false` only
+/// when `attention.viewing` is `"silent"`.
+///
+/// Focus reporting is optional — it needs the terminal to send `CSI ?1004h` focus events, which
+/// tmux only forwards with `focus-events on` and some emulators never send at all — so `focused`
+/// stays `None` when we have not been told anything. `None` means "unknown", not "unfocused", and
+/// still notifies.
+///
+/// `attention_on` means "**any** channel is switched on", not "desktop notifications are on".
+/// [`deliver`] owns the per-channel choice; passing `attention.notifications` alone here would make
+/// a user who wants only sound (`notifications: false, sound: true`) get neither. Only a subagent
+/// session (`child`) or a fully disabled feature (`attention_on == false`) are silent regardless.
+fn should_raise(focused: Option<bool>, viewing: bool, child: bool, attention_on: bool, viewing_alerts: bool) -> bool {
+    attention_on && !child && (viewing_alerts || !(focused == Some(true) && viewing))
+}
+
+/// The two channels one attention decision drives: the desktop popup and the sound.
+///
+/// Both are downstream of the *same* `raise` boolean. The bug this replaces computed the popup's
+/// gate and the sound's gate independently — the sound branch re-read the suppression predicate and
+/// ignored the focus/viewing decision — so a focused window showing the finished chat muted the
+/// popup while the sound still played: "sound but no popup". `notifications` and `sound` here only
+/// choose which channels a *raised* alert uses; neither can turn a silent alert into a noisy one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Deliver {
+    popup: bool,
+    sound: bool,
+}
+
+fn deliver(raise: bool, notifications: bool, sound: bool) -> Deliver {
+    Deliver { popup: raise && notifications, sound: raise && sound }
+}
+
+/// The one decision [`notify`] makes: whether to alert at all, and which channels a raised alert
+/// uses.
+///
+/// This is the seam the tests drive, because it is pure — no notifier, no sound player, no
+/// terminal. `notify` itself calls exactly this and nothing else decides what fires.
+///
+/// The single subtlety lives here: [`should_raise`] is fed `notifications || sound`, "any channel
+/// is on", while [`deliver`] receives the two flags separately. Feeding `notifications` alone into
+/// `should_raise` would silently silence a `{"notifications": false, "sound": true}` user's sound —
+/// the two settings are independent, and "no popups" must never mean "no sound".
+fn decide(
+    focused: Option<bool>,
+    viewing: bool,
+    child: bool,
+    notifications: bool,
+    sound: bool,
+    viewing_alerts: bool,
+) -> Deliver {
+    let attention_on = notifications || sound;
+    let raise = should_raise(focused, viewing, child, attention_on, viewing_alerts);
+    deliver(raise, notifications, sound)
 }
 
 /// Raise attention for `kind` (`default|question|permission|error|done|subagent_done`).
@@ -129,6 +207,13 @@ pub fn notify(app: &mut App, kind: &str, message: &str, session: Option<&str>, t
     if !app.builtin_active("opencode.notifications") {
         return;
     }
+    // A suppressed run must not reach the desktop *or* write the OSC fallback *or* play a sound. The
+    // OSC fallback writes raw file descriptor 1, which libtest does not capture, so letting it run
+    // would leak escape sequences out of `cargo test` — and an audible alert per fixture would leak
+    // from any harness that links this crate. One check, once, before either channel can fire.
+    if is_notification_delivery_suppressed() {
+        return;
+    }
     let notifications = app.config.notifications();
     let sound = app.config.sound();
     if !notifications && !sound {
@@ -136,27 +221,36 @@ pub fn notify(app: &mut App, kind: &str, message: &str, session: Option<&str>, t
     }
     let child = app.session().is_some_and(|s| s.parent_id.is_some());
     let viewing = session.is_some() && session == app.session_id();
-    // A suppressed run must not reach the desktop *or* write the OSC fallback. The fallback writes
-    // raw file descriptor 1, which libtest does not capture, so falling through would leak escape
-    // sequences out of `cargo test` — the very symptom this suppression exists to remove.
-    let deliver = !is_notification_delivery_suppressed() && should_raise(app.focused, viewing, child, notifications);
-    if deliver && !desktop(title.unwrap_or("OpenCode"), message, kind) {
+    // The alert decision, made once, by `decide`: the popup and the sound both read its result, so
+    // there is no path where one fires and the other does not.
+    let channels = decide(app.focused, viewing, child, notifications, sound, app.config.viewing_alerts());
+    if channels.popup && !desktop(title.unwrap_or("OpenCode"), message, kind) {
         let seq = notification_sequence(title.unwrap_or("OpenCode"), message);
         use std::io::Write;
         let _ = std::io::stdout().write_all(seq.as_bytes());
         let _ = std::io::stdout().flush();
     }
-    if sound {
+    if channels.sound {
         let path = app
             .config
             .get(&format!("attention.sounds.{kind}"))
             .or_else(|| app.config.get("attention.sounds.default"))
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+            .map(|s| s.to_string())
+            .or_else(|| default_sound(kind));
         match path {
-            Some(p) => play(&p, app.config.volume()),
+            Some(p) => {
+                if !play(&p, app.config.volume()) {
+                    // No usable player: fall through to the bell rather than staying silent.
+                    use std::io::Write;
+                    let _ = std::io::stdout().write_all(b"\x07");
+                    let _ = std::io::stdout().flush();
+                }
+            }
             None => {
-                // Built-in sound packs ship as mp3 assets upstream; fall back to the terminal bell.
+                // No themed file on this machine: the terminal bell is all that is left. A terminal
+                // built with the bell off (dwm's `st` ships `bellvolume = 0`) stays silent, which is
+                // why `default_sound` is tried first.
                 use std::io::Write;
                 let _ = std::io::stdout().write_all(b"\x07");
                 let _ = std::io::stdout().flush();
@@ -176,31 +270,135 @@ mod tests {
     }
 
     /// Focus reporting is optional in terminals, so only a *known* focus on this session suppresses
-    /// the alert. Locked down: a focused window with another chat on screen still notifies.
+    /// the alert — and only when `attention.viewing` asks for that. Locked down: a focused window
+    /// with another chat on screen still notifies.
     #[test]
     fn a_focused_window_still_notifies_for_another_chat() {
         // Arrange: the window is focused, but the chat that finished is not the one on screen.
         let focused = Some(true);
         let viewing_other = false;
 
-        // Act
-        let raised = should_raise(focused, viewing_other, false, true);
+        // Act: `viewing_alerts: false` is the strictest setting, and it still raises here.
+        let raised = should_raise(focused, viewing_other, false, true, false);
 
         // Assert
         assert!(raised);
     }
 
+    /// `attention.viewing: "silent"` is the opt-in version of the old behaviour: a focused window
+    /// showing the chat that just finished stays quiet.
     #[test]
-    fn a_focused_window_showing_the_finished_chat_stays_silent() {
-        // Arrange: the user is already looking at the session that just finished.
+    fn viewing_can_be_configured_to_stay_silent() {
+        // Arrange: the user is looking at the session that just finished, and asked for silence.
         let focused = Some(true);
         let viewing = true;
 
         // Act
-        let raised = should_raise(focused, viewing, false, true);
+        let raised = should_raise(focused, viewing, false, true, false);
 
         // Assert
-        assert!(!raised);
+        assert!(!raised, "\"silent\" must keep the focused-and-viewing case quiet");
+    }
+
+    /// The user asked twice to be told when an agent finishes, so being in that chat is not a reason
+    /// to withhold the alert. This is the default (`attention.viewing: "notify"`).
+    #[test]
+    fn a_finished_chat_notifies_even_while_viewing_by_default() {
+        // Arrange: the window is focused *and* showing the session that just finished.
+        let focused = Some(true);
+        let viewing = true;
+
+        // Act: `viewing_alerts: true` is the default.
+        let raised = should_raise(focused, viewing, false, true, true);
+
+        // Assert
+        assert!(raised, "the default must alert even while viewing the finished chat");
+    }
+
+    /// The bug this whole change fixes: the popup and the sound were gated by different predicates,
+    /// so a focused window showing the finished chat produced "sound but no popup". Both channels
+    /// now derive from one `raise` value, and no combination can make them disagree.
+    ///
+    /// The invariant, swept over every input *and* all four channel-flag combinations:
+    /// `popup == raise && notifications` and `sound == raise && sound`.
+    #[test]
+    fn the_popup_and_the_sound_share_one_decision() {
+        // Arrange: every combination of the inputs that feed the gate, and both channel flags.
+        let focuses = [Some(true), Some(false), None];
+        let viewings = [true, false];
+        let children = [true, false];
+        let notifications_flags = [true, false];
+        let sound_flags = [true, false];
+        let viewing_alerts = [true, false];
+
+        for focused in focuses {
+            for viewing in viewings {
+                for child in children {
+                    for notifications in notifications_flags {
+                        for sound in sound_flags {
+                            for viewing_alerts in viewing_alerts {
+                                // Act: one decision, then both channels.
+                                let raise = should_raise(focused, viewing, child, notifications || sound, viewing_alerts);
+                                let channels = deliver(raise, notifications, sound);
+                                let ctx = format!(
+                                    "{focused:?}/{viewing}/{child}/notif={notifications}/sound={sound}/{viewing_alerts}"
+                                );
+
+                                // Assert: each channel follows the one decision, filtered by its own flag.
+                                assert_eq!(
+                                    channels.popup,
+                                    raise && notifications,
+                                    "popup diverged from `raise && notifications` for {ctx}"
+                                );
+                                assert_eq!(
+                                    channels.sound,
+                                    raise && sound,
+                                    "sound diverged from `raise && sound` for {ctx}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A channel switched off stays off while the *other* one still fires — the settings are
+    /// independent, so "no popups" must never mean "no sound" and vice versa.
+    #[test]
+    fn a_disabled_channel_does_not_enable_the_other() {
+        // Arrange: the alert is raised; only one channel is on in each case.
+
+        // Act
+        let sound_only = deliver(true, false, true);
+        let popup_only = deliver(true, true, false);
+        let withheld = deliver(false, true, true);
+
+        // Assert: the enabled channel fires and the disabled one does not.
+        assert_eq!(sound_only, Deliver { popup: false, sound: true }, "a sound-only user must hear it");
+        assert_eq!(popup_only, Deliver { popup: true, sound: false }, "a popup-only user must see it");
+        assert_eq!(withheld, Deliver { popup: false, sound: false }, "a withheld alert fires nothing");
+    }
+
+    /// The regression this pins: the unified gate was fed `notifications` alone, so
+    /// `{"attention": {"notifications": false, "sound": true}}` — a legitimate "sound but no popups"
+    /// configuration — produced neither channel. `enabled` must mean "any channel is on", and the
+    /// per-channel choice must stay in `deliver`.
+    ///
+    /// This drives `decide`, which is exactly what `notify` calls, so a future edit to the gate
+    /// cannot reintroduce the bug behind a passing `deliver`-only test.
+    #[test]
+    fn sound_only_configuration_still_plays_with_notifications_off() {
+        // Arrange: notifications off, sound on, and the alert would otherwise be raised.
+        let notifications = false;
+        let sound = true;
+
+        // Act
+        let channels = decide(Some(false), false, false, notifications, sound, true);
+
+        // Assert: no popup (as asked), but the sound still plays.
+        assert!(!channels.popup, "notifications: false must not raise a popup");
+        assert!(channels.sound, "notifications: false must not silence the sound");
     }
 
     #[test]
@@ -208,8 +406,8 @@ mod tests {
         // Arrange: the terminal reported a loss of focus for the session on screen.
         let focused = Some(false);
 
-        // Act
-        let raised = should_raise(focused, true, false, true);
+        // Act: the strict setting must not suppress this — the user is elsewhere.
+        let raised = should_raise(focused, true, false, true, false);
 
         // Assert: `Some(false)` is a known focus loss, so the user is elsewhere.
         assert!(raised);
@@ -221,7 +419,7 @@ mod tests {
         let focused = None;
 
         // Act
-        let raised = should_raise(focused, true, false, true);
+        let raised = should_raise(focused, true, false, true, false);
 
         // Assert
         assert!(raised);
@@ -232,20 +430,23 @@ mod tests {
         // Arrange: a subagent finished while the window is focused on an unrelated chat.
         let child = true;
 
-        // Act / Assert: no focus or viewing combination brings a child back.
-        assert!(!should_raise(Some(true), false, child, true));
-        assert!(!should_raise(Some(false), false, child, true));
-        assert!(!should_raise(None, true, child, true));
+        // Act / Assert: no focus, viewing or config combination brings a child back.
+        assert!(!should_raise(Some(true), false, child, true, true));
+        assert!(!should_raise(Some(false), false, child, true, true));
+        assert!(!should_raise(None, true, child, true, true));
+        assert!(!should_raise(Some(true), true, child, true, false));
     }
 
     #[test]
-    fn disabled_notifications_never_raise() {
-        // Arrange: `opencode.notifications` was switched off in /plugins.
-        let enabled = false;
+    fn no_channel_enabled_never_raises() {
+        // Arrange: both `attention.notifications` and `attention.sound` are off, so the feature is
+        // entirely disabled (`attention_on` is false).
+        let attention_on = false;
 
         // Act / Assert
-        assert!(!should_raise(Some(false), false, false, enabled));
-        assert!(!should_raise(None, true, false, enabled));
+        assert!(!should_raise(Some(false), false, false, attention_on, true));
+        assert!(!should_raise(None, true, false, attention_on, true));
+        assert!(!should_raise(Some(true), true, false, attention_on, false));
     }
 
     /// Regression test for real desktop popups leaking out of `cargo test`.
@@ -291,5 +492,52 @@ mod tests {
         assert!(!suppressed_unset, "an unset variable must not suppress notifications");
         assert!(!suppressed_empty, "an empty variable must not suppress notifications");
         assert!(suppressed_enabled, "a non-empty variable must suppress notifications");
+    }
+
+    /// The regression this pins: `attention.sound: true` with no `attention.sounds.*` configured
+    /// wrote a bare `BEL` byte and nothing else. On a terminal built with the bell off (dwm's `st`
+    /// ships `bellvolume = 0`) that is inaudible, so the setting looked broken.
+    ///
+    /// The fix is that an unconfigured kind resolves to a real themed file. What is asserted here is
+    /// the mapping, not the file's presence: `default_sound` is allowed to return `None` on a box
+    /// without the sound theme (the bell is then the only option), so the test skips rather than
+    /// fails there — and it must never return a path that does not exist.
+    #[test]
+    fn an_unconfigured_kind_resolves_to_a_real_sound_file_when_the_theme_exists() {
+        // Arrange: the desktop theme directory, which is what `default_sound` reads.
+        if !std::path::Path::new(super::FREEDESKTOP_SOUNDS).is_dir() {
+            // No theme on this machine: `default_sound` correctly falls back to the bell.
+            assert_eq!(default_sound("done"), None, "with no theme there must be no invented path");
+            return;
+        }
+
+        // Act: resolve the alert kinds the event path actually raises.
+        for kind in ["done", "error", "permission", "question", "subagent_done", "default"] {
+            let resolved = default_sound(kind);
+
+            // Assert: a path is offered and it is a file that exists, so `play` can open it.
+            let path = resolved.unwrap_or_else(|| panic!("no sound resolved for kind {kind:?}"));
+            assert!(
+                std::path::Path::new(&path).is_file(),
+                "resolved sound for {kind:?} must exist on disk, got {path}"
+            );
+        }
+    }
+
+    /// An error should not sound like a completion. The kinds are separated so a failure is audible
+    /// as a failure, which is the only reason to carry more than one file name here.
+    #[test]
+    fn an_error_uses_a_different_sound_from_a_completion() {
+        // Arrange: skip when the theme is absent, where both resolve to `None` by design.
+        if !std::path::Path::new(super::FREEDESKTOP_SOUNDS).is_dir() {
+            return;
+        }
+
+        // Act
+        let error = default_sound("error");
+        let done = default_sound("done");
+
+        // Assert: distinct files, both real.
+        assert_ne!(error, done, "an error and a completion must not share a sound");
     }
 }
