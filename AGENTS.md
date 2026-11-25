@@ -107,12 +107,31 @@ not break them.
 Everything we work on is documented in the repo so the project can be
 continued from any machine or place:
 
-- `PHASES.md` — the phase log (one completed entry per functionality, with
-  files changed and tests done; plus the "Next" roadmap).
+- `PHASES.md` — the phase **index**: one row per phase (number, title, date,
+  PR, link) plus the "Next" roadmap. It stays small on purpose.
+- `docs/phases/NN-slug.md` — the phase **detail**: one file per phase, the
+  full entry (what was done, files changed, tests run with their results).
 - `AGENTS.md` — workflow rules (this file).
 - `README.md` — user-facing docs.
 
-Each functionality finishes with a phase entry before its PR is merged.
+Each functionality finishes with a phase entry — a row in the index **and** a
+detail file — before its PR is merged.
+
+**Why the log is split.** A single growing `PHASES.md` had three costs: it grew
+superlinearly, it was a merge-conflict magnet (every branch appended a block at
+the same spot, and rebases needed manual renumbering), and each entry duplicated
+its commit message at ~3x the length. So the index holds only the line, and the
+detail holds the prose.
+
+- A new phase appends **one row at the end of the index table** (ascending
+  number, never inserted mid-table) and writes `docs/phases/NN-slug.md`. Two
+  branches then conflict on one line instead of on a 90-line block, and the
+  resolution is "keep both rows, renumber the later one".
+- The detail file is written once and not rewritten afterwards; later phases
+  that correct it are new rows that say so, not edits to history.
+- Keep the detail to what is useful to continue the work — what was done, files
+  changed, tests run with results. It does not need to restate the commit
+  message at length.
 
 ## Rule: work in a worktree
 
@@ -169,10 +188,15 @@ orchestrator's job. Steps 1–3 here are that verification, run on finished work
 1. **Run the full suite — orchestrator.** `cargo test --workspace`, all green,
    nothing skipped or filtered (see "Running the tests" for `TMPDIR`). A red
    or partial run stops the sequence here.
-2. **Write the phase entry — orchestrator.** Add the next free phase number to
-   `PHASES.md`: the functionality name, what was done, files changed, and the
-   tests run with their results. This is written **before** the human is asked
-   to validate, so the log is never behind the branch.
+2. **Write the phase entry — orchestrator.** Two files, both before the human is
+   asked to validate (so the log is never behind the branch):
+   - `docs/phases/NN-slug.md` — the next free number, zero-padded, and a
+     kebab-case slug from the title (`51-the-rail-hides-inactive-environments-too.md`).
+     Open with `# Phase NN — <title>`, then what was done, files changed, and the
+     tests run with their results.
+   - `PHASES.md` — one row **appended at the end of the index table**:
+     `| NN | <short title> | YYYY-MM-DD | <PR or blank> | [NN-slug.md](docs/phases/NN-slug.md) |`.
+     The PR cell stays blank until there is a PR.
 3. **Build the release binary — orchestrator.** `cargo build --release -p
    rally`. With `CARGO_TARGET_DIR` set the binary is at
    `$CARGO_TARGET_DIR/release/rally`; otherwise it is at
@@ -217,4 +241,5 @@ Data lives in `~/.local/share/rally` (or `$XDG_DATA_HOME/rally`), config in
 `rally.json` / `rally.jsonc`; `opencode.json[c]` is a read-only fallback. Other
 upstream-compatible surfaces keep their names on purpose: `.opencode/`,
 `OPENCODE_*` variables, `opencode.db` and the HTTP API. See `docs/USAGE.md`
-for the commands and `PHASES.md` for the phase log.
+for the commands, `PHASES.md` for the phase index and `docs/phases/` for each
+phase's full entry.
