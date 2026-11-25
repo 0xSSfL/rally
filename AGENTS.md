@@ -89,8 +89,11 @@ tmpfs, point `TMPDIR` at a real filesystem:
 TMPDIR=/var/tmp/rally-tmp cargo test --workspace --no-fail-fast
 ```
 
-Build artifacts are also large (a debug binary is ~340 MB), so keep them off
-the same tmpfs: `CARGO_TARGET_DIR=$HOME/.cache/rally-target`.
+Build artifacts stay in the default `./target`. Do **not** point
+`CARGO_TARGET_DIR` somewhere else: the checkout is on a real filesystem, and a
+second location is a second cold cache — the build you just did is invisible to
+the next one, and `./target/release/rally` keeps a stale binary nobody notices.
+One tree, one cache, no environment variable.
 
 Keep `TMPDIR` **outside** your home directory. Config discovery walks up from
 the project directory to the filesystem root, so a temp directory under `$HOME`
@@ -198,9 +201,8 @@ orchestrator's job. Steps 1–3 here are that verification, run on finished work
      `| NN | <short title> | YYYY-MM-DD | <PR or blank> | [NN-slug.md](docs/phases/NN-slug.md) |`.
      The PR cell stays blank until there is a PR.
 3. **Build the release binary — orchestrator.** `cargo build --release -p
-   rally`. With `CARGO_TARGET_DIR` set the binary is at
-   `$CARGO_TARGET_DIR/release/rally`; otherwise it is at
-   `wt/<feature-name>/target/release/rally`.
+   rally` from the worktree; the binary is at
+   `wt/<feature-name>/target/release/rally`. Do not set `CARGO_TARGET_DIR`.
 4. **Human validates.** Hand over that exact path, plus what to try and what
    should happen, then wait. Nothing is committed, pushed, PR'd or merged
    while waiting — no merge before the human says it is good.

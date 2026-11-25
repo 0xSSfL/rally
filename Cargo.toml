@@ -73,3 +73,11 @@ debug = false
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# The profile to iterate with. It inherits `release`, but thin LTO and parallel codegen make the final link
+# minutes shorter than `release`'s single-threaded whole-program link, at the cost of a slightly larger and
+# slightly slower binary. Releases are still cut from `release`; this is for "did my change work?".
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

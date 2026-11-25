@@ -85,6 +85,7 @@ number), so two branches touch one line each and a rebase resolves in seconds.
 | 49 | a finished agent notifies | 2026-11-25 |  | [49-a-finished-agent-notifies.md](docs/phases/49-a-finished-agent-notifies.md) |
 | 50 | `alt+↑` selects the transcript, not the left rail | 2026-11-25 |  | [50-alt-up-selects-the-transcript.md](docs/phases/50-alt-up-selects-the-transcript.md) |
 | 51 | the rail hides inactive environments too | 2026-11-25 |  | [51-the-rail-hides-inactive-environments-too.md](docs/phases/51-the-rail-hides-inactive-environments-too.md) |
+| 52 | one build location and a fast profile | 2026-11-25 |  | [52-one-build-location-and-a-fast-profile.md](docs/phases/52-one-build-location-and-a-fast-profile.md) |
 
 ---
 

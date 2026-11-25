@@ -134,9 +134,13 @@ upstream runs on Linux x86_64.
 
 ```sh
 git clone https://github.com/0xSSfL/rally.git && cd rally
-cargo build --release -p rally          # needs Rust 1.88+ and a C compiler
-./target/release/rally --version        # rally v0.4.1+1a2b3c4 (opencode 2.3.1)
+cargo build -p rally                    # needs Rust 1.88+ and a C compiler
+./target/debug/rally --version          # every feature; rebuilds are quick after the first
 ```
+
+For a binary to ship, `cargo build --release -p rally` (minutes: the release profile uses fat LTO).
+`cargo build --profile release-fast -p rally` is the middle ground. All three share `./target` — don't set
+`CARGO_TARGET_DIR`, or you will get a second cache and two binaries at two paths.
 
 Web UI, version stamping, tests and releases: **[docs/BUILDING.md](docs/BUILDING.md)**.
 

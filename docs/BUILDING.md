@@ -41,6 +41,31 @@ systems, use the release's glibc 2.17 builds, or build the same way the release 
 `cargo zigbuild --release -p rally --target x86_64-unknown-linux-gnu.2.17` with
 [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild).
 
+### Which build to run
+
+`[profile.release]` uses `lto = "fat"` with `codegen-units = 1` (see the root `Cargo.toml`): a smaller binary,
+but the final link re-optimises the whole program single-threaded, so it costs minutes even when one file
+changed. Use the profile that matches what you are doing — all three write into the same `./target`, so they
+share one cache:
+
+| Command | Binary | Roughly | Use it for |
+|---|---|---|---|
+| `cargo build -p rally` | `./target/debug/rally` | seconds to rebuild | editing code and trying it |
+| `cargo build --profile release-fast -p rally` | `./target/release-fast/rally` | a minute or two | timing or behaviour that only shows up optimised |
+| `cargo build --release -p rally` | `./target/release/rally` | many minutes | a binary you ship or hand to someone |
+
+The first build of any profile compiles every dependency and takes a while; after that, a rebuild recompiles
+only what changed.
+
+`release-fast` inherits the release profile but uses `lto = "thin"` and `codegen-units = 16`, so a change costs a
+fraction of the full release link, at the price of a slightly larger, slightly slower binary. It is **not** what
+releases are cut from.
+
+Do not set `CARGO_TARGET_DIR` for everyday work. It is a second cache: the artifacts you already built are
+invisible to it, so everything recompiles, and both `./target` and the other directory end up holding a binary —
+with no way to tell from `--version` which one you just ran. A worktree (`wt/<branch>`) gets its own `./target`
+by construction, which is expected; everything inside one checkout shares that checkout's cache.
+
 ## Version numbers
 
 The build works out its version from the git tags, the same way the release workflow does:
