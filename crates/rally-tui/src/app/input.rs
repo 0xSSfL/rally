@@ -713,7 +713,8 @@ impl App {
     }
 
     /// A message navigation lands the message's first line on the transcript's top row, so select
-    /// the message there: `y` then copies it without entering copy mode or dragging.
+    /// the message there: `y` then copies it without entering copy mode or dragging. The selection
+    /// is bounded to the transcript pane, so the rows it spans never paint or copy the left rail.
     fn select_navigated_message(&mut self, id: &str) {
         let Some(span) = self.message_span(id).filter(|s| *s > 0) else { return };
         let r = self.transcript_rect;
@@ -726,6 +727,10 @@ impl App {
             focus: (r.right().saturating_sub(1), last),
             dragged: true,
             active: false,
+            // The columns above already describe the transcript; the bounds keep the rows *between*
+            // them there too. A rect that was never laid out is not a region, so it bounds nothing
+            // (the guard above returns first, this states the intent for any future caller).
+            bounds: (!r.is_empty()).then_some(r),
         });
         self.selection_from_nav = true;
         self.dirty = true;
