@@ -1,13 +1,14 @@
 //! rally-owned extensions to the HTTP API (not in `assets/openapi.json`).
 //!
-//! Importing another app's chat history (`session.import` / `/import-app`) has to happen on the machine that holds
-//! the database, so the TUI calls these two endpoints on whichever server it is currently talking to — for a remote
-//! environment, the relay-backed loopback proxy forwards them like any other call. One code path for local and
-//! remote: no chat op, no special case.
+//! Reading the database has to happen on the machine that holds it, so the TUI calls these endpoints on whichever
+//! server it is currently talking to — for a remote environment, the relay-backed loopback proxy forwards them like
+//! any other call. One code path for local and remote: no chat op, no special case.
 //!
 //! * `GET  /api/rally/import/sources` → `{"sources": [{id, name, path, sessions, messages, available, reason?}]}`
 //! * `POST /api/rally/import` `{"source": "opencode"}` → `{importedSessions, skippedSessions, importedMessages,
 //!   skippedMessages, skippedEvents}`
+//! * `GET  /api/rally/usage/records?from=&to=` → `{"records": [{providerID, modelID, sessionID, timeCreated,
+//!   tokens: {input, output, reasoning, cache: {read, write}}, cost, credentialLabel?}]}`
 //!
 //! These are rally extras, not spec operations: nothing here is generated, and [`crate::router::api_router`] mounts
 //! them beside the OpenAPI routes. A server that has no [`RallyApi`] registered answers `501 ServiceUnavailable`
@@ -54,7 +55,48 @@ pub struct ImportSummary {
     pub skipped_events: u64,
 }
 
-/// The two operations, implemented by the binary (`rally-backend`), not by the generated [`crate::Backend`].
+/// One assistant message's recorded usage, as the server's machine sees it. Plain wire data for the same reason as
+/// [`ImportSource`]: `rally-server` does not depend on `rally-core`, so the binary maps its own types onto these.
+///
+/// The field names mirror `rally_core::provider_usage::UsageRecord` on the wire: the ids keep upstream's `ID`
+/// suffix (`providerID`, not `providerId`), so the TUI's wire type and the CLI's JSON agree.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRecordRow {
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+    #[serde(rename = "modelID")]
+    pub model_id: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    /// When the message was created, epoch ms: the daily/hourly chart buckets on it.
+    pub time_created: i64,
+    pub tokens: UsageTokensRow,
+    pub cost: f64,
+    /// Only set when the caller could attribute a row to one credential; `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_label: Option<String>,
+}
+
+/// Token totals of one record, shaped like the store's `tokens` object (`reasoning` separate from `output`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTokensRow {
+    pub input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cache: UsageCacheRow,
+}
+
+/// Cache reads/writes of one record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCacheRow {
+    pub read: u64,
+    pub write: u64,
+}
+
+/// The operations, implemented by the binary (`rally-backend`), not by the generated [`crate::Backend`].
 ///
 /// Errors are plain strings: the handler serves them as `500 ImportFailed{message}`, which the TUI shows as the
 /// reason an import could not start (an unavailable source, an unreadable database, …).
@@ -64,6 +106,11 @@ pub trait RallyApi: Send + Sync + 'static {
     async fn import_sources(&self) -> Result<Vec<ImportSource>, String>;
     /// Import `source` (`opencode`, `codex`, `claude`) into this machine's rally database.
     async fn import_run(&self, source: &str) -> Result<ImportSummary, String>;
+    /// Recorded usage from this machine's database in `[from, to)`, read per assistant message.
+    ///
+    /// The TUI cannot open the database (it may be talking to another machine), so the range totals it draws must
+    /// come from the server: a session's own token total is its whole lifetime, not the selected range.
+    async fn usage_records(&self, from: Option<i64>, to: i64) -> Result<Vec<UsageRecordRow>, String>;
 }
 
 /// `{"sources": [...]}` — the envelope of `GET /api/rally/import/sources`.
@@ -72,20 +119,38 @@ struct SourcesBody {
     sources: Vec<ImportSource>,
 }
 
+/// `{"records": [...]}` — the envelope of `GET /api/rally/usage/records`.
+#[derive(Debug, Serialize)]
+struct RecordsBody {
+    records: Vec<UsageRecordRow>,
+}
+
+/// The query of `GET /api/rally/usage/records`: epoch ms, `to` required, `from` optional (all time).
+#[derive(Debug, Deserialize)]
+struct UsageQuery {
+    #[serde(default)]
+    from: Option<i64>,
+    to: Option<i64>,
+}
+
 /// The body of `POST /api/rally/import`.
 #[derive(Debug, Deserialize)]
 struct ImportBody {
     source: String,
 }
 
-/// Message of a `501` for both endpoints.
+/// Message of a `501` for the import endpoints.
 pub const UNSUPPORTED: &str = "This rally server has no import support registered; the import must run on a \
                                 server built with rally's chat-history importer";
 
-fn unsupported() -> ApiError {
+/// Message of a `501` for `/api/rally/usage/records`.
+pub const UNSUPPORTED_USAGE: &str = "This rally server has no usage support registered; recorded usage must be \
+                                      read on a server built with rally's usage recorder";
+
+fn unsupported(message: &str) -> ApiError {
     ApiError::Typed {
         status: StatusCode::NOT_IMPLEMENTED,
-        body: serde_json::json!({ "_tag": "ServiceUnavailable", "message": UNSUPPORTED }),
+        body: serde_json::json!({ "_tag": "ServiceUnavailable", "message": message }),
     }
 }
 
@@ -100,7 +165,7 @@ fn failed(message: impl Into<String>) -> ApiError {
 
 /// `GET /api/rally/import/sources`.
 async fn sources(State(app): State<Arc<App>>) -> Response {
-    let Some(rally) = app.rally().cloned() else { return unsupported().into_response() };
+    let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED).into_response() };
     match rally.import_sources().await {
         Ok(sources) => crate::router::respond::json(StatusCode::OK, &SourcesBody { sources }),
         Err(e) => failed(e).into_response(),
@@ -119,18 +184,40 @@ async fn run(
         Ok(body) => body,
         Err(rejection) => return ApiError::invalid_request(rejection.body_text()).into_response(),
     };
-    let Some(rally) = app.rally().cloned() else { return unsupported().into_response() };
+    let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED).into_response() };
     match rally.import_run(&body.source).await {
         Ok(summary) => crate::router::respond::json(StatusCode::OK, &summary),
         Err(e) => failed(e).into_response(),
     }
 }
 
-/// The two routes, merged into [`crate::router::api_router`] before its `404` fallback is set. Each route keeps an
+/// `GET /api/rally/usage/records?from=<epoch ms>&to=<epoch ms>`.
+///
+/// The query is decoded through `Result<Query<_>, QueryRejection>` for the same reason the import body is: a
+/// malformed or missing `to` must be the usual `400 InvalidRequestError` JSON, not axum's plain-text rejection.
+/// `to` is required because a range always has an end; `from` absent means all time.
+async fn records(
+    State(app): State<Arc<App>>,
+    query: Result<axum::extract::Query<UsageQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let axum::extract::Query(query) = match query {
+        Ok(query) => query,
+        Err(rejection) => return ApiError::invalid_request(rejection.body_text()).into_response(),
+    };
+    let Some(to) = query.to else { return ApiError::invalid_request("Missing query parameter: to").into_response() };
+    let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED_USAGE).into_response() };
+    match rally.usage_records(query.from, to).await {
+        Ok(records) => crate::router::respond::json(StatusCode::OK, &RecordsBody { records }),
+        Err(e) => failed(e).into_response(),
+    }
+}
+
+/// The three routes, merged into [`crate::router::api_router`] before its `404` fallback is set. Each route keeps an
 /// empty-404 fallback for method mismatches, like the generated ones.
 pub(crate) fn routes() -> Router<Arc<App>> {
     let not_found = crate::router::not_found;
     Router::new()
         .route("/api/rally/import/sources", get(sources).fallback(not_found))
         .route("/api/rally/import", post(run).fallback(not_found))
+        .route("/api/rally/usage/records", get(records).fallback(not_found))
 }

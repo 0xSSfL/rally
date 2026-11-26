@@ -199,6 +199,20 @@ impl Client {
         self.json(self.request(Method::POST, "/api/rally/import").json(&json!({ "source": source }))).await
     }
 
+    /// Recorded usage of the *server's* machine in `[from, to)` (`GET /api/rally/usage/records`).
+    ///
+    /// The dashboard draws a range, and only per-message rows know when they were spent: a session's own total is
+    /// its whole lifetime. `from` is `None` for all time. A peer running an older rally answers `404`/`501`; the
+    /// caller treats that as "no records" rather than an error, so the dashboard degrades instead of breaking.
+    pub async fn usage_records(&self, from: Option<i64>, to: i64) -> anyhow::Result<Vec<UsageRecord>> {
+        let mut r = self.request(Method::GET, "/api/rally/usage/records").query(&[("to", to.to_string())]);
+        if let Some(from) = from {
+            r = r.query(&[("from", from.to_string())]);
+        }
+        let body: UsageRecords = self.json(r).await?;
+        Ok(body.records)
+    }
+
     pub async fn location_reload(&self) -> anyhow::Result<()> {
         self.empty(self.request(Method::POST, "/api/location/reload")).await
     }

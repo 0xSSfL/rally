@@ -3,6 +3,10 @@
 //! token split and a selectable model/day breakdown. OpenCode Console is one provider in the legend and in
 //! the `Limits` view, not a separate screen. The per-model limits view, prompt label, sidebar block, warnings,
 //! `usage.show` command id and `PURPOSE` / `MODEL_PURPOSE` constants all keep working.
+//!
+//! The recorded usage it sums is fetched from the server (`GET /api/rally/usage/records`), not from the TUI's
+//! cached sessions: a session's `tokens` is its whole lifetime, so a range built from it reported everything the
+//! session ever spent. Only the server can read the per-message rows behind the range.
 
 use std::collections::HashMap;
 
@@ -21,6 +25,18 @@ pub const MODEL_PURPOSE: &str = "usage-model";
 /// The old per-model limits view, still reachable from the breakdown and the provider's model list.
 pub const MODEL_LIMIT_PURPOSE: &str = "usage-model-limit";
 pub const SIDEBAR_ID: &str = "opencode.sidebar.limit";
+
+/// The recorded usage the dashboard draws, fetched from the server (`GET /api/rally/usage/records`).
+///
+/// One fetch covers every range: the rows are per message and carry their own timestamp, so a range is a filter of
+/// `rows`, not a request. `loaded` is set even when the fetch failed, so a peer without the endpoint is not asked
+/// again on every tick (the same rule a failed limits load follows).
+#[derive(Clone, Debug, Default)]
+pub struct UsageRecords {
+    pub rows: Vec<crate::api::types::UsageRecord>,
+    pub loading: bool,
+    pub loaded: bool,
+}
 
 /// `limitLabel`: how a model's limits read where they are short on space; nothing while there's plenty.
 pub fn limit_label(usage: Option<&ModelUsage>, model: &ModelInfo) -> Option<(String, bool)> {
@@ -122,6 +138,10 @@ impl App {
         {
             self.usage_load(false);
         }
+        // A dashboard open with no rows yet (a switch of environment clears them) asks once, like the limits do.
+        if self.dialogs.iter().any(|d| d.purpose == PURPOSE) {
+            self.usage_records_load(false);
+        }
         if matches!(self.route, Route::Session(_)) {
             self.usage_alerts();
         }
@@ -163,6 +183,11 @@ impl App {
         if self.session_id() == Some(sid) && self.usage_info().is_some() {
             self.usage_load(true);
         }
+        // A turn just added message rows, so an open dashboard's range would be one turn stale. Only an open
+        // dashboard pays for the refetch; the next `open_usage` fetches anyway.
+        if self.usage.loaded && self.dialogs.iter().any(|d| d.purpose == PURPOSE) {
+            self.usage_records_load(true);
+        }
     }
 
     // ---- dashboard data -----------------------------------------------------------------------
@@ -171,12 +196,49 @@ impl App {
     pub fn open_usage(&mut self) {
         self.usage_load(true);
         self.usage_catalog_load();
+        self.usage_records_load(true);
         let view = self.build_usage_view(usage_view::RANGES[0].1);
         let mut d = Dialog::new(PURPOSE, Body::Usage(Box::new(view)));
         d.size = Size::XLarge;
         d.data = json!({});
         self.open_dialog(d);
         self.refresh_usage_dialog();
+    }
+
+    /// The widest dashboard range, in days. One fetch covers every range: each row carries its own timestamp, so a
+    /// narrower range is a filter of these rows rather than a second round trip.
+    fn usage_window_days() -> i64 {
+        usage_view::RANGES.iter().filter_map(|(_, days)| *days).max().unwrap_or(90)
+    }
+
+    /// Load the recorded usage the dashboard draws (`GET /api/rally/usage/records`).
+    ///
+    /// This has to come from the server: the TUI cannot open the database (it may be talking to another machine),
+    /// and a session's own `tokens` is its whole lifetime, not the selected range. A failed fetch keeps whatever was
+    /// loaded before and is not retried until the next refresh — the same rule a failed limits load follows, so a
+    /// peer too old for the endpoint leaves the dashboard empty instead of retrying it every tick.
+    fn usage_records_load(&mut self, refresh: bool) {
+        if self.usage.loading || (self.usage.loaded && !refresh) {
+            return;
+        }
+        // Without a runtime nothing would ever deliver the answer, so do not leave `loading` stuck on (headless
+        // tests construct an `App` outside tokio).
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let now = chrono::Local::now().timestamp_millis();
+        let from = now.saturating_sub(Self::usage_window_days().saturating_mul(86_400_000));
+        self.usage.loading = true;
+        let c = self.client.clone();
+        self.spawn(async move { c.usage_records(Some(from), now).await }, |app, r| {
+            app.usage.loading = false;
+            app.usage.loaded = true;
+            if let Ok(rows) = r {
+                app.usage.rows = rows;
+                app.refresh_usage_dialog();
+                app.dirty = true;
+            }
+        });
     }
 
     /// Same local-timezone convention as `rally-backend::stats` / `rally stats`: TZ, `/etc/localtime`, then UTC.
@@ -247,11 +309,16 @@ impl App {
         out
     }
 
-    /// Locally recorded usage from cached sessions. No network, no server needed.
+    /// Locally recorded usage of the selected range, read from the rows the server sent.
     ///
-    /// A session row does not record which credential served it, so a label is only set when the
-    /// provider has exactly one saved account — the same attribution [`rally_core::provider_usage::aggregate`]
-    /// applies to its model rows, which keeps the account filter consistent with them.
+    /// The rows are per assistant message (`GET /api/rally/usage/records`), not per session: a session's own
+    /// token total is its whole lifetime, so attributing it to `time.updated` reported all of a session's history
+    /// in whatever range it was last touched — a range total inflated by everything the session ever did, and a
+    /// chart that put a whole history on one day.
+    ///
+    /// A message row does not record which credential served it, so a label is only set when the provider has
+    /// exactly one saved account — the same attribution [`rally_core::provider_usage::aggregate`] applies to its
+    /// model rows, which keeps the account filter consistent with them.
     fn usage_records(&self, since: i64) -> Vec<UsageRecord> {
         let single: HashMap<String, String> = self
             .usage_accounts()
@@ -259,28 +326,24 @@ impl App {
             .filter(|a| a.labels.len() == 1)
             .map(|a| (a.provider_id, a.labels[0].clone()))
             .collect();
-        self.store
-            .sessions
-            .values()
-            .filter(|s| s.time.updated >= since)
-            .filter_map(|s| {
-                let model = s.model.as_ref()?;
-                let t = &s.tokens;
-                Some(UsageRecord {
-                    provider_id: model.provider_id.clone(),
-                    model_id: model.id.clone(),
-                    session_id: s.id.clone(),
-                    time_created: s.time.updated as i64,
-                    credential_label: single.get(&model.provider_id).cloned(),
-                    tokens: rally_core::provider_usage::TokenTotals {
-                        input: t.input.max(0.0) as u64,
-                        output: t.output.max(0.0) as u64,
-                        reasoning: t.reasoning.max(0.0) as u64,
-                        cache_read: t.cache.read.max(0.0) as u64,
-                        cache_write: t.cache.write.max(0.0) as u64,
-                    },
-                    cost: s.cost,
-                })
+        self.usage
+            .rows
+            .iter()
+            .filter(|r| r.time_created >= since)
+            .map(|r| UsageRecord {
+                provider_id: r.provider_id.clone(),
+                model_id: r.model_id.clone(),
+                session_id: r.session_id.clone(),
+                time_created: r.time_created,
+                credential_label: single.get(&r.provider_id).cloned(),
+                tokens: rally_core::provider_usage::TokenTotals {
+                    input: r.tokens.input.max(0.0) as u64,
+                    output: r.tokens.output.max(0.0) as u64,
+                    reasoning: r.tokens.reasoning.max(0.0) as u64,
+                    cache_read: r.tokens.cache.read.max(0.0) as u64,
+                    cache_write: r.tokens.cache.write.max(0.0) as u64,
+                },
+                cost: r.cost,
             })
             .collect()
     }
@@ -482,6 +545,7 @@ impl App {
             "refresh" => {
                 self.usage_load(true);
                 self.usage_catalog_load();
+                self.usage_records_load(true);
             }
             _ if id.starts_with("range:") => {
                 if let Some(n) = id[6..].parse::<usize>().ok()

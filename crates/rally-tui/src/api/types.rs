@@ -773,3 +773,36 @@ pub struct ImportSummary {
     #[serde(default)]
     pub skipped_events: u64,
 }
+
+// ---- rally `usage` endpoint (`/api/rally/usage/records`, rally-owned extras) --------------------
+
+/// One recorded assistant message (`GET /api/rally/usage/records`).
+///
+/// This is a *message*, not a session: a range total can only be summed from rows that carry their own timestamp.
+/// [`TokenUsage`] is reused as-is because its shape (`input`, `output`, `reasoning`, `cache.read/write`) is exactly
+/// what the endpoint sends.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRecord {
+    #[serde(rename = "providerID", default)]
+    pub provider_id: String,
+    #[serde(rename = "modelID", default)]
+    pub model_id: String,
+    #[serde(rename = "sessionID", default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub time_created: i64,
+    #[serde(default)]
+    pub tokens: TokenUsage,
+    #[serde(default)]
+    pub cost: f64,
+    #[serde(default)]
+    pub credential_label: Option<String>,
+}
+
+/// `{"records": [...]}`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct UsageRecords {
+    #[serde(default)]
+    pub records: Vec<UsageRecord>,
+}

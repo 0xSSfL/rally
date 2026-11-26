@@ -36,6 +36,25 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// Recorded usage of one assistant message, the way the server reports it
+/// (`GET /api/rally/usage/records`).
+///
+/// The dashboard sums these per-message rows, not a session's lifetime `tokens`: a session touched today would
+/// otherwise report everything it ever spent inside "Past 24h". The request itself is covered by the server's route
+/// test; this suite has no server, so it seeds the rows the fetch would have delivered.
+fn recorded(a: &mut App, provider: &str, model: &str, session: &str, tokens: TokenUsage, cost: f64) {
+    a.usage.rows.push(crate::api::types::UsageRecord {
+        provider_id: provider.into(),
+        model_id: model.into(),
+        session_id: session.into(),
+        time_created: now_ms(),
+        tokens,
+        cost,
+        credential_label: None,
+    });
+    a.usage.loaded = true;
+}
+
 fn model(id: &str, name: &str, input: f64) -> ModelInfo {
     ModelInfo {
         id: id.into(),
@@ -107,6 +126,8 @@ fn console_app(loaded: bool) -> (App, String) {
         location: LocationRef { directory: "/work/proj".into(), workspace_id: None },
         ..Default::default()
     });
+    recorded(&mut a, "opencode", "gpt-5.6-sol", &id, TokenUsage { input: 1200.0, output: 300.0, ..Default::default() }, 6.5);
+    recorded(&mut a, "anthropic", "claude-sonnet", "ses_anthropic_usage", TokenUsage { input: 400.0, output: 100.0, ..Default::default() }, 2.5);
     let body = json!({ "type": "error", "error": { "type": "BudgetLimitError", "message": "A budget policy for this model has been reached." }, "metadata": { "coverage": "models", "resetsAt": "2026-11-01T00:00:00.000Z" } }).to_string();
     let msgs: Vec<Message> = serde_json::from_value(json!([
         { "id": "msg_user", "type": "user", "text": "Refactor the parser", "time": { "created": 1 } },
@@ -339,8 +360,17 @@ fn series_of(a: &App) -> (bool, Vec<String>) {
 #[test]
 fn the_24h_range_is_bucketed_per_hour_and_longer_ranges_per_day() {
     let (mut a, _) = console_app(true);
-    // A second session two hours back, still inside the 24h window.
+    // A second message two hours back, still inside the 24h window.
     let now = now_ms();
+    a.usage.rows.push(crate::api::types::UsageRecord {
+        provider_id: "anthropic".into(),
+        model_id: "claude-sonnet".into(),
+        session_id: "ses_earlier_today".into(),
+        time_created: now - 2 * 3_600_000,
+        tokens: TokenUsage { input: 300.0, output: 20.0, ..Default::default() },
+        cost: 0.5,
+        credential_label: None,
+    });
     a.store.remember(SessionInfo {
         id: "ses_earlier_today".into(),
         title: Some("Earlier".into()),
@@ -367,17 +397,15 @@ fn the_24h_range_is_bucketed_per_hour_and_longer_ranges_per_day() {
 #[test]
 fn an_unpriced_model_makes_the_cache_saving_unknown_not_zero() {
     let (mut a, _) = console_app(true);
-    let cached = |id: &str| SessionInfo {
-        id: id.into(),
-        title: Some("cached".into()),
-        model: Some(ModelRef { id: "gpt-5.6-sol".into(), provider_id: "opencode".into(), variant: None }),
-        cost: 0.0,
-        tokens: TokenUsage { input: 10.0, cache: CacheUsage { read: 1_000_000.0, write: 0.0 }, ..Default::default() },
-        time: SessionTime { created: now_ms(), updated: now_ms(), ..Default::default() },
-        location: LocationRef { directory: "/work/proj".into(), workspace_id: None },
-        ..Default::default()
-    };
-    a.store.remember(cached("ses_cached"));
+    a.usage.rows.clear();
+    recorded(
+        &mut a,
+        "opencode",
+        "gpt-5.6-sol",
+        "ses_cached",
+        TokenUsage { input: 10.0, cache: CacheUsage { read: 1_000_000.0, write: 0.0 }, ..Default::default() },
+        0.0,
+    );
     // A model with no price at all cannot be priced: the saving is unknown (`—`), never `$0.00`.
     a.store.location_mut("/work/proj").models = Some(vec![ModelInfo { id: "gpt-5.6-sol".into(), provider_id: "opencode".into(), name: "GPT 5.6 Sol".into(), cost: vec![], ..Default::default() }]);
     a.run_command("usage.show", None);
@@ -546,6 +574,47 @@ fn toast_click_runs_its_action() {
     a.on_click(hit.1);
     assert!(a.toast.is_none());
     assert_eq!(a.dialogs.last().map(|d| d.purpose.as_str()), Some(super::usage::PURPOSE));
+}
+
+#[test]
+fn a_range_reports_the_messages_in_it_not_each_sessions_lifetime() {
+    // The defect: every session touched in the range contributed its whole lifetime `tokens`, so "Past 24h"
+    // reported 474M input where the messages spent today were 148M, and the chart put a session's whole history
+    // on the day it was last updated. The dashboard must sum the per-message rows the server sends.
+    let (mut a, _) = console_app(true);
+    a.usage.rows.clear();
+    // A session updated today whose messages are split: one spent inside the window, one three days ago.
+    let now = now_ms();
+    a.store.remember(SessionInfo {
+        id: "ses_long".into(),
+        title: Some("Long".into()),
+        model: Some(ModelRef { id: "gpt-5.6-sol".into(), provider_id: "opencode".into(), variant: None }),
+        cost: 90.0,
+        tokens: TokenUsage { input: 90_000.0, output: 9_000.0, ..Default::default() },
+        time: SessionTime { created: now - 5 * 86_400_000, updated: now, ..Default::default() },
+        location: LocationRef { directory: "/work/proj".into(), workspace_id: None },
+        ..Default::default()
+    });
+    let row = |at: i64, input: f64| crate::api::types::UsageRecord {
+        provider_id: "opencode".into(),
+        model_id: "gpt-5.6-sol".into(),
+        session_id: "ses_long".into(),
+        time_created: at,
+        tokens: TokenUsage { input, output: 0.0, ..Default::default() },
+        cost: 0.0,
+        credential_label: None,
+    };
+    a.usage.rows = vec![row(now - 60_000, 1_000.0), row(now - 3 * 86_400_000, 89_000.0)];
+    a.usage.loaded = true;
+    a.run_command("usage.show", None);
+    let view = dashboard(&render(&mut a, 120, 40));
+    // Past 24h: only the message spent an hour ago, never the session's 90k lifetime total.
+    assert!(view.contains("1.0k"), "the range sums its own messages: {view}");
+    assert!(!view.contains("90.0k") && !view.contains("90k"), "no lifetime total leaks in: {view}");
+    // The 7-day range reaches the older message, and only then.
+    a.on_key(Stroke::key("2"));
+    let view = dashboard(&render(&mut a, 120, 40));
+    assert!(view.contains("90.0k"), "the wider range reaches the older row: {view}");
 }
 
 #[test]
