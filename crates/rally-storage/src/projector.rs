@@ -1291,6 +1291,15 @@ fn run(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
                 a.raw_finish = None;
                 a.native = None;
                 a.time = AssistantTime { created: *started, first_token: None, streamed: None, completed: None };
+                // A retried step re-enters this branch with the same message id, so the envelope
+                // metadata (the serving `accountLabel`) has to be (re)stamped here too, or a retry
+                // that landed on another account would keep the previous one's label. Merged, not
+                // replaced: keys an earlier event put on the message survive.
+                if let Some(meta) = &meta {
+                    let mut merged = a.metadata.clone().unwrap_or_default();
+                    merged.extend(meta.clone());
+                    a.metadata = Some(merged);
+                }
                 if let Some(snap) = snapshot {
                     let mut sn = a.snapshot.clone().unwrap_or_default();
                     sn.start = Some(snap.clone());

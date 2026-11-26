@@ -252,6 +252,7 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
             agent: loaded.sel.agent.id.clone(),
             model: loaded.resolved.model_ref(),
             provider_metadata_key: "mock".into(),
+            account: None,
             cost: vec![],
             request,
             tool_choice_none: false,

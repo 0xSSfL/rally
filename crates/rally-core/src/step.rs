@@ -80,6 +80,8 @@ pub struct Input<'a> {
     pub agent: String,
     pub model: ModelRef,
     pub provider_metadata_key: String,
+    /// The credential label about to serve this attempt, when known (stamped on the assistant message).
+    pub account: Option<String>,
     pub cost: Vec<Cost>,
     pub request: LLMRequest,
     pub tool_choice_none: bool,
@@ -206,6 +208,7 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
             provider_metadata_key: input.provider_metadata_key.clone(),
             started: rally_schema::id::now_ms(),
             assistant_message_id: input.assistant_message_id.clone(),
+            account: input.account.clone(),
             pending_snapshot: Some(start_snapshot.clone().boxed()),
         },
     );

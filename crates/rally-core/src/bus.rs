@@ -263,4 +263,12 @@ impl Bus {
     pub fn commit_one(&self, event: SessionEvent) -> anyhow::Result<Event> {
         Ok(self.commit(vec![event.into()])?.remove(0))
     }
+
+    /// Commit one event with envelope metadata. [`Bus::commit_one`] always sets `metadata: None`; the
+    /// publisher needs one event (`session.step.started`) to stamp the message it creates with the
+    /// account that served the step, and the envelope metadata is what the projector stores as the
+    /// message's `metadata` column. Nothing else about the event's wire shape changes.
+    pub fn commit_one_with(&self, event: SessionEvent, metadata: Option<Metadata>) -> anyhow::Result<Event> {
+        Ok(self.commit(vec![Durable1 { event, metadata, id: None }])?.remove(0))
+    }
 }
