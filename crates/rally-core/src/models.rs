@@ -1020,7 +1020,16 @@ impl Models {
         if r != selected && (r.provider_id != selected.provider_id || catalog.model(&r.provider_id, &r.id).is_none()) {
             return Err(ModelError::Unavailable(r.provider_id.clone(), r.id.clone()).into());
         }
-        let credential = self.credential(key, catalog, &r.provider_id).await;
+        // A credential the machine driving this turn supplied wins over this machine's own store:
+        // that is what lets a chat on a peer use the model chosen at the other end. `None` — every
+        // locally started turn, and every provider the caller did not name — leaves the store in
+        // charge, exactly as before.
+        let supplied = crate::turn_config::turn_credentials(session_id)
+            .and_then(|supplied| supplied.get(&r.provider_id).cloned());
+        let credential = match supplied {
+            Some(credential) => Some(credential),
+            None => self.credential(key, catalog, &r.provider_id).await,
+        };
         // The requested variant stays in the resolved ref (`"default"` included, as a switched session
         // model carries it); `withVariant` treats `"default"` as no overlay.
         self.resolve_model(key, catalog, &r.provider_id, &r.id, r.variant.as_deref(), credential.as_ref())

@@ -396,6 +396,52 @@ If this machine runs the background service (`rally service status`), its own `r
 same device queue and can ack the reply first. The command warns about this up front; if a request times out,
 run `rally service stop` and try again.
 
+### Driving a chat on another machine with your own provider key
+
+When the fleet rail switches the TUI to a peer (`ctrl+x e`), the peer runs the turn — so it resolves the model
+against **its own** providers. A chat on `scraping` could only use the models `scraping` happens to hold a key
+for, even if you picked a model whose key is on your laptop.
+
+`chat.turn` closes that gap: the machine driving the turn sends the credential for the provider it selected,
+and the peer uses it **in memory, for the turns that machine drives** — never written to disk, never merged
+into its config, and visible only to that one session's next turn, not to this machine's other chats. The
+offer is consumed by whichever turn resolves that session first, so a prompt this machine's own user sends on
+that chat inside the window can take it, and the driver's key is spent on a turn the driver did not make.
+
+The peer's config decides whether to accept it:
+
+```jsonc
+{
+  "fleet": {
+    "accept_turn_config": true,             // default: false — a machine has to opt in
+    "trusted_devices": ["dev_abc123"]       // default: unset = any device in the same relay group
+  }
+}
+```
+
+It is off by default because taking a secret from a peer is an operator decision, not something an account
+relationship should grant. `trusted_devices` narrows it to named relay device ids (`rally connect devices`);
+leaving it unset trusts every device in your relay group, which is the same boundary the fleet rail already
+uses. An explicit empty list trusts nobody — write the id you mean.
+
+It is a convenience filter, not a security boundary. The relay does not authenticate who posts a frame, so a
+device id is a claim rather than a verified identity: `frame.from` is not checked against the poster, and naming
+an id here does not prove that device is the one asking. Treat it as a guard against the wrong device by
+accident, not against a hostile relay.
+
+Three limits worth knowing:
+
+- The peer must already **hold the provider** — this carries a key for a provider it has, not a new provider.
+  A key for a provider it does not list changes nothing.
+- It applies to the turn, not the session. The next prompt that peer runs from its own machine resolves
+  against its own config again, which is why nothing has to be revoked afterwards.
+- A subagent started by a driven turn does not inherit the key. A subagent runs under its own session id, so
+  the offer does not reach it: it resolves against the peer's own store, which either has no key for that
+  provider and fails the request or bills the peer for the work.
+
+Nothing on the wire depends on the brand: `rally connect chat` itself does not send a credential, because it
+only reads another machine's history.
+
 
 ## Notifications and sounds
 

@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::decode::{Decode, deep_equal, encode, js_numbers, non_negative_int, positive_int, record};
 use crate::legacy;
 use crate::schema::{
-    Agent, Command, Compaction, Enterprise, Experimental, Formatter, IdleTimeout, FormatterEntry, Lsp, LspEntry, McpServer,
+    Agent, Command, Compaction, Enterprise, Experimental, Fleet, Formatter, IdleTimeout, FormatterEntry, Lsp, LspEntry, McpServer,
     McpTimeout, Media, ModelSelection, Plugin, Policy, Provider, Reference, Share, ToolOutput, UpdatePolicy,
     Warming, Watcher, WebSearch, Worktree,
 };
@@ -424,12 +424,13 @@ pub fn normalize(input: &Value) -> NormalizeResult {
     }
 
     type Atomic = fn(&Value, Vec<String>, &mut Diags) -> Option<Value>;
-    let native_atomic: [(&str, Atomic); 13] = [
+    let native_atomic: [(&str, Atomic); 14] = [
         ("$schema", |v, p, d| decode_encoded::<String>(v, p, d)),
         ("shell", |v, p, d| decode_encoded::<String>(v, p, d)),
         ("default_agent", |v, p, d| decode_encoded::<String>(v, p, d)),
         ("share", |v, p, d| decode_encoded::<Share>(v, p, d)),
         ("enterprise", |v, p, d| decode_encoded::<Enterprise>(v, p, d)),
+        ("fleet", |v, p, d| decode_encoded::<Fleet>(v, p, d)),
         ("username", |v, p, d| decode_encoded::<String>(v, p, d)),
         ("timezone", |v, p, d| decode_encoded::<String>(v, p, d)),
         ("snapshots", |v, p, d| decode_encoded::<bool>(v, p, d)),

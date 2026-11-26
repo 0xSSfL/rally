@@ -465,6 +465,32 @@ impl Decode for Enterprise {
     }
 }
 
+/// `Config.Fleet`: what this machine accepts from the machines that drive its chats.
+///
+/// A chat can be driven from another machine over the relay, and a model there can only resolve
+/// against a provider this machine has. `accept_turn_config` is the operator's answer to "may a
+/// driver supply that provider's credential for its turns": off by default, because a machine
+/// must not take a secret from a peer merely because the peer shares an account.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Fleet {
+    /// Accept `chat.turn` requests: use a driver's credential for the turns it drives here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accept_turn_config: Option<bool>,
+    /// Relay device ids allowed to send one. Unset means any device in this account's relay
+    /// group; an explicit empty list means trust nobody, because an empty list matches no device
+    /// id. The two are different, and reading `[]` as "anyone" would invert a deliberate
+    /// restriction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_devices: Option<Vec<String>>,
+}
+
+impl Decode for Fleet {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Fleet { accept_turn_config: opt(o, "accept_turn_config")?, trusted_devices: opt(o, "trusted_devices")? })
+    }
+}
+
 /// `{ directory }` where directory is `Schema.Trim` + non-empty (decoded value is trimmed).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Worktree {
@@ -1905,6 +1931,8 @@ pub struct Info {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enterprise: Option<Enterprise>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub fleet: Option<Fleet>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     /// IANA time zone for schedules, e.g. America/Los_Angeles. Defaults to the server's local zone
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1965,6 +1993,7 @@ impl Decode for Info {
             update: opt(o, "update")?,
             share: opt(o, "share")?,
             enterprise: opt(o, "enterprise")?,
+            fleet: opt(o, "fleet")?,
             username: opt(o, "username")?,
             timezone: opt(o, "timezone")?,
             permissions: opt(o, "permissions")?,

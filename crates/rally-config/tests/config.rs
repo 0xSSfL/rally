@@ -923,6 +923,68 @@ fn per_key_folds() {
 }
 
 #[test]
+fn fleet_config_is_opt_in_per_field() {
+    // Silence is a refusal: a machine that never mentioned `fleet` must not take a peer's credential.
+    assert_eq!(fold::fleet(&[doc(json!({}))]), (false, None));
+    assert_eq!(fold::fleet(&[]), (false, None));
+    // An empty block is the same as silence — it names no policy, so nothing is accepted.
+    assert_eq!(fold::fleet(&[doc(json!({ "fleet": {} }))]), (false, None));
+    // A wrong type is not silently coerced into "on": the document is rejected, like every other
+    // field of the schema, so a typo cannot quietly widen what this machine takes from a peer.
+    assert!(Info::from_value(&json!({ "fleet": { "accept_turn_config": "yes" } })).is_none());
+
+    let entries = vec![doc(json!({ "fleet": { "accept_turn_config": true, "trusted_devices": ["dev_a"] } }))];
+    assert_eq!(fold::fleet(&entries), (true, Some(vec!["dev_a".to_string()])));
+    assert_eq!(
+        serde_json::to_value(&entries[0]).unwrap()["info"]["fleet"],
+        json!({ "accept_turn_config": true, "trusted_devices": ["dev_a"] })
+    );
+
+    // Read per field: a later document that only names devices must not turn acceptance back off,
+    // because that would be a silent "no" from a file that never said anything about accepting.
+    let entries = vec![
+        doc(json!({ "fleet": { "accept_turn_config": true, "trusted_devices": ["dev_a"] } })),
+        doc(json!({ "fleet": { "trusted_devices": ["dev_b"] } })),
+    ];
+    assert_eq!(fold::fleet(&entries), (true, Some(vec!["dev_b".to_string()])));
+
+    // An explicit empty list is "trust nobody", not "trust everyone": the two differ, and reading
+    // an empty restriction as no restriction would invert what the operator wrote.
+    assert_eq!(fold::fleet(&[doc(json!({ "fleet": { "accept_turn_config": true, "trusted_devices": [] } }))]), (true, Some(Vec::new())));
+
+    // The node is not unknown to the decoder: it is a real field, so it survives a round trip.
+    let back: Entry = serde_json::from_str(&serde_json::to_string(&entries[0]).unwrap()).unwrap();
+    assert_eq!(fold::fleet(&[back]), (true, Some(vec!["dev_a".to_string()])));
+}
+
+#[test]
+fn a_fleet_block_survives_the_real_load_path() {
+    // `Info::from_value` only decodes, so a test built on it says nothing about a config *file*:
+    // every document goes through `normalize`, which rebuilds it from a whitelist of known keys and
+    // silently drops the rest. `parse_info` is that exact path, and it is what `rally serve` uses to
+    // answer `turn_policy()`.
+    let info = rally_config::load::parse_info(r#"{ "fleet": { "accept_turn_config": true } }"#, "test").unwrap();
+    assert_eq!(info.fleet.and_then(|f| f.accept_turn_config), Some(true));
+
+    let info = rally_config::load::parse_info(r#"{ "fleet": { "trusted_devices": ["dev_a", "dev_b"] } }"#, "test").unwrap();
+    assert_eq!(info.fleet.and_then(|f| f.trusted_devices), Some(vec!["dev_a".to_string(), "dev_b".to_string()]));
+
+    // Silence stays silence: no `fleet` block means no policy, so nothing is accepted.
+    assert_eq!(rally_config::load::parse_info("{}", "test").unwrap().fleet, None);
+
+    // A wrong type is not coerced into "on". The decoder rejects the value, and normalization has to
+    // reject it too — if it dropped only the *type* check and kept the key, a typo would quietly
+    // widen what this machine takes from a peer.
+    let info = rally_config::load::parse_info(r#"{ "fleet": { "accept_turn_config": "yes" } }"#, "test").unwrap();
+    assert_eq!(info.fleet, None);
+    let normalized = rally_config::normalize(&json!({ "fleet": { "accept_turn_config": "yes" } }));
+    assert_eq!(
+        normalized.diagnostics().iter().map(|d| (d.kind.as_str(), d.log_path())).collect::<Vec<_>>(),
+        vec![("invalid", "$.fleet".to_string())]
+    );
+}
+
+#[test]
 fn provider_fold_merges_settings_and_headers() {
     let entries = vec![
         doc(json!({ "providers": { "p": {

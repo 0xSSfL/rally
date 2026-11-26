@@ -100,6 +100,10 @@ pub struct TuiOptions {
     /// The fleet rail's environment switch (`App::fleet_switch`): resolves a machine the rail
     /// names to the endpoint the TUI moves to. Same injection reason as [`fleet::FleetSource`].
     pub switch_env: Option<fleet::SwitchHook>,
+    /// The fleet rail's per-turn credential (`App::submit`): tell the machine being driven to run
+    /// the next turn with this machine's own provider key. Same injection reason as
+    /// [`fleet::SwitchHook`] — the relay transport is not linked into the TUI.
+    pub turn: Option<fleet::TurnHook>,
     /// This PC's own model catalog (`App::picker_models`), asked for when a remote session opens the
     /// picker. Injected by the `rally` crate for the same reason as [`fleet::FleetSource`]: the
     /// catalog is built from core's config/credentials, which the TUI does not link.
@@ -1647,5 +1651,7 @@ mod prefix_tests;
 mod remote_notify_tests;
 #[cfg(test)]
 mod health_tests;
+#[cfg(test)]
+mod turn_tests;
 #[cfg(test)]
 mod local_models_tests;

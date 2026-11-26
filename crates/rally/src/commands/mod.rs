@@ -155,6 +155,8 @@ fn tui_options(input: &Input, server: &connection::Resolved, requested_server: b
         fleet: Some(fleet_hook()),
         // The fleet rail's environment switch (`ctrl+x e` + `enter` in the rail).
         switch_env: Some(switch_env_hook()),
+        // The driver's provider key for the next turn a driven peer runs (`App::turn_offer`).
+        turn: Some(turn_hook()),
         // This PC's own models, so a remote session's picker can offer them too.
         local_models: Some(local_models_hook(&server.endpoint, requested_server)),
     }
@@ -303,6 +305,68 @@ fn switch_env_hook() -> rally_tui::SwitchHook {
         let url = rally_connect::http::start(config, target)?;
         Ok(Some(rally_tui::api::Endpoint { url, password: None }))
     })
+}
+
+/// The driver's provider key for the peer that runs the next turn (`App::turn_offer`).
+///
+/// A session's turn can run on another machine while the model is *this* machine's — the peer has
+/// the provider but not its key. This hook hands the key over the relay (`chat.turn`), where it is
+/// single-use and in memory only, so nothing is written on either side. The TUI cannot send it:
+/// the relay transport is not linked into it.
+///
+/// The future is awaited before the prompt is sent (`crates/rally-tui/src/app/input.rs`), which is
+/// why the whole offer — config load included — happens inside it rather than in the closure: the
+/// closure runs on the caller's stack, while the future is polled by the TUI's Tokio runtime (the
+/// prompt is sent from `App::spawn`'s task). `switch_env_hook` needs a runtime at call time only
+/// because `rally_connect::http::start` spawns synchronously; nothing here does, so no `Handle` is
+/// looked up and there is no "no runtime" case to handle.
+fn turn_hook() -> rally_tui::TurnHook {
+    rally_tui::TurnHook::new(|m: &rally_tui::RemoteMachine, session: &str, provider: &str| {
+        let machine_id = m.id.clone();
+        let (session, provider) = (session.to_string(), provider.to_string());
+        Box::pin(async move {
+            use rally_connect::chat::{ChatOp, request};
+            // A peer with no relay id cannot be addressed at all: the fleet never resolved it
+            // (`--server`, a restored workspace) or it is this machine. The name is not a
+            // substitute — the relay resolves a target by id *or* name across every account group,
+            // and a device name is unauthenticated, so sending by name could seal the key to a
+            // different machine. A silent skip: the prompt still runs, on the peer's own key.
+            if machine_id.is_empty() {
+                return Ok(());
+            }
+            let config_dir = Global::resolve().config;
+            let config = rally_connect::ConnectConfig::load_from(&config_dir)?
+                .ok_or_else(|| anyhow::anyhow!("run `rally connect setup` to drive another machine"))?;
+            let Some(key) = provider_key(&config_dir, &provider) else { return Ok(()) };
+            let mut credentials = indexmap::IndexMap::new();
+            credentials.insert(provider, rally_ai::credentials::CredentialValue::Key { key, metadata: None });
+            let op = ChatOp::TurnConfig { session, credentials, ttl_secs: Some(60) };
+            // Two seconds, not eight: this offer sits on the critical path of every prompt and is
+            // best-effort, so it has to fail fast. A peer that cannot acknowledge in two seconds
+            // will not accept the key in time for the turn it is about to receive anyway, and
+            // skipping the offer is already a silent no-op by design.
+            request(&config, &machine_id, op, std::time::Duration::from_secs(2)).await?;
+            Ok(())
+        })
+    })
+}
+
+/// `provider`'s `settings.apiKey` from this machine's own config documents, or `None` when it has
+/// none. The value never leaves this function except into the sealed offer frame: no log line, no
+/// `Debug`, no error message carries it.
+fn provider_key(config_dir: &std::path::Path, provider: &str) -> Option<String> {
+    let entries = rally_config::load::load_directory(config_dir).ok()?;
+    let providers = rally_config::fold::providers(&entries);
+    let settings = providers.get(provider)?.settings.as_ref()?;
+    settings.rest.get("apiKey")?.as_str().filter(|k| is_credential(k)).map(str::to_string)
+}
+
+/// Whether `value` is a credential rather than an unexpanded placeholder. A placeholder is not a
+/// key: sealing one over the relay turns a clear "this machine has no key for that provider" into an
+/// opaque 401 at the peer. `${…}` is shell syntax rally never expands, `{env:…}` is rally's own and
+/// should not survive a load — both mean the file was not what the user thought.
+fn is_credential(value: &str) -> bool {
+    !value.is_empty() && !value.contains("${") && !value.contains("{env:")
 }
 
 /// A machine's failure as the rail can show it: one short phrase, not a paragraph of transport
@@ -1237,6 +1301,57 @@ mod tests {
         assert_eq!(js_number(" 80 "), Some(80.0));
         assert_eq!(js_number("1e3"), Some(1000.0));
         assert_eq!(js_number("abc"), None);
+    }
+
+    // ---- the driver's credential (`turn_hook`) ------------------------------------------------
+
+    /// A config directory holding only `rally.json`, so discovery never reaches the real one.
+    fn provider_config(dir: &std::path::Path, body: serde_json::Value) -> std::path::PathBuf {
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("rally.json"), body.to_string()).unwrap();
+        config
+    }
+
+    #[test]
+    fn the_turn_offer_reads_the_local_providers_api_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = provider_config(
+            dir.path(),
+            serde_json::json!({ "provider": { "hms1": { "options": { "apiKey": "sk-local" } } } }),
+        );
+        assert_eq!(provider_key(&config, "hms1").as_deref(), Some("sk-local"));
+    }
+
+    #[test]
+    fn the_turn_offer_sends_nothing_for_a_provider_without_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = provider_config(
+            dir.path(),
+            // A provider this machine has but holds no key for: `env` is read at request time, so
+            // there is no secret to hand over.
+            serde_json::json!({ "provider": { "hms1": { "env": ["HMS1_API_KEY"], "options": { "baseURL": "http://hms1" } } } }),
+        );
+        assert_eq!(provider_key(&config, "hms1"), None, "an empty offer is not an offer");
+        assert_eq!(provider_key(&config, "unknown"), None, "and neither is a provider this machine lacks");
+    }
+
+    #[test]
+    fn the_turn_offer_ignores_an_empty_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = provider_config(dir.path(), serde_json::json!({ "provider": { "hms1": { "options": { "apiKey": "" } } } }));
+        assert_eq!(provider_key(&config, "hms1"), None, "an empty key would replace nothing");
+    }
+
+    #[test]
+    fn the_turn_offer_ignores_an_unexpanded_placeholder() {
+        // `${…}` is not rally's substitution syntax, so it survives the load as a literal and would
+        // be sealed over the relay as if it were a key. `{env:…}` should never survive a load, but a
+        // residual one means the same thing: this machine has no key to hand over.
+        assert!(!is_credential("${HMS1_API_KEY}"), "shell syntax is not a credential");
+        assert!(!is_credential("{env:HMS1_API_KEY}"), "a residual env placeholder is not one either");
+        assert!(is_credential("hms-fht_real"), "a real key is");
+        assert!(!is_credential(""), "and an empty value would replace nothing");
     }
 
     // `pair-remote-consent.test.ts`

@@ -79,6 +79,23 @@ pub fn experimental(entries: &[Entry]) -> Option<&Experimental> {
     latest(entries, |i| i.experimental.as_ref())
 }
 
+/// What the turn-config responder needs from `fleet`: whether to accept a driver's credential and
+/// which devices may send one. Read per field from the latest documents, so a later config that
+/// only names `trusted_devices` does not silently turn acceptance back off.
+///
+/// `(accept, trusted)` with `accept` false when no document says otherwise: a machine has to opt in
+/// before it will take a secret from a peer, and silence is not an opt-in.
+///
+/// `trusted` is `None` when no document names a list — the account's relay group is then the trust
+/// boundary, which is what the fleet rail already assumes. An *explicit* empty list is `Some([])`
+/// and trusts nobody: someone who wrote `"trusted_devices": []` meant that, and reading it as
+/// "everyone" would invert a deliberate restriction.
+pub fn fleet(entries: &[Entry]) -> (bool, Option<Vec<String>>) {
+    let accept = latest(entries, |i| i.fleet.as_ref().and_then(|f| f.accept_turn_config.as_ref())).copied().unwrap_or(false);
+    let trusted = latest(entries, |i| i.fleet.as_ref().and_then(|f| f.trusted_devices.as_ref())).cloned();
+    (accept, trusted)
+}
+
 /// `experimental.image_generate`, read per field: the latest document that sets it, so a later config that
 /// sets other experimental options doesn't hide it.
 pub fn image_generate(entries: &[Entry]) -> Option<&crate::schema::ImageGenerate> {

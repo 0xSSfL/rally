@@ -30,6 +30,8 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use indexmap::IndexMap;
+use rally_ai::credentials::CredentialValue;
 use rally_server::SessionListQuery;
 use rally_server::backend::ParentFilter;
 use rally_storage::Database;
@@ -74,7 +76,7 @@ pub enum ChatFrame {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum ChatOp {
     #[serde(rename = "chat.list")]
@@ -87,6 +89,21 @@ pub enum ChatOp {
     /// Answer a permission request that is waiting on the machine that owns it.
     #[serde(rename = "chat.reply")]
     Reply { session: String, request: String, decision: Decision, message: Option<String> },
+    /// Credentials the caller supplies for the turns it drives on this machine.
+    ///
+    /// Used for those turns only: never written to disk, never merged into this machine's config,
+    /// never visible to this machine's own sessions. The machine has to opt in
+    /// (`fleet.accept_turn_config`), and a machine must already hold the provider, because this
+    /// carries the secret for a provider it has and a model it resolves — not a whole config.
+    #[serde(rename = "chat.turn")]
+    TurnConfig {
+        session: String,
+        #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+        credentials: IndexMap<String, CredentialValue>,
+        /// How long the offer stays usable. Absent uses the responder's default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+    },
     /// One HTTP request for the answering machine's own `rally serve`, tunnelled
     /// through the relay. `body` is base64 (binary-safe); `stream` marks an SSE
     /// request (see `crate::http`).
@@ -122,6 +139,74 @@ pub enum ChatOp {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         close: bool,
     },
+}
+
+/// What a `ChatOp` prints as, with the one secret it can carry removed.
+///
+/// [`CredentialValue`] derives `Debug` and prints a provider key in plaintext, so deriving `Debug`
+/// on `ChatOp` would make the first `tracing::debug!(?op, …)` a customer's API key in the log —
+/// which looks harmless in review, because the derive is invisible at the call site. The redaction
+/// belongs here and not on `CredentialValue`: that type is shared with the store and the catalog,
+/// where a truncated or hashed key is genuinely useful, and this is the type that travels.
+///
+/// Only the credentials are special-cased. Every other variant is printed the way the derive would,
+/// so nothing an operator debugs today changes shape.
+impl std::fmt::Debug for ChatOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChatOp::List { limit } => f.debug_struct("List").field("limit", limit).finish(),
+            ChatOp::Read { session } => f.debug_struct("Read").field("session", session).finish(),
+            ChatOp::Fleet { limit } => f.debug_struct("Fleet").field("limit", limit).finish(),
+            ChatOp::Reply { session, request, decision, message } => f
+                .debug_struct("Reply")
+                .field("session", session)
+                .field("request", request)
+                .field("decision", decision)
+                .field("message", message)
+                .finish(),
+            ChatOp::TurnConfig { session, credentials, ttl_secs } => f
+                .debug_struct("TurnConfig")
+                .field("session", session)
+                // Provider names only: a prefix, a length or a hash of the key is useless for
+                // debugging and two of those leak, so the value itself says nothing at all.
+                .field("credentials", &RedactedCredentials(credentials))
+                .field("ttl_secs", ttl_secs)
+                .finish(),
+            ChatOp::Http { method, path, query, headers, body, stream, stream_id, cursor, close } => f
+                .debug_struct("Http")
+                .field("method", method)
+                .field("path", path)
+                .field("query", query)
+                .field("headers", headers)
+                .field("body", body)
+                .field("stream", stream)
+                .field("stream_id", stream_id)
+                .field("cursor", cursor)
+                .field("close", close)
+                .finish(),
+        }
+    }
+}
+
+/// The credential map as `Debug` may show it: the provider names, and nothing about the values.
+struct RedactedCredentials<'a>(&'a IndexMap<String, CredentialValue>);
+
+impl std::fmt::Debug for RedactedCredentials<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for name in self.0.keys() {
+            map.entry(name, &Redacted);
+        }
+        map.finish()
+    }
+}
+
+struct Redacted;
+
+impl std::fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
 }
 
 /// What a remote client may do with a pending request. Mirrors `rally_core::permission::Reply`;
@@ -176,6 +261,15 @@ impl ChatFrame {
 /// The target must be online — seen by the relay within [`ONLINE_WINDOW_MS`] —
 /// and running `rally serve`, which is what answers the request.
 pub async fn request(config: &ConnectConfig, target: &str, op: ChatOp, timeout: Duration) -> Result<Value> {
+    // A turn config carries a credential, so it must never be routed by a *name*: a name is whatever
+    // the registering device chose and is not unique, so two machines called `scraping` (or one
+    // hostile device claiming the name) would make the key seal to the wrong public key — while the
+    // driver still sees `Ok`, so neither it nor the user ever learns the key went elsewhere. Ids are
+    // assigned per registration and are what the relay's device list is keyed by.
+    //
+    // Every other op keeps accepting a name: they carry no secret, and callers have always addressed
+    // them that way.
+    let id_only = matches!(&op, ChatOp::TurnConfig { .. });
     // Resolve the recipient and the account group that can address it.
     let grouped = crate::multi::devices_by_account(config).await;
     let (group, recipient) = grouped
@@ -183,10 +277,16 @@ pub async fn request(config: &ConnectConfig, target: &str, op: ChatOp, timeout: 
         .find_map(|(group, devices)| {
             devices
                 .iter()
-                .find(|d| d.id == target || d.name == target)
+                .find(|d| d.id == target || (!id_only && d.name == target))
                 .map(|d| (group.clone(), d.clone()))
         })
-        .with_context(|| format!("device not found: {target}"))?;
+        .with_context(|| {
+            if id_only {
+                format!("a turn config can only be addressed by device id, not by name: {target}")
+            } else {
+                format!("device not found: {target}")
+            }
+        })?;
     let sender = config
         .accounts()
         .into_iter()
@@ -277,6 +377,51 @@ pub struct Machine {
     pub name: String,
 }
 
+/// What this machine accepts from the machines that drive its chats (`fleet` in its own config).
+///
+/// The default is refusal: taking a peer's credential is an operator decision, and a build that
+/// never loaded a config must behave like one that declined.
+#[derive(Debug, Clone, Default)]
+pub struct TurnPolicy {
+    /// `fleet.accept_turn_config`: whether a `chat.turn` request is honoured at all.
+    pub accept: bool,
+    /// `fleet.trusted_devices`: the only relay device ids allowed to send one. `None` means the
+    /// list was never set, so the account's relay group is the trust boundary; `Some([])` means the
+    /// operator wrote an empty list and trusts nobody.
+    pub trusted: Option<Vec<String>>,
+}
+
+impl TurnPolicy {
+    /// Whether a frame from `requester` may set turn config here. The reason is what the driver is
+    /// told, so it names the setting to change rather than just failing.
+    fn admit(&self, requester: Option<&str>) -> std::result::Result<(), String> {
+        if !self.accept {
+            return Err(
+                "this machine does not accept turn config; set \"fleet\": { \"accept_turn_config\": true } \
+                 in its config (rally.json) to use a model from the machine driving the chat"
+                    .into(),
+            );
+        }
+        let Some(trusted) = &self.trusted else {
+            // No list: the relay already proved the sender is a device in this account's group, so
+            // sharing an account is the documented trust boundary.
+            return Ok(());
+        };
+        // The frame's `from` is the only identity this layer has; the relay's device list is what
+        // proves a public key belongs to it, and the caller resolves that before answering.
+        match requester {
+            Some(id) if trusted.iter().any(|t| t == id) => Ok(()),
+            Some(_) => Err("this machine does not trust the device driving this chat, so it will not take \
+                            its credential; add the device id to \"fleet\": { \"trusted_devices\": [...] } \
+                            in its config (rally.json)"
+                .into()),
+            None => Err("this machine cannot tell which device is driving the chat, so it will not take \
+                         its credential"
+                .into()),
+        }
+    }
+}
+
 /// Turn one operation into a value the responder can seal back, or an error string.
 ///
 /// Never panics on malformed input: every failure becomes `ok: false` with an
@@ -287,6 +432,9 @@ pub struct Machine {
 /// `http` is the answering machine's local `rally serve` bridge; it is required only
 /// for [`ChatOp::Http`]. `requester` is the device that asked (the frame's `from`), used
 /// to key a stream buffer so two clients never share a cursor.
+///
+/// A turn config needs a named requester to be checked against `trusted_devices`, so this
+/// convenience (which has none) refuses [`ChatOp::TurnConfig`]; [`answer_as`] is the real entry.
 pub async fn answer(
     db: &Database,
     fleet: Option<&dyn Fleet>,
@@ -294,11 +442,12 @@ pub async fn answer(
     op: &ChatOp,
     http: Option<&HttpBridge>,
 ) -> std::result::Result<Value, String> {
-    answer_as(db, fleet, machine, op, http, None).await
+    answer_as(db, fleet, machine, op, http, None, &TurnPolicy::default()).await
 }
 
 /// [`answer`] with the requesting device named, so a streaming request's buffer
-/// is keyed by who asked and two clients can never share a cursor.
+/// is keyed by who asked and two clients can never share a cursor — and so a turn
+/// config can be checked against the devices this machine trusts.
 pub async fn answer_as(
     db: &Database,
     fleet: Option<&dyn Fleet>,
@@ -306,6 +455,7 @@ pub async fn answer_as(
     op: &ChatOp,
     http: Option<&HttpBridge>,
     requester: Option<&str>,
+    turn: &TurnPolicy,
 ) -> std::result::Result<Value, String> {
     match op {
         ChatOp::List { limit } => {
@@ -403,6 +553,30 @@ pub async fn answer_as(
             fleet.reply(request, *decision, message.clone()).await?;
             Ok(json!({ "ok": true }))
         }
+        ChatOp::TurnConfig { session, credentials, ttl_secs } => {
+            turn.admit(requester)?;
+            // An unknown session is a typo or a stale chat id, exactly as for `Read`: answer it the
+            // same way, rather than accepting a credential for a session that can never run a turn.
+            db.session_get(session)
+                .map_err(|e| format!("reading session: {e}"))?
+                .ok_or_else(|| format!("session not found: {session}"))?;
+            // Empty credentials are a no-op, not a request to clear: this op only ever adds, and
+            // clearing would be a different decision with nothing to say about it.
+            if credentials.is_empty() {
+                return Ok(json!({ "session": session, "expires_in": 0 }));
+            }
+            // The responder owns the ceiling, not the requester. The credential is supposed to wait
+            // "for exactly one turn", so a peer may ask for a shorter window than the default but
+            // never a longer one; an unbounded ttl would also make `now + ttl` panic in
+            // `turn_config::install` and take the caller down with it. Clamping is silent because
+            // refusing a generous ttl would turn a best-effort optimisation into a failed prompt.
+            let ttl = ttl_secs
+                .map(Duration::from_secs)
+                .unwrap_or(rally_core::turn_config::DEFAULT_TTL)
+                .min(rally_core::turn_config::DEFAULT_TTL);
+            rally_core::turn_config::install(session, credentials.clone(), ttl);
+            Ok(json!({ "session": session, "expires_in": ttl.as_secs() }))
+        }
         ChatOp::Http { method, path, query, headers, body, stream, stream_id, cursor, close } => {
             let bridge = http.ok_or("this machine has no local HTTP bridge")?;
             // The requester is the device that asked; a stream buffer is keyed by
@@ -449,6 +623,9 @@ fn response(id: String, result: std::result::Result<Value, String>) -> ChatFrame
 /// `local_device` is this machine (the frame's `from`); `requester` is the device that asked, and
 /// is where the reply must go. Conflating the two addresses the answer back to this machine: the
 /// requester then waits out its timeout and the rail reports `too old`.
+///
+/// `turn` is this machine's own `fleet` config: a request here always comes from another device,
+/// so this is where the operator's answer to "may a driver supply its own credential" is applied.
 pub async fn respond(
     db: &Database,
     fleet: Option<&dyn Fleet>,
@@ -459,12 +636,13 @@ pub async fn respond(
     keypair: &Keypair,
     devices: &[Device],
     http: Option<&HttpBridge>,
+    turn: &TurnPolicy,
 ) -> Option<Frame> {
     let ChatFrame::Request { id, op } = request else {
         return None;
     };
     let recipient = devices.iter().find(|d| d.id == requester)?;
-    let frame = response(id.clone(), answer_as(db, fleet, machine, op, http, Some(requester)).await);
+    let frame = response(id.clone(), answer_as(db, fleet, machine, op, http, Some(requester), turn).await);
     let plain = serde_json::to_vec(&frame).ok()?;
     let ciphertext = keypair.encrypt(&recipient.public_key, &plain).ok()?;
     Some(Frame { from: local_device.to_string(), to: recipient.id.clone(), ciphertext, id: String::new(), time: 0 })
@@ -626,7 +804,7 @@ mod tests {
         let devices = vec![device("dev_bob", "scraping", &local), device("dev_alice", "laptop", &asker)];
         let request = ChatFrame::Request { id: "chat-1".into(), op: ChatOp::List { limit: None } };
 
-        let reply = respond(&db, None, &machine(), &request, "dev_bob", "dev_alice", &local, &devices, None).await.unwrap();
+        let reply = respond(&db, None, &machine(), &request, "dev_bob", "dev_alice", &local, &devices, None, &TurnPolicy::default()).await.unwrap();
 
         assert_eq!(reply.from, "dev_bob");
         assert_eq!(reply.to, "dev_alice", "the answer must go back to the machine that asked");
@@ -939,5 +1117,391 @@ mod tests {
 
         stub.abort();
         server.abort();
+    }
+
+    // ---- `chat.turn` -------------------------------------------------------
+
+    fn key_credential(secret: &str) -> CredentialValue {
+        CredentialValue::Key { key: secret.into(), metadata: None }
+    }
+
+    fn turn_op(session: &str, secret: &str) -> ChatOp {
+        turn_op_with_ttl(session, secret, None)
+    }
+
+    fn turn_op_with_ttl(session: &str, secret: &str, ttl_secs: Option<u64>) -> ChatOp {
+        let mut credentials = IndexMap::new();
+        credentials.insert("hms1".to_string(), key_credential(secret));
+        ChatOp::TurnConfig { session: session.to_string(), credentials, ttl_secs }
+    }
+
+    fn accepting() -> TurnPolicy {
+        TurnPolicy { accept: true, trusted: None }
+    }
+
+    #[test]
+    fn turn_config_has_a_frozen_wire_shape() {
+        let request = ChatFrame::Request { id: "c".into(), op: turn_op("ses_1", "sk-wire") };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["op"]["op"], "chat.turn");
+        assert_eq!(value["op"]["session"], "ses_1");
+        // The credential is `CredentialValue` verbatim, not a parallel type: one shape for the
+        // store, the wire and the catalog, so a change there cannot drift here.
+        assert_eq!(value["op"]["credentials"]["hms1"], json!({ "type": "key", "key": "sk-wire" }));
+        assert_eq!(serde_json::from_value::<ChatFrame>(value).unwrap(), request);
+
+        // An empty map and an absent ttl are both omitted, so a caller with nothing to say sends
+        // the smallest frame rather than `{ "credentials": {}, "ttl_secs": null }`.
+        let bare = ChatOp::TurnConfig { session: "ses_1".into(), credentials: IndexMap::new(), ttl_secs: None };
+        let value = serde_json::to_value(&bare).unwrap();
+        assert_eq!(value, json!({ "op": "chat.turn", "session": "ses_1" }));
+    }
+
+    #[tokio::test]
+    async fn an_accepted_turn_config_is_waiting_for_the_next_turn() {
+        // Every test here uses its own session id: the store is process-global (it has to be, it is
+        // reached from model resolution), so a shared id would let one test see another's offer.
+        let session = "ses_turn_accepted";
+        let db = Database::memory().unwrap();
+        seed_session(&db, session, "Remote chat", 10);
+
+        let value = answer_as(&db, None, &machine(), &turn_op(session, "sk-accepted"), None, Some("dev_alice"), &accepting())
+            .await
+            .unwrap();
+
+        assert_eq!(value["session"], session);
+        let ttl = value["expires_in"].as_u64().unwrap();
+        assert!(ttl > 0 && ttl <= rally_core::turn_config::DEFAULT_TTL.as_secs());
+        assert!(rally_core::turn_config::pending(session), "the turn that follows must find the credential");
+        let taken = rally_core::turn_config::take(session).expect("and it is there");
+        assert!(matches!(taken.get("hms1"), Some(CredentialValue::Key { key, .. }) if key == "sk-accepted"));
+    }
+
+    #[test]
+    fn debug_output_of_a_turn_config_never_shows_the_secret() {
+        let op = turn_op("ses_1", "sk-must-not-be-printed");
+
+        let printed = format!("{op:?}");
+
+        assert!(!printed.contains("sk-must-not-be-printed"), "the secret reached a Debug print: {printed}");
+        // Useful for debugging, though: the shape, the session and the provider name are all there.
+        assert!(printed.contains("TurnConfig"), "{printed}");
+        assert!(printed.contains("ses_1"), "{printed}");
+        assert!(printed.contains("hms1"), "{printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    #[test]
+    fn debug_output_of_other_ops_keeps_its_fields() {
+        // The redaction must not cost the diagnostics of the ops that carry no secret.
+        assert_eq!(
+            format!("{:?}", ChatOp::Read { session: "ses_9".into() }),
+            "Read { session: \"ses_9\" }"
+        );
+        assert_eq!(format!("{:?}", ChatOp::List { limit: Some(3) }), "List { limit: Some(3) }");
+    }
+
+    #[tokio::test]
+    async fn a_turn_config_may_shorten_its_ttl_but_never_extend_it() {
+        let db = Database::memory().unwrap();
+        let default = rally_core::turn_config::DEFAULT_TTL.as_secs();
+
+        // A ttl nobody can represent must not reach `Instant + Duration`: that panics, and it would
+        // panic inside the responder answering a peer, not inside the peer that asked.
+        let accepted = "ses_turn_ttl_overflow";
+        seed_session(&db, accepted, "Remote chat", 10);
+        let value = answer_as(
+            &db,
+            None,
+            &machine(),
+            &turn_op_with_ttl(accepted, "sk-ttl-overflow", Some(u64::MAX)),
+            None,
+            Some("dev_alice"),
+            &accepting(),
+        )
+        .await
+        .expect("an absurd ttl is clamped, not refused: refusing would fail a best-effort prompt");
+        assert_eq!(value["expires_in"], default, "the responder's default is the ceiling");
+        rally_core::turn_config::forget(accepted);
+
+        // Shorter is honoured: the driver may know its prompt is about to be dropped.
+        let shorter = "ses_turn_ttl_short";
+        seed_session(&db, shorter, "Remote chat", 10);
+        let value = answer_as(
+            &db,
+            None,
+            &machine(),
+            &turn_op_with_ttl(shorter, "sk-ttl-short", Some(5)),
+            None,
+            Some("dev_alice"),
+            &accepting(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(value["expires_in"], 5);
+        rally_core::turn_config::forget(shorter);
+    }
+
+    #[tokio::test]
+    async fn a_turn_config_is_refused_when_the_machine_has_not_opted_in() {
+        let session = "ses_turn_refused";
+        let db = Database::memory().unwrap();
+        seed_session(&db, session, "Remote chat", 10);
+
+        let err = answer_as(&db, None, &machine(), &turn_op(session, "sk-refused"), None, Some("dev_alice"), &TurnPolicy::default())
+            .await
+            .unwrap_err();
+
+        // The driver is told how to fix it, not just that it failed: this is an operator setting on
+        // the machine being driven, and the person reading the error is the one who can set it.
+        assert!(err.contains("accept_turn_config"), "{err}");
+        assert!(!rally_core::turn_config::pending(session), "nothing is stored for a refused request");
+    }
+
+    #[tokio::test]
+    async fn a_policy_without_the_requesting_device_refuses_it() {
+        let session = "ses_turn_untrusted";
+        let db = Database::memory().unwrap();
+        seed_session(&db, session, "Remote chat", 10);
+        let policy = TurnPolicy { accept: true, trusted: Some(vec!["dev_someone_else".into()]) };
+
+        let err = answer_as(&db, None, &machine(), &turn_op(session, "sk-untrusted"), None, Some("dev_alice"), &policy)
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("trusted_devices"), "{err}");
+        assert!(!rally_core::turn_config::pending(session));
+
+        // The device that is named is admitted, which is what makes the list mean something.
+        let policy = TurnPolicy { accept: true, trusted: Some(vec!["dev_alice".into()]) };
+        answer_as(&db, None, &machine(), &turn_op(session, "sk-trusted"), None, Some("dev_alice"), &policy)
+            .await
+            .unwrap();
+        assert!(rally_core::turn_config::pending(session));
+        rally_core::turn_config::forget(session);
+    }
+
+    #[tokio::test]
+    async fn an_explicitly_empty_trust_list_refuses_everyone() {
+        let session = "ses_turn_nobody_trusted";
+        let db = Database::memory().unwrap();
+        seed_session(&db, session, "Remote chat", 10);
+        // `"trusted_devices": []` is a deliberate restriction, not a missing one: reading it as
+        // "trust the whole account" would turn an operator's "nobody" into "everybody".
+        let policy = TurnPolicy { accept: true, trusted: Some(Vec::new()) };
+
+        let err = answer_as(&db, None, &machine(), &turn_op(session, "sk-nobody"), None, Some("dev_alice"), &policy)
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("does not trust"), "{err}");
+        assert!(!rally_core::turn_config::pending(session));
+    }
+
+    #[tokio::test]
+    async fn a_turn_config_for_an_unknown_session_is_not_stored() {
+        let db = Database::memory().unwrap();
+
+        let err = answer_as(&db, None, &machine(), &turn_op("ses_turn_missing", "sk-orphan"), None, Some("dev_alice"), &accepting())
+            .await
+            .unwrap_err();
+
+        // Same answer as `Read`: a credential for a session that cannot run a turn is either a typo
+        // or a stale chat id, and silently keeping it would hide the bug.
+        assert_eq!(err, "session not found: ses_turn_missing");
+        assert!(!rally_core::turn_config::pending("ses_turn_missing"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_turn_config_is_a_no_op_not_a_clear() {
+        let session = "ses_turn_empty";
+        let db = Database::memory().unwrap();
+        seed_session(&db, session, "Remote chat", 10);
+        let mut earlier = IndexMap::new();
+        earlier.insert("hms1".to_string(), key_credential("sk-earlier"));
+        rally_core::turn_config::install(session, earlier, rally_core::turn_config::DEFAULT_TTL);
+
+        let op = ChatOp::TurnConfig { session: session.into(), credentials: IndexMap::new(), ttl_secs: None };
+        let value = answer_as(&db, None, &machine(), &op, None, Some("dev_alice"), &accepting()).await.unwrap();
+
+        assert_eq!(value["expires_in"], 0);
+        // `chat.turn` only ever adds; the earlier offer is untouched.
+        assert!(rally_core::turn_config::pending(session));
+        rally_core::turn_config::forget(session);
+    }
+
+    #[tokio::test]
+    async fn the_answer_never_echoes_the_credential_back() {
+        let session = "ses_turn_no_echo";
+        let db = Database::memory().unwrap();
+        seed_session(&db, session, "Remote chat", 10);
+
+        let value = answer_as(&db, None, &machine(), &turn_op(session, "sk-never-echoed"), None, Some("dev_alice"), &accepting())
+            .await
+            .unwrap();
+
+        let text = serde_json::to_string(&value).unwrap();
+        assert!(!text.contains("sk-never-echoed"), "the reply must not carry the secret back: {text}");
+        assert_eq!(value.as_object().unwrap().len(), 2, "and it carries only the session and its ttl");
+        rally_core::turn_config::forget(session);
+    }
+
+    /// Two devices that chose the same name must not be addressable by it: a name is peer-chosen and
+    /// not unique, so resolving one would seal a credential to whichever copy the relay listed first
+    /// — including a hostile device that claimed the name — and the driver would still see `Ok`.
+    #[cfg(feature = "relay")]
+    #[tokio::test]
+    async fn a_turn_config_is_refused_by_name_even_when_every_name_matches() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(axum::serve(listener, crate::relay::router(crate::relay::state())).into_future());
+
+        let alice_key = Keypair::generate();
+        let first_key = Keypair::generate();
+        let second_key = Keypair::generate();
+
+        // Explicit ids, because the whole point is two devices whose ids differ and names do not.
+        let register = |id: &'static str, name: &'static str, key: &Keypair| {
+            let url = url.clone();
+            let device = Device {
+                id: id.into(),
+                name: name.into(),
+                public_key: key.public_b64(),
+                harnesses: vec![],
+                last_seen: 0,
+            };
+            let secret = key.secret_b64();
+            async move {
+                let token = crate::client::register(&url, "gh:1", device.clone()).await.unwrap();
+                ConnectConfig { relay: url, account: "gh:1".into(), device, secret, token, extra: vec![] }
+            }
+        };
+        let alice = register("alice-device", "laptop", &alice_key).await;
+        let first = register("dev_first", "scraping", &first_key).await;
+        let second = register("dev_second", "scraping", &second_key).await;
+
+        let err = request(&alice, "scraping", turn_op("ses_1", "sk-name-routed"), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        // Actionable, and never a hint of the credential: `ChatOp` carries the secret, so the op is
+        // not formatted into the message.
+        let text = err.to_string();
+        assert!(text.contains("device id"), "{text}");
+        assert!(!text.contains("sk-name-routed"), "{text}");
+
+        // The id resolves, and it is the device with that id — not the same-named one.
+        let stub = {
+            let relay = url.clone();
+            let first = first.clone();
+            let first_key = first_key.clone();
+            let alice_public = alice_key.public_b64();
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    let frames = crate::client::poll_frames(&relay, &first.token, &first.device.id).await.unwrap_or_default();
+                    for frame in frames {
+                        let Ok(plain) = first_key.decrypt(&alice_public, &frame.ciphertext) else { continue };
+                        let Ok(ChatFrame::Request { id, .. }) = serde_json::from_slice::<ChatFrame>(&plain) else {
+                            continue;
+                        };
+                        let reply = response(id, Ok(json!({ "session": "ses_1", "expires_in": 60 })));
+                        let ct = first_key.encrypt(&alice_public, &serde_json::to_vec(&reply).unwrap()).unwrap();
+                        crate::client::send_frame(
+                            &relay,
+                            &Frame {
+                                from: first.device.id.clone(),
+                                to: "alice-device".into(),
+                                ciphertext: ct,
+                                id: String::new(),
+                                time: 0,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+
+        let value = request(&alice, "dev_first", turn_op("ses_1", "sk-id-routed"), Duration::from_secs(5))
+            .await
+            .expect("an id always resolves");
+        assert_eq!(value["expires_in"], 60);
+        // The other same-named device never received the credential.
+        let stolen = crate::client::poll_frames(&url, &second.token, &second.device.id).await.unwrap();
+        assert!(stolen.is_empty(), "the same-named device must not be handed the offer");
+
+        stub.abort();
+        server.abort();
+    }
+
+    /// The whole point of the feature: the machine being driven keeps no trace of the secret.
+    ///
+    /// The secret is generated per run, so any hit is this test's. The scan covers the directories
+    /// rally writes to (resolved the way `rally_util::Global` resolves them: `XDG_*` else `$HOME`),
+    /// which is where a persisted offer would land, and the temporary directory a careless
+    /// implementation would reach for. The store itself takes no path and holds no directory handle,
+    /// so this is what would fail the day someone made it persist the offer "just until restart".
+    #[tokio::test]
+    async fn an_accepted_credential_never_reaches_disk() {
+        fn base(var: &str, fallback: &str) -> std::path::PathBuf {
+            match std::env::var_os(var).filter(|v| !v.is_empty()) {
+                Some(dir) => std::path::PathBuf::from(dir),
+                None => match std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                    Some(home) => std::path::PathBuf::from(home).join(fallback),
+                    // No home to scan: the memory-only assertion below still runs.
+                    None => std::path::PathBuf::new(),
+                },
+            }
+        }
+        let roots = [
+            base("XDG_CONFIG_HOME", ".config").join("rally"),
+            base("XDG_DATA_HOME", ".local/share").join("rally"),
+            base("XDG_STATE_HOME", ".local/state").join("rally"),
+            base("XDG_CACHE_HOME", ".cache").join("rally"),
+        ];
+        // `rally` falls back to the upstream config directory, so a leak could also land there.
+        let upstream = base("XDG_CONFIG_HOME", ".config").join("opencode");
+        let temp = std::env::temp_dir();
+
+        let secret = format!("sk-never-on-disk-{}", Keypair::generate().public_b64());
+        let db = Database::memory().unwrap();
+        seed_session(&db, "ses_turn_config_disk", "Remote chat", 10);
+        let op = turn_op("ses_turn_config_disk", &secret);
+        answer_as(&db, None, &machine(), &op, None, Some("dev_alice"), &accepting()).await.unwrap();
+        // Proven to have been accepted, so a clean scan is not a scan of nothing.
+        assert!(rally_core::turn_config::pending("ses_turn_config_disk"));
+        let taken = rally_core::turn_config::take("ses_turn_config_disk").expect("the offer was there");
+        assert!(matches!(taken.get("hms1"), Some(CredentialValue::Key { key, .. }) if key == &secret));
+
+        fn scan(dir: &std::path::Path, secret: &str, hits: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    scan(&path, secret, hits);
+                } else if std::fs::read(&path).is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(secret)) {
+                    hits.push(path);
+                }
+            }
+        }
+
+        let mut hits = Vec::new();
+        for root in roots.iter().chain([&upstream]) {
+            if !root.as_os_str().is_empty() {
+                scan(root, &secret, &mut hits);
+            }
+        }
+        // Only the entries this test could have created are checked in `temp`: scanning all of it
+        // would read gigabytes of other people's files.
+        if let Ok(entries) = std::fs::read_dir(&temp) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("rally-turn-config")) {
+                    scan(&path, &secret, &mut hits);
+                }
+            }
+        }
+        assert!(hits.is_empty(), "the credential reached disk: {hits:?}");
     }
 }

@@ -127,6 +127,36 @@ impl std::fmt::Debug for SwitchHook {
     }
 }
 
+/// Injected by the `rally` crate (`TuiOptions::turn`): tell the machine being driven to use the
+/// driver's own provider credential for the next turn it runs. The TUI cannot send this itself —
+/// the relay transport is not linked into it — so the binary that can does it here, exactly as
+/// [`SwitchHook`] resolves an endpoint.
+///
+/// The returned future must be **awaited before the prompt is sent**: the prompt travels over the
+/// HTTP proxy while this offer travels over the relay, two transports with no ordering between
+/// them, so an offer still in flight can arrive after the peer already admitted the turn — which
+/// then runs on the peer's own config and the feature silently does nothing.
+#[derive(Clone)]
+pub struct TurnHook(Arc<dyn Fn(&RemoteMachine, &str, &str) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>);
+
+impl TurnHook {
+    pub fn new(f: impl Fn(&RemoteMachine, &str, &str) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync + 'static) -> TurnHook {
+        TurnHook(Arc::new(f))
+    }
+
+    /// Offer the driver's credential for `provider` to `machine`, for the turn `session` is about
+    /// to run. Resolves once the peer has answered; an error is the caller's to ignore.
+    pub fn offer(&self, machine: &RemoteMachine, session: &str, provider: &str) -> BoxFuture<'static, anyhow::Result<()>> {
+        (self.0)(machine, session, provider)
+    }
+}
+
+impl std::fmt::Debug for TurnHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TurnHook")
+    }
+}
+
 /// Fleet state: the source, the last snapshot, and the rail's keyboard cursor.
 #[derive(Clone, Debug, Default)]
 pub struct Fleet {
@@ -591,6 +621,58 @@ impl App {
     /// the rail hidden when no tab is open, exactly as before.
     pub fn fleet_has_remote(&self) -> bool {
         self.fleet.snapshot.as_ref().is_some_and(|s| !s.machines.is_empty())
+    }
+
+    /// The machine this TUI is driving, when it is not this one — and only when a real relay device
+    /// id addresses it.
+    ///
+    /// A switch records both the name and the relay id (`Fleet::env`, `Fleet::env_id`), and the
+    /// snapshot still lists that device, so a name may *find* the snapshot entry; the id that comes
+    /// back is the snapshot's, not the name's. The name is never an address of its own: the returned
+    /// machine is what [`App::turn_offer`] hands to the hook, which seals the driver's provider key
+    /// over the relay, and the peer resolves the target by `id == target || name == target` across
+    /// every account group. A device name is whatever the registering device chose, so it is neither
+    /// unique nor authenticated — an id made from a name can deliver the key to a different machine
+    /// that shares it (or registered it first), and the driver would see success while its real peer
+    /// never got an offer.
+    ///
+    /// `None` therefore means "not identified": a local turn, or `--server`/a restored workspace to
+    /// a peer the fleet never resolved. That is a silent skip, not a failure — the prompt still runs,
+    /// on the peer's own key.
+    fn driven_machine(&self) -> Option<RemoteMachine> {
+        let id = self.fleet.env_id.clone().filter(|i| !i.is_empty());
+        let name = self.fleet.env.clone().filter(|n| !n.is_empty());
+        // Only an entry with an id of its own can answer for the peer: the local group's machine has
+        // an empty id and is the one we are already on.
+        if let Some(snapshot) = &self.fleet.snapshot
+            && let Some((machine, _)) = snapshot.machines.iter().find(|(m, _)| {
+                !m.id.is_empty() && (id.as_deref() == Some(m.id.as_str()) || name.as_deref() == Some(m.name.as_str()))
+            })
+        {
+            return Some(machine.clone());
+        }
+        // No snapshot entry to borrow an id from, so only a recorded id can address the machine.
+        let id = id?;
+        Some(RemoteMachine { id, name: name.unwrap_or_default(), online: true, error: None })
+    }
+
+    /// What the prompt about to be sent needs so a driven peer runs its turn on this machine's
+    /// provider key: the hook, the machine, and the provider. `None` — and therefore an unchanged
+    /// prompt path — for a local turn, for a build with no hook, and when the machine or the
+    /// model's provider cannot be named. Skipping is silent on purpose: a peer that has not opted
+    /// in must never make sending a prompt fail.
+    ///
+    /// The machine comes from [`App::driven_machine`], which only ever returns a real relay device
+    /// id: the hook seals the key to whatever public key the relay lists under that id, so a target
+    /// derived from a name could hand the key to the wrong machine.
+    pub fn turn_offer(&self) -> Option<(TurnHook, RemoteMachine, String)> {
+        if !self.health_remote() {
+            return None;
+        }
+        let hook = self.opts.turn.clone()?;
+        let machine = self.driven_machine()?;
+        let provider = self.current_model()?.provider_id;
+        Some((hook, machine, provider))
     }
 
     /// The local group: the environment this TUI is connected to and its chats. It is the first

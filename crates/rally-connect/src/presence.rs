@@ -38,19 +38,33 @@ pub const RESPONSE_GRACE_MS: u64 = 5_000;
 /// `fleet` is the live permission registry behind `Fleet`/`Reply`; without it
 /// (a build with no app, or a test) those two ops answer `ok:false` and the
 /// original `List`/`Read` keep working.
+///
+/// `turn` is this machine's `fleet` config, read once by the caller: whether to
+/// accept a driver's credential and from which devices. It is a startup decision
+/// here rather than a per-frame config read because it is an operator's trust
+/// policy, not a per-request setting — changing it means restarting the server,
+/// which is also when the connection to the relay is re-established.
 pub fn spawn(
     config_dir: &Path,
     share_root: &Path,
     db: Database,
     fleet: Option<Arc<dyn Fleet>>,
     http: Option<HttpBridge>,
+    turn: chat::TurnPolicy,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let config = ConnectConfig::load_from(config_dir).ok().flatten()?;
     let share_root = share_root.to_path_buf();
-    Some(tokio::spawn(heartbeat(config, share_root, db, fleet, http)))
+    Some(tokio::spawn(heartbeat(config, share_root, db, fleet, http, turn)))
 }
 
-async fn heartbeat(config: ConnectConfig, share_root: PathBuf, db: Database, fleet: Option<Arc<dyn Fleet>>, http: Option<HttpBridge>) {
+async fn heartbeat(
+    config: ConnectConfig,
+    share_root: PathBuf,
+    db: Database,
+    fleet: Option<Arc<dyn Fleet>>,
+    http: Option<HttpBridge>,
+    turn: chat::TurnPolicy,
+) {
     let mut receiver = crate::receive::Receiver::new(share_root);
     // Fast enough that a tunnelled `ChatOp::Http` from the local proxy is picked
     // up in well under a second (the requester polls every 300 ms). Polling is a
@@ -81,7 +95,7 @@ async fn heartbeat(config: ConnectConfig, share_root: PathBuf, db: Database, fle
             let mut acked = Vec::new();
             let mut handled = 0;
             for frame in &frames {
-                if handle_frame(&config.relay, &db, fleet.as_deref(), http.as_ref(), &keypair, &account, devices, frame, &mut receiver).await {
+                if handle_frame(&config.relay, &db, fleet.as_deref(), http.as_ref(), &keypair, &account, devices, frame, &mut receiver, &turn).await {
                     acked.push(frame.id.clone());
                     handled += 1;
                 }
@@ -113,6 +127,7 @@ async fn handle_frame(
     devices: &[Device],
     frame: &Frame,
     receiver: &mut crate::receive::Receiver,
+    turn: &chat::TurnPolicy,
 ) -> bool {
     let Some(sender) = devices.iter().find(|d| d.id == frame.from) else {
         return true; // unknown sender: don't let an undeliverable frame pile up
@@ -127,7 +142,7 @@ async fn handle_frame(
             // The machine identity is this device's: the fleet header on the client names the
             // machine the answer came from, not the account it signed in with.
             let machine = Machine { id: account.device.id.clone(), name: account.device.name.clone() };
-            if let Some(reply) = chat::respond(db, fleet.as_deref(), &machine, &chat, &account.device.id, &frame.from, keypair, devices, http).await {
+            if let Some(reply) = chat::respond(db, fleet.as_deref(), &machine, &chat, &account.device.id, &frame.from, keypair, devices, http, turn).await {
                 if let Err(e) = crate::client::send_frame(relay, &reply).await {
                     tracing::warn!(error = %e, "could not answer chat request");
                 }
