@@ -1200,6 +1200,21 @@ impl Engine {
         Some((catalog, accounts))
     }
 
+    /// The credential label that is about to serve `model`, recorded on the assistant message as
+    /// `metadata.accountLabel`.
+    ///
+    /// The router knows the account it selected or switched to. When it does not (an inactive router,
+    /// or a step whose preflight found nothing to do), the provider's selected credential is what will
+    /// be sent, so `accounts_of`'s first label is the serving one — the same fallback
+    /// [`router::Arena::selected_label`] applies, reused rather than re-derived.
+    async fn serving_account(&self, router: &Router, location_key: &str, model: &ModelRef) -> Option<String> {
+        if let Some(label) = router.current_account() {
+            return Some(label.to_string());
+        }
+        let (catalog, accounts) = self.router_arena(location_key).await?;
+        router::accounts_of(&accounts, &catalog.integration_id(&model.provider_id)).into_iter().next()
+    }
+
     /// Hand a failed step to the provider router. Records the failure in the health registry, then
     /// picks the next candidate (chain → account rotation → policy). A switch selects the credential
     /// by label and publishes a transcript notice; the caller owns the model reload and retry-policy
@@ -1423,6 +1438,9 @@ impl Engine {
                 .collect();
             let resolved = &loaded.resolved;
             let key = resolved.language_model.route.provider_metadata_key.clone().unwrap_or_else(|| resolved.language_model.provider.clone());
+            // Read immediately before the attempt: a switch above changed the account, and the label
+            // must be the one that serves THIS step, not the one the turn started with.
+            let account = self.serving_account(router, &location_key, &resolved.model_ref()).await;
             let outcome = step::attempt(step::Input {
                 bus: self.app.bus.clone(),
                 client: self.client.clone(),
@@ -1431,6 +1449,7 @@ impl Engine {
                 agent: loaded.sel.agent.id.clone(),
                 model: resolved.model_ref(),
                 provider_metadata_key: key,
+                account,
                 cost,
                 request,
                 tool_choice_none: step_limit,

@@ -1,9 +1,10 @@
 //! Recorded usage of every connected provider (`rally usage` and the TUI's `/usage` screen).
 //!
 //! Usage is always computed locally from rally's own SQLite store: each assistant message carries the
-//! provider/model it used, its tokens and its cost. Nothing here needs a network connection. Live quotas are
-//! a separate, best-effort addition through [`QuotaSource`]: a provider either really exposes one (OpenCode
-//! Console, through [`crate::usage_limits`]) or reports nothing — no quota API is invented or scraped.
+//! provider/model it used, the credential label that served it, its tokens and its cost. Nothing here
+//! needs a network connection. Live quotas are a separate, best-effort addition through [`QuotaSource`]:
+//! a provider either really exposes one (OpenCode Console, through [`crate::usage_limits`]) or reports
+//! nothing — no quota API is invented or scraped.
 //!
 //! The flat [`UsageRecord`] / [`ProviderAccount`] inputs are shared by the CLI (which reads them from the
 //! database with [`query_records`] / [`query_accounts`]) and the TUI (which builds them from cached sessions
@@ -52,7 +53,8 @@ pub struct UsageRecord {
     /// When the message/service row was created, epoch ms. Enables daily buckets for the `/usage` chart.
     #[serde(default)]
     pub time_created: i64,
-    /// Only set when the caller can attribute a row to one credential; otherwise `None`.
+    /// The credential that served the row: the `metadata.accountLabel` stamped on the message, or the
+    /// provider's only account when the row predates that stamp. `None` when unattributable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_label: Option<String>,
     pub tokens: TokenTotals,
@@ -272,8 +274,9 @@ pub fn aggregate(
             });
     }
 
-    // A model row can only be attributed to a credential when that provider has exactly one account:
-    // session/message rows do not record which credential served the request.
+    // A recorded label always wins: the message stamps the credential that served it. The fallback
+    // exists for rows written before that stamp, and only when the provider has exactly one account —
+    // with several, an unstamped row genuinely cannot be attributed.
     let single_account: HashMap<&str, Option<&str>> = accounts
         .iter()
         .map(|a| (a.provider_id.as_str(), if a.labels.len() == 1 { Some(a.labels[0].as_str()) } else { None }))
@@ -615,7 +618,8 @@ pub fn query_records(db: &Database, from: Option<i64>, to: i64) -> anyhow::Resul
                 json_extract(message.data, '$.model.providerID'), json_extract(message.data, '$.model.id'),
                 json_extract(message.data, '$.tokens.input'), json_extract(message.data, '$.tokens.output'),
                 json_extract(message.data, '$.tokens.reasoning'), json_extract(message.data, '$.tokens.cache.read'),
-                json_extract(message.data, '$.tokens.cache.write'), json_extract(message.data, '$.cost')
+                json_extract(message.data, '$.tokens.cache.write'), json_extract(message.data, '$.cost'),
+                json_extract(message.data, '$.metadata.accountLabel')
          FROM session_message AS message JOIN session_v2 AS session ON session.id = message.session_id
          WHERE message.type = 'assistant' AND message.time_created < ? AND {FORK_FILTER}
            AND (? IS NULL OR message.time_created >= ?)"
@@ -635,7 +639,9 @@ pub fn query_records(db: &Database, from: Option<i64>, to: i64) -> anyhow::Resul
                 model_id: r.get::<_, Option<String>>(3)?.filter(|s| !s.is_empty()).unwrap_or_default(),
                 tokens: TokenTotals { input: count(4), output: count(5), reasoning: count(6), cache_read: count(7), cache_write: count(8) },
                 cost: num(9).unwrap_or(0.0),
-                credential_label: None,
+                // The credential that served the step, stamped on the message by `session.step.started`
+                // (see `publisher::Publisher::start_assistant`). Rows recorded before that carry none.
+                credential_label: r.get::<_, Option<String>>(10)?.filter(|s| !s.is_empty()),
             })
         })?
         .collect()
@@ -673,6 +679,7 @@ pub fn query_accounts(db: &Database) -> anyhow::Result<Vec<ProviderAccount>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn account(id: &str, labels: &[&str]) -> ProviderAccount {
         ProviderAccount {
@@ -822,6 +829,61 @@ mod tests {
         let models: Vec<_> = filtered.providers[0].models.iter().map(|m| m.model_id.as_str()).collect();
         assert_eq!(models, ["sol"], "only the Acme row survives");
         assert_eq!(filtered.providers[0].requests, 1);
+    }
+
+    #[test]
+    fn a_recorded_label_wins_over_the_single_account_fallback() {
+        let accounts = vec![account("opencode", &["Acme", "Work"])];
+        let mut recorded = rec("opencode", "sol", "s1", 100, 10, 2.0);
+        recorded.credential_label = Some("Work".into());
+        let report = aggregate(vec![recorded], &accounts, &HashMap::new());
+        let row = &report.providers[0].models[0];
+        assert_eq!(row.credential_label.as_deref(), Some("Work"), "the stamped account is kept");
+    }
+
+    #[test]
+    fn an_unstamped_record_still_falls_back_to_the_only_account() {
+        // Rows written before the label was stamped: one account means the only possible answer.
+        let accounts = vec![account("opencode", &["Acme"])];
+        let report = aggregate(vec![rec("opencode", "sol", "s1", 100, 10, 2.0)], &accounts, &HashMap::new());
+        assert_eq!(report.providers[0].models[0].credential_label.as_deref(), Some("Acme"));
+    }
+
+    #[test]
+    fn an_unstamped_record_stays_unattributed_when_the_provider_has_several_accounts() {
+        let accounts = vec![account("opencode", &["Acme", "Work"])];
+        let report = aggregate(vec![rec("opencode", "sol", "s1", 100, 10, 2.0)], &accounts, &HashMap::new());
+        assert_eq!(report.providers[0].models[0].credential_label, None);
+    }
+
+    #[test]
+    fn query_records_reads_the_stamped_account_label() {
+        let db = Database::memory().unwrap();
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 0, 0, '[]');
+                 INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('ses_u', 'global', 's', '/u', '2.3.0', 0, 0);",
+            )?;
+            let data = json!({
+                "time": {"created": 10, "completed": 11},
+                "agent": "build",
+                "model": {"id": "m", "providerID": "p"},
+                "metadata": {"accountLabel": "work"},
+                "content": [{"type": "text", "text": "hi"}],
+                "tokens": {"input": 3, "output": 1},
+                "cost": 0.5
+            });
+            c.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('msg_u', 'ses_u', 'assistant', 1, 10, 11, ?)",
+                rusqlite::params![data.to_string()],
+            )
+        })
+        .unwrap();
+        let records = query_records(&db, None, i64::MAX).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].credential_label.as_deref(), Some("work"));
+        assert_eq!(records[0].provider_id, "p");
+        assert_eq!(records[0].model_id, "m");
     }
 
     #[test]

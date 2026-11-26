@@ -146,6 +146,9 @@ pub struct Input {
     pub started: u64,
     pub assistant_message_id: String,
     pub pending_snapshot: Option<BoxFuture<'static, Option<String>>>,
+    /// The credential label that will serve this step, when known. Stamped on the assistant message
+    /// (`metadata.accountLabel`) so usage can be attributed per account.
+    pub account: Option<String>,
 }
 
 pub struct Publisher {
@@ -156,6 +159,7 @@ pub struct Publisher {
     key: String,
     started: u64,
     pub assistant_message_id: String,
+    account: Option<String>,
     snapshot: Option<Shared<BoxFuture<'static, Option<String>>>>,
     inner: Mutex<Inner>,
 }
@@ -227,6 +231,7 @@ impl Publisher {
             key: input.provider_metadata_key,
             started: input.started,
             assistant_message_id: input.assistant_message_id,
+            account: input.account,
             snapshot: input.pending_snapshot.map(|f| f.shared()),
             inner: Mutex::new(Inner::default()),
         })
@@ -249,6 +254,19 @@ impl Publisher {
         self.inner.lock().provider_failed
     }
 
+    /// The envelope metadata stamped on `session.step.started`: the credential label that serves this
+    /// step, under `accountLabel`. `None` when the provider has no account dimension (one key, no
+    /// labels), which keeps such a message byte-identical to what it was before.
+    ///
+    /// It goes through the envelope rather than the event payload: the projector already stores the
+    /// envelope metadata as the assistant message's `metadata`, so no event's wire shape changes.
+    fn account_metadata(&self) -> Option<Metadata> {
+        let label = self.account.as_ref()?;
+        let mut meta = Map::new();
+        meta.insert("accountLabel".into(), Value::String(label.clone()));
+        Some(meta)
+    }
+
     pub async fn start_assistant(&self) -> anyhow::Result<String> {
         if self.inner.lock().step_started {
             return Ok(self.assistant_message_id.clone());
@@ -264,14 +282,19 @@ impl Publisher {
             }
             g.step_started = true;
         }
-        self.commit(SessionEvent::StepStarted {
-            session_id: self.session_id.clone(),
-            assistant_message_id: self.assistant_message_id.clone(),
-            agent: self.agent.clone(),
-            model: self.model.clone(),
-            snapshot,
-            started: self.started,
-        })?;
+        // `commit_one_with` instead of `commit_one`: this is the one event that creates the assistant
+        // message, so it is where the serving account has to be recorded.
+        self.bus.commit_one_with(
+            SessionEvent::StepStarted {
+                session_id: self.session_id.clone(),
+                assistant_message_id: self.assistant_message_id.clone(),
+                agent: self.agent.clone(),
+                model: self.model.clone(),
+                snapshot,
+                started: self.started,
+            },
+            self.account_metadata(),
+        )?;
         Ok(self.assistant_message_id.clone())
     }
 

@@ -147,6 +147,61 @@ fn full_turn_projects_messages() {
     assert_eq!(data, r#"{"time":{"created":1200},"text":"hi"}"#);
 }
 
+// The assistant message's `metadata` comes from the event envelope, and `session.step.started` is
+// where the serving account label is stamped (`publisher::Publisher::start_assistant`). A retried
+// step re-enters the update branch with the same message id, so the label must be (re)stamped there
+// while keys an earlier event put on the message survive.
+#[test]
+fn step_started_stamps_and_restamps_the_account_label_in_both_branches() {
+    let (db, sid) = setup();
+    let aid = id::message();
+    let commit_meta = |db: &Database, e: SessionEvent, metadata: Option<serde_json::Map<String, serde_json::Value>>, created: u64| {
+        let eid = id::event();
+        db.commit_session_event(Committing { id: &eid, created, metadata: metadata.as_ref(), event: &e, media: false, part_rows: false })
+            .unwrap();
+    };
+    let started = |a: &str, started: u64| SessionEvent::StepStarted {
+        session_id: sid.clone(),
+        assistant_message_id: a.to_string(),
+        agent: "build".into(),
+        model: ModelRef { id: "m".into(), provider_id: "p".into(), variant: None },
+        snapshot: None,
+        started,
+    };
+    let label = |value: &str| json!({ "accountLabel": value }).as_object().unwrap().clone();
+
+    // Append branch: the new message carries the stamped label.
+    commit_meta(&db, started(&aid, 2000), Some(label("work")), 2000);
+    let metadata = |db: &Database| -> Option<serde_json::Map<String, serde_json::Value>> {
+        let msgs = db.session_messages(&sid).unwrap();
+        match &msgs.iter().find(|(_, m)| m.id() == aid).unwrap().1 {
+            Message::Assistant(a) => a.metadata.clone(),
+            other => panic!("expected assistant, got {}", other.kind()),
+        }
+    };
+    assert_eq!(metadata(&db).unwrap().get("accountLabel").and_then(|v| v.as_str()), Some("work"));
+
+    // Update branch (same id, a retried step): the new label replaces the old one, and a key another
+    // event put on the message is kept.
+    db.with(|c| {
+        c.execute(
+            "UPDATE session_message SET data = json_set(data, '$.metadata.keep', 'yes') WHERE id = ?",
+            [&aid],
+        )
+    })
+    .unwrap();
+    commit_meta(&db, started(&aid, 3000), Some(label("other")), 3000);
+    let meta = metadata(&db).unwrap();
+    assert_eq!(meta.get("accountLabel").and_then(|v| v.as_str()), Some("other"), "the serving account is restamped");
+    assert_eq!(meta.get("keep").and_then(|v| v.as_str()), Some("yes"), "earlier keys survive the merge");
+
+    // No metadata (a provider with no account dimension) leaves the message untouched.
+    commit_meta(&db, started(&aid, 4000), None, 4000);
+    let meta = metadata(&db).unwrap();
+    assert_eq!(meta.get("accountLabel").and_then(|v| v.as_str()), Some("other"));
+    assert_eq!(meta.get("keep").and_then(|v| v.as_str()), Some("yes"));
+}
+
 // a5bf17164: a committed revert keeps the instruction baseline unless it removed the update it was folded
 // through (or the epoch start), so the prompt cache survives.
 #[test]
