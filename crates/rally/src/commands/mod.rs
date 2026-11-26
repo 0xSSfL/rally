@@ -322,10 +322,18 @@ fn switch_env_hook() -> rally_tui::SwitchHook {
 /// looked up and there is no "no runtime" case to handle.
 fn turn_hook() -> rally_tui::TurnHook {
     rally_tui::TurnHook::new(|m: &rally_tui::RemoteMachine, session: &str, provider: &str| {
-        let (machine_id, machine_name) = (m.id.clone(), m.name.clone());
+        let machine_id = m.id.clone();
         let (session, provider) = (session.to_string(), provider.to_string());
         Box::pin(async move {
             use rally_connect::chat::{ChatOp, request};
+            // A peer with no relay id cannot be addressed at all: the fleet never resolved it
+            // (`--server`, a restored workspace) or it is this machine. The name is not a
+            // substitute — the relay resolves a target by id *or* name across every account group,
+            // and a device name is unauthenticated, so sending by name could seal the key to a
+            // different machine. A silent skip: the prompt still runs, on the peer's own key.
+            if machine_id.is_empty() {
+                return Ok(());
+            }
             let config_dir = Global::resolve().config;
             let config = rally_connect::ConnectConfig::load_from(&config_dir)?
                 .ok_or_else(|| anyhow::anyhow!("run `rally connect setup` to drive another machine"))?;
@@ -333,12 +341,11 @@ fn turn_hook() -> rally_tui::TurnHook {
             let mut credentials = indexmap::IndexMap::new();
             credentials.insert(provider, rally_ai::credentials::CredentialValue::Key { key, metadata: None });
             let op = ChatOp::TurnConfig { session, credentials, ttl_secs: Some(60) };
-            // The fleet resolved this device through the relay, so its id is the address; the name
-            // is only the fallback for a machine the snapshot never named (`SwitchHook` does the
-            // same). A short timeout: the offer is on the critical path of the prompt, and a peer
-            // that does not answer is a peer that will not accept the key either.
-            let target = if machine_id.is_empty() { &machine_name } else { &machine_id };
-            request(&config, target, op, std::time::Duration::from_secs(8)).await?;
+            // Two seconds, not eight: this offer sits on the critical path of every prompt and is
+            // best-effort, so it has to fail fast. A peer that cannot acknowledge in two seconds
+            // will not accept the key in time for the turn it is about to receive anyway, and
+            // skipping the offer is already a silent no-op by design.
+            request(&config, &machine_id, op, std::time::Duration::from_secs(2)).await?;
             Ok(())
         })
     })
@@ -351,7 +358,15 @@ fn provider_key(config_dir: &std::path::Path, provider: &str) -> Option<String> 
     let entries = rally_config::load::load_directory(config_dir).ok()?;
     let providers = rally_config::fold::providers(&entries);
     let settings = providers.get(provider)?.settings.as_ref()?;
-    settings.rest.get("apiKey")?.as_str().map(str::to_string).filter(|k| !k.is_empty())
+    settings.rest.get("apiKey")?.as_str().filter(|k| is_credential(k)).map(str::to_string)
+}
+
+/// Whether `value` is a credential rather than an unexpanded placeholder. A placeholder is not a
+/// key: sealing one over the relay turns a clear "this machine has no key for that provider" into an
+/// opaque 401 at the peer. `${…}` is shell syntax rally never expands, `{env:…}` is rally's own and
+/// should not survive a load — both mean the file was not what the user thought.
+fn is_credential(value: &str) -> bool {
+    !value.is_empty() && !value.contains("${") && !value.contains("{env:")
 }
 
 /// A machine's failure as the rail can show it: one short phrase, not a paragraph of transport
@@ -1326,6 +1341,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = provider_config(dir.path(), serde_json::json!({ "provider": { "hms1": { "options": { "apiKey": "" } } } }));
         assert_eq!(provider_key(&config, "hms1"), None, "an empty key would replace nothing");
+    }
+
+    #[test]
+    fn the_turn_offer_ignores_an_unexpanded_placeholder() {
+        // `${…}` is not rally's substitution syntax, so it survives the load as a literal and would
+        // be sealed over the relay as if it were a key. `{env:…}` should never survive a load, but a
+        // residual one means the same thing: this machine has no key to hand over.
+        assert!(!is_credential("${HMS1_API_KEY}"), "shell syntax is not a credential");
+        assert!(!is_credential("{env:HMS1_API_KEY}"), "a residual env placeholder is not one either");
+        assert!(is_credential("hms-fht_real"), "a real key is");
+        assert!(!is_credential(""), "and an empty value would replace nothing");
     }
 
     // `pair-remote-consent.test.ts`

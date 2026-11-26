@@ -58,7 +58,10 @@ pub fn install(session: &str, credentials: IndexMap<String, CredentialValue>, tt
     // session ever driven leaves one behind when its prompt is dropped.
     let now = Instant::now();
     pending.retain(|_, offer| offer.expires > now);
-    let expires = now + ttl;
+    // `Instant + Duration` panics when the sum is not representable, and `ttl` arrives from the
+    // wire: a caller asking for `u64::MAX` seconds must not be able to abort whatever is answering
+    // the request. Falling back to the default keeps the offer usable rather than dropping it.
+    let expires = now.checked_add(ttl).unwrap_or_else(|| now + DEFAULT_TTL);
     pending.insert(session.to_string(), Override { credentials, expires });
 }
 
@@ -73,7 +76,10 @@ pub fn take(session: &str) -> Option<IndexMap<String, CredentialValue>> {
     live.then_some(offer.credentials)
 }
 
-/// Drop whatever is pending for `session` (session removal, and tests).
+/// Drop whatever is pending for `session`.
+///
+/// For tests, and for a caller that removes a session. Nothing in production calls it today: the
+/// TTL bounds the entry, and `install` prunes the expired ones on the next offer.
 pub fn forget(session: &str) {
     PENDING.lock().remove(session);
 }
@@ -159,6 +165,18 @@ mod tests {
 
         assert!(take(session).is_none(), "a stale credential must never be used");
         assert!(!pending(session), "and it is dropped, not left to expire again");
+    }
+
+    #[test]
+    fn an_unrepresentable_ttl_falls_back_to_the_default_instead_of_panicking() {
+        let session = "ses_turn_config_overflow";
+        // `Duration::MAX` is a legal `Duration` but `Instant::now() + Duration::MAX` is not: the add
+        // panics, and this runs inside the responder that answers a peer. The offer must survive the
+        // bad number as a normal default-length one.
+        install(session, credential("sk-overflow"), Duration::MAX);
+
+        assert!(pending(session), "an unusable ttl must not silently discard the credential");
+        assert!(take(session).is_some());
     }
 
     #[test]

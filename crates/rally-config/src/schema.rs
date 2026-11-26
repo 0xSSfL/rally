@@ -476,8 +476,10 @@ pub struct Fleet {
     /// Accept `chat.turn` requests: use a driver's credential for the turns it drives here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accept_turn_config: Option<bool>,
-    /// Relay device ids allowed to send one. Empty accepts any device in this account's relay
-    /// group, which is the documented default until per-device trust is set up.
+    /// Relay device ids allowed to send one. Unset means any device in this account's relay
+    /// group; an explicit empty list means trust nobody, because an empty list matches no device
+    /// id. The two are different, and reading `[]` as "anyone" would invert a deliberate
+    /// restriction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_devices: Option<Vec<String>>,
 }

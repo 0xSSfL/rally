@@ -5,7 +5,7 @@
 //! be *awaited* before the prompt is sent — so the tests here prove the order, not just the call.
 
 use super::catchup227_tests::{Log, drive_until, serve};
-use super::fleet::{RemoteMachine, TurnHook};
+use super::fleet::{FleetSnapshot, RemoteMachine, TurnHook};
 use super::tests::{app, session};
 use super::*;
 use serde_json::{Value, json};
@@ -176,4 +176,91 @@ async fn a_failed_offer_does_not_block_the_prompt() {
 
     assert!(log.calls().iter().any(|c| c.ends_with("/prompt")), "the turn still goes out");
     assert!(a.toast.is_none(), "and a peer that declined is not the driver's problem");
+}
+
+/// A machine known only by name — `--server`, or a restored workspace — has no address to seal a
+/// key to. The offer is skipped silently; the prompt is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_without_a_relay_id_offers_nothing() {
+    let log = Log::default();
+    let url = serve(prompt_route(Arc::new(Mutex::new(Vec::new()))), log.clone()).await;
+    let (tx, mut rx) = unbounded_channel();
+    let mut a = remote_app();
+    a.fleet.env_id = None; // named, never resolved: no snapshot entry either
+    a.tx = tx;
+    a.client = crate::api::Client::new(&url, None, "/work/proj");
+    session(&mut a);
+
+    let offers: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    a.opts.turn = Some(turn_hook(&offers));
+
+    assert!(a.turn_offer().is_none(), "a name is not an address");
+
+    a.paste("hello");
+    a.submit("steer");
+    drive_until(&mut a, &mut rx, 3000, |_| log.calls().iter().any(|c| c.ends_with("/prompt"))).await;
+
+    assert!(offers.lock().unwrap().is_empty(), "nothing is sealed to a machine we cannot address");
+    assert!(log.calls().iter().any(|c| c.ends_with("/prompt")), "and the prompt still runs, on the peer's own key");
+}
+
+/// A recorded relay id is a real address even when the fleet never listed the machine: the id came
+/// from the switch, not from a name, so the offer goes out under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_id_addresses_a_machine_the_snapshot_never_listed() {
+    let log = Log::default();
+    let url = serve(prompt_route(Arc::new(Mutex::new(Vec::new()))), log.clone()).await;
+    let (tx, mut rx) = unbounded_channel();
+    let mut a = remote_app();
+    a.fleet.env = Some("nowhere".into()); // matches no snapshot entry, and there is none
+    a.tx = tx;
+    a.client = crate::api::Client::new(&url, None, "/work/proj");
+    session(&mut a);
+
+    let offers: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    a.opts.turn = Some(turn_hook(&offers));
+
+    a.paste("hello");
+    a.submit("steer");
+    drive_until(&mut a, &mut rx, 3000, |_| log.calls().iter().any(|c| c.ends_with("/prompt"))).await;
+
+    assert_eq!(
+        offers.lock().unwrap().as_slice(),
+        &[("dev_b".to_string(), "ses_test".to_string(), "anthropic".to_string())],
+        "the offer is addressed by the recorded id, not by the name"
+    );
+}
+
+/// The snapshot is where a name is *allowed* to be used — as a lookup, whose answer carries the
+/// relay's own id. That is the normal case and must keep working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_entry_supplies_the_id_when_none_was_recorded() {
+    let log = Log::default();
+    let url = serve(prompt_route(Arc::new(Mutex::new(Vec::new()))), log.clone()).await;
+    let (tx, mut rx) = unbounded_channel();
+    let mut a = remote_app();
+    a.fleet.env_id = None; // the name is the only handle the switch left behind
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![(
+            RemoteMachine { id: "dev_resolved".into(), name: "scraping".into(), online: true, error: None },
+            vec![],
+        )],
+    });
+    a.tx = tx;
+    a.client = crate::api::Client::new(&url, None, "/work/proj");
+    session(&mut a);
+
+    let offers: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    a.opts.turn = Some(turn_hook(&offers));
+
+    a.paste("hello");
+    a.submit("steer");
+    drive_until(&mut a, &mut rx, 3000, |_| log.calls().iter().any(|c| c.ends_with("/prompt"))).await;
+
+    assert_eq!(
+        offers.lock().unwrap().as_slice(),
+        &[("dev_resolved".to_string(), "ses_test".to_string(), "anthropic".to_string())],
+        "the snapshot's id is the address, and the name only found the entry"
+    );
 }
