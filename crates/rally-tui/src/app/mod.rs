@@ -420,6 +420,8 @@ pub struct App {
     /// Usage-limit warnings already shown (`<provider>/<model>:low|reached`): each shows once per
     /// process, however many sessions use the model (one `App` per process).
     pub usage_warned: HashSet<String>,
+    /// The `/usage` dashboard's recorded usage, fetched from the server (see [`usage::UsageRecords`]).
+    pub usage: usage::UsageRecords,
     /// The fleet rail (`tabs.fleet`): the injected source, the last snapshot and the cursor.
     pub fleet: fleet::Fleet,
     /// This PC's own models when the TUI is on another machine (`picker_models`).
@@ -565,6 +567,7 @@ impl App {
             integration: Default::default(),
             goal: Default::default(),
             usage_warned: HashSet::new(),
+            usage: Default::default(),
             fleet: fleet::Fleet { hook: opts.fleet.clone(), ..Default::default() },
             local_models: local_models::LocalCatalog { hook: opts.local_models.clone(), ..Default::default() },
             config,

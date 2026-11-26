@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
-use rally_server::{ImportSource, ImportSummary, RallyApi, RallyApiRef, ServerOptions};
+use rally_server::{ImportSource, ImportSummary, RallyApi, RallyApiRef, ServerOptions, UsageCacheRow, UsageRecordRow, UsageTokensRow};
 use serde_json::json;
 
 /// An implementation that answers one source and one summary, recording what it was asked.
@@ -56,6 +56,24 @@ impl RallyApi for Fake {
         }
         Ok(ImportSummary { imported_sessions: 58, skipped_sessions: 0, imported_messages: 14_267, skipped_messages: 0, skipped_events: 3 })
     }
+
+    async fn usage_records(&self, from: Option<i64>, to: i64) -> Result<Vec<UsageRecordRow>, String> {
+        self.asked.lock().push(format!("usage:{from:?}:{to}"));
+        Ok(vec![UsageRecordRow {
+            provider_id: "opencode".into(),
+            model_id: "gpt-5.6-sol".into(),
+            session_id: "ses_1".into(),
+            time_created: 1_790_000_000_000,
+            tokens: UsageTokensRow {
+                input: 1_000,
+                output: 200,
+                reasoning: 30,
+                cache: UsageCacheRow { read: 400, write: 50 },
+            },
+            cost: 0.25,
+            credential_label: None,
+        }])
+    }
 }
 
 /// A harness whose server registered `fake`.
@@ -81,13 +99,17 @@ async fn unregistered_import_endpoints_answer_501_not_404() {
         assert_eq!(v["_tag"], "ServiceUnavailable", "{path}");
         assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()), "{path}: {v}");
     }
+    // The usage read is an extra too, and answers the same way.
+    let r = h.get("/api/rally/usage/records?to=1").await;
+    assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(r.json()["_tag"], "ServiceUnavailable");
 }
 
 #[tokio::test]
 async fn import_endpoints_require_auth() {
     // `build_router` wraps the whole router, extras included, in the gate middleware: no credentials, no answer.
     let h = harness(Some(PASSWORD));
-    for (method, path) in [("GET", "/api/rally/import/sources"), ("POST", "/api/rally/import")] {
+    for (method, path) in [("GET", "/api/rally/import/sources"), ("POST", "/api/rally/import"), ("GET", "/api/rally/usage/records?to=1")] {
         let r = h.send(Request::builder().method(method).uri(path).body(Body::empty()).unwrap()).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{method} {path}");
     }
@@ -130,6 +152,49 @@ async fn a_registered_importer_answers_the_camel_case_wire_shape() {
 }
 
 #[tokio::test]
+async fn a_registered_usage_read_answers_the_camel_case_wire_shape() {
+    // The TUI decodes `providerID`/`modelID`/`sessionID`/`timeCreated` and the nested cache object; a rename on
+    // either side must fail here. `from` is optional (all time), `to` is required.
+    let fake = Arc::new(Fake { asked: parking_lot::Mutex::new(Vec::new()) });
+    let h = harness_with(fake.clone());
+
+    let r = h.get("/api/rally/usage/records?from=100&to=200").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        r.json(),
+        json!({
+            "records": [{
+                "providerID": "opencode", "modelID": "gpt-5.6-sol", "sessionID": "ses_1",
+                "timeCreated": 1_790_000_000_000i64,
+                "tokens": {"input": 1000, "output": 200, "reasoning": 30, "cache": {"read": 400, "write": 50}},
+                "cost": 0.25
+            }]
+        })
+    );
+    assert_eq!(fake.asked.lock().as_slice(), ["usage:Some(100):200"]);
+
+    // No `from`: all time, and the implementation is told so.
+    let r = h.get("/api/rally/usage/records?to=200").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(fake.asked.lock().as_slice(), ["usage:Some(100):200", "usage:None:200"]);
+}
+
+#[tokio::test]
+async fn a_usage_read_without_to_is_a_400_invalid_request() {
+    // A range always has an end, and a malformed query must be the usual JSON 400 rather than axum's plain text.
+    let fake = Arc::new(Fake { asked: parking_lot::Mutex::new(Vec::new()) });
+    let h = harness_with(fake.clone());
+    for query in ["", "?from=100", "?to=not-a-number"] {
+        let r = h.get(&format!("/api/rally/usage/records{query}")).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{query}");
+        let v = r.json();
+        assert_eq!(v["_tag"], "InvalidRequestError", "{query}: {v}");
+        assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()), "{query}: {v}");
+    }
+    assert!(fake.asked.lock().is_empty(), "a malformed query never reaches the implementation");
+}
+
+#[tokio::test]
 async fn an_import_failure_carries_the_implementation_reason() {
     // A source that cannot be imported is not a server defect: the reason ("unknown source", "no sessions") is the
     // useful part, so it is the message instead of a log reference.
@@ -154,5 +219,7 @@ async fn the_extras_do_not_disturb_the_spec_routes() {
     let r = h.req("POST", "/api/rally/import/sources", None).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     let r = h.get("/api/rally/import").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = h.req("POST", "/api/rally/usage/records?to=1", None).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }

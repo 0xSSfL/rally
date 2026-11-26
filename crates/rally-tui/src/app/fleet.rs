@@ -1174,6 +1174,9 @@ impl App {
         // survive the move. `loading` is cleared because a fetch that started before the switch
         // belongs to the previous dialog; the next picker open asks again.
         self.local_models.loading = false;
+        // Recorded usage is the *server's* database, so the previous machine's rows must not be
+        // drawn for this one; the next `/usage` open (or tick) fetches again.
+        self.usage = Default::default();
     }
 
     /// Completion of the post-switch session fetch: put the new server's sessions in the store so

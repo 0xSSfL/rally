@@ -37,6 +37,12 @@ impl rally_server::RallyApi for Engine {
             .map(|outcome| summary(&outcome))
             .map_err(|e| e.to_string())
     }
+
+    /// Recorded usage of this machine's database in `[from, to)`, per assistant message
+    /// (see [`crate::rally_usage`]).
+    async fn usage_records(&self, from: Option<i64>, to: i64) -> Result<Vec<rally_server::UsageRecordRow>, String> {
+        crate::rally_usage::records(self, from, to).await
+    }
 }
 
 /// This process's rally database: the same file the server reads and writes.

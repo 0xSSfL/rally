@@ -32,7 +32,7 @@ pub use backend::*;
 pub use context::{LocationRef, RequestContext, ServerMeta};
 pub use error::ApiError;
 pub use generated::{Backend, OPS, Op, OpMeta, Scope, Envelope};
-pub use rally_api::{ImportSource, ImportSummary, RallyApi};
+pub use rally_api::{ImportSource, ImportSummary, RallyApi, UsageCacheRow, UsageRecordRow, UsageTokensRow};
 pub use server::{RallyApiRef, RouterHandle, RunningServer, ServerOptions, router, serve};
 
 /// The OpenAPI document served at `/openapi.json`.
