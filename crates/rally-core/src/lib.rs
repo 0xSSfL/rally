@@ -69,6 +69,7 @@ pub mod step;
 pub mod subagent_report;
 pub mod title;
 pub mod transfer;
+pub mod turn_config;
 pub mod vcs;
 pub mod verbosity;
 pub mod worktree;

@@ -981,6 +981,11 @@ impl Engine {
     }
 
     async fn drain_turn(self: &Arc<Self>, session_id: &str, mut force: bool, promotable: Scope, cancel: CancellationToken) -> Result<(), DrainError> {
+        // A driver's credential is held for exactly this turn: every model resolution inside it
+        // (the step, a router switch's reload, a compaction) resolves with it, and the next turn
+        // starts from whatever its own driver supplied. A control-only drain that resolves nothing
+        // leaves the offer for the prompt behind it.
+        let _turn = crate::turn_config::begin_turn(session_id);
         let bus = &self.app.bus;
         let locks = &self.app.sessions.locks;
         // One router per turn: a chain entry is tried at most once, and a mid-turn switch keeps the

@@ -1308,6 +1308,10 @@ impl App {
             self.store.admit_prompt_files(&sid, &msg_id, &input_text, json!(agents), &files, delivery);
         }
         self.turn_begin(&sid);
+        // The peer that will run this turn needs this machine's provider key *before* it admits
+        // the turn (see the await below). Resolved here because the async block cannot borrow
+        // `self`; `None` leaves the prompt path byte-for-byte unchanged.
+        let turn = self.turn_offer();
         let delivery = delivery.to_string();
         let sid2 = sid.clone();
         let sid_nav = sid.clone();
@@ -1389,6 +1393,14 @@ impl App {
                 }
                 if !skills.is_empty() {
                     body["skills"] = json!(skills);
+                }
+                // Ordering, not decoration: the prompt goes over the HTTP proxy while the offer
+                // goes over the relay, and the two transports do not order against each other.
+                // If the peer admits the turn before the offer lands it runs on its own config and
+                // the feature silently does nothing — so the offer is awaited to completion first.
+                // A failure is ignored: a peer that has not opted in must not block local work.
+                if let Some((hook, machine, provider)) = &turn {
+                    let _ = hook.offer(machine, &sid2, provider).await;
                 }
                 c.prompt(&sid2, body).await?;
                 Ok(())

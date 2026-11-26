@@ -23,6 +23,15 @@ futures.workspace = true
 rally-backend = { path = "../rally-backend" }
 rally-server = { path = "../rally-server" }
 rally-storage = { path = "../rally-storage" }
+# `chat.turn` carries `IndexMap<String, CredentialValue>`: the credential map's order decides
+# nothing on the wire, but `IndexMap` is the type `turn_config` stores and the type the driving
+# machine reads back, so using one type end to end avoids a conversion with no meaning.
+indexmap.workspace = true
+# `CredentialValue` is the wire contract for `chat.turn` (and the type the peer stores), and the
+# turn-config store lives in core. Both are already in this crate's graph through `rally-backend`,
+# so naming them adds no build work; naming them is what lets the responder reach them.
+rally-ai = { path = "../rally-ai" }
+rally-core = { path = "../rally-core" }
 
 [features]
 default = ["relay"]

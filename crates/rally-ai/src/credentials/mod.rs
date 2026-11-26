@@ -34,7 +34,7 @@ pub use store::{CreateCredential, CredentialEvent, CredentialStore, CredentialUp
 /// `Credential.Value` (`packages/schema/src/credential.ts`), stored as JSON in the `credential` table.
 /// Values of either shape decode, so stored rows and `auth export` files written before v2.1 are upgraded
 /// ([`LegacyCredentialValue`]); encoding writes only the current shape.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", from = "LegacyCredentialValue")]
 pub enum CredentialValue {
     #[serde(rename_all = "camelCase")]

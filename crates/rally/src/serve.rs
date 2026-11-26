@@ -114,9 +114,23 @@ fn spawn_connect(rt: &crate::runtime::Runtime, global: &Global) {
     if http.is_none() {
         tracing::debug!("no local service registration/config; relay HTTP bridge disabled");
     }
-    if rally_connect::presence::spawn(&global.config, &share_root, rt.app.db.clone(), Some(fleet), http).is_none() {
+    let turn = turn_policy(global);
+    if rally_connect::presence::spawn(&global.config, &share_root, rt.app.db.clone(), Some(fleet), http, turn).is_none() {
         tracing::debug!("Connect is not configured; no heartbeat");
     }
+}
+
+/// This machine's `fleet` block: whether a device driving one of its chats may supply that
+/// provider's credential, and which devices may.
+///
+/// Read once at startup from the global config directory only. The block is a property of *this
+/// machine* — whether it takes a secret from a peer — so a project's checked-out config must not be
+/// able to turn it on, and the answer must not change under a running heartbeat. An unreadable or
+/// absent file means "declines", which is what a machine that never opted in should do.
+fn turn_policy(global: &Global) -> rally_connect::chat::TurnPolicy {
+    let entries = rally_config::load::load_directory(&global.config).unwrap_or_default();
+    let (accept, trusted) = rally_config::fold::fleet(&entries);
+    rally_connect::chat::TurnPolicy { accept, trusted }
 }
 
 /// Where this machine's `rally serve` listens, and the password it expects.
