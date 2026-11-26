@@ -62,6 +62,9 @@ impl Tool for WriteTool {
         let leaf = format!("Unable to write {}", input.path);
         let target = file_access::resolve(&ctx, &input.path, Some(Kind::File));
         file_access::authorize_external(&ctx, &[&target], None).await.map_err(super::perm(leaf.clone()))?;
+        // Serialize the whole read-modify-write against every other mutation of this path.
+        let lock = target.absolute.clone();
+        let _guard = file_mutation::with_lock(&[lock]).await;
         let current = match file_mutation::read_text(&target.absolute) {
             Ok(text) => Some(text),
             Err(FileError::NotFound) => None,

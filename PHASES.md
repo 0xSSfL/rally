@@ -92,6 +92,7 @@ number), so two branches touch one line each and a rebase resolves in seconds.
 | 56 | the usage dashboard counts the messages in the range | 2026-11-26 |  | [56-the-usage-dashboard-counts-the-messages-in-the-range.md](docs/phases/56-the-usage-dashboard-counts-the-messages-in-the-range.md) |
 | 57 | usage is attributed to the account that served it | 2026-11-26 |  | [57-usage-is-attributed-to-the-account-that-served-it.md](docs/phases/57-usage-is-attributed-to-the-account-that-served-it.md) |
 | 58 | rally names its own database | 2026-11-26 |  | [58-rally-names-its-own-database.md](docs/phases/58-rally-names-its-own-database.md) |
+| 59 | `write` takes the transaction lock | 2026-11-26 |  | [59-write-takes-the-transaction-lock.md](docs/phases/59-write-takes-the-transaction-lock.md) |
 
 ---
 
