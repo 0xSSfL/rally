@@ -58,10 +58,18 @@ key the same way, so the two agree even for a file that does not exist yet.
 
 Each of the first two was checked by reverting the guard and watching it fail, then restoring it.
 
-`TMPDIR=/var/tmp/rally-tmp cargo test --workspace --no-fail-fast` — run on the merged tree; the only
-failures are the pre-existing ones (`rally-codemode` `stdlib_number` and `upstream_replay`,
-`rally-core` `local_providers` and `permission_always` timeouts, and the `rally-tui` perf budget, all of
-which reproduce on `main`).
+`TMPDIR=/var/tmp/rally-tmp cargo test --workspace --no-fail-fast` — **3419 passed, 7 failed, 14
+ignored**. Nothing in `rally-tools` failed, which is the crate this phase changes. The seven:
+
+- `rally-codemode` `stdlib_number` (2) and `upstream_replay` (3) — the known-broken ones.
+- `rally-codemode` `upstream_2_2` `long_built_in_work_still_times_out` — a 100 ms execution budget.
+- `rally-tui` `perf_frame_cost_independent_of_transcript_length` — a 40 ms frame budget.
+
+The last two are **timing** assertions, and this run competed with four concurrent `cargo` builds, so
+they are load artifacts rather than regressions: the perf test passes alone on an idle machine (31 ms
+against the 40 ms budget), and `long_built_in_work_still_times_out` is a 100 ms timeout in a crate this
+branch does not touch. `git diff --name-only main..HEAD` is `PHASES.md`, the two `rally-tools` files and
+this entry — no `rally-codemode`, no `rally-tui`. A clean-machine rerun is worth doing before merge.
 
 ## Files changed
 
