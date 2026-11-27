@@ -408,6 +408,20 @@ into its config, and visible only to that one session's next turn, not to this m
 offer is consumed by whichever turn resolves that session first, so a prompt this machine's own user sends on
 that chat inside the window can take it, and the driver's key is spent on a turn the driver did not make.
 
+A provider the peer does not have at all travels too. When the selected provider is one this machine
+defines and the peer does not, its whole definition — base URL, package, models, settings — goes with the
+turn and is used for that turn only, on top of the peer's own catalog. It is never written to the peer's
+config and never reaches the peer's other chats.
+
+Three definitions are deliberately **not** carried, and the command says why rather than failing quietly:
+
+- one that authenticates with `env` — its key is what travels, not the definition;
+- one with `canonical` — that resolves to the identity the peer signs in with, which a driver cannot
+  substitute;
+- one whose endpoint is loopback (`localhost`, `127.0.0.1`, `::1`, `0.0.0.0`) — loopback means "this
+  machine", so carrying a local runtime like `ollama` would make the peer call itself.
+
+
 The peer's config decides whether to accept it:
 
 ```jsonc
@@ -446,8 +460,9 @@ accident, not against a hostile relay.
 
 Three limits worth knowing:
 
-- The peer must already **hold the provider** — this carries a key for a provider it has, not a new provider.
-  A key for a provider it does not list changes nothing.
+- The peer must hold the provider, or this machine must define it well enough to send. A provider the peer
+  lacks resolves from the carried definition — unless it is `env`, `canonical` or loopback, which are
+  refused on purpose (above). A bare key with no definition and no peer-side provider changes nothing.
 - It applies to the turn, not the session. The next prompt that peer runs from its own machine resolves
   against its own config again, which is why nothing has to be revoked afterwards.
 - A subagent started by a driven turn does not inherit the key. A subagent runs under its own session id, so

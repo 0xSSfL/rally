@@ -89,17 +89,33 @@ pub enum ChatOp {
     /// Answer a permission request that is waiting on the machine that owns it.
     #[serde(rename = "chat.reply")]
     Reply { session: String, request: String, decision: Decision, message: Option<String> },
-    /// Credentials the caller supplies for the turns it drives on this machine.
+    /// Credentials and provider definitions the caller supplies for the turns it drives on this
+    /// machine.
     ///
     /// Used for those turns only: never written to disk, never merged into this machine's config,
     /// never visible to this machine's own sessions. The machine has to opt in
-    /// (`fleet.accept_turn_config`), and a machine must already hold the provider, because this
-    /// carries the secret for a provider it has and a model it resolves — not a whole config.
+    /// (`fleet.accept_turn_config`).
+    ///
+    /// `credentials` replaces the secret for a provider this machine already has. `providers`
+    /// defines a provider this machine may not have at all, as a `providers` config section: it is
+    /// applied as a turn-local catalog overlay, so a chat driven from another machine resolves the
+    /// model the driver chose even when this machine has never heard of that provider. Both are
+    /// optional and independent, so an older peer that only knows `credentials` still works.
     #[serde(rename = "chat.turn")]
     TurnConfig {
         session: String,
         #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
         credentials: IndexMap<String, CredentialValue>,
+        /// A `providers` section exactly as a config document spells it (each entry a normalised
+        /// provider definition: `package`, `settings`, `headers`, `body`, `models`). Absent means
+        /// "nothing carried", which is what every driver sent before this field existed.
+        ///
+        /// A `Value` and not `rally_config::schema::Provider` because that type carries
+        /// `serde_json::Value` inside `settings` and therefore has no `Eq`, which this op needs to
+        /// stay comparable in tests; the responder decodes each entry through the schema's own
+        /// `Decode`, so the wire is the config document and nothing parallel to it.
+        #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+        providers: IndexMap<String, Value>,
         /// How long the offer stays usable. Absent uses the responder's default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_secs: Option<u64>,
@@ -164,12 +180,15 @@ impl std::fmt::Debug for ChatOp {
                 .field("decision", decision)
                 .field("message", message)
                 .finish(),
-            ChatOp::TurnConfig { session, credentials, ttl_secs } => f
+            ChatOp::TurnConfig { session, credentials, providers, ttl_secs } => f
                 .debug_struct("TurnConfig")
                 .field("session", session)
                 // Provider names only: a prefix, a length or a hash of the key is useless for
                 // debugging and two of those leak, so the value itself says nothing at all.
                 .field("credentials", &RedactedCredentials(credentials))
+                // A definition can hold `settings.apiKey` and arbitrary auth headers, so it is
+                // redacted the same way: the provider ids, and nothing from their bodies.
+                .field("providers", &RedactedProviders(providers))
                 .field("ttl_secs", ttl_secs)
                 .finish(),
             ChatOp::Http { method, path, query, headers, body, stream, stream_id, cursor, close } => f
@@ -206,6 +225,25 @@ struct Redacted;
 impl std::fmt::Debug for Redacted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("<redacted>")
+    }
+}
+
+/// The carried provider definitions as `Debug` may show them: the provider ids, and nothing about
+/// what each one holds.
+///
+/// A definition is a `settings` map that can hold `apiKey`, plus `headers` that can hold an
+/// `Authorization`, so printing it the way the derive would is the same leak as printing a
+/// credential. The id is what an operator needs to know *which* provider a turn was offered; the
+/// rest is a customer's secret with a different shape.
+struct RedactedProviders<'a>(&'a IndexMap<String, Value>);
+
+impl std::fmt::Debug for RedactedProviders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for name in self.0.keys() {
+            map.entry(name, &Redacted);
+        }
+        map.finish()
     }
 }
 
@@ -553,18 +591,23 @@ pub async fn answer_as(
             fleet.reply(request, *decision, message.clone()).await?;
             Ok(json!({ "ok": true }))
         }
-        ChatOp::TurnConfig { session, credentials, ttl_secs } => {
+        ChatOp::TurnConfig { session, credentials, providers, ttl_secs } => {
             turn.admit(requester)?;
             // An unknown session is a typo or a stale chat id, exactly as for `Read`: answer it the
             // same way, rather than accepting a credential for a session that can never run a turn.
             db.session_get(session)
                 .map_err(|e| format!("reading session: {e}"))?
                 .ok_or_else(|| format!("session not found: {session}"))?;
-            // Empty credentials are a no-op, not a request to clear: this op only ever adds, and
-            // clearing would be a different decision with nothing to say about it.
-            if credentials.is_empty() {
+            // Empty credentials and no definitions are a no-op, not a request to clear: this op only
+            // ever adds, and clearing would be a different decision with nothing to say about it.
+            if credentials.is_empty() && providers.is_empty() {
                 return Ok(json!({ "session": session, "expires_in": 0 }));
             }
+            // Every definition is checked before any of them is stored: a driver told *which*
+            // provider cannot travel can fix its config, while a silently dropped one becomes a
+            // `ProviderNotFound` several steps later with nothing pointing at the cause. The check
+            // lives in core next to the store, so the wire does not have to know the rules.
+            let definitions = rally_core::turn_config::decode_definitions(providers)?;
             // The responder owns the ceiling, not the requester. The credential is supposed to wait
             // "for exactly one turn", so a peer may ask for a shorter window than the default but
             // never a longer one; an unbounded ttl would also make `now + ttl` panic in
@@ -574,7 +617,7 @@ pub async fn answer_as(
                 .map(Duration::from_secs)
                 .unwrap_or(rally_core::turn_config::DEFAULT_TTL)
                 .min(rally_core::turn_config::DEFAULT_TTL);
-            rally_core::turn_config::install(session, credentials.clone(), ttl);
+            rally_core::turn_config::install(session, credentials.clone(), definitions, ttl);
             Ok(json!({ "session": session, "expires_in": ttl.as_secs() }))
         }
         ChatOp::Http { method, path, query, headers, body, stream, stream_id, cursor, close } => {
@@ -1132,7 +1175,26 @@ mod tests {
     fn turn_op_with_ttl(session: &str, secret: &str, ttl_secs: Option<u64>) -> ChatOp {
         let mut credentials = IndexMap::new();
         credentials.insert("hms1".to_string(), key_credential(secret));
-        ChatOp::TurnConfig { session: session.to_string(), credentials, ttl_secs }
+        ChatOp::TurnConfig { session: session.to_string(), credentials, providers: IndexMap::new(), ttl_secs }
+    }
+
+    /// One carried provider definition, in the config document's own shape.
+    fn carried(id: &str, base_url: &str) -> Value {
+        json!({
+            "name": "Carried",
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": { "baseURL": base_url },
+            "models": { "m1": { "name": "Carried One" } }
+        })
+    }
+
+    fn turn_op_with_providers(session: &str, providers: Vec<(&str, Value)>) -> ChatOp {
+        ChatOp::TurnConfig {
+            session: session.to_string(),
+            credentials: IndexMap::new(),
+            providers: providers.into_iter().map(|(id, p)| (id.to_string(), p)).collect(),
+            ttl_secs: None,
+        }
     }
 
     fn accepting() -> TurnPolicy {
@@ -1151,10 +1213,32 @@ mod tests {
         assert_eq!(serde_json::from_value::<ChatFrame>(value).unwrap(), request);
 
         // An empty map and an absent ttl are both omitted, so a caller with nothing to say sends
-        // the smallest frame rather than `{ "credentials": {}, "ttl_secs": null }`.
-        let bare = ChatOp::TurnConfig { session: "ses_1".into(), credentials: IndexMap::new(), ttl_secs: None };
+        // the smallest frame rather than `{ "credentials": {}, "ttl_secs": null }`. `providers` is
+        // additive: absent means an A1-only driver, and that frame stays byte-for-byte what it was.
+        let bare = ChatOp::TurnConfig {
+            session: "ses_1".into(),
+            credentials: IndexMap::new(),
+            providers: IndexMap::new(),
+            ttl_secs: None,
+        };
         let value = serde_json::to_value(&bare).unwrap();
         assert_eq!(value, json!({ "op": "chat.turn", "session": "ses_1" }));
+    }
+
+    #[test]
+    fn a_carried_provider_has_a_frozen_wire_shape() {
+        let op = turn_op_with_providers("ses_1", vec![("cantrust", carried("cantrust", "https://api.cantrustai.xyz/v1"))]);
+        let value = serde_json::to_value(&op).unwrap();
+
+        // A definition is the config document's own shape, not a parallel wire type: what a driver
+        // holds in `rally.json` is what travels.
+        assert_eq!(value["op"], "chat.turn");
+        assert_eq!(value["providers"]["cantrust"]["package"], "@opencode/ai/providers/openai-compatible");
+        assert_eq!(value["providers"]["cantrust"]["settings"]["baseURL"], "https://api.cantrustai.xyz/v1");
+        assert_eq!(value["providers"]["cantrust"]["models"]["m1"]["name"], "Carried One");
+        // And an absent `credentials` map stays absent rather than `{}`.
+        assert!(value.get("credentials").is_none(), "{value}");
+        assert_eq!(serde_json::from_value::<ChatOp>(value).unwrap(), op);
     }
 
     #[tokio::test]
@@ -1174,7 +1258,7 @@ mod tests {
         assert!(ttl > 0 && ttl <= rally_core::turn_config::DEFAULT_TTL.as_secs());
         assert!(rally_core::turn_config::pending(session), "the turn that follows must find the credential");
         let taken = rally_core::turn_config::take(session).expect("and it is there");
-        assert!(matches!(taken.get("hms1"), Some(CredentialValue::Key { key, .. }) if key == "sk-accepted"));
+        assert!(matches!(taken.credentials.get("hms1"), Some(CredentialValue::Key { key, .. }) if key == "sk-accepted"));
     }
 
     #[test]
@@ -1189,6 +1273,120 @@ mod tests {
         assert!(printed.contains("ses_1"), "{printed}");
         assert!(printed.contains("hms1"), "{printed}");
         assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    #[test]
+    fn debug_output_of_a_carried_definition_never_shows_its_secrets() {
+        // A definition is a second way a secret can arrive: `settings.apiKey` and arbitrary auth
+        // headers. Printing it the way the derive would is the same leak as printing a credential.
+        let mut provider = carried("cantrust", "https://api.cantrustai.xyz/v1");
+        provider["settings"]["apiKey"] = json!("sk-definition-must-not-print");
+        provider["headers"] = json!({ "authorization": "Bearer sk-header-must-not-print" });
+        let op = turn_op_with_providers("ses_1", vec![("cantrust", provider)]);
+
+        let printed = format!("{op:?}");
+
+        assert!(!printed.contains("sk-definition-must-not-print"), "the definition's key reached a Debug print: {printed}");
+        assert!(!printed.contains("sk-header-must-not-print"), "a header secret reached a Debug print: {printed}");
+        // The id is what an operator needs to know which provider was offered; nothing else is.
+        assert!(printed.contains("cantrust"), "{printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    #[tokio::test]
+    async fn a_carried_definition_is_waiting_for_the_next_turn() {
+        let session = "ses_turn_definition";
+        let db = Database::memory().unwrap();
+        seed_session(&db, session, "Remote chat", 10);
+
+        let op = turn_op_with_providers(session, vec![("cantrust", carried("cantrust", "https://api.cantrustai.xyz/v1"))]);
+        let value = answer_as(&db, None, &machine(), &op, None, Some("dev_alice"), &accepting()).await.unwrap();
+
+        assert_eq!(value["session"], session);
+        let taken = rally_core::turn_config::take(session).expect("the offer is there");
+        // Decoded through the schema, not kept as raw JSON: the peer holds a definition, not a blob.
+        let provider = taken.providers.get("cantrust").expect("the definition travelled");
+        assert_eq!(provider.package.as_deref(), Some("@opencode/ai/providers/openai-compatible"));
+        assert_eq!(
+            provider.settings.as_ref().and_then(|s| s.rest.get("baseURL")).and_then(Value::as_str),
+            Some("https://api.cantrustai.xyz/v1")
+        );
+        assert!(taken.credentials.is_empty(), "this offer carried no credential");
+    }
+
+    #[tokio::test]
+    async fn a_loopback_definition_is_refused_and_the_error_says_loopback() {
+        let session = "ses_turn_loopback";
+        let db = Database::memory().unwrap();
+        seed_session(&db, session, "Remote chat", 10);
+
+        let op = turn_op_with_providers(session, vec![("ollama", carried("ollama", "http://127.0.0.1:11434/v1"))]);
+        let err = answer_as(&db, None, &machine(), &op, None, Some("dev_alice"), &accepting()).await.unwrap_err();
+
+        // The driver is told *which* provider and *why*: a silently dropped definition would become a
+        // `ProviderNotFound` several steps later with nothing pointing at the cause.
+        assert!(err.contains("ollama"), "{err}");
+        assert!(err.contains("loopback"), "{err}");
+        assert!(err.contains("127.0.0.1:11434"), "the error names the endpoint: {err}");
+        assert!(!rally_core::turn_config::pending(session), "a refused offer is not stored");
+    }
+
+    #[tokio::test]
+    async fn an_env_or_canonical_definition_is_refused_by_name() {
+        let db = Database::memory().unwrap();
+
+        let env_session = "ses_turn_env";
+        seed_session(&db, env_session, "Remote chat", 10);
+        let mut env = carried("hms1", "https://api.example.com/v1");
+        env["env"] = json!(["HMS1_API_KEY"]);
+        let err = answer_as(
+            &db,
+            None,
+            &machine(),
+            &turn_op_with_providers(env_session, vec![("hms1", env)]),
+            None,
+            Some("dev_alice"),
+            &accepting(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("env"), "{err}");
+        assert!(err.contains("HMS1_API_KEY"), "{err}");
+        assert!(!rally_core::turn_config::pending(env_session));
+
+        let canonical_session = "ses_turn_canonical";
+        seed_session(&db, canonical_session, "Remote chat", 10);
+        let mut canonical = carried("alias", "https://api.example.com/v1");
+        canonical["canonical"] = json!("openai");
+        let err = answer_as(
+            &db,
+            None,
+            &machine(),
+            &turn_op_with_providers(canonical_session, vec![("alias", canonical)]),
+            None,
+            Some("dev_alice"),
+            &accepting(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("canonical"), "{err}");
+        assert!(err.contains("openai"), "{err}");
+        assert!(!rally_core::turn_config::pending(canonical_session));
+    }
+
+    #[tokio::test]
+    async fn a_definition_that_is_not_a_provider_is_refused_rather_than_ignored() {
+        let session = "ses_turn_malformed";
+        let db = Database::memory().unwrap();
+        seed_session(&db, session, "Remote chat", 10);
+
+        // `settings` must be an object; a string is not a definition the schema would accept either.
+        let op = turn_op_with_providers(session, vec![("broken", json!({ "settings": "nope" }))]);
+        let err = answer_as(&db, None, &machine(), &op, None, Some("dev_alice"), &accepting()).await.unwrap_err();
+
+        assert!(err.contains("broken"), "{err}");
+        assert!(err.contains("not a valid provider definition"), "{err}");
+        assert!(!rally_core::turn_config::pending(session));
     }
 
     #[test]
@@ -1319,9 +1517,14 @@ mod tests {
         seed_session(&db, session, "Remote chat", 10);
         let mut earlier = IndexMap::new();
         earlier.insert("hms1".to_string(), key_credential("sk-earlier"));
-        rally_core::turn_config::install(session, earlier, rally_core::turn_config::DEFAULT_TTL);
+        rally_core::turn_config::install(session, earlier, IndexMap::new(), rally_core::turn_config::DEFAULT_TTL);
 
-        let op = ChatOp::TurnConfig { session: session.into(), credentials: IndexMap::new(), ttl_secs: None };
+        let op = ChatOp::TurnConfig {
+            session: session.into(),
+            credentials: IndexMap::new(),
+            providers: IndexMap::new(),
+            ttl_secs: None,
+        };
         let value = answer_as(&db, None, &machine(), &op, None, Some("dev_alice"), &accepting()).await.unwrap();
 
         assert_eq!(value["expires_in"], 0);
@@ -1472,7 +1675,7 @@ mod tests {
         // Proven to have been accepted, so a clean scan is not a scan of nothing.
         assert!(rally_core::turn_config::pending("ses_turn_config_disk"));
         let taken = rally_core::turn_config::take("ses_turn_config_disk").expect("the offer was there");
-        assert!(matches!(taken.get("hms1"), Some(CredentialValue::Key { key, .. }) if key == &secret));
+        assert!(matches!(taken.credentials.get("hms1"), Some(CredentialValue::Key { key, .. }) if key == &secret));
 
         fn scan(dir: &std::path::Path, secret: &str, hits: &mut Vec<std::path::PathBuf>) {
             let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -1503,5 +1706,62 @@ mod tests {
             }
         }
         assert!(hits.is_empty(), "the credential reached disk: {hits:?}");
+    }
+
+    /// A carried definition is a secret with a different shape: `settings.apiKey` and auth headers.
+    /// It is held in memory for one turn and must not be persisted either — not into the config
+    /// directory it could be mistaken for, and not into the SQLite store that outlives the process.
+    #[tokio::test]
+    async fn an_accepted_definition_never_reaches_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        let data_dir = root.path().join("data");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        // A config document that would be the natural home for a definition, if anything wrote one.
+        std::fs::write(config_dir.join("rally.json"), "{\"providers\":{}}").unwrap();
+
+        let db = Database::open(&data_dir.join("opencode.db"), &data_dir).unwrap();
+        let session = "ses_turn_definition_disk";
+        seed_session(&db, session, "Remote chat", 10);
+
+        let key = format!("sk-definition-never-on-disk-{}", Keypair::generate().public_b64());
+        let mut definition = carried("cantrust", "https://api.cantrustai.xyz/v1");
+        definition["settings"]["apiKey"] = json!(key);
+        definition["headers"] = json!({ "authorization": format!("Bearer {key}") });
+        let op = turn_op_with_providers(session, vec![("cantrust", definition)]);
+        answer_as(&db, None, &machine(), &op, None, Some("dev_alice"), &accepting()).await.unwrap();
+
+        // Proven accepted, so a clean scan is not a scan of nothing.
+        assert!(rally_core::turn_config::pending(session));
+        let taken = rally_core::turn_config::take(session).expect("the offer was there");
+        assert_eq!(
+            taken
+                .providers
+                .get("cantrust")
+                .and_then(|p| p.settings.as_ref())
+                .and_then(|s| s.rest.get("apiKey"))
+                .and_then(Value::as_str),
+            Some(key.as_str())
+        );
+        drop(taken);
+
+        fn scan(dir: &std::path::Path, secret: &str, hits: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    scan(&path, secret, hits);
+                } else if std::fs::read(&path).is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(secret)) {
+                    hits.push(path);
+                }
+            }
+        }
+
+        // The store is closed first so its WAL is folded into the file being scanned.
+        drop(db);
+        let mut hits = Vec::new();
+        scan(root.path(), &key, &mut hits);
+        assert!(hits.is_empty(), "the definition reached disk: {hits:?}");
     }
 }

@@ -310,12 +310,13 @@ fn switch_env_hook() -> rally_tui::SwitchHook {
     })
 }
 
-/// The driver's provider key for the peer that runs the next turn (`App::turn_offer`).
+/// The driver's provider key — and, when the peer may not have the provider at all, its whole
+/// definition — for the peer that runs the next turn (`App::turn_offer`).
 ///
-/// A session's turn can run on another machine while the model is *this* machine's — the peer has
-/// the provider but not its key. This hook hands the key over the relay (`chat.turn`), where it is
-/// single-use and in memory only, so nothing is written on either side. The TUI cannot send it:
-/// the relay transport is not linked into it.
+/// A session's turn can run on another machine while the model is *this* machine's — the peer may
+/// have the provider but not its key, or may not have the provider at all. This hook hands both
+/// over the relay (`chat.turn`), where they are single-use and in memory only, so nothing is
+/// written on either side. The TUI cannot send it: the relay transport is not linked into it.
 ///
 /// The future is awaited before the prompt is sent (`crates/rally-tui/src/app/input.rs`), which is
 /// why the whole offer — config load included — happens inside it rather than in the closure: the
@@ -340,10 +341,19 @@ fn turn_hook() -> rally_tui::TurnHook {
             let config_dir = Global::resolve().config;
             let config = rally_connect::ConnectConfig::load_from(&config_dir)?
                 .ok_or_else(|| anyhow::anyhow!("run `rally connect setup` to drive another machine"))?;
-            let Some(key) = provider_key(&config_dir, &provider) else { return Ok(()) };
+            let key = provider_key(&config_dir, &provider);
+            let definition = provider_definition(&config_dir, &provider);
+            // Nothing to say: a provider with neither a key nor a definition this machine could
+            // hand over. The prompt still runs, on the peer's own config.
+            if key.is_none() && definition.is_none() {
+                return Ok(());
+            }
             let mut credentials = indexmap::IndexMap::new();
-            credentials.insert(provider, rally_ai::credentials::CredentialValue::Key { key, metadata: None });
-            let op = ChatOp::TurnConfig { session, credentials, ttl_secs: Some(60) };
+            if let Some(key) = key {
+                credentials.insert(provider, rally_ai::credentials::CredentialValue::Key { key, metadata: None });
+            }
+            let providers = definition.into_iter().collect();
+            let op = ChatOp::TurnConfig { session, credentials, providers, ttl_secs: Some(60) };
             // Two seconds, not eight: this offer sits on the critical path of every prompt and is
             // best-effort, so it has to fail fast. A peer that cannot acknowledge in two seconds
             // will not accept the key in time for the turn it is about to receive anyway, and
@@ -362,6 +372,35 @@ fn provider_key(config_dir: &std::path::Path, provider: &str) -> Option<String> 
     let providers = rally_config::fold::providers(&entries);
     let settings = providers.get(provider)?.settings.as_ref()?;
     settings.rest.get("apiKey")?.as_str().filter(|k| is_credential(k)).map(str::to_string)
+}
+
+/// `provider`'s whole definition, as a `providers` config section entry, when it is one the peer
+/// could plausibly lack — and `None` when it is not.
+///
+/// Three rules, each with a reason:
+///
+/// - A definition that only holds a key (`{"settings": {"apiKey": …}}`) is not a definition: both
+///   machines already know the provider, and Phase A's credential is the whole story. Sending it
+///   would only add bytes and a second way to override a peer's own baseURL.
+/// - A definition the peer must refuse (`env`, `canonical`, a loopback endpoint) is not offered at
+///   all. The peer enforces that itself — this is only so a legitimate offer is not turned into a
+///   failed request that also loses the credential. A loopback provider is the driver's *own*
+///   runtime; the peer must use its own, which is exactly what not carrying it does.
+/// - Anything else is offered: a package, an endpoint, its models. If the peer already has the
+///   provider, the carried definition wins for that one turn, which is what "drive this chat on my
+///   provider" means.
+fn provider_definition(config_dir: &std::path::Path, provider: &str) -> Option<(String, serde_json::Value)> {
+    let entries = rally_config::load::load_directory(config_dir).ok()?;
+    let providers = rally_config::fold::providers(&entries);
+    let definition = providers.get(provider)?;
+    let defines_provider = definition.package.is_some()
+        || definition.settings.as_ref().is_some_and(|s| s.rest.contains_key("baseURL"))
+        || definition.models.as_ref().is_some_and(|m| !m.is_empty());
+    if !defines_provider || rally_core::turn_config::refusal_reason(definition).is_some() {
+        return None;
+    }
+    let value = serde_json::to_value(definition).ok()?;
+    Some((provider.to_string(), value))
 }
 
 /// Whether `value` is a credential rather than an unexpanded placeholder. A placeholder is not a
@@ -1355,6 +1394,57 @@ mod tests {
         assert!(!is_credential("{env:HMS1_API_KEY}"), "a residual env placeholder is not one either");
         assert!(is_credential("hms-fht_real"), "a real key is");
         assert!(!is_credential(""), "and an empty value would replace nothing");
+    }
+
+    #[test]
+    fn the_turn_offer_carries_a_provider_definition_the_peer_may_lack() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = provider_config(
+            dir.path(),
+            serde_json::json!({ "provider": { "cantrust": {
+                "name": "CanTrust",
+                "npm": "@opencode/ai/providers/openai-compatible",
+                "options": { "baseURL": "https://api.cantrustai.xyz/v1", "apiKey": "sk-cantrust" },
+                "models": { "m1": { "name": "One" } }
+            } } }),
+        );
+
+        let (id, value) = provider_definition(&config, "cantrust").expect("a provider the peer could lack");
+        assert_eq!(id, "cantrust");
+        assert_eq!(value["package"], "@opencode/ai/providers/openai-compatible");
+        assert_eq!(value["settings"]["baseURL"], "https://api.cantrustai.xyz/v1");
+        assert_eq!(value["models"]["m1"]["name"], "One");
+    }
+
+    #[test]
+    fn the_turn_offer_does_not_carry_a_key_only_provider() {
+        // Both machines already know this provider; Phase A's credential is the whole story, and a
+        // definition would only add a second way to override the peer's own baseURL.
+        let dir = tempfile::tempdir().unwrap();
+        let config = provider_config(
+            dir.path(),
+            serde_json::json!({ "provider": { "hms1": { "options": { "apiKey": "sk-local" } } } }),
+        );
+        assert!(provider_definition(&config, "hms1").is_none());
+        assert!(provider_definition(&config, "unknown").is_none());
+    }
+
+    #[test]
+    fn the_turn_offer_does_not_carry_a_definition_the_peer_must_refuse() {
+        // The peer enforces these itself; not offering them keeps a legitimate offer from becoming a
+        // failed request that also loses the credential.
+        for provider in [
+            // A loopback endpoint is *this* machine's runtime; the peer must use its own.
+            serde_json::json!({ "npm": "@opencode/ai/providers/openai-compatible", "options": { "baseURL": "http://127.0.0.1:11434/v1" } }),
+            // `env` names variables on whichever machine evaluates them.
+            serde_json::json!({ "npm": "@opencode/ai/providers/openai-compatible", "env": ["HMS1_API_KEY"], "options": { "baseURL": "https://api.example.com/v1" } }),
+            // `canonical` inherits an identity this machine signs in with.
+            serde_json::json!({ "canonical": "openai", "npm": "@opencode/ai/providers/openai-compatible" }),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = provider_config(dir.path(), serde_json::json!({ "provider": { "p": provider } }));
+            assert!(provider_definition(&config, "p").is_none(), "this one must not be offered");
+        }
     }
 
     // `pair-remote-consent.test.ts`

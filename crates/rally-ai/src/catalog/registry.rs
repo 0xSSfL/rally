@@ -4,7 +4,9 @@
 
 use super::native::{rewrite_model, rewrite_provider};
 use super::types::{merge_headers, merge_overlay, model_settings, supports_text, Activation, ModelInfo, ModelStatus, ProviderInfo};
+use super::ConfigProviders;
 use indexmap::IndexMap;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -269,6 +271,9 @@ struct CatalogData {
     /// type, so nothing that picks or resolves a session model can reach them.
     other: IndexMap<String, Vec<ModelInfo>>,
     default_model: Option<(String, String)>,
+    /// The integration access this build used, kept so [`Catalog::with_providers`] can decide the
+    /// availability of the providers it overlays exactly as a rebuild would.
+    access: Access,
 }
 
 /// Signed out, only free OpenCode models are enabled. Clients default to the first available model,
@@ -286,6 +291,7 @@ fn materialize(
     available: Vec<String>,
     models: IndexMap<String, IndexMap<String, ModelInfo>>,
     default_model: Option<(String, String)>,
+    access: Access,
 ) -> Catalog {
     let mut by_provider: IndexMap<String, IndexMap<String, ModelInfo>> = models
         .into_iter()
@@ -328,7 +334,7 @@ fn materialize(
     for models in other.values_mut() {
         models.sort_by(|a, b| b.time.released.partial_cmp(&a.time.released).unwrap_or(std::cmp::Ordering::Equal));
     }
-    Catalog { inner: Arc::new(CatalogData { records, available, by_provider, all, enabled, other, default_model }) }
+    Catalog { inner: Arc::new(CatalogData { records, available, by_provider, all, enabled, other, default_model, access }) }
 }
 
 impl Catalog {
@@ -348,7 +354,7 @@ impl Catalog {
             plugin.models(&mut editor);
         }
         let ModelEditor { models, default_model, .. } = editor;
-        materialize(records, available, models, default_model)
+        materialize(records, available, models, default_model, access.clone())
     }
 
     /// [`Catalog::build`] with hooks between the plugins before `post` and those from `post` on (the
@@ -395,12 +401,42 @@ impl Catalog {
             plugin.models(&mut editor);
         }
         let ModelEditor { models, default_model, .. } = editor;
-        materialize(records, available, models, default_model)
+        materialize(records, available, models, default_model, access.clone())
     }
 
     /// Whether both handles share one built catalog (no rebuild happened in between).
     pub fn ptr_eq(&self, other: &Catalog) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// A copy of this catalog with `providers` — one `providers` config section, exactly as a config
+    /// document spells it — overlaid on top.
+    ///
+    /// This is for a definition that belongs to **one request** and must not outlive it: a machine
+    /// driving a chat hands its provider over for the turn it drives, and the peer resolves against
+    /// it without that definition ever reaching the peer's config or its own chats' catalog. The
+    /// overlay runs the same `ConfigProviders` fold a real config file does, so a carried provider
+    /// behaves exactly like a configured one; the difference is only that the result is a new
+    /// catalog value rather than the one cached per location.
+    ///
+    /// It never mutates `self`: the shared catalog a location hands to every request is untouched,
+    /// which is the whole point — injecting here would leak the driver's providers into the peer's
+    /// own sessions.
+    pub fn with_config_providers(&self, providers: &Value) -> Catalog {
+        let mut config = ConfigProviders::from_value(providers);
+        let mut editor = ProviderEditor { records: self.inner.records.clone() };
+        config.providers(&mut editor);
+        let records = editor.into_records();
+        let available: Vec<String> =
+            records.values().filter(|r| is_available(r, &self.inner.access)).map(|r| r.provider.id.clone()).collect();
+        let models: IndexMap<String, IndexMap<String, ModelInfo>> =
+            available.iter().map(|id| (id.clone(), records[id].models.clone())).collect();
+        let mut editor = ModelEditor { models, default_model: None, records: &records };
+        config.models(&mut editor);
+        let ModelEditor { models, default_model, .. } = editor;
+        // The configured default is this machine's own choice and is not part of the overlay.
+        let default_model = default_model.or_else(|| self.inner.default_model.clone());
+        materialize(records, available, models, default_model, self.inner.access.clone())
     }
 
     /// Any provider definition (`Provider.get`), available or not.

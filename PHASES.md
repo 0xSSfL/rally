@@ -96,6 +96,7 @@ number), so two branches touch one line each and a rebase resolves in seconds.
 | 60 | the trust boundary is a command, not a hand-edited file | 2026-11-27 |  | [60-the-trust-boundary-is-a-command.md](docs/phases/60-the-trust-boundary-is-a-command.md) |
 | 61 | a remote rail row opens on one click | 2026-11-27 |  | [61-a-remote-rail-row-opens-on-one-click.md](docs/phases/61-a-remote-rail-row-opens-on-one-click.md) |
 | 62 | the picker audit closes three gaps | 2026-11-27 |  | [62-the-picker-audit-closes-three-gaps.md](docs/phases/62-the-picker-audit-closes-three-gaps.md) |
+| 63 | a driver's provider definition travels with the turn | 2026-11-27 |  | [63-a-drivers-provider-definition-travels-with-the-turn.md](docs/phases/63-a-drivers-provider-definition-travels-with-the-turn.md) |
 ---
 
 ## Next

@@ -1317,7 +1317,13 @@ impl Engine {
     async fn compaction_model(&self, loaded: &Loaded) -> Option<ResolvedModel> {
         let agent = loaded.sel.agents.items.get("compaction")?;
         let m = agent.model.as_ref()?;
-        let catalog = self.models.catalog_at(&loaded.sel.location.entries, Some(&loaded.sel.location.key)).await.ok()?;
+        // Same catalog the turn itself resolved against: a compaction resolves inside the turn, so a
+        // provider the driver carried must be there too, or the summary would run on another model.
+        let catalog = self
+            .models
+            .catalog_for_session(&loaded.sel.location.entries, Some(&loaded.sel.location.key), &loaded.sel.session.id)
+            .await
+            .ok()?;
         catalog.model(&m.provider_id, &m.id)?;
         self.models
             .resolve_selected(Some(&loaded.sel.location.key), &catalog, &loaded.sel.session.id, m, crate::plugin_request::Kind::Compaction, &agent.id)

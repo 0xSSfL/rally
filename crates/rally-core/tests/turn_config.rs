@@ -89,6 +89,11 @@ fn supplied(secret: &str) -> indexmap::IndexMap<String, CredentialValue> {
     map
 }
 
+/// No carried definitions: these tests are about the credential half of an offer.
+fn carried() -> indexmap::IndexMap<String, rally_config::schema::Provider> {
+    indexmap::IndexMap::new()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_a_supplied_credential_the_configured_key_is_used() {
     let env = setup().await;
@@ -103,7 +108,7 @@ async fn a_supplied_credential_wins_over_the_configured_key() {
     let catalog = env.models.catalog_at(&entries(), Some(KEY)).await.unwrap();
 
     let session = "ses_remote_driver";
-    rally_core::turn_config::install(session, supplied("sk-from-driver"), rally_core::turn_config::DEFAULT_TTL);
+    rally_core::turn_config::install(session, supplied("sk-from-driver"), carried(), rally_core::turn_config::DEFAULT_TTL);
     let header = {
         let _turn = rally_core::turn_config::begin_turn(session);
         authorization(&env, &catalog, session).await
@@ -120,7 +125,7 @@ async fn the_supplied_credential_stops_applying_after_its_turn() {
     let env = setup().await;
     let catalog = env.models.catalog_at(&entries(), Some(KEY)).await.unwrap();
     let session = "ses_remote_then_local";
-    rally_core::turn_config::install(session, supplied("sk-one-turn"), rally_core::turn_config::DEFAULT_TTL);
+    rally_core::turn_config::install(session, supplied("sk-one-turn"), carried(), rally_core::turn_config::DEFAULT_TTL);
 
     let remote = {
         let _turn = rally_core::turn_config::begin_turn(session);
@@ -146,7 +151,7 @@ async fn a_provider_the_driver_did_not_name_keeps_the_configured_key() {
     // the driver names providers, so "use my anthropic key" cannot become "use it for everything".
     let mut map = indexmap::IndexMap::new();
     map.insert("anthropic".to_string(), CredentialValue::Key { key: "sk-anthropic".into(), metadata: None });
-    rally_core::turn_config::install(session, map, rally_core::turn_config::DEFAULT_TTL);
+    rally_core::turn_config::install(session, map, carried(), rally_core::turn_config::DEFAULT_TTL);
 
     let header = {
         let _turn = rally_core::turn_config::begin_turn(session);
@@ -161,7 +166,7 @@ async fn an_expired_offer_falls_back_to_the_configured_key() {
     let catalog = env.models.catalog_at(&entries(), Some(KEY)).await.unwrap();
     let session = "ses_expired_offer";
     // The driver's machine died before this turn: the offer must not be used, ever.
-    rally_core::turn_config::install(session, supplied("sk-stale"), std::time::Duration::ZERO);
+    rally_core::turn_config::install(session, supplied("sk-stale"), carried(), std::time::Duration::ZERO);
 
     let header = {
         let _turn = rally_core::turn_config::begin_turn(session);
