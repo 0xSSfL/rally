@@ -110,29 +110,41 @@ not break them.
 Everything we work on is documented in the repo so the project can be
 continued from any machine or place:
 
-- `PHASES.md` — the phase **index**: one row per phase (number, title, date,
-  PR, link) plus the "Next" roadmap. It stays small on purpose.
-- `docs/phases/NN-slug.md` — the phase **detail**: one file per phase, the
+- `docs/phases/NN-slug.md` — the **record**: one file per change, holding the
   full entry (what was done, files changed, tests run with their results).
 - `AGENTS.md` — workflow rules (this file).
 - `README.md` — user-facing docs.
+- `context.md` — the project's architecture and status.
 
-Each functionality finishes with a phase entry — a row in the index **and** a
-detail file — before its PR is merged.
+Each functionality finishes with a `docs/phases/NN-slug.md` entry before its PR
+is merged.
 
-**Why the log is split.** A single growing `PHASES.md` had three costs: it grew
-superlinearly, it was a merge-conflict magnet (every branch appended a block at
-the same spot, and rebases needed manual renumbering), and each entry duplicated
-its commit message at ~3x the length. So the index holds only the line, and the
-detail holds the prose.
+**There is no phase index, deliberately.** `PHASES.md` used to hold one table
+row per phase, appended at the end of the table. With several agents working
+different tasks at once that table was the project's worst merge-conflict
+magnet: every branch appended at the same spot, and every merge or rebase
+forced a manual renumber of the later branch (it happened three times on one
+branch in a single afternoon — 57, then 60, then 64, each time against a `main`
+that had moved). It cost a rebase and a hand-edit per landing, and bought
+nothing that `git log --oneline` and the detail files did not already say.
 
-- A new phase appends **one row at the end of the index table** (ascending
-  number, never inserted mid-table) and writes `docs/phases/NN-slug.md`. Two
-  branches then conflict on one line instead of on a 90-line block, and the
-  resolution is "keep both rows, renumber the later one".
-- The detail file is written once and not rewritten afterwards; later phases
-  that correct it are new rows that say so, not edits to history.
-- Keep the detail to what is useful to continue the work — what was done, files
+- **Write one file, never a shared one.** A change writes
+  `docs/phases/NN-slug.md` and nothing else in `docs/`. Two branches writing
+  `NN-different-slugs.md` never conflict, because the filenames differ.
+- **The number is a label, not an allocation.** Take the next free number at the
+  time you write the file (`ls docs/phases | tail`). If another branch lands
+  first and your number is taken, it is harmless: two files with the same `NN`
+  and different slugs coexist, and history reads fine because the slug carries
+  the meaning. Do **not** rebase to renumber, and do **not** edit another
+  branch's file.
+- **The PR cell and the index died with the file** — put the PR link in the
+  entry's own front matter or body if it matters, never in a shared table.
+- **The "Next" roadmap moved.** Open work is tracked where the work is: a
+  `plan/` document for a designed multi-phase effort, an issue, or the PR
+  description. Do not resurrect a central todo list in the repo.
+- The entry is written once and not rewritten afterwards; a later change that
+  corrects it is a new entry that says so, not an edit to history.
+- Keep the entry to what is useful to continue the work — what was done, files
   changed, tests run with results. It does not need to restate the commit
   message at length.
 
@@ -191,15 +203,16 @@ orchestrator's job. Steps 1–3 here are that verification, run on finished work
 1. **Run the full suite — orchestrator.** `cargo test --workspace`, all green,
    nothing skipped or filtered (see "Running the tests" for `TMPDIR`). A red
    or partial run stops the sequence here.
-2. **Write the phase entry — orchestrator.** Two files, both before the human is
-   asked to validate (so the log is never behind the branch):
-   - `docs/phases/NN-slug.md` — the next free number, zero-padded, and a
-     kebab-case slug from the title (`51-the-rail-hides-inactive-environments-too.md`).
+2. **Write the record — orchestrator.** One file, before the human is asked to
+   validate (so the record is never behind the branch):
+   - `docs/phases/NN-slug.md` — the next free number at the time you write it
+     (`ls docs/phases | tail`), zero-padded, and a kebab-case slug from the
+     title (`51-the-rail-hides-inactive-environments-too.md`).
      Open with `# Phase NN — <title>`, then what was done, files changed, and the
      tests run with their results.
-   - `PHASES.md` — one row **appended at the end of the index table**:
-     `| NN | <short title> | YYYY-MM-DD | <PR or blank> | [NN-slug.md](docs/phases/NN-slug.md) |`.
-     The PR cell stays blank until there is a PR.
+   - **Nothing else.** There is no index to append a row to (see "Rule: keep
+     everything documented"). A duplicate `NN` from a branch that landed first
+     is harmless — do not renumber, do not touch another branch's file.
 3. **Build the release binary — orchestrator.** `cargo build --release -p
    rally` from the worktree; the binary is at
    `wt/<feature-name>/target/release/rally`. Do not set `CARGO_TARGET_DIR`.
@@ -244,5 +257,4 @@ Data lives in `~/.local/share/rally` (or `$XDG_DATA_HOME/rally`), config in
 upstream-compatible surfaces keep their names on purpose: `.opencode/`,
 `OPENCODE_*` variables and the HTTP API. rally's own database is `rally.db`,
 inside rally's own data directory. See `docs/USAGE.md`
-for the commands, `PHASES.md` for the phase index and `docs/phases/` for each
-phase's full entry.
+for the commands and `docs/phases/` for the record of each change.

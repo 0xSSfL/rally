@@ -1,6 +1,6 @@
 # context.md — rally project context
 
-Read this first. `AGENTS.md` has the workflow rules, `PHASES.md` is the phase log.
+Read this first. `AGENTS.md` has the workflow rules, `docs/phases/` is the record of each change.
 
 ## What rally is
 
