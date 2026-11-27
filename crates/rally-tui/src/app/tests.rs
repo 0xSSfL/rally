@@ -872,7 +872,7 @@ fn migration_badge_hides_and_reports_errors() {
     }
     assert!(a.toast.is_none());
     a.on_migration_status(running("Migrating sessions", Some(1), Some(2)));
-    a.on_migration_status(S::Error("Incompatible opencode-next.db: project is missing required columns: worktree".into()));
+    a.on_migration_status(S::Error("Incompatible rally-next.db: project is missing required columns: worktree".into()));
     assert!(a.migration.is_none());
     let toast = a.toast.clone().unwrap();
     assert_eq!(toast.title.as_deref(), Some("Data migration failed"));
@@ -880,7 +880,7 @@ fn migration_badge_hides_and_reports_errors() {
     assert_eq!(toast.duration, 10_000);
     let lines = render(&mut a, 100, 30);
     assert!(contains(&lines, "Data migration failed"));
-    assert!(contains(&lines, "Incompatible opencode-next.db: project is missing"), "{}", lines.join("\n"));
+    assert!(contains(&lines, "Incompatible rally-next.db: project is missing"), "{}", lines.join("\n"));
     // `new Error("")` falls back to the error name.
     a.toast = None;
     a.on_migration_status(S::Error(String::new()));

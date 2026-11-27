@@ -16,7 +16,7 @@ ON = {"experimental": {"part_rows": True}}
 
 
 def db_path(ctx):
-    return ctx.env_extra.get("OPENCODE_DB") or database(ctx)
+    return ctx.env_extra.get("RALLY_DB") or ctx.env_extra.get("OPENCODE_DB") or database(ctx)
 
 
 def stored(ctx, label, sid):
@@ -177,7 +177,8 @@ def partrows_roundtrip(ctx):
     The upstream run is "upstream writes, the port reads" and the port's run the reverse, so identical dumps mean each
     reads the other's rows as its own."""
     peer = getattr(ctx, "peer", None)
-    ctx.env_extra["OPENCODE_DB"] = os.path.join(ctx.state, "shared.db")
+    # Both names point at one shared file: rally reads RALLY_DB, upstream reads OPENCODE_DB.
+    ctx.env_extra["RALLY_DB"] = ctx.env_extra["OPENCODE_DB"] = os.path.join(ctx.state, "shared.db")
     setup(ctx, TOOLS + [{"text": "Second answer."}, {"text": "Peer, flag off."}, {"text": "Peer, flag on."},
                         {"text": "Back home."}], git_repo=True)
     sid = ctx.create_session()

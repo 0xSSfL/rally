@@ -31,10 +31,10 @@ rally owns its provider/model config: `~/.config/rally/rally.json` (or
 upstream-format config can be imported; rally never writes back to them.
 
 Other upstream-compatible **names and formats** are intentional and must be
-kept: `.opencode/`, `OPENCODE_*`, the `opencode.db` *filename* (inside rally's
-own data dir), `@opencode/ai/providers/*`, and `opencode` in the version line
-and HTTP headers. They are compatibility surfaces, not a licence to touch
-upstream's storage.
+kept: `.opencode/`, `OPENCODE_*`, `@opencode/ai/providers/*`, and `opencode` in
+the version line and HTTP headers. They are compatibility surfaces, not a
+licence to touch upstream's storage. rally's own database is `rally.db`, in
+rally's own data directory.
 
 ## Rule: the product shape
 
@@ -242,6 +242,7 @@ Data lives in `~/.local/share/rally` (or `$XDG_DATA_HOME/rally`), config in
 `~/.config/rally` (or `$XDG_CONFIG_HOME/rally`). Provider/model config lives in
 `rally.json` / `rally.jsonc`; `opencode.json[c]` is a read-only fallback. Other
 upstream-compatible surfaces keep their names on purpose: `.opencode/`,
-`OPENCODE_*` variables, `opencode.db` and the HTTP API. See `docs/USAGE.md`
+`OPENCODE_*` variables and the HTTP API. rally's own database is `rally.db`,
+inside rally's own data directory. See `docs/USAGE.md`
 for the commands, `PHASES.md` for the phase index and `docs/phases/` for each
 phase's full entry.

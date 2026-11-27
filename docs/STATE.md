@@ -23,10 +23,10 @@ Goal (user request): an exact behavioral replica of **opencode v2** in Rust — 
 - Architecture: background HTTP server (~142 endpoints, `assets/openapi.json` is normative) + TUI client over HTTP/SSE.
   Core is **event-sourced**: durable session events → projectors → SQLite tables; `event` table stays empty locally
   (persist=false); `event_sequence` holds per-aggregate seq (first event seq 0).
-- DB: `<XDG_DATA_HOME|~/.local/share>/rally/opencode.db` (release channels), WAL, pragmas in spec 02 §1.3.
-  The *filename* is upstream's; the directory is rally's own — rally never opens opencode's database.
+- DB: `<XDG_DATA_HOME|~/.local/share>/rally/rally.db` (release channels), WAL, pragmas in spec 02 §1.3.
+  The *schema* is upstream's; the file and directory are rally's own — rally never opens opencode's database.
   Fresh DB = run `assets/sql/schema.sql` + insert all 62 ids from `assets/sql/migration_ids.txt`.
-- Paths are XDG on every OS. Log: `<data>/log/opencode.log`, logfmt, trimmed >50MiB → ~25MiB.
+- Paths are XDG on every OS. Log: `<data>/log/rally.log`, logfmt, trimmed >50MiB → ~25MiB.
 - IDs: 12 hex (48-bit, ts<<12+counter, truncated) + 14 base62; `ses_` descending, others ascending.
 - v2 messages have no "parts": assistant `content[]` items (text/reasoning/tool). Stored `data` excludes `id`/`type`.
 - MCP tools reach the model by default only via the Code Mode `execute` tool → **rally-codemode is required**.

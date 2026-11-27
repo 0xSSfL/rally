@@ -128,7 +128,7 @@ fn debug_paths_lists_global_paths_without_a_server() {
         ("bin", env.path("cache").join("rally").join("bin")),
         ("log", data.join("log")),
         ("repos", data.join("repos")),
-        ("db", data.join("opencode.db")),
+        ("db", data.join("rally.db")),
     ]
     .iter()
     .map(|(k, v)| format!("{k:<10} {}\n", v.display()))
@@ -139,7 +139,7 @@ fn debug_paths_lists_global_paths_without_a_server() {
     assert!(!env.path("state/rally/service.json").exists());
 
     let out = env.run(&["debug", "paths", "db"]);
-    assert_eq!(common::text(&out.stdout), format!("{}\n", data.join("opencode.db").display()));
+    assert_eq!(common::text(&out.stdout), format!("{}\n", data.join("rally.db").display()));
 }
 
 /// `--wizard` with keys arriving in chunks on a piped stdin (each chunk one read, like keystrokes): no colors,

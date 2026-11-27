@@ -93,7 +93,7 @@ enum MigrationState {
 /// Options for [`Importer::run`].
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    /// The pre-split V2 database (`<data>/opencode-next.db` by default).
+    /// The pre-split V2 database (`<data>/rally-next.db` by default).
     pub next_database_path: Option<PathBuf>,
 }
 
@@ -324,12 +324,12 @@ fn error_text(e: &anyhow::Error) -> String {
     out
 }
 
-/// `nextPath`: `<data>/opencode-next.db` unless the database is in memory.
+/// `nextPath`: `<data>/rally-next.db` unless the database is in memory.
 pub fn default_next_path(data_dir: &Path) -> Option<PathBuf> {
-    if std::env::var("OPENCODE_DB").ok().as_deref() == Some(":memory:") {
+    if std::env::var("RALLY_DB").ok().as_deref() == Some(":memory:") {
         return None;
     }
-    Some(data_dir.join("opencode-next.db"))
+    Some(data_dir.join("rally-next.db"))
 }
 
 /// `path.parse(dir).root`: the prefix (`C:`, `\\server\share`) and the separator after it, as written.
@@ -1604,7 +1604,7 @@ pub fn js_f64(f: f64) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// opencode-next.db (pre-split V2 database)
+// rally-next.db (pre-split V2 database)
 // ---------------------------------------------------------------------------------------------------------------
 
 enum Strategy {
@@ -1697,7 +1697,7 @@ fn select_next_rows(c: &Connection, table: &str, definition: &[(&str, Strategy)]
         .collect();
     if !missing.is_empty() {
         return Err(anyhow!(
-            "Incompatible opencode-next.db: {table} is missing required columns: {}",
+            "Incompatible rally-next.db: {table} is missing required columns: {}",
             missing.join(", ")
         ));
     }
@@ -1737,7 +1737,7 @@ fn import_next_database(db: &Database, path: Option<&Path>, on_progress: &mut dy
     let Some(path) = path.filter(|p| p.exists()) else { return Ok(()) };
     let source = open_next(path)?;
     if !is_next_database(&source)? {
-        tracing::warn!(path = %path.display(), "Skipped incompatible opencode-next.db");
+        tracing::warn!(path = %path.display(), "Skipped incompatible rally-next.db");
         return Ok(());
     }
     source.execute_batch("BEGIN")?;

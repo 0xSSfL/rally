@@ -41,13 +41,15 @@ These are file *formats* and *names*, not another tool's storage:
 | `rally.json` / `rally.jsonc` | rally's own provider/model config; it reads and writes these |
 | `opencode.json` / `opencode.jsonc` | read-only fallback names, so an upstream-format config still loads |
 | `.opencode/` project dir | rally's own project-level config directory |
-| `opencode.db` | the **filename inside** `~/.local/share/rally/`; the schema is v1/v2 compatible so sessions round-trip |
+| `rally.db` | rally's own database file inside `~/.local/share/rally/`; upstream's *schema*, so sessions round-trip |
 | `OPENCODE_*` env vars | so scripts and CI written for upstream keep working |
 | `@opencode/ai/providers/*` package ids | the provider catalog keys |
 | `opencode` in the version line, HTTP headers, `OpenCode Zen` provider name | the wire protocol is upstream's |
 
-The database file *name* being `opencode.db` while living under `.../rally/` is the one
-place this is easy to misread. It is rally's own file, in rally's own directory.
+The schema is upstream's; the file name and the directory are rally's own. A
+pre-rename `opencode.db` inside `~/.local/share/rally/` is adopted once at
+startup (renamed to `rally.db`), and a stale foreign `rally.db` in the way is
+moved aside as `rally.db.legacy-<timestamp>` — never deleted.
 
 ## Layers
 
@@ -154,7 +156,7 @@ markdown under `{agent,agents}/**/*.md` in a config root
 
 ## Sessions and storage
 
-- One SQLite database per machine: `~/.local/share/rally/opencode.db`.
+- One SQLite database per machine: `~/.local/share/rally/rally.db`.
 - `rally session export` / `rally session import <file|url>` move a session as JSON.
 - `v1_import.rs` migrates an older rally v1 database in place, resumably.
 - Everything is scoped to a project directory; the TUI's session list is per project.
