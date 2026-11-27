@@ -51,8 +51,11 @@ pub const DEFINITIONS: &[(&str, &str, &str)] = &[
     ("session.sidebar.toggle", "<leader>b", "Toggle sidebar"),
     ("pane.focus.left", "<leader>left", "Focus session pane"),
     ("pane.focus.right", "<leader>right", "Focus right pane"),
-    ("terminal.select", "<leader>down", "Select terminal"),
-    ("terminal.toggle", "<leader>shift+t", "Toggle terminal pane"),
+    // `<leader>t` opens the terminal (or its picker when one already exists); `<leader>down` is the
+    // natural "next" arrow and now cycles reasoning effort, so the terminal picker keeps the free
+    // `<leader>shift+t` rather than going unbound.
+    ("terminal.select", "<leader>shift+t", "Select terminal"),
+    ("terminal.toggle", "<leader>t", "Open terminal"),
     ("terminal.close", "<leader>up", "Close terminal pane"),
     ("session.toggle.scrollbar", "none", "Toggle session scrollbar"),
     ("opencode.status", "<leader>shift+s", "View status"),
@@ -146,8 +149,10 @@ pub const DEFINITIONS: &[(&str, &str, &str)] = &[
     ("agent.list", "<leader>g", "List agents"),
     ("agent.cycle", "shift+tab", "Next agent"),
     ("agent.cycle.reverse", "none", "Previous agent"),
-    ("variant.cycle", "ctrl+t", "Cycle model variants"),
-    ("variant.list", "<leader>t", "List model variants"),
+    // `ctrl+t` stays as a second binding for the same command; `<leader>down` is the one the help
+    // now advertises, because the down arrow is what "next/cycle" means.
+    ("variant.cycle", "ctrl+t,<leader>down", "Cycle reasoning effort"),
+    ("variant.list", "none", "List model variants"),
     ("session.page.up", "pageup,ctrl+alt+b,kppageup", "Scroll messages up by one page"),
     ("session.page.down", "pagedown,ctrl+alt+f,kppagedown", "Scroll messages down by one page"),
     ("session.line.up", "ctrl+alt+y", "Scroll messages up by one line"),

@@ -4,6 +4,7 @@
 use super::tests::{app, render, session};
 use super::*;
 use crate::keymap::{Keybinds, Stroke, defs};
+use serde_json::json;
 
 /// The ids a key press can actually reach: `GLOBAL`, `BASE` and `INPUT`, plus the two families the
 /// dispatch loop synthesizes. A binding outside this set is dead — it parses and matches, but
@@ -92,7 +93,7 @@ fn the_requested_keymap_is_reachable_from_ctrl_x() {
         ("help.show", "ctrl+x ?"),
         ("provider.add", "ctrl+x a"),
         ("provider.connect", "ctrl+x c"),
-        ("variant.list", "ctrl+x t"),
+        ("terminal.toggle", "ctrl+x t"),
         ("session.import", "ctrl+x i"),
         ("fleet.focus", "ctrl+x e"),
         ("fleet.refresh", "ctrl+x shift+e"),
@@ -121,7 +122,9 @@ fn the_displaced_upstream_commands_kept_a_home() {
         // `agent.list` now has a single home: `<leader>g`, the key the map above gives it.
         ("agent.list", "ctrl+x g"),
         ("session.compact", "ctrl+x shift+c"),
-        ("terminal.toggle", "ctrl+x shift+t"),
+        // `<leader>down` became reasoning effort, so the terminal picker took its place on the key
+        // `terminal.toggle` vacated.
+        ("terminal.select", "ctrl+x shift+t"),
         ("prompt.images.view", "ctrl+x shift+i"),
         ("prompt.editor", "ctrl+x v"),
         ("session.undo", "ctrl+x z"),
@@ -135,6 +138,129 @@ fn the_displaced_upstream_commands_kept_a_home() {
     for (id, _) in expected {
         assert!(is_dispatchable(id), "{id} is bound but unreachable");
     }
+    // `variant.list` gave `<leader>t` to the terminal and is deliberately keyless now: `/variants`
+    // and the palette still reach it, so it is unreachable by key only, not unreachable.
+    assert_eq!(kb.shortcut_all("variant.list"), "");
+    assert!(is_dispatchable("variant.list"));
+}
+
+#[test]
+fn leader_t_opens_the_terminal_and_leader_down_cycles_effort() {
+    // The keys the user asked for, checked against the shipped table and against the dispatcher.
+    let kb = Keybinds::new(None, 2000, true);
+    assert_eq!(kb.shortcut_all("terminal.toggle"), "ctrl+x t");
+    assert_eq!(kb.shortcut_all("variant.cycle"), "ctrl+t, ctrl+x ↓");
+    assert_eq!(kb.shortcut_all("terminal.close"), "ctrl+x ↑");
+    assert_eq!(kb.shortcut_all("variant.list"), "");
+    assert_eq!(kb.shortcut_all("terminal.select"), "ctrl+x shift+t");
+    // Not merely formatted strings: each sequence resolves to the id that owns it.
+    for (id, rest) in [("terminal.toggle", "t"), ("terminal.close", "up")] {
+        assert_eq!(kb.match_command(id, &prefix_key(rest)), crate::keymap::Match::Full, "{id}");
+    }
+    assert_eq!(kb.match_command("variant.cycle", &prefix_key("down")), crate::keymap::Match::Full);
+    // And the keys no longer mean what they used to.
+    assert_eq!(kb.match_command("variant.list", &prefix_key("t")), crate::keymap::Match::None);
+    assert_eq!(kb.match_command("terminal.select", &prefix_key("down")), crate::keymap::Match::None);
+}
+
+// ---- the same keys, driven through `on_key` ---------------------------------------------------
+
+/// An app in a session with `terminals` known to it, and no tokio runtime: creating or attaching a
+/// PTY stops before the network, which is all these tests need.
+fn terminal_app(terminals: &[(&str, &str)]) -> (App, String) {
+    let mut a = app();
+    let sid = session(&mut a);
+    a.terminals_available = true;
+    a.terminal_lists.insert(
+        sid.clone(),
+        terminals
+            .iter()
+            .map(|(id, title)| json!({ "id": id, "title": title, "sessionID": sid }))
+            .collect(),
+    );
+    (a, sid)
+}
+
+/// The keystroke a user types: the leader, then `key`.
+fn press(a: &mut App, key: &str) {
+    a.on_key(Stroke::ctrl("x"));
+    a.on_key(Stroke::key(key));
+}
+
+#[test]
+fn leader_t_on_a_session_with_two_terminals_offers_both_and_a_new_one() {
+    let (mut a, _) = terminal_app(&[("pty_1", "Terminal 1"), ("pty_2", "Terminal 2")]);
+    press(&mut a, "t");
+    let Some(d) = a.dialogs.last() else { panic!("no picker opened") };
+    assert_eq!(d.purpose, "terminal", "the picker's choice lands in the `terminal` handler");
+    let crate::ui::dialog::Body::Select(s) = &d.body else { panic!("the picker is not a select") };
+    let titles: Vec<&str> = s.options.iter().map(|o| o.title.as_str()).collect();
+    assert_eq!(titles, ["Terminal 1", "Terminal 2", "+ New terminal"]);
+}
+
+#[test]
+fn leader_t_on_a_closed_pane_with_one_terminal_offers_it_back() {
+    // The rule: an existing terminal means a picker, not a silent duplicate — including the case of
+    // a single terminal whose pane the user closed.
+    let (mut a, sid) = terminal_app(&[("pty_1", "Terminal 1")]);
+    a.terminal_open = false;
+    assert!(a.terminal_visible().is_none());
+    press(&mut a, "t");
+    let Some(d) = a.dialogs.last() else { panic!("no picker opened") };
+    let crate::ui::dialog::Body::Select(s) = &d.body else { panic!("the picker is not a select") };
+    let titles: Vec<&str> = s.options.iter().map(|o| o.title.as_str()).collect();
+    assert_eq!(titles, ["Terminal 1", "+ New terminal"]);
+    // Choosing the existing row focuses it instead of making another PTY.
+    a.on_key(Stroke::key("return"));
+    assert_eq!(a.terminal_visible().as_deref(), Some("pty_1"));
+    assert_eq!(a.session_terminals(&sid).0.len(), 1);
+}
+
+#[test]
+fn leader_t_with_no_terminal_opens_a_new_one_without_a_picker() {
+    let (mut a, _) = terminal_app(&[]);
+    press(&mut a, "t");
+    assert!(a.dialogs.is_empty(), "an empty session has nothing to choose between");
+    assert!(a.terminal_open);
+}
+
+#[test]
+fn leader_up_still_closes_the_terminal() {
+    let (mut a, sid) = terminal_app(&[("pty_1", "Terminal 1")]);
+    a.terminal_open = true;
+    a.select_terminal(&sid, Some("pty_1"));
+    // A focused pane owns every key, `ctrl+x` included, so the prompt has to hold the keyboard for
+    // the leader to reach the keymap at all.
+    a.right_focus = false;
+    assert_eq!(a.terminal_visible().as_deref(), Some("pty_1"));
+    press(&mut a, "up");
+    assert_eq!(a.terminal_visible(), None);
+}
+
+#[test]
+fn leader_down_cycles_the_reasoning_effort() {
+    // `app()`'s model has one named variant, `high`, so the cycle is default → high → default.
+    let mut a = app();
+    let _ = session(&mut a);
+    assert_eq!(a.current_variant(), None);
+    press(&mut a, "down");
+    assert_eq!(a.current_variant().as_deref(), Some("high"));
+    press(&mut a, "down");
+    assert_eq!(a.current_variant(), None, "past the last variant is back to default");
+}
+
+#[test]
+fn leader_down_without_variants_reports_instead_of_doing_nothing() {
+    let mut a = app();
+    let _ = session(&mut a);
+    if let Some(models) = a.store.location_mut("/work/proj").models.as_mut() {
+        models[0].variants.clear();
+    }
+    press(&mut a, "down");
+    let t = a.toast.as_ref().expect("a key that cannot cycle must say so");
+    assert_eq!(t.title.as_deref(), Some("No variants available"));
+    assert_eq!(t.message, "The current model does not support any variants.");
+    assert_eq!(a.current_variant(), None);
 }
 
 #[test]

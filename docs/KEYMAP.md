@@ -64,7 +64,10 @@ different server.
 | Key | Action |
 |---|---|
 | `ctrl+x m` | List available models (`model.list`) |
-| `ctrl+x t` | List model variants (`variant.list`) |
+| `ctrl+x down` / `ctrl+t` | Cycle reasoning effort, i.e. the model variant (`variant.cycle`) |
+
+`/variants` (`variant.list`) is still there to pick a variant from a list; it has no key of its
+own.
 
 ## Status
 
@@ -82,8 +85,13 @@ different server.
 |---|---|
 | `ctrl+x left` / `ctrl+x right` | Focus the session pane / the right pane (`pane.focus.left` / `pane.focus.right`) |
 | `ctrl+x up` | Close the terminal pane (`terminal.close`) |
-| `ctrl+x down` | Select the terminal (`terminal.select`) |
-| `ctrl+x shift+t` | Toggle the terminal pane (`terminal.toggle`) |
+| `ctrl+x t` | Open the terminal (`terminal.toggle`) |
+| `ctrl+x shift+t` | Select the terminal (`terminal.select`) |
+
+`ctrl+x t` opens a terminal, and when the session already has one it opens a picker instead of
+starting a second one: the terminals by title plus a `+ New terminal` row. Choosing an existing row
+focuses it; choosing `+ New terminal` starts another. With the pane open and focused the same key
+closes it.
 
 ## Two plain chords outside the leader
 

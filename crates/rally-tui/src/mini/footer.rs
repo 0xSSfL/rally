@@ -1088,7 +1088,9 @@ impl Footer {
             subagents: self.subagent.tabs.clone(),
             queued: self.queued.clone(),
             variants: self.variants.clone(),
-            variant_cycle: mono_shortcut(&self.keys.shortcut_all("variant.cycle"), self.settings.mono),
+            // The primary binding, not every one: `variant.cycle` has a second key
+            // (`<leader>down`) that upstream never had, and a footer panel is one key wide.
+            variant_cycle: mono_shortcut(&self.keys.shortcut("variant.cycle"), self.settings.mono),
             clear_shortcut: self.shortcut("app.clear"),
             agents: self.agents.clone(),
             current_agent: self.current_agent_id(),

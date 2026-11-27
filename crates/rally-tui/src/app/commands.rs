@@ -152,7 +152,7 @@ impl App {
         v.push(cmd("health.show", "View provider health", "Agent").slash("health"));
         v.push(cmd("mcp.list", "MCP servers", "Agent").slash("mcps"));
         v.push(cmd("agent.cycle", "Agent cycle", "Agent").hidden());
-        v.push(cmd("variant.cycle", "Variant cycle", "Agent"));
+        v.push(cmd("variant.cycle", "Cycle reasoning effort", "Agent"));
         let has_variants = self.current_model_info().is_some_and(|m| !m.variants.is_empty());
         let mut variant = cmd("variant.list", "Switch model variant", "Agent").slash("variants").aliases(&["thinking", "effort"]);
         variant.palette = has_variants;
@@ -259,7 +259,9 @@ impl App {
                 v.push(Cmd { id: "pane.focus.right".into(), title: "Focus right pane".into(), ..Default::default() });
             }
             if self.terminals_available {
-                v.push(cmd("terminal.toggle", if right { "Hide terminal pane" } else { "Show terminal pane" }, "Session"));
+                // "Open terminal", not "Toggle": the key opens the picker when a terminal already
+                // exists, so a title promising a toggle would describe something it no longer does.
+                v.push(cmd("terminal.toggle", "Open terminal", "Session"));
                 v.push(cmd("terminal.select", "Select terminal", "Session"));
                 if right {
                     v.push(cmd("terminal.close", "Close terminal pane", "Session"));
@@ -358,8 +360,17 @@ impl App {
                 self.set_agent(&next);
             }
             "variant.cycle" => {
-                let Some(info) = self.current_model_info() else { return true };
+                // `<leader>down` points here, so the failure has to be visible: a key that silently
+                // does nothing reads as a broken binding. Same wording `variant.list` uses.
+                let Some(info) = self.current_model_info() else {
+                    self.toast(Toast::new("info", "The current model does not support any variants.").title("No variants available"));
+                    return true;
+                };
                 let variants: Vec<String> = info.variants.iter().map(|v| v.id.clone()).collect();
+                if variants.iter().all(|v| v == "default") {
+                    self.toast(Toast::new("info", "The current model does not support any variants.").title("No variants available"));
+                    return true;
+                }
                 let next = cycle_variant(self.current_variant().as_deref(), &variants);
                 if let Some(mut m) = self.current_model() {
                     self.models.set_variant(&format!("{}/{}", m.provider_id, m.id), Some(next.as_deref().unwrap_or("default")));
@@ -712,19 +723,34 @@ impl App {
             }
             "terminal.toggle" => {
                 let Some(s) = sid else { return false };
-                if self.active_panel().is_some() && self.terminal_visible().is_some() {
+                // `terminal.toggle` used to open blindly, which is how `<leader>shift+t` and
+                // `<leader>down` both ended up opening terminals. It is now "open terminal", and the
+                // rule is: a terminal that already exists gets the picker (its titles plus
+                // `+ New terminal`) instead of a second silent PTY. The one exception is the pane
+                // already open and focused, where the key closes it — that is what a toggle does,
+                // and it is the only way to close the pane from this key (`terminal.close` stays on
+                // `<leader>up`).
+                if self.active_panel().is_some() {
                     self.close_panel();
                 }
-                if self.terminal_visible().is_some() && self.active_panel().is_none() {
+                let (list, selected) = self.session_terminals(&s);
+                let visible = self.terminal_visible().is_some();
+                if self.right_focus && visible {
                     self.terminal_open = false;
                     self.right_focus = false;
-                } else {
-                    self.terminal_open = true;
-                    let (list, selected) = self.session_terminals(&s);
-                    match selected.or_else(|| list.first().and_then(|t| t.get("id").and_then(|x| x.as_str()).map(|x| x.to_string()))) {
-                        Some(p) => self.select_terminal(&s, Some(&p)),
-                        None => self.new_terminal(&s),
-                    }
+                    return true;
+                }
+                // More than one terminal means there is something to choose between; one terminal
+                // with its pane closed is the user asking for it back, so let them pick or replace
+                // it. A single terminal whose pane is merely unfocused falls through and is focused.
+                if list.len() > 1 || (list.len() == 1 && !visible) {
+                    self.open_terminal_picker(&s);
+                    return true;
+                }
+                self.terminal_open = true;
+                match selected.or_else(|| list.first().and_then(|t| t.get("id").and_then(|x| x.as_str()).map(|x| x.to_string()))) {
+                    Some(p) => self.select_terminal(&s, Some(&p)),
+                    None => self.new_terminal(&s),
                 }
             }
             "terminal.close" => {
@@ -736,23 +762,7 @@ impl App {
             }
             "terminal.select" => {
                 let Some(s) = sid else { return false };
-                if self.panel_fullscreen() {
-                    self.close_panel();
-                }
-                let (list, selected) = self.session_terminals(&s);
-                let mut opts: Vec<Opt> = list
-                    .iter()
-                    .filter_map(|t| {
-                        let id = t.get("id")?.as_str()?.to_string();
-                        let title = t.get("foregroundProcess").and_then(|x| x.as_str()).or(t.get("title").and_then(|x| x.as_str())).unwrap_or("Terminal").to_string();
-                        Some(Opt::new(title, id))
-                    })
-                    .collect();
-                opts.push(Opt::new("+ New terminal", "new"));
-                let mut sel = Select::new("Terminals", opts);
-                sel.render_filter = false;
-                sel.current = selected;
-                self.open_dialog(Dialog::select("terminal", sel, Size::Medium));
+                self.open_terminal_picker(&s);
             }
             "session.terminal" => {
                 let Some(s) = sid else { return false };
@@ -843,6 +853,29 @@ impl App {
         }
         self.dirty = true;
         true
+    }
+
+    /// The terminal picker: the session's terminals by title plus a `+ New terminal` row. Shared by
+    /// `terminal.toggle` (a terminal already exists) and `terminal.select`, so there is one picker
+    /// and one place that decides what a terminal is called.
+    fn open_terminal_picker(&mut self, sid: &str) {
+        if self.panel_fullscreen() {
+            self.close_panel();
+        }
+        let (list, selected) = self.session_terminals(sid);
+        let mut opts: Vec<Opt> = list
+            .iter()
+            .filter_map(|t| {
+                let id = t.get("id")?.as_str()?.to_string();
+                let title = t.get("foregroundProcess").and_then(|x| x.as_str()).or(t.get("title").and_then(|x| x.as_str())).unwrap_or("Terminal").to_string();
+                Some(Opt::new(title, id))
+            })
+            .collect();
+        opts.push(Opt::new("+ New terminal", "new"));
+        let mut sel = Select::new("Terminals", opts);
+        sel.render_filter = false;
+        sel.current = selected;
+        self.open_dialog(Dialog::select("terminal", sel, Size::Medium));
     }
 
     fn cycle_models(&mut self, list: Vec<ModelRef>, reverse: bool) {

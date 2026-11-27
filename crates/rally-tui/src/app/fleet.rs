@@ -323,7 +323,7 @@ pub enum FleetRow {
     /// A machine's name inside the `agents` section, above that machine's chats.
     AgentMachine(usize),
     Chat(usize, usize),
-    /// The chat's model and cost, on its own line under the title. Drawn, never selectable.
+    /// What the chat has spent, on its own line under the title. Drawn, never selectable.
     ChatMeta(usize, usize),
     /// A muted note under the `agents` heading when nothing is running anywhere. Drawn, never
     /// selectable: it explains the empty rail, it is not an entry in it.
@@ -529,8 +529,9 @@ pub fn fleet_rows(groups: &[MachineGroup]) -> Vec<FleetRow> {
         rows.push(FleetRow::AgentMachine(g));
         for c in 0..group.chats.len() {
             rows.push(FleetRow::Chat(g, c));
-            // The model and cost sit on their own line under the title, so a long model name
-            // does not squeeze the title out. Drawn, never selectable.
+            // What the chat has spent, on its own line under the title so the title keeps the
+            // whole row's width. Only a chat that cost something gets the line; one that spent
+            // nothing has no second line at all, which is the clean rail. Drawn, never selectable.
             if !fleet_suffix(&group.chats[c]).is_empty() {
                 rows.push(FleetRow::ChatMeta(g, c));
             }
@@ -545,7 +546,7 @@ pub fn fleet_rows(groups: &[MachineGroup]) -> Vec<FleetRow> {
 }
 
 /// The widest line the rail would draw, in columns: machine names, section headings, chat titles
-/// and their model sublines, with the indentation and the one-cell margins. The rail's default
+/// and their spend sublines, with the indentation and the one-cell margins. The rail's default
 /// width is this, clamped — computed from the content, never from what was last drawn, so it
 /// cannot oscillate between two widths from frame to frame.
 pub fn fleet_content_width(groups: &[MachineGroup], rows: &[FleetRow]) -> u16 {
@@ -585,16 +586,14 @@ pub fn chat_rows(rows: &[FleetRow]) -> Vec<usize> {
     rows.iter().enumerate().filter(|(_, r)| matches!(r, FleetRow::Chat(..))).map(|(i, _)| i).collect()
 }
 
-/// `model · $cost`, or nothing when a chat has neither.
+/// `$cost`, or nothing when a chat has spent nothing.
+///
+/// The model used to sit on this line too. It does not any more: a rail of chats that all run the
+/// same model repeated the same string under every title and read as noise, so the subline now
+/// carries only the one figure that differs between chats. A chat that has spent nothing — the
+/// common case, and every chat on a free model — draws no subline at all.
 fn fleet_suffix(chat: &FleetChat) -> String {
-    let mut parts = Vec::new();
-    if let Some(m) = &chat.model {
-        parts.push(m.clone());
-    }
-    if chat.cost > 0.0 {
-        parts.push(locale::usd(chat.cost));
-    }
-    parts.join(" ")
+    if chat.cost > 0.0 { locale::usd(chat.cost) } else { String::new() }
 }
 
 impl App {
@@ -1385,9 +1384,8 @@ impl App {
     }
 
     /// The rail: an `environments` section (one row per machine, the connected one first), then an
-    /// `agents` section listing each machine's active chats, with the model and cost of each chat
-    /// on a line of its own beneath the title. Environments are what you switch to; agents are what
-    /// you open.
+    /// `agents` section listing each machine's active chats, with what a chat spent on a line of
+    /// its own beneath the title. Environments are what you switch to; agents are what you open.
     pub(super) fn draw_fleet_rail(&mut self, buf: &mut Buffer, area: Rect, t: &Theme, _delta: f64) {
         let bg = t.background.raised.base;
         fill(buf, area, bg.tui());
@@ -1519,8 +1517,8 @@ impl App {
                     if selected {
                         st = st.add_modifier(Modifier::BOLD);
                     }
-                    // The title owns the whole line: the model and cost moved to their own row
-                    // below (`ChatMeta`), so a long model name no longer squeezes it out.
+                    // The title owns the whole line: what the chat spent moved to its own row
+                    // below (`ChatMeta`), so the title is never squeezed by a second column.
                     let tw = (w as usize).saturating_sub(5);
                     put(buf, x + 2, y, &locale::take_width(&chat.title, tw), st, tw);
                     // A local row also carries a tab id the mouse can open directly; a remote chat
@@ -1536,7 +1534,7 @@ impl App {
                     }
                 }
                 FleetRow::ChatMeta(g, c) => {
-                    // `model · $cost` on its own line, indented to the title's column and muted:
+                    // The spend on its own line, indented to the title's column and muted:
                     // context for the chat above it, never a target of its own.
                     let meta = fleet_suffix(&groups[g].chats[c]);
                     let tw = (w as usize).saturating_sub(6);

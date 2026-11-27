@@ -151,7 +151,8 @@ fn the_rail_shows_local_first_then_every_machine_and_the_picker_lists_them_all()
         FleetRow::Section("agents"),
         FleetRow::AgentMachine(0),
         FleetRow::Chat(0, 0),
-        // The model and cost now sit on their own line under the chat, never selectable.
+        // What a chat spent sits on its own line under it, never selectable. All three fixtures
+        // cost money, so all three have one; a free chat would have none at all.
         FleetRow::ChatMeta(0, 0),
         FleetRow::AgentMachine(1),
         FleetRow::Chat(1, 0),
@@ -165,7 +166,7 @@ fn the_rail_shows_local_first_then_every_machine_and_the_picker_lists_them_all()
     assert_eq!(selectable.len(), 6, "three environments and three chats");
     assert!(
         !selectable.iter().any(|&i| matches!(fleet_rows(&groups)[i], FleetRow::ChatMeta(..))),
-        "a model subline is never a selection"
+        "a spend subline is never a selection"
     );
 
     // The explicit-snapshot merge (also used by the refresh's transition alerts) is the same.
@@ -1479,14 +1480,14 @@ fn an_empty_rail_keeps_its_environments_and_one_muted_hint_that_cannot_be_select
 }
 
 #[test]
-fn the_model_subline_is_under_the_title_and_never_selectable() {
+fn the_spend_subline_is_under_the_title_and_never_selectable() {
     let mut a = seeded();
     let groups = a.fleet_groups();
     let rows = fleet_rows(&groups);
     let chat = rows.iter().position(|r| *r == FleetRow::Chat(0, 0)).expect("the local chat");
-    assert_eq!(rows[chat + 1], FleetRow::ChatMeta(0, 0), "the model line follows its chat");
+    assert_eq!(rows[chat + 1], FleetRow::ChatMeta(0, 0), "the spend line follows its chat");
     let selectable = selectable_rows(&rows);
-    assert!(!selectable.contains(&(chat + 1)), "the model line is never a selection");
+    assert!(!selectable.contains(&(chat + 1)), "the spend line is never a selection");
     // Moving through the rail never lands on it, and it does not shift the selection arithmetic.
     a.fleet.focus = true;
     for _ in 0..20 {
@@ -1496,25 +1497,104 @@ fn the_model_subline_is_under_the_title_and_never_selectable() {
         assert!(matches!(rows[index], FleetRow::Machine(_) | FleetRow::Chat(..)), "landed on {:?}", rows[index]);
     }
 
-    // The drawn line carries the model and cost, on its own row, indented under the title.
+    // The drawn line carries only the money, on its own row, indented under the title.
     let lines = render(&mut a, 120, 30);
-    // Only chat rows are mouse targets: the model line is not a tab hit.
+    // Only chat rows are mouse targets: the spend line is not a tab hit.
     let local_chats = a.fleet_groups().iter().flat_map(|g| g.chats.iter()).filter(|c| c.machine.is_none()).count();
     let chat_hits = a.tab_hits.iter().filter(|(_, id)| id.is_some()).count();
-    assert_eq!(chat_hits, local_chats, "one hit target per chat row, none for the model line: {:?}", a.tab_hits);
-    let meta = lines.iter().position(|l| l.contains("deepseek-v4.1-flash-free")).unwrap_or_else(|| panic!("{}", lines.join("\n")));
-    assert!(lines[meta].contains("$0.42") || lines[meta].contains("0.42"), "model and cost share the line: {}", lines[meta]);
+    assert_eq!(chat_hits, local_chats, "one hit target per chat row, none for the spend line: {:?}", a.tab_hits);
+    // The fixture's local chat spent $0.12, and the model it ran on must not appear with it.
+    let meta = lines.iter().position(|l| l.contains("$0.12")).unwrap_or_else(|| panic!("{}", lines.join("\n")));
     let title = lines.iter().position(|l| l.contains("Fix parser bug")).expect("the title row");
-    assert!(meta > title, "the model line is below the title:\n{}", lines.join("\n"));
-    assert!(!lines[title].contains("deepseek"), "the title row no longer carries the model: {}", lines[title]);
+    assert!(meta > title, "the spend line is below the title:\n{}", lines.join("\n"));
     // Compare columns in characters, not bytes: the status dot is multi-byte.
     let column = |line: &str, needle: &str| line.find(needle).map(|b| line[..b].chars().count());
-    assert_eq!(column(&lines[meta], "deepseek"), column(&lines[title], "Fix parser bug"), "the subline starts at the title's column:\n{}", lines.join("\n"));
+    assert_eq!(column(&lines[meta], "$"), column(&lines[title], "Fix parser bug"), "the subline starts at the title's column:\n{}", lines.join("\n"));
 
-    // A chat with neither model nor cost gets no line at all.
-    let bare = FleetChat { id: "ses_bare".into(), machine: Some("dev_b".into()), title: "No model".into(), model: None, cost: 0.0, status: TabStatus { busy: true, ..Default::default() }, pending: vec![] };
-    let groups = vec![MachineGroup { machine: RemoteMachine { id: "dev_b".into(), name: "scraping".into(), online: true, error: None }, chats: vec![bare] }];
-    assert_eq!(fleet_rows(&groups), vec![FleetRow::Section("environments"), FleetRow::Machine(0), FleetRow::Section("agents"), FleetRow::AgentMachine(0), FleetRow::Chat(0, 0)], "no meta row without a model or cost");
+    // A chat that spent nothing gets no line at all, even when it names a model: that is the
+    // common case (a free model), and it is what keeps the rail one line per chat.
+    let free = FleetChat { id: "ses_free".into(), machine: Some("dev_b".into()), title: "Free chat".into(), model: Some("deepseek-v4.1-flash-free".into()), cost: 0.0, status: TabStatus { busy: true, ..Default::default() }, pending: vec![] };
+    let groups = vec![MachineGroup { machine: RemoteMachine { id: "dev_b".into(), name: "scraping".into(), online: true, error: None }, chats: vec![free] }];
+    assert_eq!(fleet_rows(&groups), vec![FleetRow::Section("environments"), FleetRow::Machine(0), FleetRow::Section("agents"), FleetRow::AgentMachine(0), FleetRow::Chat(0, 0)], "no meta row without a cost");
+
+    // A chat that spent money keeps the line even with no model to name.
+    let paid = FleetChat { id: "ses_paid".into(), machine: Some("dev_b".into()), title: "Paid chat".into(), model: None, cost: 1.5, status: TabStatus { busy: true, ..Default::default() }, pending: vec![] };
+    let groups = vec![MachineGroup { machine: RemoteMachine { id: "dev_b".into(), name: "scraping".into(), online: true, error: None }, chats: vec![paid] }];
+    let rows = fleet_rows(&groups);
+    assert_eq!(rows.last(), Some(&FleetRow::ChatMeta(0, 0)), "the spend still gets its own line: {rows:?}");
+}
+
+#[test]
+fn no_chat_draws_its_model_name_in_the_rail() {
+    // The complaint, as a test: every chat used to repeat its model on the line under the title, so
+    // a rail of chats on one model said the same thing over and over. Only the spend is drawn now.
+    let mut a = seeded();
+    // The rail fits itself to its content, which is narrower than a model id: force it wide, so a
+    // model name would really fit if it were still drawn (otherwise this test could pass on
+    // clipping alone).
+    a.rail_auto = false;
+    a.rail_pref = 72;
+    let lines = rail_lines(&mut a);
+    let rail = lines.join("\n");
+    for model in ["deepseek-v4.1-flash-free", "claude-sonnet", "100milionseek"] {
+        assert!(!rail.contains(model), "{model:?} must not be drawn in the rail:\n{rail}");
+    }
+    // The rows themselves are still there — this removed a line, not a chat.
+    for title in ["Fix parser bug", "Index the crawl", "Ship the release"] {
+        assert!(rail.contains(title), "{title:?} is still drawn:\n{rail}");
+    }
+    // And the spend, which is not the complaint, is still on its own line under each chat.
+    let meta = lines.iter().position(|l| l.contains("$0.12")).expect("the local chat's spend");
+    assert!(meta > 0 && lines[meta - 1].contains("Fix parser bug"), "the spend sits under its chat:\n{rail}");
+}
+
+#[test]
+fn a_chat_with_no_spend_line_is_still_reachable_by_keys_and_click() {
+    // Dropping the meta line shifts every row under it, so the index arithmetic is the risk here.
+    // A fleet where nothing has spent anything draws no meta rows at all: the chats must still be
+    // one arrow key away and one click target each.
+    let mut a = seeded();
+    free_rail(&mut a);
+
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    assert!(!rows.iter().any(|r| matches!(r, FleetRow::ChatMeta(..))), "nothing spent, so no second lines: {rows:?}");
+    assert_eq!(chat_rows(&rows).len(), 2, "both chats are still rows: {rows:?}");
+
+    // Arrow keys: from the first environment, down through the chats, never on a heading.
+    a.fleet.focus = true;
+    let mut seen: Vec<String> = Vec::new();
+    for _ in 0..selectable_rows(&rows).len().saturating_sub(1) {
+        a.on_key(Stroke::key("down"));
+        let rows = fleet_rows(&a.fleet_groups());
+        let index = selectable_rows(&rows)[a.fleet.selected];
+        match rows[index] {
+            FleetRow::Chat(g, c) => seen.push(groups[g].chats[c].id.clone()),
+            FleetRow::Machine(_) => {}
+            other => panic!("landed on {other:?}, which is not selectable"),
+        }
+    }
+    assert_eq!(seen, vec!["ses_test".to_string(), "ses_r1".to_string()], "every chat is reachable by the arrow keys");
+
+    // Clicks: one target per selectable row, and the chat drawn on a row is the one acted on.
+    let mut a = seeded();
+    free_rail(&mut a);
+    let lines = rail_lines(&mut a);
+    let selectable = selectable_rows(&fleet_rows(&a.fleet_groups()));
+    assert_eq!(rail_hits(&a).len(), selectable.len(), "one target per selectable row");
+    let local_y = lines.iter().position(|l| l.contains("Fix parser bug")).expect("the local chat") as u16;
+    click_rail(&mut a, local_y);
+    assert_eq!(a.route, Route::Session("ses_test".into()), "the local chat opened from its own row");
+}
+
+/// A `seeded` app whose chats have all spent nothing, so the rail draws no meta lines at all.
+fn free_rail(a: &mut App) {
+    let mut local = a.store.session("ses_test").cloned().expect("the fixture session");
+    local.cost = 0.0;
+    a.store.remember(local);
+    let mut remote_chat = remote("ses_r1", "Index the crawl", vec![]);
+    remote_chat.session.cost = 0.0;
+    a.fleet.snapshot = Some(FleetSnapshot { local_id: Some("dev_local".into()), machines: vec![machine("dev_b", "scraping", vec![remote_chat])] });
 }
 
 #[test]
@@ -1549,10 +1629,25 @@ fn the_rail_width_fits_the_content_and_is_clamped() {
     assert!(a.rail_width() <= SESSION_SIDEBAR_MAX_WIDTH, "the clamped width never passes the ceiling: {}", a.rail_width());
 
     // A terminal too narrow for content-fitted width: the clamp keeps the transcript readable
-    // instead of hiding the rail.
+    // instead of hiding the rail. This needs content that really is wide, because the rail fits
+    // itself to its content and a plain fleet is narrower than the 30 columns a 74-column
+    // terminal would allow.
+    let mut clamped = seeded();
+    clamped.size = (74, 30);
+    clamped.store.remember(SessionInfo {
+        id: "ses_long".into(),
+        title: Some("An extremely long chat title that needs far more room than the default rail".into()),
+        time: SessionTime { updated: 60, idle: Some(60), ..Default::default() },
+        ..Default::default()
+    });
+    assert_eq!(clamped.rail_width(), 74 - SESSION_CONTENT_MIN_WIDTH, "content keeps its minimum");
+    assert!(clamped.fleet_rail(), "the rail stays visible at 74 columns");
+    // The other way round: a rail whose content is narrower than the clamp does not take the 30
+    // columns it could have. Dropping the model subline made this the common case.
     let mut tight = seeded();
     tight.size = (74, 30);
-    assert_eq!(tight.rail_width(), 74 - SESSION_CONTENT_MIN_WIDTH, "content keeps its minimum");
+    assert!(tight.rail_width() < 74 - SESSION_CONTENT_MIN_WIDTH, "a narrow rail asks for what it needs, not the maximum: {}", tight.rail_width());
+    assert!(tight.rail_width() >= FLEET_RAIL_MIN_WIDTH, "and never below the floor: {}", tight.rail_width());
     assert!(tight.fleet_rail(), "the rail stays visible at 74 columns");
 
     // Once dragged, the width is the user's and auto-sizing stops; a double-click returns to auto.
@@ -2107,9 +2202,9 @@ fn a_rail_row_that_cannot_be_selected_gets_no_hit_target() {
         let y = lines.iter().position(|l| l.contains(label)).expect("a section heading") as u16;
         assert!(!hit_rows.contains(&y), "the {label} heading must not be a target: {hit_rows:?}");
     }
-    // The model/cost subline under a chat is context for it, never a row of its own.
-    let meta = lines.iter().position(|l| l.contains("deepseek-v4.1-flash-free")).expect("the model subline") as u16;
-    assert!(!hit_rows.contains(&meta), "the model subline must not be a target: {hit_rows:?}");
+    // The spend subline under a chat is context for it, never a row of its own.
+    let meta = lines.iter().position(|l| l.contains("$0.12")).expect("the spend subline") as u16;
+    assert!(!hit_rows.contains(&meta), "the spend subline must not be a target: {hit_rows:?}");
     // And nothing else crept in: the targets are exactly the selectable rows.
     let selectable = selectable_rows(&fleet_rows(&a.fleet_groups()));
     assert_eq!(hit_rows.len(), selectable.len(), "{hit_rows:?}");
