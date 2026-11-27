@@ -157,6 +157,40 @@ fn the_local_picker_never_merges_this_pcs_catalog() {
     assert!(options(&a).iter().all(|o| o.2.is_empty()), "no provenance noise locally: {:?}", options(&a));
 }
 
+/// The brief's item 5, taken literally: **byte-identical**, not merely "the same set". A picker
+/// rendered by an app that *could* merge (a hook is injected and a local catalog is cached) must
+/// produce the same options, in the same order, with the same title/value/description/category/
+/// footer/disabled, as one that has no merge machinery at all — the pre-Phase-B state.
+#[test]
+fn the_local_pickers_options_are_byte_identical_to_the_pre_merge_picker() {
+    let models = || vec![model("anthropic", "claude-sonnet", "Claude Sonnet", 3.0), model("opencode", "pickle", "Big Pickle", 0.0), model("anthropic", "opus", "Opus", 15.0)];
+
+    // After Phase B, on this machine, with everything the merge could use present.
+    let mut after = app();
+    after.opts.local_server = true;
+    session(&mut after);
+    after.store.location_mut("/work/proj").models = Some(models());
+    after.local_models.hook = Some(LocalModels::new(|| Box::pin(async { Ok(Vec::new()) })));
+    after.local_models.models = Some(vec![model("cantrust", "deepseek", "DeepSeek", 0.0)]);
+    after.run_command("model.list", None);
+
+    // Before Phase B: no hook, no cached catalog, nothing to merge.
+    let mut before = app();
+    before.opts.local_server = true;
+    session(&mut before);
+    before.store.location_mut("/work/proj").models = Some(models());
+    assert!(before.local_models.hook.is_none() && before.local_models.models.is_none());
+    before.run_command("model.list", None);
+
+    let full = |a: &App| -> Vec<(String, String, Option<String>, Option<String>, Option<String>, bool)> {
+        let d = a.dialogs.last().expect("the picker is open");
+        let Body::Select(s) = &d.body else { panic!("the picker is not a select") };
+        s.options.iter().map(|o| (o.title.clone(), o.value.clone(), o.description.clone(), o.category.clone(), o.footer.clone(), o.disabled)).collect()
+    };
+    assert_eq!(full(&after), full(&before), "a local session's picker is untouched by Phase B");
+    assert!(!full(&after).is_empty(), "and the comparison is not vacuous");
+}
+
 #[test]
 fn on_this_machine_the_local_models_hook_is_not_asked() {
     // No request, no state: `local_models_refresh` is a no-op where the two lists are the same.
@@ -166,6 +200,49 @@ fn on_this_machine_the_local_models_hook_is_not_asked() {
     a.local_models_refresh();
     assert!(!a.local_models.loading);
     assert!(a.local_models.models.is_none());
+}
+
+/// The fetch shape is unchanged: **one** request when the picker opens, none while the user types.
+/// Filtering is a local operation on the option list (`dialog_outcome(Outcome::Filter)` only flips
+/// `disabled` flags), so it must not reach the hook — an extra round trip per keystroke would put
+/// a request on the typing path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_picker_fetches_once_on_open_and_never_per_keystroke() {
+    use super::catchup227_tests::drive_until;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut a = remote_app();
+    a.tx = tx;
+    session(&mut a);
+    a.store.location_mut("/work/proj").models = Some(vec![model("anthropic", "claude-sonnet", "Claude Sonnet", 3.0)]);
+    a.local_models.hook = Some(LocalModels::new(move || {
+        let counted = counted.clone();
+        Box::pin(async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![model("cantrust", "deepseek", "DeepSeek", 0.0)])
+        })
+    }));
+
+    a.run_command("model.list", None);
+    // The hook runs on the app's runtime; wait for the answer to be applied.
+    drive_until(&mut a, &mut rx, 3000, |app| app.local_models.models.is_some()).await;
+    assert!(a.local_models.models.is_some(), "the open's fetch landed");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "opening the picker asks once");
+
+    // Typing into the picker: a filter change per character, as the editor would emit.
+    for f in ["d", "de", "dee", "deep"] {
+        a.dialog_outcome(Outcome::Filter(f.to_string()));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no fetch per keystroke");
+
+    // Reopening asks again — the catalog is deliberately not cached across opens (a provider
+    // signed in while sitting on a peer must show up), which is the one fetch this design keeps.
+    a.run_command("model.list", None);
+    drive_until(&mut a, &mut rx, 3000, |app| !app.local_models.loading && app.local_models.models.is_some()).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "each open asks once, and only once");
 }
 
 // ---- the injected hook, end to end -------------------------------------------------------------
@@ -263,4 +340,116 @@ fn a_non_model_dialog_is_left_alone_by_the_refresh() {
     a.adopt_local_models(vec![model("cantrust", "deepseek", "DeepSeek", 0.0)]);
     assert_eq!(a.dialogs.last().map(|d| d.purpose.clone()), purpose, "the settings dialog was not replaced by a picker");
     assert!(a.local_models.models.is_some(), "the catalog is still remembered");
+}
+
+// ---- the picker and the turn agree -------------------------------------------------------------
+
+/// The whole point of the merge: the model is pickable **and** the turn that follows carries its
+/// credential to the peer. Phase A1's hook takes a provider name, so recording the choice without
+/// offering that provider's key would leave the peer running on its own config — the picker would
+/// be telling the truth about the list and lying about what happens next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selecting_a_pc_only_model_offers_its_credential_on_the_turn() {
+    use super::catchup227_tests::{Log, drive_until, serve};
+    use super::fleet::{RemoteMachine, TurnHook};
+    use std::sync::{Arc, Mutex};
+
+    let log = Log::default();
+    let url = serve(
+        Arc::new(|method: &str, path: &str| -> (u16, serde_json::Value) {
+            if method == "POST" && path.ends_with("/prompt") {
+                return (200, json!({ "data": { "id": "msg_prompt", "sessionID": "ses_test", "type": "user" } }));
+            }
+            (200, json!({ "data": {} }))
+        }),
+        log.clone(),
+    )
+    .await;
+    let (tx, mut rx) = unbounded_channel();
+    let mut a = remote_app();
+    a.tx = tx;
+    a.client = crate::api::Client::new(&url, None, "/work/proj");
+    session(&mut a);
+    a.store.location_mut("/work/proj").models = Some(vec![model("anthropic", "claude-sonnet", "Claude Sonnet", 3.0)]);
+    a.local_models.models = Some(vec![model("cantrust", "deepseek", "DeepSeek", 0.0)]);
+
+    let offers: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = offers.clone();
+    a.opts.turn = Some(TurnHook::new(move |m: &RemoteMachine, session: &str, provider: &str| {
+        let record = (m.id.clone(), session.to_string(), provider.to_string());
+        let sink = sink.clone();
+        Box::pin(async move {
+            sink.lock().unwrap().push(record);
+            Ok(())
+        })
+    }));
+
+    // Pick it the way a user does: the real dialog, then its outcome.
+    a.run_command("model.list", None);
+    let value = row(&a, "cantrust/deepseek").1;
+    a.dialog_outcome(Outcome::Select(value));
+
+    a.paste("hello");
+    a.submit("steer");
+    drive_until(&mut a, &mut rx, 3000, |_| log.calls().iter().any(|c| c.ends_with("/prompt"))).await;
+
+    assert_eq!(
+        offers.lock().unwrap().as_slice(),
+        &[("dev_b".to_string(), "ses_test".to_string(), "cantrust".to_string())],
+        "the offer names the machine, the session and the picked model's provider"
+    );
+    assert!(log.calls().iter().any(|c| c.ends_with("/prompt")), "and the prompt goes out");
+}
+
+/// The other side of the same coin: a model only the environment has still offers a credential
+/// under **its** provider, unchanged from before the merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selecting_an_env_only_model_offers_its_own_provider() {
+    use super::catchup227_tests::{Log, drive_until, serve};
+    use super::fleet::{RemoteMachine, TurnHook};
+    use std::sync::{Arc, Mutex};
+
+    let log = Log::default();
+    let url = serve(
+        Arc::new(|method: &str, path: &str| -> (u16, serde_json::Value) {
+            if method == "POST" && path.ends_with("/prompt") {
+                return (200, json!({ "data": { "id": "msg_prompt", "sessionID": "ses_test", "type": "user" } }));
+            }
+            (200, json!({ "data": {} }))
+        }),
+        log.clone(),
+    )
+    .await;
+    let (tx, mut rx) = unbounded_channel();
+    let mut a = remote_app();
+    a.tx = tx;
+    a.client = crate::api::Client::new(&url, None, "/work/proj");
+    session(&mut a);
+    a.store.location_mut("/work/proj").models = Some(vec![model("opencode", "pickle", "Big Pickle", 0.0)]);
+    a.local_models.models = Some(vec![model("cantrust", "deepseek", "DeepSeek", 0.0)]);
+
+    let offers: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = offers.clone();
+    a.opts.turn = Some(TurnHook::new(move |m: &RemoteMachine, session: &str, provider: &str| {
+        let record = (m.id.clone(), session.to_string(), provider.to_string());
+        let sink = sink.clone();
+        Box::pin(async move {
+            sink.lock().unwrap().push(record);
+            Ok(())
+        })
+    }));
+
+    a.run_command("model.list", None);
+    let value = row(&a, "opencode/pickle").1;
+    a.dialog_outcome(Outcome::Select(value));
+
+    a.paste("hello");
+    a.submit("steer");
+    drive_until(&mut a, &mut rx, 3000, |_| log.calls().iter().any(|c| c.ends_with("/prompt"))).await;
+
+    assert_eq!(
+        offers.lock().unwrap().as_slice(),
+        &[("dev_b".to_string(), "ses_test".to_string(), "opencode".to_string())],
+        "an env-only model keeps offering its own provider"
+    );
 }
