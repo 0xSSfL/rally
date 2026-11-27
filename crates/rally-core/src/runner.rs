@@ -753,7 +753,9 @@ impl Engine {
 
     /// `context.load` with the model resolved for a request of `kind` (`resolveModel(session, {kind, agent})`).
     pub async fn load_for(&self, sel: Selected, kind: crate::plugin_request::Kind) -> anyhow::Result<Loaded> {
-        let catalog = self.models.catalog_at(&sel.location.entries, Some(&sel.location.key)).await?;
+        // `catalog_for_session`, not `catalog_at`: a turn driven from another machine resolves
+        // against the providers *it* carried, for this turn only (see `turn_config`).
+        let catalog = self.models.catalog_for_session(&sel.location.entries, Some(&sel.location.key), &sel.session.id).await?;
         let config_model = rally_config::fold::model(&sel.location.entries).map(|m| ModelRef {
             id: m.model.clone(),
             provider_id: m.provider_id.clone(),

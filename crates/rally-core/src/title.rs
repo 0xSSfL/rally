@@ -160,7 +160,10 @@ impl Engine {
         let location = self.location(&session.location.directory).await?;
         let agents = self.app.plugins.agents(&location, &self.app.global.home).await;
         let Some(agent) = agents.items.get("title").cloned() else { return Ok(()) };
-        let catalog = self.models.catalog_at(&location.entries, Some(&location.key)).await?;
+        // The title resolution runs inside the turn's drain, so it resolves against the same catalog
+        // the turn does: a provider the driver carried has to be here too, or the title would be
+        // generated on another model — or fail outright.
+        let catalog = self.models.catalog_for_session(&location.entries, Some(&location.key), session_id).await?;
         let config_model = rally_config::fold::model(&location.entries).map(|m| rally_schema::types::ModelRef {
             id: m.model.clone(),
             provider_id: m.provider_id.clone(),

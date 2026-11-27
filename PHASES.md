@@ -89,6 +89,7 @@ number), so two branches touch one line each and a rebase resolves in seconds.
 | 53 | the model picker tells the truth | 2026-11-25 |  | [53-the-model-picker-tells-the-truth.md](docs/phases/53-the-model-picker-tells-the-truth.md) |
 | 54 | a remote chat keeps its model choice local | 2026-11-25 |  | [54-a-remote-chat-keeps-its-model-choice-local.md](docs/phases/54-a-remote-chat-keeps-its-model-choice-local.md) |
 | 55 | a driver's credential reaches the chat it drives | 2026-11-26 |  | [55-a-drivers-credential-reaches-the-chat-it-drives.md](docs/phases/55-a-drivers-credential-reaches-the-chat-it-drives.md) |
+| 63 | a driver's provider definition travels with the turn | 2026-11-27 |  | [63-a-drivers-provider-definition-travels-with-the-turn.md](docs/phases/63-a-drivers-provider-definition-travels-with-the-turn.md) |
 
 ---
 

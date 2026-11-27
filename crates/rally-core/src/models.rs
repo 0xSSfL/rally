@@ -655,6 +655,37 @@ impl Models {
         Ok(catalog)
     }
 
+    /// The catalog a turn on `session` resolves against: the location's own catalog, plus the
+    /// provider definitions the machine driving that turn supplied.
+    ///
+    /// The overlay is built per call and returned, never stored: [`Models::build_catalog_at`]'s
+    /// cache is keyed by location and shared with this location's own chats, so a carried
+    /// definition written into it would hand the driver's providers — and its keys — to sessions
+    /// the driver is not driving. Nothing here mutates that cache, and the next turn of the same
+    /// session starts from the machine's own config again.
+    ///
+    /// `Ok` with the plain catalog is the normal case: a locally started turn, or a driver that
+    /// carried only a credential.
+    pub async fn catalog_for_session(
+        &self,
+        entries: &[Entry],
+        key: Option<&str>,
+        session_id: &str,
+    ) -> anyhow::Result<Catalog> {
+        let catalog = self.catalog_at(entries, key).await?;
+        let Some(providers) = crate::turn_config::turn_providers(session_id) else { return Ok(catalog) };
+        // The overlay is the config document's own shape, so it goes through the same fold a
+        // `providers` section in `rally.json` does — a carried provider then behaves exactly like a
+        // configured one instead of through a second, parallel implementation.
+        let mut section = serde_json::Map::new();
+        for (id, provider) in &providers {
+            let value = serde_json::to_value(provider)
+                .map_err(|e| anyhow::anyhow!("encoding the carried provider `{id}`: {e}"))?;
+            section.insert(id.clone(), value);
+        }
+        Ok(catalog.with_config_providers(&Value::Object(section)))
+    }
+
     async fn build_catalog_at(&self, entries: &[Entry], key: Option<&str>) -> anyhow::Result<Catalog> {
         let snapshots = self.models_dev.get().await.map_err(|e| anyhow::anyhow!("{e}"))?;
         // Integration documents are left out: their providers authenticate with the integration's connection, so they
