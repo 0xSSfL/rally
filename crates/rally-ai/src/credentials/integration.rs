@@ -743,6 +743,32 @@ impl Integrations {
         self.changed();
     }
 
+    /// Reorders an integration's OAuth methods among themselves, leaving every other method in its place.
+    ///
+    /// The ids in `order` come first, in that order; OAuth methods not listed keep their current relative
+    /// order after them. Registration order is plugin order, which is not always the order a user should
+    /// see, so a caller that knows better sets it here once instead of scattering special cases.
+    pub fn reorder_oauth_methods(&self, integration_id: &str, order: &[&str]) {
+        {
+            let mut registry = self.registry.write();
+            let Some(entry) = registry.get_mut(integration_id) else { return };
+            let slots: Vec<usize> = entry
+                .methods
+                .iter()
+                .enumerate()
+                .filter(|(_, method)| matches!(method, Method::Oauth { .. }))
+                .map(|(index, _)| index)
+                .collect();
+            let mut oauth: Vec<Method> = slots.iter().map(|index| entry.methods[*index].clone()).collect();
+            // Stable: unlisted methods (rank `usize::MAX`) keep their current relative order.
+            oauth.sort_by_key(|method| order.iter().position(|id| method.id() == Some(*id)).unwrap_or(usize::MAX));
+            for (slot, method) in slots.iter().zip(oauth) {
+                entry.methods[*slot] = method;
+            }
+        }
+        self.changed();
+    }
+
     pub fn remove_method(&self, integration_id: &str, method: &Method) {
         {
             let mut registry = self.registry.write();

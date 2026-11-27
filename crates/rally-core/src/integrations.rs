@@ -336,6 +336,12 @@ pub fn register_oauth(integrations: &Integrations, deps: OAuthDeps) {
     integrations.register_oauth(Arc::new(PoeBrowser::new(ctx.clone())));
     // opencode.provider.xai (xai.ts:95)
     integrations.register_oauth(Arc::new(XaiDevice::new(ctx)));
+    // The Codex login is the one that behaves like the Codex app / `codex login`: a plain browser
+    // sign-in. `chatgpt-token-sharing` registers rally as a third-party agent instead, so OpenAI
+    // shows an app-authorization consent screen — correct for what it does, but not what a user
+    // asking to "sign in with ChatGPT" expects, and it must not be the first row. Plugin order puts
+    // the chatgpt plugin first, so fix the `openai` method order here, once.
+    integrations.reorder_oauth_methods("openai", &["chatgpt-browser", "chatgpt-token-sharing", "chatgpt-headless"]);
 }
 
 /// Profile names from the AWS config and credentials files (amazon-bedrock.ts:26-47): sorted, deduplicated.
@@ -504,9 +510,9 @@ mod tests {
             json!([
                 {"type": "key"},
                 {"type": "env", "names": ["OPENAI_API_KEY"]},
-                {"id": "chatgpt-token-sharing", "type": "oauth", "label": "Sign in with ChatGPT"},
-                {"id": "chatgpt-browser", "type": "oauth", "label": "Codex browser (legacy)"},
-                {"id": "chatgpt-headless", "type": "oauth", "label": "Codex device code (legacy)"}
+                {"id": "chatgpt-browser", "type": "oauth", "label": "Sign in with ChatGPT (Codex login)"},
+                {"id": "chatgpt-token-sharing", "type": "oauth", "label": "Sign in with ChatGPT (API access — authorizes rally as an app)"},
+                {"id": "chatgpt-headless", "type": "oauth", "label": "Sign in with ChatGPT (device code)"}
             ])
         );
         assert_eq!(

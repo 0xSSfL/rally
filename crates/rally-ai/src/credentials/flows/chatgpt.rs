@@ -23,7 +23,7 @@ pub const RESOURCE: &str = "https://api.openai.com/v1";
 pub const TOKEN_SHARING_SCOPE: &str = "chatgpt.tokens.use.direct";
 pub const INTEGRATION_ID: &str = "openai";
 pub const METHOD_ID: &str = "chatgpt-token-sharing";
-pub const LABEL: &str = "Sign in with ChatGPT";
+pub const LABEL: &str = "Sign in with ChatGPT (API access — authorizes rally as an app)";
 /// Plugin storage key of the persistent `urn:uuid:` agent host id.
 pub const HOST_ID_KEY: &str = "chatgpt-agent-host-id";
 pub const INSTRUCTIONS: &str = "Complete authorization in your browser. This window will close automatically.";
