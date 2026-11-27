@@ -921,6 +921,7 @@ impl Engine {
             tool_output_max_lines: rally_config::fold::tool_output(entries).and_then(|t| t.max_lines).map(|v| v as usize),
             tool_output_max_bytes: rally_config::fold::tool_output(entries).and_then(|t| t.max_bytes).map(|v| v as usize),
             subagent_depth: Some(rally_config::fold::subagent_depth(entries)),
+            subagent_max_active: rally_config::fold::subagent_max_active(entries),
             shell: rally_config::fold::shell(entries).map(str::to_string),
             instructions_claude: rally_config::discovery::instructions_claude(),
             image_model: match rally_config::fold::image_generate(entries) {
@@ -1712,6 +1713,7 @@ impl Engine {
             tool_output_max_lines: rally_config::fold::tool_output(entries).and_then(|t| t.max_lines).map(|v| v as usize),
             tool_output_max_bytes: rally_config::fold::tool_output(entries).and_then(|t| t.max_bytes).map(|v| v as usize),
             subagent_depth: Some(rally_config::fold::subagent_depth(entries)),
+            subagent_max_active: rally_config::fold::subagent_max_active(entries),
             shell: rally_config::fold::shell(entries).map(str::to_string),
             instructions_claude: rally_config::discovery::instructions_claude(),
             ..Default::default()

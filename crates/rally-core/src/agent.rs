@@ -79,6 +79,21 @@ impl Agent {
     }
 }
 
+/// Whether `agent_id` may be spawned from a position held by `ancestors` — the
+/// caller's whole lineage, nearest first. Every ancestor must allow it: a grant on
+/// the parent does not imply a grant on the child.
+///
+/// A position no ancestor's rules mention is not a refusal: [`crate::permission::evaluate`]
+/// answers such a rule with [`Effect::Ask`], and the convention the rest of the tree
+/// filters by (`runner.rs`'s subagent list, `instructions.rs`) is `effect != Deny` — an
+/// ask is settled at spawn time by the permission layer, so it is not this function's
+/// call to refuse. Only an explicit deny refuses.
+pub fn spawn_allowed(ancestors: &[Agent], agent_id: &str) -> bool {
+    ancestors
+        .iter()
+        .all(|ancestor| crate::permission::evaluate("subagent", agent_id, &ancestor.permissions).effect != Effect::Deny)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Agents {
     pub items: IndexMap<String, Agent>,
@@ -204,4 +219,49 @@ pub const PLAN_LEAVE: &str = "<system-reminder>\nYou are NO LONGER in Plan mode.
 
 pub fn plan_enter() -> String {
     PLAN_ENTER.replace("${directory}", &plan_dir().display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An agent holding exactly `rules`.
+    fn agent(rules: Vec<PermissionRule>) -> Agent {
+        Agent { permissions: rules, ..Agent::default_for("test") }
+    }
+
+    #[test]
+    fn no_ancestors_allows_anything() {
+        assert!(spawn_allowed(&[], "review"));
+    }
+
+    #[test]
+    fn one_ancestor_denying_refuses() {
+        let ancestors = [agent(vec![rule("subagent", "review", Effect::Deny)])];
+        assert!(!spawn_allowed(&ancestors, "review"));
+    }
+
+    #[test]
+    fn one_denying_ancestor_is_enough() {
+        let ancestors = [
+            agent(vec![rule("subagent", "review", Effect::Allow)]),
+            agent(vec![rule("subagent", "review", Effect::Deny)]),
+        ];
+        assert!(!spawn_allowed(&ancestors, "review"));
+    }
+
+    #[test]
+    fn every_ancestor_allowing_allows() {
+        let ancestors = [
+            agent(vec![rule("subagent", "review", Effect::Allow)]),
+            agent(vec![rule("subagent", "*", Effect::Allow)]),
+        ];
+        assert!(spawn_allowed(&ancestors, "review"));
+    }
+
+    #[test]
+    fn a_rule_naming_another_agent_does_not_refuse_this_one() {
+        let ancestors = [agent(vec![rule("subagent", "review", Effect::Deny)])];
+        assert!(spawn_allowed(&ancestors, "explore"));
+    }
 }

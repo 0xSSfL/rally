@@ -192,7 +192,32 @@ impl ToolHost for CoreHost {
 
     async fn session_get(&self, session_id: &str) -> Result<SessionSummary, String> {
         let s = self.app.sessions.get(session_id).map_err(|e| e.to_string())?;
-        Ok(SessionSummary { id: s.id, parent_id: s.parent_id, agent: s.agent, model: s.model, directory: s.location.directory })
+        Ok(SessionSummary {
+            id: s.id,
+            parent_id: s.parent_id,
+            agent: s.agent,
+            model: s.model,
+            name: s.metadata.as_ref().and_then(|m| m.get("agentName")).and_then(|v| v.as_str()).map(str::to_string),
+            directory: s.location.directory,
+        })
+    }
+
+    /// The session's direct children that are still live (not archived). "Active" for the
+    /// subagent ceiling means exactly this: a child whose `time.archived` is unset.
+    async fn session_children(&self, session_id: &str) -> Result<Vec<SessionSummary>, String> {
+        let children = self.app.sessions.children(session_id).map_err(|e| e.to_string())?;
+        Ok(children
+            .into_iter()
+            .filter(|s| s.time.archived.is_none())
+            .map(|s| SessionSummary {
+                id: s.id,
+                parent_id: s.parent_id,
+                agent: s.agent,
+                model: s.model,
+                name: s.metadata.as_ref().and_then(|m| m.get("agentName")).and_then(|v| v.as_str()).map(str::to_string),
+                directory: s.location.directory,
+            })
+            .collect())
     }
 
     async fn session_create(
@@ -214,7 +239,14 @@ impl ToolHost for CoreHost {
             })
             .await
             .map_err(|e| e.to_string())?;
-        Ok(SessionSummary { id: s.id, parent_id: s.parent_id, agent: s.agent, model: s.model, directory: s.location.directory })
+        Ok(SessionSummary {
+            id: s.id,
+            parent_id: s.parent_id,
+            agent: s.agent,
+            model: s.model,
+            name: s.metadata.as_ref().and_then(|m| m.get("agentName")).and_then(|v| v.as_str()).map(str::to_string),
+            directory: s.location.directory,
+        })
     }
 
     async fn session_switch_agent(&self, session_id: &str, agent: &str) -> Result<(), String> {
@@ -270,6 +302,15 @@ impl ToolHost for CoreHost {
         self.app.sessions.rename(session_id, title).map_err(|e| e.to_string())
     }
 
+    /// `metadata.agentName`: the handle a control tool addresses this child by. The session's
+    /// existing metadata is read first so no other key is dropped.
+    async fn session_set_name(&self, session_id: &str, name: &str) -> Result<(), String> {
+        let session = self.app.sessions.get(session_id).map_err(|e| e.to_string())?;
+        let mut metadata = session.metadata.unwrap_or_default();
+        metadata.insert("agentName".into(), Value::String(name.into()));
+        self.app.sessions.set_metadata(session_id, metadata).map_err(|e| e.to_string())
+    }
+
     async fn session_move(&self, session_id: &str, directory: &str) -> Result<(), String> {
         let Some(mover) = self.app.session_mover.get() else { return Err("Session moves are not available".into()) };
         mover(session_id.to_string(), directory.to_string()).await
@@ -323,6 +364,39 @@ impl ToolHost for CoreHost {
     async fn subagent_running(&self, session_id: &str) -> bool {
         self.app.coordinator.get().is_some_and(|c| c.is_active(session_id))
             || self.app.jobs.get(session_id).is_some_and(|j| j.status == JobStatus::Running)
+    }
+
+    /// The lineage intersection: the caller's position and every ancestor's, resolved to the agent each
+    /// session runs, then [`crate::agent::spawn_allowed`].
+    ///
+    /// The caller itself is the nearest link — a `general` child denies `subagent: *` for its own
+    /// spawns, and that has to count. A link whose agent does not resolve is skipped: one session with a
+    /// stale agent id must not fail the whole check. Any error or an empty `agent_id` answers `true`,
+    /// because this is an *additional* refusal on top of the per-call permission check — it may add a
+    /// deny, never turn a working spawn into a hard failure.
+    async fn subagent_spawn_allowed(&self, session_id: &str, agent_id: &str) -> Result<bool, String> {
+        if agent_id.is_empty() {
+            return Ok(true);
+        }
+        let Some(engine) = self.engine.as_ref().and_then(std::sync::Weak::upgrade) else { return Ok(true) };
+        let mut ancestors: Vec<crate::agent::Agent> = Vec::new();
+        let mut next = Some(session_id.to_string());
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = next {
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            let Ok(session) = self.app.sessions.get(&id) else { return Ok(true) };
+            // The same lookup `title.rs` uses for a session's agents: its location, then the plugin set.
+            if let Ok(location) = engine.location(&session.location.directory).await {
+                let agents = self.app.plugins.agents(&location, &self.app.global.home).await;
+                if let Some(agent) = agents.select(session.agent.as_deref()) {
+                    ancestors.push(agent.clone());
+                }
+            }
+            next = session.parent_id;
+        }
+        Ok(crate::agent::spawn_allowed(&ancestors, agent_id))
     }
 
     async fn session_environment(&self, session_id: &str) -> Option<std::collections::HashMap<String, String>> {

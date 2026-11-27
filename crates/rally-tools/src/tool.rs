@@ -127,6 +127,8 @@ pub struct ToolConfig {
     pub formatter: crate::formatter::FormatterConfig,
     /// `experimental.subagent_depth`.
     pub subagent_depth: Option<u64>,
+    /// experimental.subagent_max_active.
+    pub subagent_max_active: Option<u64>,
     /// `shell` config.
     pub shell: Option<String>,
     /// `media.image.*`.
@@ -144,6 +146,7 @@ impl Default for ToolConfig {
             tool_output_max_bytes: None,
             formatter: crate::formatter::FormatterConfig::Disabled,
             subagent_depth: None,
+            subagent_max_active: None,
             shell: None,
             image: ImageLimits::default(),
             image_model: None,

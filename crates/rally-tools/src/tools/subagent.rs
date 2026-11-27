@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::subagent_backend::{Backend, Dispatch, IN_PROCESS, IN_PROCESS_FORK, Seed};
-use crate::host::JobRecovery;
+use crate::host::{JobRecovery, ToolHost};
 use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
 use crate::util::js;
 
@@ -70,10 +70,134 @@ struct Input {
     description: String,
     prompt: String,
     model: Option<String>,
+    /// The handle later control calls address this child by. Derived from `description` when omitted.
+    name: Option<String>,
     #[serde(rename = "sessionID")]
     session_id: Option<String>,
     #[serde(default)]
     context: Option<Context>,
+}
+
+/// The `name` pattern (`^[a-z][a-z0-9_-]{0,31}$`): a lowercase letter, then up to 31 more of
+/// lowercase letters, digits, `_` and `-`. Pure so the rule is testable without a host.
+fn valid_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() => {}
+        _ => return false,
+    }
+    s.len() <= 32 && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// The name a child gets when the model does not pass one: the description, lowercased, with every
+/// run of other characters collapsed to a single `-`, trimmed, and fitted to the pattern.
+///
+/// The `agent-` prefix for a description that does not start with a letter is applied **before**
+/// the truncation, so the result is always a valid [`valid_name`] — a 32-character name that starts
+/// with a digit would otherwise become 38 characters when prefixed.
+fn slug(description: &str) -> String {
+    let mut out = String::new();
+    let mut pending_dash = false;
+    for c in description.chars() {
+        if c.is_ascii_alphanumeric() {
+            if pending_dash && !out.is_empty() {
+                out.push('-');
+            }
+            pending_dash = false;
+            out.push(c.to_ascii_lowercase());
+        } else {
+            pending_dash = true;
+        }
+    }
+    if out.is_empty() {
+        return "agent".into();
+    }
+    if !out.starts_with(|c: char| c.is_ascii_lowercase()) {
+        out.insert_str(0, "agent-");
+    }
+    out.truncate(32);
+    out
+}
+
+/// `base`, or the first free `-2` … `-99` suffix of it. `None` when all 98 suffixed names are taken.
+///
+/// A suffixed name is fitted back to 32 characters by shortening the stem, so a suffixed name is
+/// still addressable by a later control call.
+fn unique_name(base: &str, taken: &[String]) -> Option<String> {
+    let free = |candidate: &str| !taken.iter().any(|t| t == candidate);
+    if free(base) {
+        return Some(base.to_string());
+    }
+    for n in 2..=99u32 {
+        let suffix = format!("-{n}");
+        let room = 32 - suffix.len();
+        let stem = &base[..room.min(base.len())];
+        let candidate = format!("{stem}{suffix}");
+        if free(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// The live sessions in `session_id`'s tree, excluding `session_id` itself.
+///
+/// `session_children` already drops archived children, so "active" and "live" are the same set.
+/// The walk goes to the root first — a caller can be anywhere in the tree — then breadth-first
+/// down, never counting the caller.
+async fn tree_size(host: &dyn ToolHost, session_id: &str) -> Result<u64, String> {
+    let mut root = session_id.to_string();
+    let mut seen = std::collections::HashSet::from([root.clone()]);
+    loop {
+        let session = host.session_get(&root).await?;
+        match session.parent_id {
+            // A host that reports a cycle must not hang the walk.
+            Some(parent) if seen.insert(parent.clone()) => root = parent,
+            _ => break,
+        }
+    }
+    let mut count = 0u64;
+    let mut visited = std::collections::HashSet::from([root.clone()]);
+    let mut queue = std::collections::VecDeque::from([root]);
+    while let Some(id) = queue.pop_front() {
+        for child in host.session_children(&id).await? {
+            if !visited.insert(child.id.clone()) {
+                continue;
+            }
+            if child.id != session_id {
+                count += 1;
+            }
+            queue.push_back(child.id);
+        }
+    }
+    Ok(count)
+}
+
+/// The name a **new** child is given: the model's, validated, or the description's slug, made unique
+/// among the caller's direct children.
+///
+/// The name is claimed by reading the siblings and then writing it once the child exists. Two
+/// simultaneous spawns with the same explicit name can therefore both pass this check and both take
+/// it; the next spawn sees the collision and suffixes. That is not atomic — the session store has no
+/// compare-and-set on metadata — and it is deliberate: a name is a handle, not a lock.
+async fn claim_name(host: &dyn ToolHost, session_id: &str, input: &Input) -> Result<String, ToolError> {
+    let base = match &input.name {
+        Some(name) if !valid_name(name) => {
+            return Err(ToolError::new(format!(
+                "Invalid subagent name \"{name}\". Use ^[a-z][a-z0-9_-]{{0,31}}$: a lowercase letter, then up to 31 lowercase letters, digits, \"_\" or \"-\"."
+            )));
+        }
+        Some(name) => name.clone(),
+        None => slug(&input.description),
+    };
+    // A host that cannot list children cannot prove a collision either; the default is no siblings.
+    let taken: Vec<String> =
+        host.session_children(session_id).await.unwrap_or_default().into_iter().filter_map(|c| c.name).collect();
+    unique_name(&base, &taken).ok_or_else(|| {
+        ToolError::new(format!(
+            "No free subagent name for \"{base}\": its siblings already use \"{base}\" and every suffix from -2 to -99. Pass a different name."
+        ))
+    })
 }
 
 /// What `execute` does about seeding. A pure decision, so the "a follow-up never re-seeds" rule is
@@ -200,6 +324,15 @@ impl Tool for SubagentTool {
         if agent.mode == "primary" {
             return Err(ToolError::new(format!("Agent {} cannot run as a subagent", input.agent)));
         }
+        // Lineage authority: a child may spawn an agent only if **every** ancestor allows it. The flat
+        // `assert` below is the enforcement at this position; this is the additional intersection, and a
+        // host that cannot answer defers (`unwrap_or(true)`) rather than breaking a working spawn.
+        if !host.subagent_spawn_allowed(&ctx.session_id, &agent.id).await.unwrap_or(true) {
+            return Err(ToolError::new(format!(
+                "Agent {} is not allowed by this session's lineage. A child cannot spawn an agent an ancestor denies.",
+                agent.id
+            )));
+        }
         super::assert(&ctx, "subagent", vec![agent.id.clone()], Some(vec![agent.id.clone()]), None)
             .await
             .map_err(super::perm(format!("Subagent denied: {}", agent.id)))?;
@@ -216,6 +349,25 @@ impl Tool for SubagentTool {
                 return Err(ToolError::new(format!("Session {} is not a child of the current session", existing.id)));
             }
         }
+        // The ceiling counts live sessions across the caller's whole tree. Only a new child grows it: a
+        // follow-up reuses a child already in the count, so refusing it at the cap would strand the team.
+        if existing.is_none() {
+            let limit = ctx.config.subagent_max_active.unwrap_or(8);
+            let active = tree_size(host.as_ref(), &ctx.session_id)
+                .await
+                .map_err(|m| ToolError::with_cause("Unable to count active subagents", ErrorCause::Error(m)))?;
+            if active >= limit {
+                return Err(ToolError::new(format!(
+                    "Subagent limit reached ({active} active of {limit}). Wait for a child to finish, or raise \"experimental.subagent_max_active\"."
+                )));
+            }
+        }
+        // A new child's name is claimed here, before it exists: a taken name suffixes rather than fails.
+        let name = match existing.is_none() {
+            true => Some(claim_name(host.as_ref(), &ctx.session_id, &input).await?),
+            // A follow-up keeps whatever name it was given; renaming it would break the handle the Lead holds.
+            false => None,
+        };
         let override_model = match &input.model {
             Some(m) => Some(self.resolve_model(&ctx, m).await?),
             None => None,
@@ -271,6 +423,14 @@ impl Tool for SubagentTool {
             Plan::Fresh | Plan::FollowUp => &IN_PROCESS,
         };
         let child = backend.dispatch(&ctx, dispatch).await?;
+        // The name is stored, not merely returned: it is the handle a later control call addresses this child
+        // by, and it rides on `session.created` as `metadata.agentName`. A metadata write that fails is not
+        // worth aborting a spawn that already exists — the child works, it is only harder to address.
+        if let Some(name) = &name {
+            if let Err(error) = host.session_set_name(&child.id, name).await {
+                tracing::warn!(%error, session = %child.id, name = %name, "could not record the subagent name");
+            }
+        }
         let recovery = JobRecovery::Subagent {
             parent_session_id: ctx.session_id.clone(),
             child_session_id: child.id.clone(),
@@ -545,5 +705,64 @@ mod tests {
         assert_eq!(context["default"], json!("fresh"));
         // Optional: adding it must not change the required set.
         assert_eq!(input["required"], json!(["agent", "description", "prompt"]));
+    }
+
+    #[test]
+    fn schema_declares_name() {
+        let (input, _) = crate::tool::schema_json(include_str!("../../schemas/subagent.json"));
+        assert_eq!(input["properties"]["name"]["type"], json!("string"));
+        assert_eq!(input["properties"]["name"]["pattern"], json!("^[a-z][a-z0-9_-]{0,31}$"));
+        assert_eq!(input["required"], json!(["agent", "description", "prompt"]), "`name` stays optional");
+    }
+
+    #[test]
+    fn names_match_the_pattern() {
+        for ok in ["a", "review", "review-2", "a_b", "a1", "x-9_y"] {
+            assert!(valid_name(ok), "{ok} should be valid");
+        }
+        let too_long = "a".repeat(33);
+        for bad in ["Review", "2review", "-x", too_long.as_str(), "has space", "", "_x", "a.b"] {
+            assert!(!valid_name(bad), "{bad:?} should be invalid");
+        }
+        // 32 is the longest accepted.
+        assert!(valid_name(&"a".repeat(32)));
+        assert!(!valid_name(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn names_slugify_the_description() {
+        assert_eq!(slug("Do the thing"), "do-the-thing");
+        assert_eq!(slug("a -- b"), "a-b", "a run of separators collapses to one dash");
+        assert_eq!(slug("  trim me  "), "trim-me", "leading and trailing separators are trimmed");
+        assert_eq!(slug("Fix /api/quote: rate limiting"), "fix-api-quote-rate-limiting");
+        // A description that does not start with a letter is prefixed, then fitted.
+        assert_eq!(slug("2 things"), "agent-2-things");
+        assert_eq!(slug("2".repeat(40).as_str()).len(), 32);
+        assert!(valid_name(&slug("2".repeat(40).as_str())), "the prefixed result is still valid");
+        assert_eq!(slug("!!!"), "agent");
+        assert_eq!(slug(""), "agent");
+        // Truncation never leaves a trailing dash that the pattern would reject (it would not), and
+        // never exceeds 32 characters.
+        assert_eq!(slug(&"word ".repeat(20)).len(), 32);
+        assert!(valid_name(&slug(&"word ".repeat(20))));
+    }
+
+    #[test]
+    fn names_suffix_on_collision() {
+        let taken = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(unique_name("a", &taken(&[])).as_deref(), Some("a"));
+        assert_eq!(unique_name("a", &taken(&["a"])).as_deref(), Some("a-2"));
+        assert_eq!(unique_name("a", &taken(&["a", "a-2"])).as_deref(), Some("a-3"));
+        // The suffix is fitted: the stem is shortened so the name stays within 32 characters.
+        let long = "a".repeat(32);
+        let suffixed = unique_name(&long, &taken(&[long.as_str()])).unwrap();
+        assert_eq!(suffixed.len(), 32);
+        assert!(suffixed.ends_with("-2"));
+        assert!(valid_name(&suffixed));
+        // Every suffix taken → None, not a panic and not an invalid name.
+        let all: Vec<String> = std::iter::once("a".to_string())
+            .chain((2..=99).map(|n| format!("a-{n}")))
+            .collect();
+        assert_eq!(unique_name("a", &all), None);
     }
 }

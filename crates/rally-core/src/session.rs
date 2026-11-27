@@ -81,6 +81,16 @@ impl Sessions {
         self.bus.db().session_get(id)?.ok_or_else(|| SessionError::NotFound(id.into()))
     }
 
+    /// A session's direct children, oldest first.
+    pub fn children(&self, session_id: &str) -> Result<Vec<SessionInfo>, SessionError> {
+        let ids: Vec<String> = self.bus.db().with(|c| {
+            let mut s = c.prepare("SELECT id FROM session_v2 WHERE parent_id = ? ORDER BY time_created, id")?;
+            let r = s.query_map([session_id], |r| r.get(0))?.collect();
+            r
+        })?;
+        ids.iter().map(|id| self.get(id)).collect()
+    }
+
     pub async fn create(&self, input: CreateInput) -> Result<SessionInfo, SessionError> {
         let id = input.id.clone().unwrap_or_else(rally_schema::id::session);
         if let Some(existing) = self.bus.db().session_get(&id)? {

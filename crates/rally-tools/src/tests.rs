@@ -35,6 +35,13 @@ struct MockHost {
     prompts: Mutex<Vec<(String, String, Option<bool>)>>,
     /// The session ids passed to `session_transcript`, in order.
     transcripts: Mutex<Vec<String>>,
+    /// `(session_id, name)` of every `session_set_name`.
+    names: Mutex<Vec<(String, String)>>,
+    /// The direct children `session_children` answers for any session.
+    children: Mutex<Vec<SessionSummary>>,
+    /// Whether `subagent_spawn_allowed` denies. `#[derive(Default)]` makes this false: a spawn is
+    /// allowed unless a test says otherwise, matching the trait's deferring default.
+    spawn_denied: Mutex<bool>,
 }
 
 /// The transcript `MockHost` serves for any session.
@@ -53,6 +60,7 @@ impl MockHost {
             parent_id,
             agent: Some(agent.to_string()),
             model: None,
+            name: None,
             directory: "/mock".to_string(),
         })
     }
@@ -143,6 +151,19 @@ impl ToolHost for MockHost {
     async fn session_transcript(&self, session_id: &str) -> Result<String, String> {
         self.transcripts.lock().push(session_id.to_string());
         Ok(TRANSCRIPT.to_string())
+    }
+
+    async fn session_children(&self, _session_id: &str) -> Result<Vec<SessionSummary>, String> {
+        Ok(self.children.lock().clone())
+    }
+
+    async fn session_set_name(&self, session_id: &str, name: &str) -> Result<(), String> {
+        self.names.lock().push((session_id.to_string(), name.to_string()));
+        Ok(())
+    }
+
+    async fn subagent_spawn_allowed(&self, _session_id: &str, _agent_id: &str) -> Result<bool, String> {
+        Ok(!*self.spawn_denied.lock())
     }
 
     /// `subagent` refuses a `primary` agent, so the mock's agents are subagents.
@@ -458,6 +479,113 @@ async fn subagent_hands_the_backend_the_old_arguments() {
         vec![("ses_child".to_string(), tools::subagent_backend::fresh("the task"), Some(false))],
         "the child is prompted with the fresh prefix and admitted without waking"
     );
+}
+
+// Phase B: names, the active-children ceiling, and lineage authority.
+#[tokio::test]
+async fn subagent_names_a_new_child_from_its_description() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let ctx = context(dir.path(), host.clone());
+    run(
+        &tools::subagent::SubagentTool,
+        json!({"agent": "general", "description": "do a thing", "prompt": "the task"}),
+        ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(*host.names.lock(), vec![("ses_child".to_string(), "do-a-thing".to_string())]);
+}
+
+#[tokio::test]
+async fn subagent_rejects_an_invalid_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let ctx = context(dir.path(), host.clone());
+    let err = run(
+        &tools::subagent::SubagentTool,
+        json!({"agent": "general", "description": "do a thing", "prompt": "the task", "name": "Review"}),
+        ctx,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("^[a-z][a-z0-9_-]{0,31}$"), "the error names the pattern: {}", err.message);
+    assert!(err.message.contains("\"Review\""), "the error names the offending value: {}", err.message);
+    assert!(host.created.lock().is_empty(), "an invalid name never creates a session");
+    assert!(host.names.lock().is_empty());
+}
+
+#[tokio::test]
+async fn subagent_rejects_a_duplicate_sibling_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let mut sibling = MockHost::session("ses_child").unwrap();
+    sibling.name = Some("scout".into());
+    *host.children.lock() = vec![sibling];
+    let ctx = context(dir.path(), host.clone());
+    run(
+        &tools::subagent::SubagentTool,
+        json!({"agent": "general", "description": "do a thing", "prompt": "the task", "name": "scout"}),
+        ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(*host.names.lock(), vec![("ses_child".to_string(), "scout-2".to_string())]);
+}
+
+#[tokio::test]
+async fn subagent_rejects_past_the_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    // One live child already under the caller, and the ceiling is 1.
+    *host.children.lock() = vec![MockHost::session("ses_child").unwrap()];
+    let mut ctx = context(dir.path(), host.clone());
+    ctx.config = Arc::new(ToolConfig { subagent_max_active: Some(1), ..ToolConfig::default() });
+    let err = run(
+        &tools::subagent::SubagentTool,
+        json!({"agent": "general", "description": "do a thing", "prompt": "the task"}),
+        ctx,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.message,
+        "Subagent limit reached (1 active of 1). Wait for a child to finish, or raise \"experimental.subagent_max_active\"."
+    );
+    assert!(host.created.lock().is_empty(), "a rejected spawn creates no session");
+}
+
+#[tokio::test]
+async fn subagent_refuses_an_agent_the_lineage_denies() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    *host.spawn_denied.lock() = true;
+    let ctx = context(dir.path(), host.clone());
+    let err = run(
+        &tools::subagent::SubagentTool,
+        json!({"agent": "general", "description": "do a thing", "prompt": "the task"}),
+        ctx,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("lineage"), "the error names the lineage: {}", err.message);
+    assert!(host.created.lock().is_empty(), "a lineage refusal creates no session");
+}
+
+#[tokio::test]
+async fn subagent_follow_up_keeps_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let ctx = context(dir.path(), host.clone());
+    run(
+        &tools::subagent::SubagentTool,
+        json!({"agent": "general", "description": "do a thing", "prompt": "the task", "sessionID": "ses_child", "name": "scout"}),
+        ctx,
+    )
+    .await
+    .unwrap();
+    assert!(host.names.lock().is_empty(), "a follow-up is never renamed");
+    assert!(host.created.lock().is_empty(), "a follow-up never creates a session");
 }
 
 // tool-skill.test.ts (2.3.0, #63623): the skill tool returns `{directory, content}`; the name is metadata.

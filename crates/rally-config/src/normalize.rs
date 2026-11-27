@@ -731,6 +731,12 @@ fn normalize_experimental(input: &Obj, encoded: &mut Obj, d: &mut Diags) {
                 {
                     result.insert("subagent_depth".into(), value);
                 }
+                if let Some(v) = e.get("subagent_max_active")
+                    && let Some(value) =
+                        decode_encoded_with(non_negative_int, v, p(&["experimental", "subagent_max_active"]), d)
+                {
+                    result.insert("subagent_max_active".into(), value);
+                }
                 if let Some(v) = e.get("location_idle_timeout")
                     && let Some(value) =
                         decode_encoded::<IdleTimeout>(v, p(&["experimental", "location_idle_timeout"]), d)
