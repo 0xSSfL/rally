@@ -289,6 +289,7 @@ impl App {
     /// Draw tabs (strip or rail) and return the remaining content area.
     pub fn draw_tabs_frame(&mut self, buf: &mut Buffer, area: Rect, t: &Theme) -> Rect {
         self.tab_hits.clear();
+        self.fleet_hits.clear();
         let delta = self.fx_step();
         if !self.tabs_available() {
             self.rail_fx.clear();
@@ -745,7 +746,29 @@ impl App {
             }
         }
         let hit = self.tab_hits.iter().find(|(r, _)| inside(r)).cloned();
-        let Some((rect, id)) = hit else { return false };
+        let Some((rect, id)) = hit else {
+            // Nothing with a tab id under the pointer. A fleet rail row that has none — a remote
+            // chat, whose id belongs to another server, or an environment — is still a row `enter`
+            // acts on, so a left click takes the same path: move the rail's cursor to it and run
+            // `fleet_switch`, which switches the environment *and* opens the chat in one action.
+            // Never `Route::Session`: a remote id would show the wrong session, or nothing.
+            //
+            // Only the left button is consumed; a wheel or a right click over the rail keeps
+            // whatever it did before.
+            let Some(n) = self.fleet_hits.iter().find(|(r, _)| inside(r)).map(|(_, n)| *n) else { return false };
+            match kind {
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.fleet.selected = n;
+                    self.fleet_switch();
+                }
+                // Swallowed so a press on a rail row does not start a transcript selection
+                // underneath it; the action itself happens on release, like a tab.
+                MouseEventKind::Down(MouseButton::Left) => {}
+                _ => return false,
+            }
+            self.dirty = true;
+            return true;
+        };
         match kind {
             MouseEventKind::Down(MouseButton::Right) => {
                 if id.as_deref() != Some("__search__") {
