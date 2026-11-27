@@ -336,6 +336,12 @@ pub struct App {
     pub focused: Option<bool>,
     pub prompt_rect: Rect,
     pub transcript_rect: Rect,
+    /// The session's content area after the rail (what `draw_session` receives): the selection
+    /// uses it to tell the rail from the chat. Empty on non-session routes.
+    pub session_rect: Rect,
+    /// Where the session sidebar was drawn this frame, so a chat drag stops at it. Empty when the
+    /// sidebar is not on screen.
+    pub sidebar_rect: Rect,
     pub transcript_lines: usize,
     pub frame: u64,
     pub dirty: bool,
@@ -518,6 +524,8 @@ impl App {
             focused: None,
             prompt_rect: Rect::default(),
             transcript_rect: Rect::default(),
+            session_rect: Rect::default(),
+            sidebar_rect: Rect::default(),
             transcript_lines: 0,
             frame: 0,
             dirty: true,

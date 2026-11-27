@@ -762,6 +762,20 @@ impl App {
             f.text.push_str(text);
             return;
         }
+        // A focused terminal pane is its own space: the paste is typed into the program, never into
+        // the chat composer the pane sits beside. Same guard as `terminal_key`, so keys and paste
+        // cannot disagree about who owns the input. `paste_files` is the composer's business: a path
+        // pasted into a program stays a path, and the text is otherwise byte-faithful.
+        if self.terminal_focused() {
+            let normalized = crate::util::locale::strip_ansi(text).replace("\r\n", "\n").replace('\r', "\n");
+            let Some(pty) = self.terminal_visible() else { return };
+            let bracketed = self.terminal_states.get(&pty).is_some_and(|st| st.parser.screen().bracketed_paste());
+            let payload = super::terminal::paste_payload(&normalized, bracketed);
+            if let Some(st) = self.terminal_states.get_mut(&pty) {
+                st.input(&payload);
+            }
+            return;
+        }
         if !self.prompt_active() {
             return;
         }

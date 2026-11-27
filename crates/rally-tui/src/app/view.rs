@@ -46,6 +46,10 @@ impl App {
         self.hits.clear();
         self.dialog_hits.clear();
         self.dialog_rect = None;
+        // A route change must not leave the previous frame's panes behind: a stale rect would clamp
+        // a drag to a region that is no longer on screen.
+        self.session_rect = Rect::default();
+        self.sidebar_rect = Rect::default();
         let t = self.theme().clone();
         let buf = f.buffer_mut();
         fill(buf, area, t.background.base.tui_or_reset());
@@ -676,6 +680,7 @@ impl App {
     // ---- session -----------------------------------------------------------
 
     fn draw_session(&mut self, buf: &mut Buffer, area: Rect, t: &Theme, sid: &str, cursor: &mut Option<(u16, u16)>) {
+        self.session_rect = area;
         let wide = area.width > 120;
         let sidebar = self.sidebar_visible();
         let mut pane = area;
@@ -919,6 +924,7 @@ impl App {
     }
 
     fn draw_sidebar(&mut self, buf: &mut Buffer, area: Rect, t: &Theme, sid: &str) {
+        self.sidebar_rect = area;
         let bg = t.background.raised.base.tui();
         fill(buf, area, bg);
         let inner = Rect::new(area.x + 2, area.y + 1, area.width.saturating_sub(4), area.height.saturating_sub(2));

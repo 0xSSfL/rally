@@ -125,6 +125,22 @@ impl TermState {
     }
 }
 
+/// The payload a paste of `text` sends into the pane. `bracketed_paste` is the program's own
+/// request (`\x1b[?2004h`, tracked by the vt100 parser): it must get the markers, and a program that
+/// never asked must not see them, so the wrappers are added only when it did ask. The text is
+/// otherwise byte-faithful — no path-to-chip handling, no newline collapsing.
+pub fn paste_payload(text: &str, bracketed_paste: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + 12);
+    if bracketed_paste {
+        out.extend_from_slice(b"\x1b[200~");
+    }
+    out.extend_from_slice(text.as_bytes());
+    if bracketed_paste {
+        out.extend_from_slice(b"\x1b[201~");
+    }
+    out
+}
+
 /// Encode a key stroke as terminal input bytes (xterm).
 pub fn encode_key(s: &Stroke) -> Option<Vec<u8>> {
     let mut out = Vec::new();
@@ -467,12 +483,25 @@ impl App {
         render_screen(buf, inner, st.parser.screen(), t, dark, focused)
     }
 
+    /// A visible terminal owns the keyboard: focused, and nothing modal sits above it. Keys
+    /// (`terminal_key`) and paste both ask this, so they cannot disagree about who owns the input.
+    pub fn terminal_focused(&self) -> bool {
+        self.right_focus && self.dialogs.is_empty() && self.terminal_visible().is_some()
+    }
+
     /// Forward a key to the focused terminal; false when not applicable.
+    ///
+    /// A focused pane owns every key, the leader included: the pane is a separate space the user
+    /// focused on purpose, and a leader that silently swallowed `ctrl+x` (a key lots of programs use
+    /// themselves) would make it unusable. The trade-off is that `<leader>q` and the other leader
+    /// bindings stop firing while the terminal has focus — focus the chat first to use them. A
+    /// half-typed leader sequence still finishes in the app (`pending_keys`), so its first key is
+    /// never typed into the pane.
     pub fn terminal_key(&mut self, s: &Stroke) -> bool {
-        if !self.right_focus || self.terminal_visible().is_none() {
+        if !self.terminal_focused() {
             return false;
         }
-        if self.keybinds.is_leader(s) || !self.pending_keys.is_empty() {
+        if !self.pending_keys.is_empty() {
             return false;
         }
         let Some(pty) = self.terminal_visible() else { return false };
@@ -584,6 +613,99 @@ mod tests {
         let mut s = Stroke::key("x");
         s.meta = true;
         assert_eq!(encode_key(&s), Some(b"\x1bx".to_vec()));
+        // `ctrl+x` is rally's leader, and in the pane it is just `^X`: the pane owns every key.
+        assert_eq!(encode_key(&Stroke::ctrl("x")), Some(b"\x18".to_vec()));
+        // The escape path into the pane is untouched by that.
+        assert_eq!(encode_key(&Stroke::key("escape")), Some(b"\x1b".to_vec()));
+    }
+
+    // ---- a focused terminal is its own space: paste and the leader ------------------------------
+
+    /// An app with a session and one selected, focused terminal. Without a tokio runtime the
+    /// attachment stops after inserting the state, so `pending` queues what would be sent.
+    fn terminal_app() -> App {
+        let mut a = super::super::tests::app();
+        let sid = super::super::tests::session(&mut a);
+        a.terminal_open = true;
+        a.terminal_lists.insert(sid.clone(), vec![serde_json::json!({"id": "pty_1", "title": "Terminal", "sessionID": sid})]);
+        a.select_terminal(&sid, Some("pty_1"));
+        assert!(a.right_focus && a.terminal_focused());
+        a
+    }
+
+    fn sent(a: &App) -> Vec<u8> {
+        a.terminal_states["pty_1"].pending.last().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_paste_payload_wraps_only_when_the_program_asked() {
+        assert_eq!(paste_payload("hello", false), b"hello".to_vec());
+        assert_eq!(paste_payload("hello", true), b"\x1b[200~hello\x1b[201~".to_vec());
+        // Byte-faithful otherwise: newlines are kept, not collapsed.
+        assert_eq!(paste_payload("a\nb", false), b"a\nb".to_vec());
+    }
+
+    #[test]
+    fn a_paste_with_the_terminal_focused_goes_to_the_pane_not_the_composer() {
+        let mut a = terminal_app();
+        a.paste("hello");
+        assert_eq!(a.editor.text, "", "the composer must stay untouched");
+        assert_eq!(sent(&a), b"hello".to_vec());
+    }
+
+    #[test]
+    fn a_focused_terminal_gets_the_bracketed_paste_it_asked_for() {
+        let mut a = terminal_app();
+        a.paste("hi");
+        assert_eq!(sent(&a), b"hi".to_vec(), "no wrappers until the program asks");
+        a.terminal_states.get_mut("pty_1").unwrap().process(b"\x1b[?2004h");
+        assert!(a.terminal_states["pty_1"].parser.screen().bracketed_paste());
+        a.paste("hi");
+        assert_eq!(sent(&a), b"\x1b[200~hi\x1b[201~".to_vec());
+        a.terminal_states.get_mut("pty_1").unwrap().process(b"\x1b[?2004l");
+        a.paste("hi");
+        assert_eq!(sent(&a), b"hi".to_vec(), "and it stops asking");
+    }
+
+    #[test]
+    fn a_paste_without_the_terminal_focused_still_reaches_the_composer() {
+        let mut a = terminal_app();
+        a.right_focus = false;
+        a.paste("hello");
+        assert!(a.editor.text.contains("hello"), "got {:?}", a.editor.text);
+    }
+
+    #[test]
+    fn a_dialog_over_a_focused_terminal_still_takes_the_paste() {
+        use crate::ui::dialog::{Body, Dialog, PromptDialog};
+        let mut a = terminal_app();
+        a.dialogs.push(Dialog::new("test", Body::Prompt(PromptDialog::new("Name", "", ""))));
+        a.paste("hello");
+        assert!(a.terminal_states["pty_1"].pending.is_empty(), "the pane is behind the dialog");
+        let Some(Body::Prompt(p)) = a.dialogs.last().map(|d| &d.body) else { panic!("prompt dialog") };
+        assert_eq!(p.value, "hello");
+    }
+
+    #[test]
+    fn ctrl_x_reaches_the_focused_terminal_instead_of_the_leader() {
+        let mut a = terminal_app();
+        let x = Stroke::ctrl("x");
+        assert!(a.keybinds.is_leader(&x), "the default leader is the key under test");
+        assert!(a.terminal_key(&x), "the leader no longer short-circuits the pane");
+        assert_eq!(sent(&a), b"\x18".to_vec());
+        // `escape` still reaches the pane too.
+        assert!(a.terminal_key(&Stroke::key("escape")));
+        assert_eq!(sent(&a), b"\x1b".to_vec());
+    }
+
+    #[test]
+    fn ctrl_x_without_the_terminal_focused_is_still_the_leader() {
+        let mut a = terminal_app();
+        a.right_focus = false;
+        assert!(!a.terminal_key(&Stroke::ctrl("x")));
+        a.on_key(Stroke::ctrl("x"));
+        assert_eq!(a.pending_keys, vec![Stroke::ctrl("x")], "the leader sequence starts");
+        assert!(a.terminal_states["pty_1"].pending.is_empty());
     }
 
     /// vt100 0.15 panics on these ordinary sequences after a resize (wrapped wide characters then
