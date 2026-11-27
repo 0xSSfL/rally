@@ -97,7 +97,7 @@ Both are still reachable through `ctrl+x e`, which lists every device with its
 status (that is the switching surface, and the one place a machine's `offline` /
 `too old` reason is shown). With nothing live anywhere the rail keeps its
 headings and shows one muted hint instead of looking broken.
-`alt+1…9` numbers the chats exactly as they are drawn, so hiding a machine
+`ctrl+tab` walks the chats exactly as they are drawn, so hiding a machine
 renumbers them. `enter` on a remote chat in the rail uses the same switch path.
 The switch adopts a directory the target machine reported (the chat being
 entered, else its newest chat, else the server's default location), so later
@@ -119,7 +119,7 @@ Keys (keyboard only, no mouse):
 | `up` / `down` or `j` / `k` | move the picker selection |
 | `enter` | switch the environment to the selected machine (current row just closes) |
 | `esc` | dismiss the picker without switching |
-| `alt+1` … `alt+9` | jump to active chat 1–9 on any machine |
+| `ctrl+tab` / `ctrl+shift+tab` | next / previous active chat in the rail, any machine (wraps) |
 | `ctrl+x shift+e` / `R` | refresh the fleet |
 | `up` / `down` or `j` / `k` (rail) | move the rail's chat selection |
 | `enter` (rail) | open a local chat, or switch to a remote chat's machine |
@@ -128,12 +128,14 @@ Keys (keyboard only, no mouse):
 | `A` | always-approve it |
 | `r` | reject |
 
-`alt+1…9` number the rail's active chats top to bottom, across every machine, and
-jump straight to the one you name — the keyboard twin of pointing at a rail row
-without moving the cursor there first. A local chat opens in place, a remote one
-switches to its machine. A number past the list, or a machine with no switch path,
-is a toast rather than a silent no-op. `alt+N` and not `ctrl+N`: `ctrl+1…9`
-already select local tabs, and the rail needs tabs on.
+`ctrl+tab` / `ctrl+shift+tab` walk the rail's active chats top to bottom, across
+every machine, wrapping at both ends. A local chat opens in place, a remote one
+switches to its machine. A machine with no switch path, or an empty rail, is a
+toast rather than a silent no-op. `ctrl+tab` used to cycle the open *tabs*
+(`session.tab.next`), a different list; it now walks the rail, because that is
+what the panel draws and the only way to reach a chat on another machine. The
+trade-off is that cycling open tabs has no key — those two commands are `none`
+and live in the palette, while `ctrl+1…9` / `ctrl+x 1…0` still select a tab.
 
 ## Wire contract (frozen — both sides build against this)
 

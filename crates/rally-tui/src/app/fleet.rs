@@ -843,8 +843,9 @@ impl App {
         self.dirty = true;
     }
 
-    /// Keep the rail's cursor on the active session. `ctrl+tab` and the tab-select keys change the
-    /// route directly; without this the panel keeps highlighting the previous chat.
+    /// Keep the rail's cursor on the active session. `ctrl+tab`, `ctrl+1…9` and the rail's own
+    /// `enter` change the route directly; without this the panel keeps highlighting the previous
+    /// chat.
     ///
     /// The rail can also shrink under the cursor: the chat it was on may have just finished and been
     /// read, so it is no longer a row. `selected` is clamped to the last selectable row — the same
@@ -931,47 +932,92 @@ impl App {
         }
     }
 
-    /// `alt+1…9`: jump straight to the Nth *active* chat on any machine — the same list the rail
-    /// draws, numbered top to bottom. It is the keyboard twin of the rail: where `enter` needs the
-    /// cursor moved to a row first, this names the chat directly.
-    ///
-    /// A local chat opens as a session. A remote chat needs a network path: if there is one the
-    /// switch runs (and the chat is entered once its machine's session list arrives); if there is
-    /// none the app says so instead of pretending it moved. Everything it cannot do — no fleet
-    /// source, a number past the list, an unreachable machine — is a toast, never a silent no-op
-    /// and never a route to an id that belongs to another server.
-    pub fn fleet_jump(&mut self, n: usize) -> bool {
-        if !self.fleet_enabled() {
-            self.toast(Toast::new("info", "The fleet rail is off (tabs.fleet in cli.json)"));
-            return false;
-        }
+    /// The rail's chat rows in draw order, with the groups they index into. The numbered list
+    /// [`App::fleet_jump`] counts and the order [`App::fleet_cycle`] walks are the same one, so
+    /// both take it from here instead of each deriving it and drifting apart.
+    fn rail_chats(&self) -> (Vec<MachineGroup>, Vec<(usize, usize)>) {
         let groups = self.fleet_groups();
         let rows = fleet_rows(&groups);
-        // The numbered list is the rail's chat rows in draw order: exactly what a reader counts
-        // when they look at the rail.
-        let chats: Vec<(usize, usize)> = chat_rows(&rows).into_iter().filter_map(|i| match rows[i] {
-            FleetRow::Chat(g, c) => Some((g, c)),
-            _ => None,
-        }).collect();
-        let Some(&(g, c)) = chats.get(n.saturating_sub(1)) else {
-            self.toast(Toast::new("info", format!("No active chat {n} in the fleet")));
-            return false;
-        };
+        let chats = chat_rows(&rows)
+            .into_iter()
+            .filter_map(|i| match rows[i] {
+                FleetRow::Chat(g, c) => Some((g, c)),
+                _ => None,
+            })
+            .collect();
+        (groups, chats)
+    }
+
+    /// Open one rail chat. A local chat becomes the session route; a remote one moves the client
+    /// through `apply_switch`, which reports its own failures — the only case worth naming here is
+    /// the missing hook, where nothing can carry us to that machine. Shared by
+    /// [`App::fleet_jump`] and [`App::fleet_cycle`] so the two cannot disagree about what opening
+    /// a chat means, or what a failure says.
+    fn open_rail_chat(&mut self, groups: &[MachineGroup], g: usize, c: usize) -> bool {
         let chat = groups[g].chats[c].clone();
         if chat.machine.is_none() {
             self.navigate(Route::Session(chat.id.clone()));
             return true;
         }
         let machine = groups[g].machine.clone();
-        // `apply_switch` is the one path that moves the client. It reports its own failures; the
-        // only case worth naming here is the missing hook, where it opens the read-only summary
-        // instead of switching.
         if self.opts.switch_env.is_none() {
             self.toast(Toast::new("warning", format!("{} cannot be reached from here", machine.name)));
             return false;
         }
         self.apply_switch(&machine, Some(&chat));
         true
+    }
+
+    /// Jump straight to the Nth *active* chat on any machine — the same list the rail draws,
+    /// numbered top to bottom. It is the keyboard twin of the rail: where `enter` needs the cursor
+    /// moved to a row first, this names the chat directly.
+    ///
+    /// No key reaches this any more: `ctrl+tab` cycles the rail ([`App::fleet_cycle`]) and the
+    /// `alt+N` family is gone. It stays as a command so a number can still name a chat from the
+    /// palette path and the tests, and so the numbering keeps one owner. Everything it cannot do —
+    /// no fleet source, a number past the list, an unreachable machine — is a toast, never a
+    /// silent no-op and never a route to an id that belongs to another server.
+    pub fn fleet_jump(&mut self, n: usize) -> bool {
+        if !self.fleet_enabled() {
+            self.toast(Toast::new("info", "The fleet rail is off (tabs.fleet in cli.json)"));
+            return false;
+        }
+        let (groups, chats) = self.rail_chats();
+        let Some(&(g, c)) = chats.get(n.saturating_sub(1)) else {
+            self.toast(Toast::new("info", format!("No active chat {n} in the fleet")));
+            return false;
+        };
+        self.open_rail_chat(&groups, g, c)
+    }
+
+    /// `ctrl+tab` / `ctrl+shift+tab`: walk the rail's active chats by `delta`, wrapping at both
+    /// ends. It is a cycle, so past the last chat comes the first and behind the first comes the
+    /// last.
+    ///
+    /// The position is the one [`App::sync_fleet_selection`] keeps the cursor on: the open session
+    /// matched against the chat rows. A session that is not on the rail (Home, or a chat that
+    /// finished and was read) has no position to move from, so forward starts at the first chat and
+    /// backward at the last — the same choice a reader makes pressing the key on an empty screen.
+    pub fn fleet_cycle(&mut self, delta: isize) -> bool {
+        if !self.fleet_enabled() {
+            self.toast(Toast::new("info", "The fleet rail is off (tabs.fleet in cli.json)"));
+            return false;
+        }
+        let (groups, chats) = self.rail_chats();
+        if chats.is_empty() {
+            self.toast(Toast::new("info", "No active chats in the fleet"));
+            return false;
+        }
+        let open = self.session_id().map(|s| self.store.root(s));
+        let at = open.and_then(|id| chats.iter().position(|&(g, c)| groups[g].chats[c].id == id));
+        let n = chats.len() as isize;
+        let next = match at {
+            Some(i) => (i as isize + delta).rem_euclid(n),
+            None if delta < 0 => n - 1,
+            None => 0,
+        };
+        let (g, c) = chats[next as usize];
+        self.open_rail_chat(&groups, g, c)
     }
 
     /// Open the centered environment picker (`ctrl+x e`). Every machine in the fleet snapshot is
@@ -1273,8 +1319,8 @@ impl App {
                 // Then put back what the environment we are entering remembers. A first visit has
                 // nothing saved and stays on Home, which is what `clear_switched_state` left.
                 self.restore_workspace(&key);
-                // An explicitly requested chat (the rail's `enter`, `alt+N`) wins over the one the
-                // workspace remembered: open it once this machine's session list confirms it.
+                // An explicitly requested chat (the rail's `enter`, `ctrl+tab`) wins over the one
+                // the workspace remembered: open it once this machine's session list confirms it.
                 if let Some(chat) = chat {
                     self.fleet.restore_open = Some(chat.id.clone());
                 }

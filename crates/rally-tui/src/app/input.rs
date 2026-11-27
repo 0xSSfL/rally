@@ -34,6 +34,8 @@ pub(super) const GLOBAL: &[&str] = &[
     "session.tab.reopen",
     "fleet.focus",
     "fleet.refresh",
+    "fleet.next",
+    "fleet.previous",
     "session.page.up",
     "session.page.down",
     "session.line.up",
@@ -342,11 +344,6 @@ impl App {
             for i in 1..=9 {
                 ids.push(Box::leak(format!("session.quick_switch.{i}").into_boxed_str()));
             }
-            // `alt+N`: the Nth active chat on any machine (`fleet.jump.N`). Synthesized like the
-            // tab-select family, so the nine ids need no registry of their own.
-            for i in 1..=9 {
-                ids.push(Box::leak(format!("fleet.jump.{i}").into_boxed_str()));
-            }
             if self.prompt_active() {
                 ids.extend_from_slice(INPUT);
             }
@@ -546,7 +543,6 @@ impl App {
             }
             _ if id.starts_with("session.tab.select.") => self.config.tabs_enabled() && self.run_command(id, None),
             _ if id.starts_with("session.quick_switch.") => !self.config.tabs_enabled() && self.run_command(id, None),
-            _ if id.starts_with("fleet.jump.") => self.run_command(id, None),
             _ => self.run_command(id, None),
         }
     }

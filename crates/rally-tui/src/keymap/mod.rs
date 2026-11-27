@@ -563,7 +563,8 @@ mod tests {
         let kb = Keybinds::new(None, 2000, true);
         assert_eq!(kb.shortcut("session.new"), "ctrl+x n");
         assert_eq!(kb.shortcut("app.exit"), "ctrl+c");
-        assert_eq!(kb.shortcut_all("session.tab.next"), "ctrl+tab");
+        assert_eq!(kb.shortcut_all("session.tab.next"), "");
+        assert_eq!(kb.shortcut_all("fleet.next"), "ctrl+tab");
         assert_eq!(kb.shortcut("prompt.queue"), "ctrl+x enter");
         assert_eq!(kb.shortcut("session.page.up"), "pgup");
         assert_eq!(kb.shortcut("agent.cycle"), "shift+tab");
@@ -593,10 +594,10 @@ mod tests {
         assert_eq!(kb.match_command("diff.help", &[ev]), Match::Full);
         let ev = stroke_from_event(&KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT)).unwrap();
         assert_eq!(kb.match_command("diff.last", &[ev]), Match::Full);
-        // 245 upstream definitions plus the two the fleet rail adds (`fleet.focus`, `fleet.refresh`),
-        // `session.import` (rally's import picker), `provider.add` (a custom provider in one key),
-        // `copy.mode` (keyboard copy mode) and the nine `fleet.jump.N` (`alt+1…9`, an active chat on
-        // any machine).
-        assert_eq!(defs::DEFINITIONS.len(), 259);
+        // 245 upstream definitions plus the four the fleet rail adds (`fleet.focus`, `fleet.refresh`,
+        // `fleet.next`, `fleet.previous`), `session.import` (rally's import picker), `provider.add`
+        // (a custom provider in one key) and `copy.mode` (keyboard copy mode). The nine
+        // `fleet.jump.N` (`alt+1…9`) are gone: `ctrl+tab` cycles the rail instead.
+        assert_eq!(defs::DEFINITIONS.len(), 252);
     }
 }

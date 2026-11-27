@@ -1340,7 +1340,7 @@ fn a_scrolled_rail_that_shrinks_pulls_its_offset_back_into_view() {
 }
 
 #[test]
-fn alt_n_renumbers_after_an_environment_drops_off() {
+fn fleet_jump_renumbers_after_an_environment_drops_off() {
     // The numbered list is the rail's chat rows in draw order. When the first machine disappears,
     // chat 2 must be the *next drawn* chat, not a stale index into the old groups.
     let mut a = seeded();
@@ -1931,10 +1931,12 @@ fn a_draft_typed_but_never_sent_survives_a_switch() {
     assert_eq!(a.editor.info().text, "typed but not sent", "the prompt is back in the editor");
 }
 
-// ---- item 10: alt+N jumps to an active chat on any machine -----------------
+// ---- item 10: `fleet_jump` opens the Nth active chat on any machine ---------
+// No key reaches it since `alt+N` was removed; `ctrl+tab` cycles instead. The command stays, so
+// its numbering keeps a test.
 
 #[test]
-fn alt_n_jumps_to_the_nth_active_chat_across_machines() {
+fn fleet_jump_opens_the_nth_active_chat_across_machines() {
     let (mut a, _) = switcher();
     // A running local chat, so it stays on the rail after the first jump: jumping to a chat makes
     // it the current session, and a read chat is history on the live rail.
@@ -1954,7 +1956,7 @@ fn alt_n_jumps_to_the_nth_active_chat_across_machines() {
 }
 
 #[test]
-fn alt_n_past_the_list_is_a_toast_not_a_crash() {
+fn fleet_jump_past_the_list_is_a_toast_not_a_crash() {
     let (mut a, _) = switcher();
     let chats = a.fleet_groups().iter().map(|g| g.chats.len()).sum::<usize>();
     assert!(!a.run_command("fleet.jump.9", None), "there is no ninth active chat");
@@ -1965,7 +1967,7 @@ fn alt_n_past_the_list_is_a_toast_not_a_crash() {
 }
 
 #[test]
-fn alt_n_says_so_when_the_fleet_rail_is_off() {
+fn fleet_jump_says_so_when_the_fleet_rail_is_off() {
     let mut a = app();
     a.config = crate::config::Config::from_value(json!({ "tabs": { "mode": "on", "fleet": false } }));
     assert!(!a.run_command("fleet.jump.1", None));
@@ -1974,7 +1976,7 @@ fn alt_n_says_so_when_the_fleet_rail_is_off() {
 }
 
 #[test]
-fn alt_n_to_an_unreachable_machine_says_so_and_does_not_switch() {
+fn fleet_jump_to_an_unreachable_machine_says_so_and_does_not_switch() {
     let mut a = seeded();
     // No switch hook: the machine cannot be entered from here.
     assert!(a.opts.switch_env.is_none());
@@ -1992,17 +1994,151 @@ fn alt_n_to_an_unreachable_machine_says_so_and_does_not_switch() {
 }
 
 #[test]
-fn the_jump_keys_are_alt_digits_so_they_never_shadow_local_tabs() {
-    // `ctrl+1…9` are `session.tab.select.N`; the fleet rail needs tabs on, so a second `ctrl+N`
-    // family would shadow them in the only configuration that can show the rail. `alt+N` is free.
+fn ctrl_tab_cycles_the_rail_and_alt_digits_are_gone() {
+    // The arrangement this area exists to document: `ctrl+tab` walks the rail's active chats (every
+    // machine), and it is no longer the tab list — cycling open tabs has no keystroke at all, which
+    // is the deliberate trade-off. `alt+N` is gone entirely, and `ctrl+1…9` still select a tab.
     let kb = Keybinds::new(None, 2000, true);
+    assert_eq!(kb.shortcut_all("fleet.next"), "ctrl+tab");
+    assert_eq!(kb.shortcut_all("fleet.previous"), "ctrl+shift+tab");
+    assert_eq!(kb.shortcut_all("session.tab.next"), "", "the tab cycle gave the key up");
+    assert_eq!(kb.shortcut_all("session.tab.previous"), "");
+    // The old owner does not answer to it, and the new one does.
+    let tab = Stroke { ctrl: true, ..Stroke::key("tab") };
+    assert_eq!(kb.match_command("session.tab.next", &[tab.clone()]), crate::keymap::Match::None);
+    assert_eq!(kb.match_command("fleet.next", &[tab]), crate::keymap::Match::Full);
+    // No `alt+N` definition survives, so the key resolves to nothing at all.
     for n in 1..=9 {
-        assert_eq!(kb.shortcut(&format!("fleet.jump.{n}")), format!("alt+{n}"));
-        assert_eq!(kb.match_command(&format!("fleet.jump.{n}"), &[Stroke { meta: true, ..Stroke::key(&n.to_string()) }]), crate::keymap::Match::Full);
+        let id = format!("fleet.jump.{n}");
+        assert!(kb.get(&id).is_empty(), "{id} still has a binding");
+        assert_eq!(kb.shortcut(&id), "");
+        assert_eq!(kb.match_command(&id, &[Stroke { meta: true, ..Stroke::key(&n.to_string()) }]), crate::keymap::Match::None);
         // And the tab keys still belong to the tabs.
         assert_eq!(kb.shortcut(&format!("session.tab.select.{n}")), format!("ctrl+x {n}"));
         assert_eq!(kb.shortcut_all(&format!("session.tab.select.{n}")), format!("ctrl+x {n}, ctrl+{n}"));
     }
+}
+
+// ---- `ctrl+tab` cycles the rail's active chats ------------------------------
+
+/// Three live local chats, the first one open. Each reports a running turn (`busy > idle`), so it
+/// stays on the active-only rail whichever one the cycle opens.
+///
+/// The open tabs are deliberately in an order the rail does not use (`[c, b, a]` against the rail's
+/// newest-first `a, b, c`): a key that walked `tabs` instead of the rail would land somewhere else,
+/// so the cycle tests below cannot pass by following the wrong list.
+fn three_local_chats() -> App {
+    let mut a = fleet_app();
+    a.size = (120, 30);
+    for (id, title, updated) in [("ses_a", "First chat", 30), ("ses_b", "Second chat", 20), ("ses_c", "Third chat", 10)] {
+        a.store.remember(SessionInfo {
+            id: id.into(),
+            title: Some(title.into()),
+            time: SessionTime { updated, idle: Some(updated), busy: Some(updated + 1), ..Default::default() },
+            ..Default::default()
+        });
+    }
+    a.tabs = vec!["ses_c".into(), "ses_b".into(), "ses_a".into()];
+    a.route = Route::Session("ses_a".into());
+    a
+}
+
+fn ctrl_tab() -> Stroke {
+    Stroke { ctrl: true, ..Stroke::key("tab") }
+}
+
+fn ctrl_shift_tab() -> Stroke {
+    Stroke { ctrl: true, shift: true, ..Stroke::key("tab") }
+}
+
+#[test]
+fn ctrl_tab_walks_the_rail_chats_in_order_and_wraps() {
+    let mut a = three_local_chats();
+    assert_eq!(chat_rows(&fleet_rows(&a.fleet_groups())).len(), 3);
+    // Driven through `on_key`, so the binding itself is what moves, not just `fleet_cycle`.
+    for expected in ["ses_b", "ses_c", "ses_a"] {
+        a.on_key(ctrl_tab());
+        assert_eq!(a.route, Route::Session(expected.into()), "past the last chat comes the first");
+    }
+}
+
+#[test]
+fn ctrl_shift_tab_from_the_first_chat_wraps_to_the_last() {
+    let mut a = three_local_chats();
+    a.on_key(ctrl_shift_tab());
+    assert_eq!(a.route, Route::Session("ses_c".into()), "behind the first chat is the last");
+    a.on_key(ctrl_shift_tab());
+    assert_eq!(a.route, Route::Session("ses_b".into()), "and backwards from there");
+}
+
+#[test]
+fn ctrl_tab_reaches_a_remote_chat_and_switches_to_its_machine() {
+    let (mut a, requested) = switcher();
+    // The rail: the local chat first, then scraping's, then build box's.
+    a.route = Route::Session("ses_test".into());
+    a.on_key(ctrl_tab());
+    assert_eq!(requested.lock().unwrap().as_slice(), &["dev_b".to_string()][..], "the remote chat went through the switch hook");
+    assert_eq!(a.client.base(), "http://scraping:4096");
+    assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_r1"), "and is entered once its list arrives");
+}
+
+#[test]
+fn ctrl_tab_to_a_remote_chat_with_no_switch_path_toasts_and_stays() {
+    // `seeded` has no switch hook, so the machine cannot be entered from here.
+    let mut a = seeded();
+    assert!(a.opts.switch_env.is_none());
+    a.route = Route::Session("ses_test".into());
+    let before = a.client.base().to_string();
+    a.on_key(ctrl_tab());
+    assert_eq!(a.route, Route::Session("ses_test".into()), "the local chat stays open");
+    assert_eq!(a.client.base(), before, "the client did not move");
+    assert_eq!(a.fleet.env, None, "and no environment was claimed");
+    let toast = a.toast.clone().expect("the failure is named");
+    assert!(toast.message.contains("scraping"), "{:?}", toast.message);
+}
+
+#[test]
+fn ctrl_tab_with_a_single_chat_stays_on_it() {
+    let mut a = fleet_app();
+    a.size = (120, 30);
+    a.store.remember(SessionInfo {
+        id: "ses_only".into(),
+        title: Some("Only chat".into()),
+        time: SessionTime { updated: 10, idle: Some(10), busy: Some(11), ..Default::default() },
+        ..Default::default()
+    });
+    a.route = Route::Session("ses_only".into());
+    a.on_key(ctrl_tab());
+    assert_eq!(a.route, Route::Session("ses_only".into()), "one chat is its own next");
+    assert!(a.toast.is_none(), "and that is not an error");
+    a.on_key(ctrl_shift_tab());
+    assert_eq!(a.route, Route::Session("ses_only".into()));
+    assert!(a.toast.is_none());
+}
+
+#[test]
+fn ctrl_tab_with_no_active_chats_says_so() {
+    // Every chat finished and was read: the live rail is empty, and the key explains itself instead
+    // of doing nothing.
+    let mut a = three_local_chats();
+    for id in ["ses_a", "ses_b", "ses_c"] {
+        let mut s = a.store.session(id).cloned().expect("the fixture chat");
+        s.time = SessionTime { updated: 10, idle: Some(10), viewed: Some(10), ..Default::default() };
+        a.store.remember(s);
+    }
+    a.on_key(ctrl_tab());
+    let toast = a.toast.clone().expect("an empty rail is named");
+    assert!(toast.message.contains("No active chats"), "{:?}", toast.message);
+}
+
+#[test]
+fn alt_digit_does_not_reach_any_command_anymore() {
+    let mut a = three_local_chats();
+    let before = a.route.clone();
+    // `alt+1` used to be `fleet.jump.1`. The id survives as a command, but no key resolves to it.
+    a.on_key(Stroke { meta: true, ..Stroke::key("1") });
+    assert_eq!(a.route, before, "the digit did nothing");
+    assert!(a.toast.is_none(), "and said nothing: it is not a command key");
 }
 
 

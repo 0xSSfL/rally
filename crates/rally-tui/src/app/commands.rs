@@ -555,6 +555,14 @@ impl App {
                 }
                 self.fleet_refresh();
             }
+            "fleet.next" => {
+                return self.fleet_cycle(1);
+            }
+            "fleet.previous" => {
+                return self.fleet_cycle(-1);
+            }
+            // Still here, still numbered: no key reaches it since `alt+N` was removed, but the
+            // command keeps a name a chat can be addressed by.
             _ if id.starts_with("fleet.jump.") => {
                 let n: usize = id.rsplit('.').next().and_then(|n| n.parse().ok()).unwrap_or(1);
                 return self.fleet_jump(n);

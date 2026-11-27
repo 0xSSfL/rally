@@ -68,8 +68,8 @@ pub const DEFINITIONS: &[(&str, &str, &str)] = &[
     ("session.new", "<leader>n", "Create a new session"),
     ("session.list", "<leader>l", "List all sessions"),
     ("open.menu", "<leader>o", "Open recent sessions and projects"),
-    ("session.tab.next", "ctrl+tab", "Switch to next open session tab"),
-    ("session.tab.previous", "ctrl+shift+tab", "Switch to previous open session tab"),
+    ("session.tab.next", "none", "Switch to next open session tab"),
+    ("session.tab.previous", "none", "Switch to previous open session tab"),
     ("session.tab.history.back", "none", "Go back in session tab history"),
     ("session.tab.history.forward", "ctrl+i", "Go forward in session tab history"),
     ("session.tab.next_unread", "ctrl+alt+shift+down", "Switch to next unread session tab"),
@@ -78,19 +78,13 @@ pub const DEFINITIONS: &[(&str, &str, &str)] = &[
     ("session.tab.reopen", "ctrl+shift+t", "Reopen last closed session tab"),
     ("fleet.focus", "<leader>e", "Open the environment picker"),
     ("fleet.refresh", "<leader>shift+e", "Refresh the fleet rail"),
-    // `alt+N`, not `ctrl+N`: `ctrl+1…9` already switch *local* tabs (`session.tab.select.N`), and
-    // the fleet rail itself needs tabs on, so a second `ctrl+N` family would shadow them in the
-    // only configuration that can show the rail. `alt+N` numbers the same active-chat list the
-    // rail draws, across every machine; `docs/KEYMAP.md` says so.
-    ("fleet.jump.1", "alt+1", "Jump to active chat 1, any machine"),
-    ("fleet.jump.2", "alt+2", "Jump to active chat 2, any machine"),
-    ("fleet.jump.3", "alt+3", "Jump to active chat 3, any machine"),
-    ("fleet.jump.4", "alt+4", "Jump to active chat 4, any machine"),
-    ("fleet.jump.5", "alt+5", "Jump to active chat 5, any machine"),
-    ("fleet.jump.6", "alt+6", "Jump to active chat 6, any machine"),
-    ("fleet.jump.7", "alt+7", "Jump to active chat 7, any machine"),
-    ("fleet.jump.8", "alt+8", "Jump to active chat 8, any machine"),
-    ("fleet.jump.9", "alt+9", "Jump to active chat 9, any machine"),
+    // `ctrl+tab` walks the rail's active chats (every machine), not the open tabs: the rail is the
+    // list a reader is looking at, and the old `ctrl+tab` (next open tab) had no way to reach a
+    // chat on another machine. That trade-off is deliberate — cycling open tabs now has no
+    // keystroke, so `session.tab.next` / `session.tab.previous` are `none`. `<leader>1…9` and
+    // `ctrl+1…9` still select a tab directly, and both commands stay in the palette.
+    ("fleet.next", "ctrl+tab", "Next active chat in the rail"),
+    ("fleet.previous", "ctrl+shift+tab", "Previous active chat in the rail"),
     ("session.timeline", "<leader>shift+g", "Show session timeline"),
     ("session.fork", "none", "Fork session from message"),
     ("session.rename", "<leader>r", "Rename session"),

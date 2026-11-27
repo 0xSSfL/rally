@@ -9,9 +9,10 @@ lists every binding, and `j`/`k`/`/` move and filter in it. Definitions live in
 
 | Key | Action |
 |---|---|
+| `ctrl+tab` | Next active chat in the rail (`fleet.next`) |
+| `ctrl+shift+tab` | Previous active chat in the rail (`fleet.previous`) |
 | `ctrl+x e` | Open the environment picker (`fleet.focus`) |
 | `ctrl+x shift+e` | Refresh the fleet (`fleet.refresh`) |
-| `alt+1` … `alt+9` | Jump to active chat 1–9 on any machine (`fleet.jump.N`) |
 
 The left rail is always on and shows the connected environment first, then
 every other machine with its open chats — so you can see other machines' agents
@@ -22,14 +23,20 @@ that machine through the same path. New sessions come from `ctrl+x n`
 (`session.new`) or the command palette — the rail does not carry a
 `+ New session` row.
 
-`alt+1` … `alt+9` number the rail's active chats top to bottom, across every
-machine, and jump straight to the one you name — the keyboard twin of pointing
-at a rail row, without moving the cursor there first. A local chat opens in
-place; a remote one switches to its machine. If that machine cannot be reached
-from here (no switch path) you get a toast rather than a silent no-op, and a
-number past the end of the list is a toast too. `alt+N`, not `ctrl+N`:
-`ctrl+1…9` already select local tabs (`session.tab.select.N`), and the rail
-needs tabs on, so a second `ctrl+N` family would shadow them.
+`ctrl+tab` / `ctrl+shift+tab` walk the rail's active chats top to bottom across
+every machine, wrapping at both ends: past the last chat comes the first, and
+behind the first comes the last. A local chat opens in place; a remote one
+switches to its machine. If that machine cannot be reached from here (no switch
+path) you get a toast rather than a silent no-op, and an empty rail says so.
+
+That is a deliberate change from the old `ctrl+tab`: it used to cycle the
+*sessions you opened as tabs* (`session.tab.next`), a different list. It now
+walks the rail, because that is the list the panel draws and the only way to
+reach a chat running on another machine. The trade-off: cycling open tabs has no
+keystroke any more — `session.tab.next` / `session.tab.previous` are unbound
+(the palette still runs them), and `ctrl+1…9` / `ctrl+x 1…0` still select a tab
+directly. The old `alt+1…9` (`fleet.jump.N`) are gone; the `fleet.jump` command
+survives without a key.
 
 Each environment remembers its own workspace — the tabs you left open, which
 chat was in front, the scroll position of each and any unsent draft — and
@@ -58,6 +65,11 @@ different server.
 | `ctrl+x b` | Toggle the session sidebar (`session.sidebar.toggle`) |
 | `ctrl+x shift+i` | View image attachments (`prompt.images.view`) |
 | `ctrl+x 1`–`ctrl+x 0` | Switch to session tabs 1–10 (`session.tab.select.1..10`) |
+
+`ctrl+1…9` / `ctrl+0` do the same thing without the leader. Cycling through the
+open tabs (`session.tab.next` / `session.tab.previous`) has no key: `ctrl+tab`
+walks the environment rail instead (see Environments). Both commands are still
+in the palette.
 
 ## Models
 
