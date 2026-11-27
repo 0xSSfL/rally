@@ -5,12 +5,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use rally_schema::{Effect, PermissionRule, ToolContent};
+use rally_schema::{Effect, ModelRef, PermissionRule, ToolContent};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 use crate::formatter::Formatter;
-use crate::host::{FormRequest, FormResponse, PermissionError, PermissionRequest, ToolHost};
+use crate::host::{AgentSummary, FormRequest, FormResponse, PermissionError, PermissionRequest, SessionSummary, ToolHost};
 use crate::registry::{NoHooks, Registry};
 use crate::tool::{DefinitionContext, Tool, ToolConfig, ToolContext, ToolError, ToolErrorKind, ToolResult};
 use crate::tools;
@@ -29,6 +29,33 @@ struct MockHost {
     allows: Mutex<bool>,
     /// The jobs cancelled, in order.
     cancelled_jobs: Mutex<Vec<String>>,
+    /// `(parent_id, title, agent, model)` of every `session_create`.
+    created: Mutex<Vec<(String, String, String, Option<ModelRef>)>>,
+    /// `(session_id, text, resume)` of every `session_prompt`.
+    prompts: Mutex<Vec<(String, String, Option<bool>)>>,
+    /// The session ids passed to `session_transcript`, in order.
+    transcripts: Mutex<Vec<String>>,
+}
+
+/// The transcript `MockHost` serves for any session.
+const TRANSCRIPT: &str = "user: hello\nassistant: hi";
+
+impl MockHost {
+    /// The parent session (`ses_test`) or its child (`ses_child`); anything else is unknown.
+    fn session(id: &str) -> Result<SessionSummary, String> {
+        let (parent_id, agent) = match id {
+            "ses_test" => (None, "build"),
+            "ses_child" => (Some("ses_test".to_string()), "general"),
+            other => return Err(format!("session not found: {other}")),
+        };
+        Ok(SessionSummary {
+            id: id.to_string(),
+            parent_id,
+            agent: Some(agent.to_string()),
+            model: None,
+            directory: "/mock".to_string(),
+        })
+    }
 }
 
 #[async_trait]
@@ -91,6 +118,43 @@ impl ToolHost for MockHost {
 
     async fn ask_form(&self, _request: FormRequest) -> Result<FormResponse, String> {
         Ok(self.form.lock().clone().unwrap_or(FormResponse::Cancelled { message: None }))
+    }
+
+    async fn session_get(&self, session_id: &str) -> Result<SessionSummary, String> {
+        MockHost::session(session_id)
+    }
+
+    async fn session_create(
+        &self,
+        parent_id: &str,
+        title: &str,
+        agent: &str,
+        model: Option<ModelRef>,
+    ) -> Result<SessionSummary, String> {
+        self.created.lock().push((parent_id.to_string(), title.to_string(), agent.to_string(), model));
+        MockHost::session("ses_child")
+    }
+
+    async fn session_prompt(&self, session_id: &str, text: &str, resume: Option<bool>) -> Result<(), String> {
+        self.prompts.lock().push((session_id.to_string(), text.to_string(), resume));
+        Ok(())
+    }
+
+    async fn session_transcript(&self, session_id: &str) -> Result<String, String> {
+        self.transcripts.lock().push(session_id.to_string());
+        Ok(TRANSCRIPT.to_string())
+    }
+
+    /// `subagent` refuses a `primary` agent, so the mock's agents are subagents.
+    async fn agent_resolve(&self, name: &str) -> Result<Option<AgentSummary>, String> {
+        Ok(Some(AgentSummary {
+            id: name.to_string(),
+            name: name.to_string(),
+            mode: "subagent".to_string(),
+            hidden: false,
+            description: None,
+            model: None,
+        }))
     }
 }
 
@@ -304,6 +368,96 @@ async fn subagent_model_failures() {
     assert!(background.ends_with(
         "\nTo send it follow-ups or change its instructions while it runs, call subagent again with this sessionID."
     ));
+}
+
+// The `context` argument, end to end: what the tool actually hands the backend, not just what the pure
+// seed/plan functions say.
+#[tokio::test]
+async fn subagent_fork_seeds_the_parent_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let ctx = context(dir.path(), host.clone());
+    run(
+        &tools::subagent::SubagentTool,
+        json!({"agent": "general", "description": "do a thing", "prompt": "the task", "context": "fork"}),
+        ctx,
+    )
+    .await
+    .unwrap();
+    let prompts = host.prompts.lock().clone();
+    assert_eq!(prompts.len(), 1, "a new child is prompted exactly once");
+    let (session_id, text, _) = &prompts[0];
+    assert_eq!(session_id, "ses_child");
+    assert!(text.contains(TRANSCRIPT), "the child is seeded with the parent transcript, got:\n{text}");
+    assert!(text.contains("<parent-transcript>"), "the seed opens the transcript block, got:\n{text}");
+    assert!(text.contains("</parent-transcript>"), "the seed closes the transcript block, got:\n{text}");
+    assert!(text.contains("the task"), "the child is still given the task, got:\n{text}");
+    assert_eq!(*host.transcripts.lock(), vec!["ses_test".to_string()], "the parent transcript is read once");
+}
+
+#[tokio::test]
+async fn subagent_without_context_keeps_the_fresh_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let ctx = context(dir.path(), host.clone());
+    run(
+        &tools::subagent::SubagentTool,
+        json!({"agent": "general", "description": "do a thing", "prompt": "the task"}),
+        ctx,
+    )
+    .await
+    .unwrap();
+    let prompts = host.prompts.lock().clone();
+    assert_eq!(prompts.len(), 1, "a new child is prompted exactly once");
+    assert_eq!(prompts[0].1, tools::subagent_backend::fresh("the task"), "an omitted `context` is fresh");
+    assert!(host.transcripts.lock().is_empty(), "a fresh child never reads the parent transcript");
+}
+
+#[tokio::test]
+async fn subagent_follow_up_never_reseeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let ctx = context(dir.path(), host.clone());
+    run(
+        &tools::subagent::SubagentTool,
+        json!({"agent": "general", "description": "do a thing", "prompt": "the task", "sessionID": "ses_child", "context": "fork"}),
+        ctx,
+    )
+    .await
+    .unwrap();
+    let prompts = host.prompts.lock().clone();
+    assert_eq!(prompts.len(), 1, "the existing child is prompted exactly once");
+    assert_eq!((prompts[0].0.as_str(), prompts[0].1.as_str()), ("ses_child", "the task"), "a follow-up gets its prompt as written");
+    assert!(host.transcripts.lock().is_empty(), "a follow-up never reads the parent transcript");
+    assert!(host.created.lock().is_empty(), "a follow-up never creates a session");
+}
+
+// The regression guard: `InProcess` must receive byte for byte what the old inline code passed.
+#[tokio::test]
+async fn subagent_hands_the_backend_the_old_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let ctx = context(dir.path(), host.clone());
+    run(
+        &tools::subagent::SubagentTool,
+        json!({"agent": "general", "description": "do a thing", "prompt": "the task"}),
+        ctx,
+    )
+    .await
+    .unwrap();
+    let created = host.created.lock().clone();
+    assert_eq!(created.len(), 1, "a new child creates exactly one session");
+    let (parent_id, title, agent, model) = &created[0];
+    assert_eq!(parent_id, "ses_test", "the child's parent is the calling session");
+    assert_eq!(title, "do a thing", "the child's title is the description");
+    assert_eq!(agent, "general", "session_create receives the raw input agent, not the resolved id");
+    assert_eq!(*model, None, "no model was requested and the agent has none");
+    let prompts = host.prompts.lock().clone();
+    assert_eq!(
+        prompts,
+        vec![("ses_child".to_string(), tools::subagent_backend::fresh("the task"), Some(false))],
+        "the child is prompted with the fresh prefix and admitted without waking"
+    );
 }
 
 // tool-skill.test.ts (2.3.0, #63623): the skill tool returns `{directory, content}`; the name is metadata.

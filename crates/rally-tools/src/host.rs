@@ -383,6 +383,12 @@ pub trait ToolHost: Send + Sync {
         Err(unsupported("sessions"))
     }
 
+    /// The session's completed turns, rendered as a plain `user`/`assistant` transcript: the seed of a
+    /// forked subagent. The in-flight turn is never included (a child is spawned during a parent turn).
+    async fn session_transcript(&self, _session_id: &str) -> Result<String, String> {
+        Err(unsupported("transcripts"))
+    }
+
     async fn session_interrupt(&self, _session_id: &str) -> Result<(), String> {
         Ok(())
     }

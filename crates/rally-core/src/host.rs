@@ -239,6 +239,26 @@ impl ToolHost for CoreHost {
         Ok(())
     }
 
+    /// The parent's **completed** turns, as the seed of a forked child.
+    ///
+    /// The boundary is the parent's own model, the same one the runner reads its history with
+    /// (`history_for_runner`): a native compaction only replays on the model that made it, so the child
+    /// inherits exactly the view the parent itself would send. A session with no model set falls back to
+    /// `Local`, which keeps local summaries and never replays a native window nobody can verify.
+    ///
+    /// `history::load` returns the in-flight assistant message too — a child is spawned *during* a parent
+    /// turn — so the renderer cuts the transcript at the last assistant message that actually ended its
+    /// turn, dropping the in-flight turn's own user message and partial steps with it.
+    async fn session_transcript(&self, session_id: &str) -> Result<String, String> {
+        let session = self.app.sessions.get(session_id).map_err(|e| e.to_string())?;
+        let boundary = match &session.model {
+            Some(model) => crate::history::Boundary::Model(model),
+            None => crate::history::Boundary::Local,
+        };
+        let messages = crate::history::load(&self.app.db, session_id, boundary).map_err(|e| e.to_string())?;
+        Ok(rally_tools::tools::subagent_backend::transcript(&messages))
+    }
+
     async fn session_interrupt(&self, session_id: &str) -> Result<(), String> {
         if let Some(c) = self.app.coordinator.get() {
             c.interrupt(session_id, Some(crate::coordinator::Reason::User), false).await;
