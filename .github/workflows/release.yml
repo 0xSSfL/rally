@@ -1,0 +1,443 @@
+# Publishes a release for a v* tag: builds the web UI once, builds rally for four platforms,
+# then creates (or rebuilds) the GitHub release with one SHA256SUMS covering all of them.
+#
+# The asset names and the inner archive layout are the contract in
+# crates/rally/src/release.rs (archive_name / binary_entry) and are described in
+# docs/BUILDING.md "Releases" and docs/INSTALL.md "Release files". scripts/release-package.py
+# is the single place that builds them.
+#
+# Note: CARGO_TARGET_DIR is never set. AGENTS.md and docs/BUILDING.md are explicit that a second
+# target directory is a second cold cache; every job uses the checkout's own ./target.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to (re)build, e.g. v1.2.3'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  # Pinned, not `stable`: a rebuild of an old tag must use the compiler it was written against,
+  # and `stable` moves under it. Keep in step with ci.yml.
+  RUST_VERSION: "1.100.0"
+  CARGO_TERM_COLOR: always
+
+# One release per tag at a time: a rebuild of the same tag must not race the first run.
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  # Resolves the tag, its version and the commit once, so every later job agrees on them.
+  setup:
+    name: setup
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      pre: ${{ steps.tag.outputs.pre }}
+      short_sha: ${{ steps.tag.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The tag itself: a rebuild must build the commit the tag points at, not main.
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          fetch-depth: 1
+
+      - name: Resolve the tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_TAG:-}" ]; then
+            tag="$INPUT_TAG"
+            echo "tag from workflow_dispatch input: $tag"
+          else
+            tag="$REF_NAME"
+            echo "tag from the pushed ref: $tag"
+          fi
+          # Three-part version, optionally with a prerelease suffix (v1.2.3, v1.2.3-rc.1).
+          # rally upgrade and the update check ignore anything else (docs/BUILDING.md "Version numbers").
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "error: '$tag' is not a release tag; expected vMAJOR.MINOR.PATCH (e.g. v1.2.3)" >&2
+            exit 1
+          fi
+          version="${tag#v}"
+          case "$version" in
+            *-*) pre=true ;;
+            *) pre=false ;;
+          esac
+          # The commit the tag points at, 7 characters: RALLY_BUILD_VERSION is <version>+<sha>.
+          sha="$(git rev-parse --short=7 HEAD)"
+          echo "tag=$tag version=$version pre=$pre commit=$sha"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "pre=$pre"
+            echo "short_sha=$sha"
+          } >>"$GITHUB_OUTPUT"
+
+  # A gate, not a formality: `rally upgrade` and the update notice install these binaries
+  # automatically, so a broken release reaches every user without anyone asking for it.
+  # Nothing is published unless the suite passes on the tag's commit.
+  verify:
+    name: verify
+    needs: setup
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.setup.outputs.tag }}
+          # Full history so `git describe` in crates/rally/build.rs sees the tag.
+          fetch-depth: 0
+
+      # Same reason as ci.yml: a debug build is ~15 GB and the image has ~14 GB free, so `lld`
+      # dies with SIGBUS linking test binaries. Reclaims ~20 GB of preinstalled toolchains.
+      - name: Free disk space
+        run: |
+          echo "before:"; df -h / | tail -1
+          for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+                     /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                     /usr/local/lib/node_modules /opt/az; do
+            sudo rm -rf "$dir" 2>/dev/null || true
+          done
+          sudo apt-get clean
+          echo "after:"; df -h / | tail -1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Tests that need $RALLY_SCRATCH (upstream checkout, Bun) are skipped here by design,
+      # per docs/BUILDING.md "Testing". `--locked` for the reason in ci.yml: the release must be
+      # built from exactly the dependency tree the tests ran against.
+      - name: Run the test suite
+        run: cargo test --workspace --no-fail-fast --locked
+
+  # Builds the web UI archive once and shares it with every build row. `continue-on-error`
+  # is deliberate: docs/BUILDING.md "If the web UI fails: the binaries are built without it".
+  web-ui:
+    name: web UI
+    needs: setup
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    continue-on-error: true
+    env:
+      UPSTREAM_REPO: anomalyco/opencode
+      UPSTREAM_COMMIT: c769de83007e3584b5b395176c9fcde2d3231e88
+      BUN_VERSION: 1.4.4
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.setup.outputs.tag }}
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      # scripts/build-web-ui.sh runs the app's `vite build`, which uses `node` when it is on
+      # PATH and needs ^20.19 or >=22.12 (docs/BUILDING.md "Include the web UI").
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Check out upstream at the pinned commit
+        run: |
+          set -euo pipefail
+          git init upstream
+          git -C upstream remote add origin "https://github.com/$UPSTREAM_REPO.git"
+          git -C upstream fetch --depth 1 origin "$UPSTREAM_COMMIT"
+          git -C upstream checkout FETCH_HEAD
+          head="$(git -C upstream rev-parse HEAD)"
+          echo "upstream HEAD: $head"
+          if [ "$head" != "$UPSTREAM_COMMIT" ]; then
+            echo "error: upstream HEAD $head is not the pinned $UPSTREAM_COMMIT" >&2
+            exit 1
+          fi
+
+      - name: Install upstream dependencies
+        run: bun install
+        working-directory: upstream
+
+      - name: Build the web UI archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUN=bun scripts/build-web-ui.sh upstream 2>&1 | tee web-ui-build.log
+
+      - name: Upload the web UI archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-ui
+          path: crates/rally/web-ui/app-archive.bin
+          if-no-files-found: error
+
+      # The job is continue-on-error, so this annotation is how a failure is seen: the last
+      # output lines on the run page, matching docs/BUILDING.md "Releases".
+      - name: Report the failure
+        if: failure()
+        run: |
+          {
+            echo "### The web UI build failed"
+            echo ""
+            echo "The release binaries are being built **without** the web UI"
+            echo "(docs/BUILDING.md: \"If the web UI fails: the binaries are built without it\")."
+            echo "\`rally serve\` will answer 404 for web pages until a rebuild includes it."
+            echo ""
+            echo '```'
+            tail -n 40 web-ui-build.log 2>/dev/null || echo "see the failed step above for its output"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: build (${{ matrix.platform }})
+    needs: [setup, verify, web-ui]
+    # One platform failing must not cancel the others: the release reports what built.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            zig: false
+            smoke: true
+          # ubuntu-22.04-arm does exist, but it is deprecated on the same schedule as
+          # ubuntu-22.04, so ARM64 is cross-compiled with cargo-zigbuild against glibc 2.35 —
+          # the same floor as the native x64 build, and no dependence on a retiring image.
+          - platform: linux-arm64
+            runner: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            zig: true
+            glibc: '2.35'
+            smoke: false
+          # macos-15 is the Apple-silicon image; macos-14 is deprecated and is an x64 image,
+          # so it would build the wrong architecture (or fail outright). Not macos-latest:
+          # a release must not change OS version between rebuilds of the same tag.
+          - platform: darwin-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            zig: false
+            smoke: true
+          - platform: windows-x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            zig: false
+            smoke: true
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.setup.outputs.tag }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+
+      # continue-on-error: when the web UI job failed there is no artifact, and the binaries
+      # must still be built (docs/BUILDING.md "If the web UI fails").
+      - name: Download the web UI archive
+        id: web-ui
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: web-ui
+          path: web-ui-artifact
+
+      # Git Bash exists on the Windows runner, so this one step works on all three OSes.
+      - name: Point the build at the web UI archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -s web-ui-artifact/app-archive.bin ]; then
+            dir="$(cd web-ui-artifact && pwd)"
+            # Under Git Bash `pwd` is an MSYS path (/d/a/...), which rustc on Windows cannot use
+            # for include_bytes!; cygpath gives the native form (D:\a\...). On Linux and macOS
+            # there is no cygpath and `pwd` is already the real path.
+            if command -v cygpath >/dev/null 2>&1; then
+              dir="$(cygpath -w "$dir")"
+            fi
+            abs="$dir/app-archive.bin"
+            echo "RALLY_WEB_UI_ARCHIVE=$abs" >>"$GITHUB_ENV"
+            echo "web UI archive: $abs ($(wc -c <"$abs") bytes)"
+          else
+            echo "no web UI archive for this run; building without it (docs/BUILDING.md)"
+          fi
+
+      - name: Install zig and cargo-zigbuild
+        if: matrix.zig
+        run: |
+          set -euo pipefail
+          pip install ziglang==0.13.0
+          cargo install cargo-zigbuild --version 0.19.8 --locked
+
+      - name: Build (native)
+        if: ${{ !matrix.zig }}
+        env:
+          # Step env, not inline in the command: on Windows, inline quoting mangles the `+`.
+          RALLY_BUILD_VERSION: ${{ needs.setup.outputs.version }}+${{ needs.setup.outputs.short_sha }}
+        run: cargo build --release --locked -p rally --target ${{ matrix.target }}
+
+      - name: Build (zigbuild, glibc ${{ matrix.glibc }})
+        if: matrix.zig
+        env:
+          RALLY_BUILD_VERSION: ${{ needs.setup.outputs.version }}+${{ needs.setup.outputs.short_sha }}
+        run: cargo zigbuild --release --locked -p rally --target ${{ matrix.target }}.${{ matrix.glibc }}
+
+      # The installer runs the downloaded binary once (scripts/install.sh), so do the same here.
+      - name: Smoke test
+        if: matrix.smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/rally"
+          case "${{ matrix.platform }}" in windows-*) bin="$bin.exe" ;; esac
+          echo "binary: $bin"
+          "$bin" --version </dev/null
+          echo "smoke test passed"
+
+      # A cross-built binary cannot run on the x64 runner (no arm64 runtime here), so this row
+      # checks the architecture of the produced file instead of executing it.
+      - name: Check the cross-built binary
+        if: ${{ !matrix.smoke }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/rally"
+          echo "binary: $bin"
+          test -s "$bin"
+          readelf -h "$bin" | grep -E 'Class:|Machine:'
+          readelf -h "$bin" | grep -q 'AArch64' || { echo "error: $bin is not an AArch64 binary" >&2; exit 1; }
+          echo "architecture check passed (cannot execute an arm64 binary on this runner)"
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          py=python3
+          command -v python3 >/dev/null 2>&1 || py=python
+          bin="target/${{ matrix.target }}/release/rally"
+          case "${{ matrix.platform }}" in windows-*) bin="$bin.exe" ;; esac
+          echo "packaging $bin as ${{ matrix.platform }} for ${{ needs.setup.outputs.tag }}"
+          "$py" scripts/release-package.py pack \
+            --platform "${{ matrix.platform }}" \
+            --binary "$bin" \
+            --tag "${{ needs.setup.outputs.tag }}" \
+            --out dist
+          "$py" scripts/release-package.py verify \
+            --archive "dist/rally-${{ needs.setup.outputs.tag }}-${{ matrix.platform }}.$(case "${{ matrix.platform }}" in windows-*) echo zip ;; *) echo tar.gz ;; esac)" \
+            --tag "${{ needs.setup.outputs.tag }}" \
+            --platform "${{ matrix.platform }}"
+          "$py" scripts/release-package.py sums --out dist
+          ls -l dist
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: rally-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: [setup, build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      # actions: write is only for the last step, which starts another workflow run.
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.setup.outputs.tag }}
+
+      - name: Download the archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: rally-*
+          path: dist
+          merge-multiple: true
+
+      # One SHA256SUMS for all four archives, replacing the per-platform ones the build job wrote.
+      - name: Write SHA256SUMS
+        run: python3 scripts/release-package.py sums --out dist
+
+      - name: List the release files
+        run: ls -l dist
+
+      # Not a draft: scripts/install.sh follows the `releases/latest` redirect, and
+      # `releases/latest` ignores drafts — a draft would leave the installer broken.
+      #
+      # A rebuild of an existing tag must work (docs/BUILDING.md "Rebuild an existing tag"),
+      # so an existing release gets its assets replaced with --clobber instead of failing.
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.setup.outputs.tag }}
+          PRE: ${{ needs.setup.outputs.pre }}
+        run: |
+          set -euo pipefail
+          echo "release $TAG in $REPO (prerelease: $PRE)"
+          shopt -s nullglob
+          files=(dist/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "error: dist is empty" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "release $TAG already exists; replacing its assets"
+            gh release upload "$TAG" "${files[@]}" --repo "$REPO" --clobber
+          else
+            args=(--repo "$REPO" --title "rally $TAG" --generate-notes)
+            if [ "$PRE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$TAG" "${files[@]}" "${args[@]}"
+          fi
+          echo "release URL: $(gh release view "$TAG" --repo "$REPO" --json url --jq .url)"
+
+      # Starts the glibc 2.17 builds for the tag that was just published. The tag is passed in
+      # rather than read back from a `workflow_run` payload, because for a manually dispatched
+      # Release run that payload's head_branch is the default branch, not the tag — which is
+      # exactly the rebuild path docs/BUILDING.md promises. This run's id goes along too, so the
+      # other workflow can reuse the web UI artifact built above.
+      - name: Start the glibc 2.17 builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.setup.outputs.tag }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          echo "starting the glibc 2.17 workflow for $TAG (from run $RUN_ID)"
+          if ! gh workflow run release-glibc2.17.yml --repo "$REPO" \
+            -f tag="$TAG" -f run_id="$RUN_ID"; then
+            echo "warning: could not start release-glibc2.17.yml; run it by hand for $TAG" >&2
+          fi
