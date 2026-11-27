@@ -156,7 +156,7 @@ Tests run:
   | peer trusting that device id | accepted (`expires_in: 60`) |
 
   After every accepted offer, the driver's key appeared **nowhere** on the peer's disk — not in its config,
-  not in `opencode.db`, not in the `-wal` or `-shm`. `grep -rl` and `strings` on each returned nothing.
+  not in `rally.db`, not in the `-wal` or `-shm`. `grep -rl` and `strings` on each returned nothing.
 
   This run predates the review fixes below and addressed the peer by relay **id**, so it exercises the shape the
   fixes kept rather than the one they removed. Each fix is pinned separately by a unit test: the TTL ceiling by
