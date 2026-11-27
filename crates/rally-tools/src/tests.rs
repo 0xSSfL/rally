@@ -942,3 +942,107 @@ impl crate::websearch::WebSearchStore for NullStore {
         None
     }
 }
+
+/// The transaction lock a held write is waiting on. Long enough that an unguarded
+/// write (which does no I/O that blocks) always finishes first, short enough to keep
+/// the suite fast: a guarded write cannot finish at all, so there is no false failure.
+const BLOCKED: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Phase D0: `write` takes the transaction lock for its whole read-modify-write.
+#[tokio::test]
+async fn write_waits_for_the_transaction_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let ctx = context(dir.path(), host);
+    let tool = Arc::new(tools::write::WriteTool::new(Arc::new(Formatter::new())));
+    let target = dir.path().join("locked.txt");
+
+    let guard = crate::file_mutation::with_lock(std::slice::from_ref(&target)).await;
+    let mut task = tokio::spawn({
+        let ctx = ctx.clone();
+        let tool = tool.clone();
+        async move { run(tool.as_ref(), json!({"path": "locked.txt", "content": "one"}), ctx).await }
+    });
+    // While the lock is held the write must not even have read the path, so nothing exists.
+    assert!(tokio::time::timeout(BLOCKED, &mut task).await.is_err(), "write ran while the path's transaction lock was held");
+    assert!(!target.exists(), "write created the file before the lock was released");
+    drop(guard);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), task).await.expect("the write completes once the lock is released").unwrap().unwrap();
+    assert_eq!(text(&result), "Created file successfully: locked.txt");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "one");
+}
+
+/// The key `write` locks on is the one `edit` derives before authorizing, even for a
+/// file that does not exist yet (both go through `fs_resolve`).
+#[tokio::test]
+async fn write_locks_the_same_key_edit_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let ctx = context(dir.path(), host);
+    let tool = Arc::new(tools::write::WriteTool::new(Arc::new(Formatter::new())));
+    let target = dir.path().join("sub").join("new.txt");
+
+    let edit_lock = crate::file_access::resolve_path(&ctx.directory, "sub/new.txt", &ctx.global.home);
+    let guard = crate::file_mutation::with_lock(&[edit_lock]).await;
+    let mut task = tokio::spawn({
+        let ctx = ctx.clone();
+        let tool = tool.clone();
+        async move { run(tool.as_ref(), json!({"path": "sub/new.txt", "content": "hi"}), ctx).await }
+    });
+    assert!(tokio::time::timeout(BLOCKED, &mut task).await.is_err(), "write did not wait on the lock edit uses for a not-yet-existing path");
+    drop(guard);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), task).await.expect("the write completes once the lock is released").unwrap().unwrap();
+    assert_eq!(text(&result), "Created file successfully: sub/new.txt");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "hi");
+}
+
+/// Two writes to one path are serialized: the second sees the first one's file, so the
+/// results are exactly one "Created" and one "Wrote" and the file is one intact payload.
+#[tokio::test]
+async fn concurrent_writes_to_one_file_are_serialized() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let ctx = context(dir.path(), host);
+    let tool = Arc::new(tools::write::WriteTool::new(Arc::new(Formatter::new())));
+    let target = dir.path().join("race.txt");
+
+    let mut tasks = Vec::new();
+    for payload in ["alpha", "beta"] {
+        let ctx = ctx.clone();
+        let tool = tool.clone();
+        tasks.push(tokio::spawn(async move { run(tool.as_ref(), json!({"path": "race.txt", "content": payload}), ctx).await }));
+    }
+    let mut messages = Vec::new();
+    for task in tasks {
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), task).await.expect("both writes complete").unwrap().unwrap();
+        messages.push(text(&result));
+    }
+    messages.sort();
+    assert_eq!(messages, vec!["Created file successfully: race.txt".to_string(), "Wrote file successfully: race.txt".to_string()]);
+    let final_content = std::fs::read_to_string(&target).unwrap();
+    assert!(final_content == "alpha" || final_content == "beta", "interleaved bytes: {final_content:?}");
+}
+
+/// A write that fails before touching the file releases the guard: the next write to
+/// the same path goes through instead of deadlocking.
+#[tokio::test]
+async fn a_failed_write_releases_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let ctx = context(dir.path(), host.clone());
+    let tool = tools::write::WriteTool::new(Arc::new(Formatter::new()));
+    let target = dir.path().join("denied.txt");
+
+    *host.deny.lock() = Some(PermissionError::Declined);
+    let err = run(&tool, json!({"path": "denied.txt", "content": "nope"}), ctx.clone()).await.unwrap_err();
+    assert_eq!(err.kind, ToolErrorKind::Declined);
+    assert!(!target.exists());
+
+    *host.deny.lock() = None;
+    let ok = tokio::time::timeout(std::time::Duration::from_secs(10), run(&tool, json!({"path": "denied.txt", "content": "yes"}), ctx))
+        .await
+        .expect("the failed write left the path locked")
+        .unwrap();
+    assert_eq!(text(&ok), "Created file successfully: denied.txt");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "yes");
+}
