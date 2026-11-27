@@ -104,6 +104,19 @@ jobs:
           # Full history so `git describe` in crates/rally/build.rs sees the tag.
           fetch-depth: 0
 
+      # Same reason as ci.yml: a debug build is ~15 GB and the image has ~14 GB free, so `lld`
+      # dies with SIGBUS linking test binaries. Reclaims ~20 GB of preinstalled toolchains.
+      - name: Free disk space
+        run: |
+          echo "before:"; df -h / | tail -1
+          for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+                     /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                     /usr/local/lib/node_modules /opt/az; do
+            sudo rm -rf "$dir" 2>/dev/null || true
+          done
+          sudo apt-get clean
+          echo "after:"; df -h / | tail -1
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:

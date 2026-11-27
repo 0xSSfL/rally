@@ -184,7 +184,6 @@ Deliberately not copied from `ocd`:
 
 Two things `ocd` has that this branch does not, recorded here rather than
 silently skipped:
-
 - **`plugin-host.yml`** rebuilds the committed plugin-host bundle from its
   pinned upstream commit and fails if it differs. `rally` has the same committed
   `crates/rally-plugin/host/dist/host.js` and no such check, so a stale bundle
@@ -194,3 +193,29 @@ silently skipped:
   2026-11-09 entries already describe this script as if it existed; it never
   did. A separate change.
 
+
+## First real run: the Linux job hit the disk
+
+The first pull request run answered the question this phase could not: macOS and
+Windows passed, and the Linux test job failed in 7m45s. It was not a test
+failure:
+
+```
+collect2: fatal error: ld terminated with signal 7 [Bus error], core dumped
+error: could not compile `rally-core` (test "credential_legacy")
+```
+
+`lld` died with SIGBUS while linking. That is the runner running out of disk,
+not a defect in the code: a debug build of this workspace is about 15 GB of
+`./target` (measured locally), and `ubuntu-22.04` leaves roughly 14 GB free.
+
+Fix: a "Free disk space" step at the start of both jobs that run the suite
+(`ci.yml`'s `test` and `release.yml`'s `verify`) removes toolchains a Rust test
+run does not need — the Android SDK, .NET, GHC, CodeQL, Boost, the global
+`node_modules` — and runs `apt-get clean`, reclaiming roughly 20 GB. The step is
+fail-soft (`|| true`) so an image that has already dropped a path still passes,
+and it prints `df -h /` before and after so the next person can see the headroom.
+
+Worth noting for the next change: `Swatinem/rust-cache` does not help here. It
+caches the dependency build, but `rally-core`'s own test binaries are what filled
+the disk, and those are built fresh.

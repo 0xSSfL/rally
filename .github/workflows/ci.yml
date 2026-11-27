@@ -37,6 +37,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # A debug build of this workspace is about 15 GB of ./target, and the image leaves roughly
+      # 14 GB free — `lld` died with `signal 7 [Bus error]` linking rally-core's test binaries
+      # because the disk filled mid-link. Nothing below is needed by a Rust test run; this
+      # reclaims ~20 GB. Fails soft: if a path is already absent, the step still succeeds.
+      - name: Free disk space
+        run: |
+          echo "before:"; df -h / | tail -1
+          for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+                     /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                     /usr/local/lib/node_modules /opt/az; do
+            sudo rm -rf "$dir" 2>/dev/null || true
+          done
+          sudo apt-get clean
+          echo "after:"; df -h / | tail -1
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
