@@ -127,6 +127,9 @@ pub struct SessionSummary {
     pub parent_id: Option<String>,
     pub agent: Option<String>,
     pub model: Option<ModelRef>,
+    /// The name this child was spawned under (`metadata.agentName`); `None` for a
+    /// session that was never named.
+    pub name: Option<String>,
     /// The session's location directory (`session.location.directory`).
     pub directory: String,
 }
@@ -360,6 +363,17 @@ pub trait ToolHost: Send + Sync {
         Err(unsupported("sessions"))
     }
 
+    /// A session's direct children. Used by `subagent` to check name uniqueness and to
+    /// count the active tree against the ceiling.
+    async fn session_children(&self, _session_id: &str) -> Result<Vec<SessionSummary>, String> {
+        Err(unsupported("sessions"))
+    }
+
+    /// Record `name` as a session's `agentName` metadata entry.
+    async fn session_set_name(&self, _session_id: &str, _name: &str) -> Result<(), String> {
+        Err(unsupported("sessions"))
+    }
+
     async fn session_create(
         &self,
         _parent_id: &str,
@@ -381,6 +395,12 @@ pub trait ToolHost: Send + Sync {
     /// `sessions.prompt({sessionID, text, resume?})`.
     async fn session_prompt(&self, _session_id: &str, _text: &str, _resume: Option<bool>) -> Result<(), String> {
         Err(unsupported("sessions"))
+    }
+
+    /// The session's completed turns, rendered as a plain `user`/`assistant` transcript: the seed of a
+    /// forked subagent. The in-flight turn is never included (a child is spawned during a parent turn).
+    async fn session_transcript(&self, _session_id: &str) -> Result<String, String> {
+        Err(unsupported("transcripts"))
     }
 
     async fn session_interrupt(&self, _session_id: &str) -> Result<(), String> {
@@ -476,6 +496,15 @@ pub trait ToolHost: Send + Sync {
     /// (`sessions.active.has(id) || jobs.get(id)?.status === "running"`).
     async fn subagent_running(&self, _session_id: &str) -> bool {
         false
+    }
+
+    /// Whether `agent_id` may be spawned from this position, judged against the caller's
+    /// **whole lineage**: a grant on the parent does not imply a grant on the child.
+    ///
+    /// The default answers `true` — a host with no lineage information defers to the
+    /// per-call permission check. `CoreHost` implements the real intersection.
+    async fn subagent_spawn_allowed(&self, _session_id: &str, _agent_id: &str) -> Result<bool, String> {
+        Ok(true)
     }
 
     // ---------------------------------------------------------------- shell

@@ -1814,6 +1814,9 @@ pub struct Experimental {
     /// Maximum subagent nesting depth. Defaults to 1.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_depth: Option<u64>,
+    /// Maximum number of live subagents across one caller's whole tree. Defaults to 8.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_max_active: Option<u64>,
     /// How long a location can go without session activity before its services are unloaded
     /// (accepted; rally never unloads idle locations).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1860,6 +1863,7 @@ impl Decode for Experimental {
             part_rows: opt(o, "part_rows")?,
             image_generate: opt(o, "image_generate")?,
             subagent_depth: opt_with(o, "subagent_depth", non_negative_int)?,
+            subagent_max_active: opt_with(o, "subagent_max_active", non_negative_int)?,
             location_idle_timeout: opt(o, "location_idle_timeout")?,
             policies: opt(o, "policies")?,
         })

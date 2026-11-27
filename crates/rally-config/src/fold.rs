@@ -107,6 +107,12 @@ pub fn subagent_depth(entries: &[Entry]) -> u64 {
     experimental(entries).and_then(|e| e.subagent_depth).unwrap_or(1)
 }
 
+/// `experimental.subagent_max_active`: the caller's live-tree ceiling. `None` when no document sets it; the
+/// subagent tool applies the `8` default itself, as it does for `subagent_depth`.
+pub fn subagent_max_active(entries: &[Entry]) -> Option<u64> {
+    experimental(entries).and_then(|e| e.subagent_max_active)
+}
+
 
 /// Compaction settings overlaid field-wise (defaults: auto true, background true, keep 15000, buffer unset).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

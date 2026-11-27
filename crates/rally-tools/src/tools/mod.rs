@@ -13,6 +13,7 @@ pub mod read;
 pub mod shell;
 pub mod skill;
 pub mod subagent;
+pub mod subagent_backend;
 pub mod todo;
 pub mod webfetch;
 pub mod websearch;
