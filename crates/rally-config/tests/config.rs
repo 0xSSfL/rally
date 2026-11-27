@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use indexmap::IndexMap;
 use rally_config::discovery::{Options, ProjectRoot, Sources, WatchTarget, discover, plan};
 use rally_config::fold;
+use rally_config::fleet;
 use rally_config::load::{Loader, update_shell};
 use rally_config::schema::{Entry, Info};
 use rally_config::sources;
@@ -1046,4 +1047,164 @@ fn entries_serialize_like_the_http_api() {
     );
     let back: Vec<Entry> = serde_json::from_str(&serde_json::to_string(&entries).unwrap()).unwrap();
     assert_eq!(back, entries);
+}
+
+// ---- `rally connect config` (`fleet` edits) ----------------------------------------------------
+
+/// The trust block as the *server* reads it: the file through `parse_info` (which is `normalize`),
+/// then `fold::fleet`. `Info::from_value` would skip normalization and hide a dropped block.
+fn trust_from_disk(dir: &Path) -> (bool, Option<Vec<String>>) {
+    let entries = rally_config::load::load_directory(dir).unwrap();
+    fold::fleet(&entries)
+}
+
+#[test]
+fn fleet_grant_writes_a_block_that_survives_the_real_load_path() {
+    let tmp = Tmp::new();
+    let dir = tmp.mkdir("config");
+    let granted = fleet::grant(&dir, "dev_a").unwrap();
+    assert_eq!(granted, fleet::Granted { added: true, enabled: true, narrowed: true });
+
+    // Rally's own file, and only it: `opencode.json` is a read-only fallback.
+    let file = dir.join("rally.json");
+    assert_eq!(fleet::write_target(&dir), file);
+    assert!(!dir.join("opencode.json").exists());
+
+    // Through the real load path, not `Info::from_value`.
+    let text = std::fs::read_to_string(&file).unwrap();
+    let info = rally_config::load::parse_info(&text, "test").unwrap();
+    assert_eq!(info.fleet.as_ref().and_then(|f| f.accept_turn_config), Some(true));
+    assert_eq!(info.fleet.as_ref().and_then(|f| f.trusted_devices.clone()), Some(vec!["dev_a".to_string()]));
+
+    assert_eq!(trust_from_disk(&dir), (true, Some(vec!["dev_a".to_string()])));
+    assert_eq!(fleet::read(&dir).state(), fleet::TrustState::Devices(vec!["dev_a".to_string()]));
+}
+
+#[test]
+fn fleet_grant_twice_is_idempotent() {
+    let tmp = Tmp::new();
+    let dir = tmp.mkdir("config");
+    fleet::grant(&dir, "dev_a").unwrap();
+    let first = std::fs::read_to_string(dir.join("rally.json")).unwrap();
+
+    let again = fleet::grant(&dir, "dev_a").unwrap();
+    assert_eq!(again, fleet::Granted { added: false, enabled: false, narrowed: false });
+    assert_eq!(std::fs::read_to_string(dir.join("rally.json")).unwrap(), first, "a no-op grant must not rewrite");
+    assert_eq!(trust_from_disk(&dir), (true, Some(vec!["dev_a".to_string()])), "no duplicate id");
+
+    // A grant that only has to switch acceptance on does write, and still lists the id once.
+    let off = tmp.mkdir("off");
+    std::fs::write(off.join("rally.json"), r#"{ "fleet": { "accept_turn_config": false, "trusted_devices": ["dev_a"] } }"#).unwrap();
+    let granted = fleet::grant(&off, "dev_a").unwrap();
+    assert_eq!(granted, fleet::Granted { added: false, enabled: true, narrowed: false });
+    assert_eq!(trust_from_disk(&off), (true, Some(vec!["dev_a".to_string()])));
+}
+
+#[test]
+fn fleet_grant_adds_to_an_existing_list_and_keeps_the_others() {
+    let tmp = Tmp::new();
+    let dir = tmp.mkdir("config");
+    std::fs::write(dir.join("rally.json"), r#"{ "fleet": { "accept_turn_config": true, "trusted_devices": ["dev_a"] } }"#).unwrap();
+    let granted = fleet::grant(&dir, "dev_b").unwrap();
+    assert_eq!(granted, fleet::Granted { added: true, enabled: false, narrowed: false });
+    assert_eq!(trust_from_disk(&dir), (true, Some(vec!["dev_a".to_string(), "dev_b".to_string()])));
+}
+
+#[test]
+fn fleet_revoke_removes_one_id_and_leaves_the_others() {
+    let tmp = Tmp::new();
+    let dir = tmp.mkdir("config");
+    std::fs::write(
+        dir.join("rally.json"),
+        r#"{ "fleet": { "accept_turn_config": true, "trusted_devices": ["dev_a", "dev_b", "dev_c"] } }"#,
+    )
+    .unwrap();
+    assert_eq!(fleet::revoke(&dir, "dev_b").unwrap(), fleet::Revoked::Removed { remaining: 2 });
+    assert_eq!(trust_from_disk(&dir), (true, Some(vec!["dev_a".to_string(), "dev_c".to_string()])));
+
+    // Revoking an id that is not listed changes nothing, and says so.
+    assert_eq!(fleet::revoke(&dir, "dev_z").unwrap(), fleet::Revoked::NotListed);
+    assert_eq!(trust_from_disk(&dir), (true, Some(vec!["dev_a".to_string(), "dev_c".to_string()])));
+}
+
+#[test]
+fn fleet_revoke_of_the_last_id_leaves_an_explicit_empty_list() {
+    let tmp = Tmp::new();
+    let dir = tmp.mkdir("config");
+    fleet::grant(&dir, "dev_a").unwrap();
+    assert_eq!(fleet::revoke(&dir, "dev_a").unwrap(), fleet::Revoked::Removed { remaining: 0 });
+
+    // Still accepted, still named: `[]` is "trust nobody", and dropping the key would turn it
+    // back into "every device in the relay group".
+    assert_eq!(trust_from_disk(&dir), (true, Some(Vec::new())));
+    let text = std::fs::read_to_string(dir.join("rally.json")).unwrap();
+    let info = rally_config::load::parse_info(&text, "test").unwrap();
+    assert_eq!(info.fleet.as_ref().and_then(|f| f.trusted_devices.clone()), Some(Vec::new()));
+    assert_eq!(fleet::read(&dir).state(), fleet::TrustState::Nobody);
+}
+
+#[test]
+fn fleet_list_reports_the_three_states() {
+    let tmp = Tmp::new();
+    let dir = tmp.mkdir("config");
+
+    // Nothing written yet: off, and no list.
+    let trust = fleet::read(&dir);
+    assert_eq!(trust.state(), fleet::TrustState::Off);
+    assert_eq!((trust.accept, trust.trusted.clone()), (false, None));
+
+    // Accepted with no list: the account's relay group.
+    std::fs::write(dir.join("rally.json"), r#"{ "fleet": { "accept_turn_config": true } }"#).unwrap();
+    assert_eq!(fleet::read(&dir).state(), fleet::TrustState::GroupWide);
+
+    // Accepted with an explicit list.
+    std::fs::write(dir.join("rally.json"), r#"{ "fleet": { "accept_turn_config": true, "trusted_devices": ["dev_a"] } }"#).unwrap();
+    assert_eq!(fleet::read(&dir).state(), fleet::TrustState::Devices(vec!["dev_a".to_string()]));
+
+    // An explicit empty list is its own state, never "group wide".
+    std::fs::write(dir.join("rally.json"), r#"{ "fleet": { "accept_turn_config": true, "trusted_devices": [] } }"#).unwrap();
+    assert_eq!(fleet::read(&dir).state(), fleet::TrustState::Nobody);
+
+    // A list with acceptance off is still off: `Off` wins, so nothing is accepted.
+    std::fs::write(dir.join("rally.json"), r#"{ "fleet": { "accept_turn_config": false, "trusted_devices": ["dev_a"] } }"#).unwrap();
+    assert_eq!(fleet::read(&dir).state(), fleet::TrustState::Off);
+}
+
+#[test]
+fn fleet_edits_keep_unknown_keys_and_comments() {
+    // A hand-written block with a key this version does not know, and a comment. The edit is a
+    // JSONC text edit, so neither is rewritten away (and the real load path still accepts it,
+    // because `Fleet::decode` ignores excess keys).
+    let tmp = Tmp::new();
+    let dir = tmp.mkdir("config");
+    std::fs::write(
+        dir.join("rally.json"),
+        "{\n  // who may drive my chats\n  \"fleet\": {\n    \"accept_turn_config\": true,\n    \"trusted_devices\": [\"dev_a\"],\n    \"future_knob\": 7\n  },\n  \"username\": \"me\"\n}\n",
+    )
+    .unwrap();
+
+    fleet::grant(&dir, "dev_b").unwrap();
+    let text = std::fs::read_to_string(dir.join("rally.json")).unwrap();
+    assert!(text.contains("// who may drive my chats"), "{text}");
+    assert!(text.contains("\"future_knob\": 7"), "{text}");
+    assert!(text.contains("\"username\": \"me\""), "{text}");
+    assert_eq!(trust_from_disk(&dir), (true, Some(vec!["dev_a".to_string(), "dev_b".to_string()])));
+
+    fleet::revoke(&dir, "dev_a").unwrap();
+    let text = std::fs::read_to_string(dir.join("rally.json")).unwrap();
+    assert!(text.contains("\"future_knob\": 7"), "{text}");
+    assert_eq!(trust_from_disk(&dir), (true, Some(vec!["dev_b".to_string()])));
+}
+
+#[test]
+fn fleet_revoke_refuses_an_unset_list_instead_of_writing_one() {
+    // Unset means the whole relay group, so there is no list to remove an id from. Turning that
+    // into an explicit list here would silently narrow (or, read backwards, widen) the boundary.
+    let tmp = Tmp::new();
+    let dir = tmp.mkdir("config");
+    std::fs::write(dir.join("rally.json"), r#"{ "fleet": { "accept_turn_config": true } }"#).unwrap();
+    let before = std::fs::read_to_string(dir.join("rally.json")).unwrap();
+    assert!(matches!(fleet::revoke(&dir, "dev_a"), Err(fleet::TrustError::GroupWide(_))));
+    assert_eq!(std::fs::read_to_string(dir.join("rally.json")).unwrap(), before);
+    assert_eq!(fleet::read(&dir).state(), fleet::TrustState::GroupWide);
 }

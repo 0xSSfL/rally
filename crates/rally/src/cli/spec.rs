@@ -662,6 +662,23 @@ pub fn root() -> Cmd {
                     ],
                 ),
                 cmd("poll", "Print frames addressed to this device", vec![]),
+                group(
+                    "config",
+                    "Manage this machine's fleet trust block",
+                    vec![
+                        cmd(
+                            "grant",
+                            "Trust a device to drive this machine's chats with its own provider key",
+                            vec![arg("device", "device", "Relay device id (see `rally connect devices`)", ArgMode::Required)],
+                        ),
+                        cmd(
+                            "revoke",
+                            "Stop trusting a device",
+                            vec![arg("device", "device", "Relay device id (see `rally connect devices`)", ArgMode::Required)],
+                        ),
+                        cmd("list", "Show this machine's trust state", vec![]),
+                    ],
+                ),
                 cmd(
                     "chat",
                     "Read another device's sessions or a session's messages through the relay",

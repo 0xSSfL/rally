@@ -16,6 +16,7 @@ use rally_connect::config::{AccountState, ConnectConfig};
 use rally_connect::crypto::Keypair;
 use rally_connect::protocol::{Device, Frame, TaskFrame};
 use rally_connect::{client, environment, identity, multi, sync};
+use rally_config::fleet;
 
 fn config_dir() -> std::path::PathBuf {
     rally_util::Global::resolve().config
@@ -340,9 +341,168 @@ fn clip(text: &str, max: usize) -> String {
     format!("{}…", text.chars().take(max.saturating_sub(1)).collect::<String>())
 }
 
+/// `rally connect config grant|revoke|list` — the fleet trust block, without hand-editing JSON.
+///
+/// This machine's own config, always: the block says whether *this* machine takes a secret from a
+/// peer, so there is no remote-write path (a peer's answer would need that peer's file, and the
+/// relay carries frames, not config edits). Edit the peer's file there, or run this on it.
+pub fn config_grant(input: &Input) -> Result<i32> {
+    let device = input.str("device").context("missing device")?;
+    let dir = config_dir();
+    match fleet::grant(&dir, &device) {
+        Ok(granted) => {
+            write_stdout(&grant_text(&device, granted, &fleet::write_target(&dir).display().to_string()));
+            Ok(0)
+        }
+        Err(e) => {
+            write_stderr(&format!("{e}{EOL}"));
+            Ok(1)
+        }
+    }
+}
+
+pub fn config_revoke(input: &Input) -> Result<i32> {
+    let device = input.str("device").context("missing device")?;
+    let dir = config_dir();
+    match fleet::revoke(&dir, &device) {
+        Ok(revoked) => {
+            write_stdout(&revoke_text(&device, revoked, &fleet::write_target(&dir).display().to_string()));
+            Ok(0)
+        }
+        Err(e) => {
+            write_stderr(&format!("{e}{EOL}"));
+            Ok(1)
+        }
+    }
+}
+
+pub fn config_list() -> Result<i32> {
+    let trust = fleet::read(&config_dir());
+    write_stdout(&list_text(&trust));
+    Ok(0)
+}
+
+/// The three states must be unmistakable, so each line spells its meaning out instead of relying
+/// on a reader remembering what an absent list means.
+fn list_text(trust: &fleet::Trust) -> String {
+    let state = trust.state();
+    let described = match &state {
+        fleet::TrustState::Off => "OFF — a driver's provider key is refused".to_string(),
+        fleet::TrustState::GroupWide => "UNSET — any device in this account's relay group".to_string(),
+        fleet::TrustState::Nobody => "EXPLICIT EMPTY LIST — trust nobody".to_string(),
+        fleet::TrustState::Devices(ids) => format!("EXPLICIT LIST — {} device(s)", ids.len()),
+    };
+    let mut lines = vec![
+        format!("accept_turn_config: {}", if trust.accept { "true" } else { "false" }),
+        format!("trusted_devices: {described}"),
+    ];
+    if let fleet::TrustState::Devices(ids) = &state {
+        lines.extend(ids.iter().map(|id| format!("  {id}")));
+    }
+    lines.push(format!("config: {}", trust.file.display()));
+    format!("{}{EOL}", lines.join(EOL))
+}
+
+fn grant_text(device: &str, granted: fleet::Granted, file: &str) -> String {
+    let mut lines = Vec::new();
+    lines.push(if granted.added { format!("trusted {device}") } else { format!("{device} is already trusted") });
+    if granted.enabled {
+        lines.push(
+            "accept_turn_config is now on: this machine uses a driver's provider key for the turns it drives here"
+                .to_string(),
+        );
+    }
+    if granted.narrowed {
+        lines.push(format!(
+            "note: trusted_devices was unset (every device in this account's relay group); it is now the explicit list [{device}]"
+        ));
+    }
+    lines.push(format!("config: {file}"));
+    format!("{}{EOL}", lines.join(EOL))
+}
+
+fn revoke_text(device: &str, revoked: fleet::Revoked, file: &str) -> String {
+    match revoked {
+        fleet::Revoked::Removed { remaining: 0 } => format!(
+            "revoked {device}{EOL}\
+             trusted_devices is now an EXPLICIT EMPTY LIST: this machine trusts NOBODY.{EOL}\
+             That is NOT the same as unset, which would trust every device in this account's relay group.{EOL}\
+             config: {file}{EOL}"
+        ),
+        fleet::Revoked::Removed { remaining } => {
+            format!("revoked {device}{EOL}{remaining} device(s) still trusted{EOL}config: {file}{EOL}")
+        }
+        fleet::Revoked::NotListed => {
+            format!("{device} was not in trusted_devices; nothing changed{EOL}config: {file}{EOL}")
+        }
+    }
+}
+
 pub async fn relay(input: &Input) -> Result<i32> {
     let hostname = input.str("hostname").unwrap_or_else(|| "127.0.0.1".to_string());
     let port = input.int("port").map(|p| p as u16).unwrap_or(7788);
     rally_connect::relay::run(&hostname, port).await?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trust(accept: bool, trusted: Option<Vec<&str>>) -> fleet::Trust {
+        fleet::Trust {
+            accept,
+            trusted: trusted.map(|ids| ids.into_iter().map(str::to_string).collect()),
+            file: std::path::PathBuf::from("/home/u/.config/rally/rally.json"),
+        }
+    }
+
+    #[test]
+    fn list_names_each_of_the_three_states_unambiguously() {
+        let off = list_text(&trust(false, None));
+        assert!(off.contains("accept_turn_config: false"), "{off}");
+        assert!(off.contains("trusted_devices: OFF"), "{off}");
+        assert!(!off.contains("UNSET"), "off is not the same as unset: {off}");
+
+        let group = list_text(&trust(true, None));
+        assert!(group.contains("accept_turn_config: true"), "{group}");
+        assert!(group.contains("trusted_devices: UNSET — any device in this account's relay group"), "{group}");
+
+        let nobody = list_text(&trust(true, Some(vec![])));
+        assert!(nobody.contains("trusted_devices: EXPLICIT EMPTY LIST — trust nobody"), "{nobody}");
+        assert!(!nobody.contains("UNSET"), "an empty list must never read as unset: {nobody}");
+
+        let explicit = list_text(&trust(true, Some(vec!["dev_a", "dev_b"])));
+        assert!(explicit.contains("trusted_devices: EXPLICIT LIST — 2 device(s)"), "{explicit}");
+        assert!(explicit.contains("  dev_a") && explicit.contains("  dev_b"), "{explicit}");
+        assert!(explicit.contains("config: /home/u/.config/rally/rally.json"), "{explicit}");
+    }
+
+    #[test]
+    fn revoking_the_last_device_says_an_empty_list_trusts_nobody() {
+        let text = revoke_text("dev_a", fleet::Revoked::Removed { remaining: 0 }, "/c/rally.json");
+        assert!(text.contains("revoked dev_a"), "{text}");
+        assert!(text.contains("EXPLICIT EMPTY LIST: this machine trusts NOBODY"), "{text}");
+        assert!(text.contains("NOT the same as unset"), "{text}");
+        assert!(text.contains("relay group"), "{text}");
+    }
+
+    #[test]
+    fn revoking_one_of_several_does_not_claim_nobody_is_trusted() {
+        let text = revoke_text("dev_a", fleet::Revoked::Removed { remaining: 2 }, "/c/rally.json");
+        assert!(text.contains("2 device(s) still trusted"), "{text}");
+        assert!(!text.contains("NOBODY"), "{text}");
+    }
+
+    #[test]
+    fn grant_reports_that_it_turned_acceptance_on() {
+        let text = grant_text("dev_a", fleet::Granted { added: true, enabled: true, narrowed: true }, "/c/rally.json");
+        assert!(text.contains("trusted dev_a"), "{text}");
+        assert!(text.contains("accept_turn_config is now on"), "a silent no-op grant would be a bug: {text}");
+        assert!(text.contains("was unset") && text.contains("[dev_a]"), "{text}");
+
+        let again = grant_text("dev_a", fleet::Granted { added: false, enabled: false, narrowed: false }, "/c/rally.json");
+        assert!(again.contains("already trusted"), "{again}");
+        assert!(!again.contains("now on"), "{again}");
+    }
 }

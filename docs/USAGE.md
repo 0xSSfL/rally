@@ -424,6 +424,21 @@ relationship should grant. `trusted_devices` narrows it to named relay device id
 leaving it unset trusts every device in your relay group, which is the same boundary the fleet rail already
 uses. An explicit empty list trusts nobody — write the id you mean.
 
+You do not have to edit that JSON by hand. On the machine that will accept the key:
+
+```bash
+rally connect config list                 # what this machine currently accepts
+rally connect config grant dev_abc123     # trust that device, and turn acceptance on
+rally connect config revoke dev_abc123    # stop trusting it
+```
+
+`grant` also sets `accept_turn_config: true`, because granting trust while the feature is off would do nothing
+and look like it had. `revoke` never deletes the key: revoking the last device leaves `"trusted_devices": []`,
+which trusts nobody, and the command says so — deleting the key instead would quietly widen trust back to the
+whole relay group. All three commands edit this machine's own `rally.json` (or `rally.jsonc`, if that is the
+file present) and keep the rest of the document, comments included. There is no remote form: run them on the
+machine whose trust you are changing.
+
 It is a convenience filter, not a security boundary. The relay does not authenticate who posts a frame, so a
 device id is a claim rather than a verified identity: `frame.from` is not checked against the poster, and naming
 an id here does not prove that device is the one asking. Treat it as a guard against the wrong device by
