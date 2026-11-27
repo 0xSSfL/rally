@@ -92,6 +92,7 @@ number), so two branches touch one line each and a rebase resolves in seconds.
 | 56 | the usage dashboard counts the messages in the range | 2026-11-26 |  | [56-the-usage-dashboard-counts-the-messages-in-the-range.md](docs/phases/56-the-usage-dashboard-counts-the-messages-in-the-range.md) |
 | 57 | usage is attributed to the account that served it | 2026-11-26 |  | [57-usage-is-attributed-to-the-account-that-served-it.md](docs/phases/57-usage-is-attributed-to-the-account-that-served-it.md) |
 | 58 | rally names its own database | 2026-11-26 |  | [58-rally-names-its-own-database.md](docs/phases/58-rally-names-its-own-database.md) |
+| 60 | the trust boundary is a command, not a hand-edited file | 2026-11-27 |  | [60-the-trust-boundary-is-a-command.md](docs/phases/60-the-trust-boundary-is-a-command.md) |
 
 ---
 
