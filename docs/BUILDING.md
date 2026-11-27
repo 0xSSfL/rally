@@ -19,7 +19,7 @@ stands).
 | Need | Notes |
 |---|---|
 | Linux x86_64 | The only tested platform |
-| Rust via [rustup](https://rustup.rs) | Rust 1.88 or newer (edition 2024 with let chains); development and releases use 1.99 |
+| Rust via [rustup](https://rustup.rs) | Rust 1.88 or newer (edition 2024 with let chains); the workflows install 1.100.0, pinned in each workflow's `env` so a rebuild of an old tag uses the compiler it was written against |
 | A C compiler (`gcc` or `clang`) | For the bundled SQLite, zstd and `ring` |
 | Disk space | About 15 GB for a full debug and test build; a release build needs less |
 
@@ -145,6 +145,12 @@ python3 -B scripts/parity.py -q              # side-by-side comparison with upst
 - **Replaying a real release:** with `$RALLY_SCRATCH/releases/v0.1.1/` holding that release's `release.json` (the
   API's answer), `SHA256SUMS` and Linux x86_64 archive, the upgrade tests also replay it.
 
+CI ([`ci.yml`](../.github/workflows/ci.yml)) runs `cargo test --workspace --no-fail-fast` on `ubuntu-22.04` for
+every push to `main` and every pull request. It has no `RALLY_SCRATCH`, so the tests that need the upstream checkout
+or Bun skip themselves there — that is why they are skipped, not a gap. macOS and Windows only run
+`cargo check --workspace --all-targets`: Linux x86_64 is the one tested platform, and those two jobs exist to catch a
+`cfg` that does not compile, not to claim the suite passes there.
+
 ## Running rally
 
 - **Tests:** `cargo test -p rally-tui --lib` — the terminal UI library suite (the full suite is
@@ -163,13 +169,40 @@ git push origin v1.0.0
 
 | Workflow | What it does |
 |---|---|
-| [`release.yml`](../.github/workflows/release.yml) | Builds the web UI once, then rally for linux-x64, linux-arm64, darwin-arm64 and windows-x64 (about 15 minutes), and publishes them with `SHA256SUMS` on the tag's release. The binaries report `<tag>+<commit>` |
-| [`release-glibc2.17.yml`](../.github/workflows/release-glibc2.17.yml) | Runs after `release.yml` succeeds. It builds the two Linux targets with cargo-zigbuild against glibc 2.17, checks that no newer glibc symbol is used, and adds `rally-<tag>-linux-<arch>-glibc2.17.tar.gz` to the release and `SHA256SUMS`. These builds report the `-glibc2.17` platform, so `rally upgrade` keeps them on that variant |
+| [`ci.yml`](../.github/workflows/ci.yml) | Every push to `main` and every pull request: the whole test suite on Linux x86_64, plus `cargo check --workspace --all-targets` on macOS and Windows to catch a platform-specific break at compile time |
+| [`release.yml`](../.github/workflows/release.yml) | Runs the suite again as a gate, builds the web UI once, then rally for linux-x64, linux-arm64, darwin-arm64 and windows-x64, and publishes them with `SHA256SUMS` on the tag's release. The binaries report `<tag>+<commit>` |
+| [`release-glibc2.17.yml`](../.github/workflows/release-glibc2.17.yml) | `release.yml` starts it once the release is published, passing the tag and its own run id. It builds the two Linux targets with cargo-zigbuild against glibc 2.17, checks that no newer glibc symbol is used, and adds `rally-<tag>-linux-<arch>-glibc2.17.tar.gz` to the release and `SHA256SUMS`. These builds report the `-glibc2.17` platform, so `rally upgrade` keeps them on that variant |
 
-- **Rebuild an existing tag:** run either workflow from the Actions tab with the tag name. Re-running
-  `release.yml` triggers `release-glibc2.17.yml` again afterwards.
-- **If the web UI fails:** the binaries are built without it. The step's last output lines appear as an
-  annotation on the run page.
+- **The suite gates the release.** `rally upgrade` and the daily update check install these binaries without
+  anyone asking, so a release that has not passed `cargo test --workspace` is never published.
+- **Rebuild an existing tag:** run either workflow from the Actions tab with the tag name. `release.yml` starts
+  `release-glibc2.17.yml` itself when it publishes, and that workflow can also be run alone with just the tag. Both
+  upload with `--clobber`, so a rebuild replaces the assets instead of failing.
+- **Releases are never drafts.** `scripts/install.sh` follows the `releases/latest` redirect, and
+  `releases/latest` ignores drafts, so a draft release would leave the installer with nothing to download.
+- **If the web UI fails:** the binaries are built without it. The step's last output lines appear in the run's
+  summary. Every binary of a successful run includes the web UI.
+- **Only the tag's commit is built.** Checkout is pinned to the tag, not to `main`, so a release can be rebuilt
+  later and still contain the code it shipped.
+- **The Linux runner is on a clock.** The 2.35 builds and the test suite run on `ubuntu-22.04`, whose image is
+  deprecated and is retired on 2027-04-17. Before then the Linux jobs need a `container: ubuntu:22.04` on a current
+  runner (keeps the floor, keeps the image) or a zigbuild build at glibc 2.35 for every Linux target.
+
+### Packing a release by hand
+
+`scripts/release-package.py` holds the archive layout in one place, and the workflows call it. It is plain Python
+3 with no dependencies, so the layout can be checked without GitHub:
+
+```sh
+scripts/release-package.py pack --platform linux-x64 --binary target/release/rally --tag v1.2.3 --out dist
+scripts/release-package.py verify --archive dist/rally-v1.2.3-linux-x64.tar.gz --tag v1.2.3 --platform linux-x64
+scripts/release-package.py sums --out dist                 # write SHA256SUMS
+scripts/release-package.py sums --out dist --merge         # add to an existing SHA256SUMS
+```
+
+The names and the inner paths are not arbitrary: `rally upgrade` looks up the asset name exactly
+(`crates/rally/src/release.rs`) and then the member path inside it, so `rally-<tag>-<platform>.tar.gz` must contain
+`rally-<tag>-<platform>/rally` (`rally.exe` in the `.zip`). `verify` fails when that does not hold.
 
 ## Repository layout
 

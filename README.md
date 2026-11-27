@@ -127,8 +127,9 @@ optimisation, after v0.3.4), the same mock model and isolated folders; medians o
 274 of 280 side-by-side scenarios produce identical output against opencode 2.3.1; the other six differ only by
 the renames, the test build's file name, two upstream timing races and the order of instantly failing tool calls. Details: **[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)**.
 
-CI runs the whole test suite on macOS, Windows and Linux ARM on every push to main; the side-by-side comparison with
-upstream runs on Linux x86_64.
+Every push to `main` and every pull request runs the whole test suite on Linux x86_64, and compiles the workspace for
+macOS and Windows to catch a platform-specific break; the side-by-side comparison with upstream runs by hand on Linux
+x86_64.
 
 ## Build from source
 

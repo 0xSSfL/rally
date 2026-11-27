@@ -1,0 +1,81 @@
+# Continuous integration: the test suite on Linux, a compile check on macOS and Windows.
+#
+# The only tested platform is Linux x86_64 (docs/BUILDING.md "Requirements"). The suite has
+# unix-only assumptions and has only ever been run there, so the macOS and Windows jobs do NOT
+# run it: they only catch a `cfg(windows)` / `cfg(target_os = "macos")` break at compile time.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A new push to the same branch makes the previous run's answer irrelevant.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Read-only. Without this block the run inherits the repository default, which may be write-all.
+permissions:
+  contents: read
+
+env:
+  # Pinned, not `stable`: a rebuild of an old commit must use the compiler it was written against,
+  # and `stable` moves under it. Bump this when Cargo.toml's edition or the code needs a newer one.
+  RUST_VERSION: "1.100.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (ubuntu-22.04)
+    # ubuntu-22.04 is deliberate: it ships glibc 2.35, the same floor the release binaries are
+    # built against (docs/BUILDING.md "Requirements" / "Releases"). Testing on 24.04 (glibc 2.39)
+    # would let a 2.39-only symbol through and the released binary would fail to start on 22.04.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Tests that need an upstream checkout, the upstream binary or Bun 1.4.4 read them from
+      # $RALLY_SCRATCH and are skipped when it is unset (docs/BUILDING.md "Testing"). CI does not
+      # provide that folder, so those tests are skipped here by design — not accidentally.
+      #
+      # `--locked`: Cargo.lock is committed, so CI must build the exact tree that was tested. A
+      # fresh resolve here would let a yanked or newly published crate change the build between
+      # the test run and the release built from the same commit.
+      - name: Run the test suite
+        run: cargo test --workspace --no-fail-fast --locked
+
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pinned, never `-latest`: a moving image label would change what is checked between runs.
+        # windows-latest now means Server 2025 (actions/runner-images), so it is named outright.
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: check-${{ matrix.os }}
+
+      # Compile only. No `cargo test` here: see the note at the top of this file.
+      - name: Check the workspace
+        run: cargo check --workspace --all-targets --locked

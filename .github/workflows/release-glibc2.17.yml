@@ -1,0 +1,279 @@
+# Builds the two Linux targets against glibc 2.17 and adds them to the release that
+# release.yml just published. docs/INSTALL.md "Release files" lists them, and they arrive a few
+# minutes after the other four — this workflow is why.
+#
+# release.yml starts it and passes the tag, so the tag is never guessed from an event payload.
+# It can also be run by hand from the Actions tab with just the tag (docs/BUILDING.md
+# "Rebuild an existing tag").
+name: Release (glibc 2.17)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to rebuild, e.g. v1.2.3'
+        required: true
+        type: string
+      run_id:
+        description: 'Release run whose web UI artifact to reuse (optional)'
+        required: false
+        type: string
+
+permissions:
+  # contents: write to upload the archives and rewrite SHA256SUMS. actions: read to download the
+  # web UI artifact from the Release run and to look that run up, both of which are `actions`
+  # permissions — a `contents`-only block sets everything else to none and would answer 403.
+  contents: write
+  actions: read
+
+env:
+  RUST_VERSION: "1.100.0"
+  CARGO_TERM_COLOR: always
+  ZIG_VERSION: '0.13.0'
+  ZIGBUILD_VERSION: '0.19.8'
+
+# One glibc build per tag: a rebuild of the same tag must not race the first run.
+concurrency:
+  group: release-glibc2.17-${{ github.event.inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  # Resolves the tag and the id of the Release run whose web UI artifact we reuse.
+  setup:
+    name: setup
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      short_sha: ${{ steps.resolve.outputs.short_sha }}
+      run_id: ${{ steps.resolve.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The tag itself: the archives must be built from the commit the tag points at.
+          ref: ${{ github.event.inputs.tag }}
+          fetch-depth: 1
+
+      - name: Resolve the tag and the release run
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_RUN_ID: ${{ github.event.inputs.run_id }}
+        run: |
+          set -euo pipefail
+          tag="$INPUT_TAG"
+          run_id="${INPUT_RUN_ID:-}"
+          # Three-part version, optionally with a prerelease suffix (v1.2.3, v1.2.3-rc.1).
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "error: '$tag' is not a release tag; expected vMAJOR.MINOR.PATCH (e.g. v1.2.3)" >&2
+            exit 1
+          fi
+          if [ -z "$run_id" ]; then
+            # A hand-run has no Release run id: look up the newest one for this tag. For a tag
+            # push the run's head_branch is the tag, so this finds it.
+            run_id="$(gh run list --repo "$REPO" --workflow=release.yml --limit 50 \
+              --json databaseId,headBranch \
+              --jq "[.[] | select(.headBranch == \"$tag\")][0].databaseId // empty")"
+            if [ -z "$run_id" ]; then
+              echo "warning: no release.yml run found for $tag; the web UI archive will be missing" >&2
+            else
+              echo "release.yml run for $tag: $run_id"
+            fi
+          fi
+          version="${tag#v}"
+          sha="$(git rev-parse --short=7 HEAD)"
+          echo "tag=$tag version=$version commit=$sha run=${run_id:-none}"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "short_sha=$sha"
+            echo "run_id=$run_id"
+          } >>"$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.platform }})
+    needs: setup
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64-glibc2.17
+            target: x86_64-unknown-linux-gnu
+            arch: x64
+          - platform: linux-arm64-glibc2.17
+            target: aarch64-unknown-linux-gnu
+            arch: arm64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.setup.outputs.tag }}
+          fetch-depth: 1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+
+      # Reuse the web UI that release.yml built: docs/INSTALL.md says every binary includes it.
+      # continue-on-error: if the artifact is gone (expired, or the web UI job failed), the
+      # binary is still built, just without it — the same rule as release.yml.
+      - name: Download the web UI archive
+        id: web-ui
+        if: needs.setup.outputs.run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: web-ui
+          path: web-ui-artifact
+          run-id: ${{ needs.setup.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Point the build at the web UI archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -s web-ui-artifact/app-archive.bin ]; then
+            abs="$(cd web-ui-artifact && pwd)/app-archive.bin"
+            echo "RALLY_WEB_UI_ARCHIVE=$abs" >>"$GITHUB_ENV"
+            echo "web UI archive: $abs ($(wc -c <"$abs") bytes)"
+          else
+            echo "no web UI archive available; building without it (docs/BUILDING.md)"
+          fi
+
+      - name: Install zig and cargo-zigbuild
+        run: |
+          set -euo pipefail
+          pip install "ziglang==$ZIG_VERSION"
+          cargo install cargo-zigbuild --version "$ZIGBUILD_VERSION" --locked
+
+      # RALLY_RELEASE_PLATFORM is a BUILD-time env var: crates/rally/src/release.rs reads it with
+      # option_env! to set PLATFORM. Without it the binary reports plain `linux-x64`, and
+      # `rally upgrade` would replace a glibc 2.17 install with a 2.35 build that cannot run.
+      - name: Build
+        env:
+          RALLY_RELEASE_PLATFORM: ${{ matrix.platform }}
+          RALLY_BUILD_VERSION: ${{ needs.setup.outputs.version }}+${{ needs.setup.outputs.short_sha }}
+        run: cargo zigbuild --release --locked -p rally --target ${{ matrix.target }}.2.17
+
+      # Proves the binary really is a 2.17 build: every GLIBC_x.y the linker recorded must be
+      # <= 2.17, and GLIBC_PRIVATE must not be required at all. readelf for the foreign
+      # architecture comes from binutils-<arch>-linux-gnu; x64 uses the system readelf.
+      - name: Check the glibc floor
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq binutils-aarch64-linux-gnu
+            readelf=aarch64-linux-gnu-readelf
+          else
+            readelf=readelf
+          fi
+          bin="target/${{ matrix.target }}/release/rally"
+          echo "binary: $bin"
+          test -s "$bin"
+          version_info="$("$readelf" --version-info "$bin")"
+
+          # Every version the binary needs from the C library, e.g. GLIBC_2.2.5, GLIBC_2.17.
+          required="$(printf '%s\n' "$version_info" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sed 's/^GLIBC_//' | sort -Vu || true)"
+          if [ -z "$required" ]; then
+            echo "error: no GLIBC_* requirements found in $bin; cannot prove the 2.17 floor" >&2
+            exit 1
+          fi
+          echo "glibc versions required:"; printf '  %s\n' $required
+          highest="$(printf '%s\n' "$required" | tail -n 1)"
+          echo "highest required glibc: $highest"
+
+          if printf '%s\n%s\n' "$highest" 2.17 | sort -V | tail -n 1 | grep -qx 2.17; then
+            echo "ok: $highest is not newer than 2.17"
+          else
+            echo "error: $bin requires glibc $highest, which is newer than 2.17" >&2
+            exit 1
+          fi
+
+          # A symbol that is private to one glibc build can never be relied on across versions.
+          if printf '%s\n' "$version_info" | grep -q 'GLIBC_PRIVATE'; then
+            echo "error: $bin requires GLIBC_PRIVATE, which is not stable across glibc versions" >&2
+            exit 1
+          fi
+          echo "glibc floor check passed"
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/rally"
+          echo "packaging $bin as ${{ matrix.platform }} for ${{ needs.setup.outputs.tag }}"
+          python3 scripts/release-package.py pack \
+            --platform "${{ matrix.platform }}" \
+            --binary "$bin" \
+            --tag "${{ needs.setup.outputs.tag }}" \
+            --out dist
+          python3 scripts/release-package.py verify \
+            --archive "dist/rally-${{ needs.setup.outputs.tag }}-${{ matrix.platform }}.tar.gz" \
+            --tag "${{ needs.setup.outputs.tag }}" \
+            --platform "${{ matrix.platform }}"
+          ls -l dist
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: rally-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  # Adds the two archives to the release release.yml published, and rewrites SHA256SUMS so it
+  # covers all six. They arrive a few minutes later, as docs/INSTALL.md says.
+  publish:
+    name: publish
+    needs: [setup, build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.setup.outputs.tag }}
+
+      - name: Download the new archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: rally-*
+          path: dist
+          merge-multiple: true
+
+      - name: List the new archives
+        run: ls -l dist
+
+      - name: Update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.setup.outputs.tag }}
+        run: |
+          set -euo pipefail
+          echo "adding glibc 2.17 builds to $TAG in $REPO"
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "error: release $TAG does not exist; run the Release workflow first" >&2
+            exit 1
+          fi
+
+          # The existing SHA256SUMS covers the four main archives; --merge keeps those lines
+          # and adds the two new ones, so the result lists all six.
+          gh release download "$TAG" --repo "$REPO" --pattern SHA256SUMS --dir dist --clobber
+          python3 scripts/release-package.py sums --out dist --merge
+          echo "merged SHA256SUMS:"; cat dist/SHA256SUMS
+
+          shopt -s nullglob
+          files=(dist/*)
+          gh release upload "$TAG" "${files[@]}" --repo "$REPO" --clobber
+          echo "release URL: $(gh release view "$TAG" --repo "$REPO" --json url --jq .url)"

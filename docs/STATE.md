@@ -96,6 +96,26 @@ and `docs/PORTING.md`; tell it to continue from the existing code in its crate.
 - Output limit formula, media rules, history lowering: spec 03 §2.8.6–2.8.7.
 
 ## Session log
+- 2026-11-27: CI AND RELEASES EXIST NOW (`.github/workflows/`). The repo never had a `.github/` directory: the
+  `test.yml` the 2026-11-09 entries below describe was never committed, and `docs/BUILDING.md`, `docs/INSTALL.md`
+  and `README.md` documented a release pipeline that did not exist. Added `ci.yml` (the whole suite on `ubuntu-22.04`
+  for pushes to `main` and pull requests, plus `cargo check --workspace --all-targets` on `macos-15` and
+  `windows-2025`), `release.yml` (a `v*` tag runs the suite as a gate, builds the web UI once from upstream
+  `c769de8` with Bun 1.4.4, then linux-x64, linux-arm64, darwin-arm64 and windows-x64, and publishes them with
+  `SHA256SUMS`), `release-glibc2.17.yml` (started by `release.yml` once the release exists: the two Linux targets via
+  cargo-zigbuild at glibc 2.17 with a `readelf` symbol-floor check, added to the same release) and
+  `scripts/release-package.py` (the archive layout in one place, checkable locally). Corrections to earlier claims
+  in this file and in `docs/COMPATIBILITY.md`: the suite runs on Linux x86_64 only; macOS and Windows are compile
+  checks. Runner choices are pinned, never `-latest`: `macos-14` is deprecated and is an x64 image, so the arm64
+  jobs use `macos-15`, and `windows-latest` now means Server 2025, so it is `windows-2025`. The glibc workflow is
+  started with the tag as an input rather than by `workflow_run`, because for a manually dispatched Release run that
+  event's `head_branch` is the default branch, not the tag. Every action is at its current major (`checkout@v7`,
+  `upload-artifact@v7`, `download-artifact@v8`), and each job's `permissions` block names `actions` explicitly where
+  it downloads another run's artifact — a `contents`-only block sets the rest to `none`. Hardened after comparing with
+  the sibling `ocd` project's workflows: every `cargo` invocation passes `--locked` (Cargo.lock is committed, so CI
+  must build the tree it tested rather than re-resolving), `ci.yml` declares `permissions: contents: read` instead of
+  inheriting the repository default, every job has a `timeout-minutes`, and `RUST_VERSION` is pinned to `1.100.0`
+  rather than `stable` so rebuilding an old tag uses the compiler it was written against.
 - 2026-11-20: OPENCODE CONSOLE WATCHES AND ARTIFACT PROVIDER PORTED (`opencode-watches.ts` 2.2.7, `opencode-artifacts.ts`
   2.3.1 #63929): `rally_core::console_watches` (the `console_watch` Code Mode tools, one shared event connection per
   workspace over WebSocket or long polls, synthetic-steer wakes with the 5-in-10-minutes and 20-since-prompt limits,
