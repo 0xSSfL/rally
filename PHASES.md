@@ -95,6 +95,7 @@ number), so two branches touch one line each and a rebase resolves in seconds.
 | 59 | `write` takes the transaction lock | 2026-11-26 |  | [59-write-takes-the-transaction-lock.md](docs/phases/59-write-takes-the-transaction-lock.md) |
 | 60 | the trust boundary is a command, not a hand-edited file | 2026-11-27 |  | [60-the-trust-boundary-is-a-command.md](docs/phases/60-the-trust-boundary-is-a-command.md) |
 | 61 | a remote rail row opens on one click | 2026-11-27 |  | [61-a-remote-rail-row-opens-on-one-click.md](docs/phases/61-a-remote-rail-row-opens-on-one-click.md) |
+| 62 | the picker audit closes three gaps | 2026-11-27 |  | [62-the-picker-audit-closes-three-gaps.md](docs/phases/62-the-picker-audit-closes-three-gaps.md) |
 ---
 
 ## Next
