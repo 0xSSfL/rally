@@ -354,6 +354,11 @@ pub struct App {
     pub resizing: Option<tabs::Resizing>,
     pub last_handle_click: Option<Instant>,
     pub tab_hits: Vec<(Rect, Option<String>)>,
+    /// The fleet rail's rows that act on `enter`, for the mouse: the row's rect and its position in
+    /// `selectable_rows` — the same list `fleet_move`, `fleet_switch` and the draw pass index into,
+    /// so a click runs exactly what the keyboard would. A remote chat needs this: its id belongs to
+    /// another server, so it has no `tab_hits` entry to navigate to.
+    pub fleet_hits: Vec<(Rect, usize)>,
     pub previous_route: Option<Route>,
     pub diff: Option<diffview::DiffViewer>,
     /// The session side panel (`/diff` inside a session) and its requested presentation.
@@ -528,6 +533,7 @@ impl App {
             resizing: None,
             last_handle_click: None,
             tab_hits: Vec::new(),
+            fleet_hits: Vec::new(),
             previous_route: None,
             diff: None,
             panel: None,

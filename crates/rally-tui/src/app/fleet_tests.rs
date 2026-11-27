@@ -1953,3 +1953,165 @@ fn a_finished_turn_is_not_busy_from_the_persisted_pair_after_a_switch() {
     // Assert: finished, so no spinner — the same pair, read the other way round.
     assert!(!st.busy, "a finished turn is not busy just because a tab is open");
 }
+
+// ---- clicking a rail row (phase D: a remote row is clickable too) --------------------------
+
+/// A frame's rail text, clipped to the rail's own columns: the screen right of it is the
+/// transcript, whose words must not be mistaken for rail rows.
+fn rail_lines(a: &mut App) -> Vec<String> {
+    let w = a.rail_width() as usize;
+    render(a, 120, 30).iter().map(|l| l.chars().take(w).collect()).collect()
+}
+
+/// The rail rows the mouse can act on, as `(y, position in selectable_rows)`.
+fn rail_hits(a: &App) -> Vec<(u16, usize)> {
+    a.fleet_hits.iter().map(|(r, n)| (r.y, *n)).collect()
+}
+
+/// The y of the rail row drawing `needle`.
+fn rail_row(a: &mut App, needle: &str) -> u16 {
+    let lines = rail_lines(a);
+    lines
+        .iter()
+        .position(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no rail row draws {needle:?}:\n{}", lines.join("\n"))) as u16
+}
+
+/// A plain left click at the rail's left margin on row `y`.
+fn click_rail(a: &mut App, y: u16) {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    a.on_mouse(MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), column: 1, row: y, modifiers: KeyModifiers::NONE });
+}
+
+#[test]
+fn clicking_a_remote_rail_chat_switches_to_its_machine_and_opens_it() {
+    let mut a = seeded();
+    let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    a.opts.switch_env = Some(switch_hook(Some("secret"), &requested));
+    let y = rail_row(&mut a, "Index the crawl");
+
+    click_rail(&mut a, y);
+
+    // One action, exactly like `enter` on that row: the environment moves and the chat is opened.
+    assert_eq!(a.client.base(), "http://scraping:4096");
+    assert_eq!(a.fleet.env.as_deref(), Some("scraping"));
+    assert_eq!(a.fleet.env_id.as_deref(), Some("dev_b"));
+    assert_eq!(requested.lock().unwrap().as_slice(), &["dev_b".to_string()][..]);
+    assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_r1"), "the clicked chat is the one entered once its list arrives");
+    assert!(a.dialogs.is_empty(), "switching is not the read-only fallback");
+}
+
+#[test]
+fn clicking_a_remote_rail_chat_never_routes_to_the_foreign_session_id() {
+    let mut a = seeded();
+    let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    a.opts.switch_env = Some(switch_hook(None, &requested));
+    let y = rail_row(&mut a, "Ship the release");
+
+    click_rail(&mut a, y);
+
+    // A remote id belongs to another server: routing to it here would draw the wrong session, or
+    // nothing. The switch path is the only one allowed.
+    assert_eq!(a.route, Route::Home, "no local session route for a foreign id");
+    assert!(!matches!(&a.route, Route::Session(id) if id == "ses_r2" || id == "ses_r1"), "never the remote id: {:?}", a.route);
+    assert!(a.store.session("ses_r2").is_none(), "and no session was fabricated for it");
+    assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_r2"));
+}
+
+#[test]
+fn clicking_a_local_rail_chat_still_opens_it() {
+    let mut a = seeded();
+    let y = rail_row(&mut a, "Fix parser bug");
+
+    click_rail(&mut a, y);
+
+    assert_eq!(a.route, Route::Session("ses_test".into()), "a local row behaves exactly as before");
+}
+
+#[test]
+fn a_click_on_a_rail_row_names_the_chat_drawn_on_it() {
+    // The off-by-one guard. Every hit carries a position in `selectable_rows`; if the draw pass and
+    // that index ever disagreed, a click would act on the neighbouring chat. Check the mapping for
+    // every row, then click several rows (headings and meta lines above them) and confirm the chat
+    // that was drawn there is the one chosen.
+    let mut a = seeded();
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    let selectable = selectable_rows(&rows);
+    let lines = rail_lines(&mut a);
+    let hits = rail_hits(&a);
+    assert_eq!(hits.len(), selectable.len(), "one target per selectable row: {hits:?}");
+    for &(y, n) in &hits {
+        let expected = match rows[selectable[n]] {
+            FleetRow::Chat(g, c) => groups[g].chats[c].title.clone(),
+            FleetRow::Machine(g) => groups[g].machine.name.clone(),
+            other => panic!("{other:?} is not selectable, so it must have no hit target"),
+        };
+        assert!(
+            lines[y as usize].contains(&expected),
+            "hit {n} names {:?} but row {y} draws {:?}:\n{}",
+            expected,
+            lines[y as usize],
+            lines.join("\n")
+        );
+    }
+
+    // And the click itself, on each chat in turn, with the headings above them: the target
+    // registered on the drawn row names that row's chat, and clicking it acts on that chat. A local
+    // row keeps its old dispatch (`Route::Session`); a remote one goes through `fleet_switch`, which
+    // resets the cursor for the new server's list, so its proof is the chat it asks to enter.
+    for (title, local) in [("Fix parser bug", Some("ses_test")), ("Index the crawl", None), ("Ship the release", None)] {
+        let mut a = seeded();
+        let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        a.opts.switch_env = Some(switch_hook(None, &requested));
+        let expected = id_of(&a, title);
+        let y = rail_row(&mut a, title);
+        // Which row did the draw pass register on the line that draws `title`, and which chat does
+        // that position in `selectable_rows` name? If the two ever drifted, this is the neighbour.
+        let n = a.fleet_hits.iter().find(|(r, _)| r.y == y).map(|(_, n)| *n).unwrap_or_else(|| panic!("no target on {title}'s row"));
+        let groups = a.fleet_groups();
+        let rows = fleet_rows(&groups);
+        let named = match rows[selectable_rows(&rows)[n]] {
+            FleetRow::Chat(g, c) => groups[g].chats[c].title.clone(),
+            other => panic!("the row at y={y} registered {other:?}, which is not selectable"),
+        };
+        assert_eq!(named, title, "the target on the row drawing {title:?} names that chat, not its neighbour");
+
+        click_rail(&mut a, y);
+
+        match local {
+            Some(id) => assert_eq!(a.route, Route::Session(id.into()), "{title} opened the old way"),
+            None => assert_eq!(a.fleet.restore_open.as_deref(), Some(expected.as_str()), "{title} is the chat entered on its machine"),
+        }
+    }
+}
+
+/// The session id of the rail chat titled `title`.
+fn id_of(a: &App, title: &str) -> String {
+    a.fleet_groups()
+        .iter()
+        .flat_map(|g| g.chats.iter())
+        .find(|c| c.title == title)
+        .unwrap_or_else(|| panic!("no rail chat titled {title}"))
+        .id
+        .clone()
+}
+
+#[test]
+fn a_rail_row_that_cannot_be_selected_gets_no_hit_target() {
+    let mut a = seeded();
+    let lines = rail_lines(&mut a);
+    let hit_rows: Vec<u16> = rail_hits(&a).into_iter().map(|(y, _)| y).collect();
+    // The two headings are drawn but never selections, so they are not click targets either.
+    for label in ["environments", "agents"] {
+        let y = lines.iter().position(|l| l.contains(label)).expect("a section heading") as u16;
+        assert!(!hit_rows.contains(&y), "the {label} heading must not be a target: {hit_rows:?}");
+    }
+    // The model/cost subline under a chat is context for it, never a row of its own.
+    let meta = lines.iter().position(|l| l.contains("deepseek-v4.1-flash-free")).expect("the model subline") as u16;
+    assert!(!hit_rows.contains(&meta), "the model subline must not be a target: {hit_rows:?}");
+    // And nothing else crept in: the targets are exactly the selectable rows.
+    let selectable = selectable_rows(&fleet_rows(&a.fleet_groups()));
+    assert_eq!(hit_rows.len(), selectable.len(), "{hit_rows:?}");
+}
+

@@ -1395,6 +1395,15 @@ impl App {
         let groups = self.fleet_groups();
         let rows = fleet_rows(&groups);
         let selectable = selectable_rows(&rows);
+        // Where each row sits in `selectable`. The mouse needs that position, not the row index:
+        // `fleet_switch` reads `selectable.get(self.fleet.selected)`, so a hit must name a position
+        // in the very same list or a click would act on the neighbouring chat. Built from
+        // `selectable` itself, so it cannot disagree with what the cursor moves over; `None` is a
+        // row the rail cannot select (a heading, a meta line, the empty-state hint).
+        let mut pos_of_row = vec![None; rows.len()];
+        for (pos, &row) in selectable.iter().enumerate() {
+            pos_of_row[row] = Some(pos);
+        }
         // Chat rows are still the ones `sync_fleet_selection` can point at (the active session).
         let open_session = self.session_id().map(|s| self.store.root(s));
         let active_chat = selectable
@@ -1431,6 +1440,12 @@ impl App {
             let y = top + (i - scroll) as u16;
             if y >= area.bottom() {
                 break;
+            }
+            // Every row the cursor can land on is clickable, remote chats included: the click runs
+            // `fleet_switch`, which is exactly what `enter` does. Only drawn rows are registered —
+            // a scrolled-away row must not answer a click on the blank cell it would have used.
+            if let Some(pos) = pos_of_row[i] {
+                self.fleet_hits.push((Rect::new(area.x, y, w, 1), pos));
             }
             match *row {
                 FleetRow::Machine(g) => {
@@ -1508,8 +1523,9 @@ impl App {
                     // below (`ChatMeta`), so a long model name no longer squeezes it out.
                     let tw = (w as usize).saturating_sub(5);
                     put(buf, x + 2, y, &locale::take_width(&chat.title, tw), st, tw);
-                    // A local row is a tab id the mouse can open; a remote chat is informational
-                    // (its `enter` switches through `fleet_switch`, not this hit test).
+                    // A local row also carries a tab id the mouse can open directly; a remote chat
+                    // has no such id here (it belongs to another server), so it is served only by
+                    // the `fleet_hits` entry above, which switches the environment and opens it.
                     if chat.machine.is_none() {
                         self.tab_hits.push((Rect::new(area.x, y, w, 1), Some(chat.id.clone())));
                     }
