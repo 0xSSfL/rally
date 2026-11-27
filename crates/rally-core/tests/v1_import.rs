@@ -19,7 +19,7 @@ const DATA: &str = include_str!("fixtures/v1_import/data.sql");
 const EXPECTED: &str = include_str!("fixtures/v1_import/expected.json");
 
 fn v1_database(dir: &Path, data: &str) -> Database {
-    let path = dir.join("opencode.db");
+    let path = dir.join("rally.db");
     {
         let c = rusqlite::Connection::open(&path).unwrap();
         c.execute_batch(SCHEMA).unwrap();
@@ -145,7 +145,7 @@ fn resumes_from_cursor() {
 #[test]
 fn fresh_database_needs_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::open(&dir.path().join("opencode.db"), dir.path()).unwrap();
+    let db = Database::open(&dir.path().join("rally.db"), dir.path()).unwrap();
     let importer = Importer::new();
     assert_eq!(importer.status(&db).unwrap(), Status::Completed);
     importer.run(&db, dir.path(), &Options::default()).unwrap();

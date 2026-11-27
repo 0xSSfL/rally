@@ -35,6 +35,12 @@ fn created(sid: &str) -> SessionEvent {
 
 fn setup() -> (Database, String) {
     let db = Database::memory().unwrap();
+    let sid = seed_session(&db);
+    (db, sid)
+}
+
+/// The `global` project plus one committed session (`Created`, `time_updated = 0`).
+fn seed_session(db: &Database) -> String {
     db.with(|c| {
         c.execute(
             "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 0, 0, '[]')",
@@ -43,9 +49,9 @@ fn setup() -> (Database, String) {
     })
     .unwrap();
     let sid = id::session();
-    commit(&db, created(&sid), 0);
+    commit(db, created(&sid), 0);
     db.with(|c| c.execute("UPDATE session_v2 SET time_updated = 0 WHERE id = ?", [&sid])).unwrap();
-    (db, sid)
+    sid
 }
 
 fn exec(db: &Database, sql: &str, p: impl rusqlite::Params) {
@@ -128,7 +134,7 @@ fn indexes(db: &Database) -> Vec<(String, String)> {
 #[test]
 fn a_database_migrated_from_2_1_4_matches_a_fresh_database() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("opencode.db");
+    let path = dir.path().join("rally.db");
     {
         let c = rusqlite::Connection::open(&path).unwrap();
         c.execute_batch(include_str!("fixtures/schema-2.1.4.sql")).unwrap();
@@ -240,7 +246,7 @@ fn schema_dump(db: &Database) -> String {
 fn schema_matches_the_one_the_2_3_1_binary_migrates_to() {
     let expected = include_str!("fixtures/schema-2.3.1.txt");
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("opencode.db");
+    let path = dir.path().join("rally.db");
     {
         let c = rusqlite::Connection::open(&path).unwrap();
         c.execute_batch(include_str!("fixtures/schema-2.1.4.sql")).unwrap();
@@ -678,7 +684,7 @@ fn forks_record_refs_for_copied_media() {
 #[test]
 fn migrates_legacy_kv_job_markers_into_the_job_table() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("opencode.db");
+    let path = dir.path().join("rally.db");
     {
         let db = Database::open(&path, dir.path()).unwrap();
         db.with(|c| {
@@ -978,7 +984,7 @@ fn a_fresh_database_imports_legacy_credentials() {
         json!({"openai": {"type": "oauth", "refresh": "refresh", "access": "access", "expires": 123}}).to_string(),
     )
     .unwrap();
-    let db = Database::open(&dir.path().join("opencode.db"), dir.path()).unwrap();
+    let db = Database::open(&dir.path().join("rally.db"), dir.path()).unwrap();
     let rows: Vec<(String, String)> = db
         .with(|c| {
             let mut stmt = c.prepare("SELECT integration_id, label FROM credential")?;
@@ -1004,6 +1010,66 @@ fn an_in_memory_database_leaves_legacy_credentials_out() {
     let db = Database::open(std::path::Path::new(":memory:"), dir.path()).unwrap();
     let n: i64 = db.with(|c| c.query_row("SELECT count(*) FROM credential", [], |r| r.get(0))).unwrap();
     assert_eq!(n, 0);
+}
+
+/// File names in `dir`.
+fn names(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()
+}
+
+/// The database rally kept as `opencode.db` becomes `rally.db` with its sessions, once.
+#[test]
+fn adopts_a_legacy_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("opencode.db");
+    let sid = {
+        let db = Database::open(&legacy, dir.path()).unwrap();
+        seed_session(&db)
+    };
+    let db = Database::open(&dir.path().join("rally.db"), dir.path()).unwrap();
+    assert!(db.session_get(&sid).unwrap().is_some(), "the session survives the rename");
+    assert!(dir.path().join("rally.db").exists());
+    assert!(!legacy.exists(), "the legacy file was renamed, not copied");
+}
+
+/// A `rally.db` the app rally replaced left behind (`sessions`/`messages`/`parts`) is moved aside, and the legacy
+/// rally database is adopted in its place.
+#[test]
+fn moves_a_foreign_rally_db_aside_and_adopts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rally.db");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT)").unwrap();
+        c.execute("INSERT INTO sessions (id, title) VALUES ('ses_old_app', 'old')", []).unwrap();
+    }
+    let sid = {
+        let db = Database::open(&dir.path().join("opencode.db"), dir.path()).unwrap();
+        seed_session(&db)
+    };
+    let db = Database::open(&path, dir.path()).unwrap();
+    assert!(db.session_get(&sid).unwrap().is_some(), "the legacy rally database was adopted");
+    let aside: Vec<String> = names(dir.path()).into_iter().filter(|n| n.starts_with("rally.db.legacy-")).collect();
+    assert_eq!(aside.len(), 1, "the foreign database was moved aside, not deleted: {:?}", names(dir.path()));
+    assert!(dir.path().join(&aside[0]).exists());
+}
+
+/// A `rally.db` that is already rally's is opened as it is, twice, and nothing is moved aside.
+#[test]
+fn leaves_a_valid_rally_db_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rally.db");
+    let sid = {
+        let db = Database::open(&path, dir.path()).unwrap();
+        seed_session(&db)
+    };
+    let db = Database::open(&path, dir.path()).unwrap();
+    assert!(db.session_get(&sid).unwrap().is_some());
+    drop(db);
+    let db = Database::open(&path, dir.path()).unwrap();
+    assert!(db.session_get(&sid).unwrap().is_some());
+    let aside: Vec<String> = names(dir.path()).into_iter().filter(|n| n.contains(".legacy-")).collect();
+    assert!(aside.is_empty(), "nothing moved aside: {aside:?}");
 }
 
 /// A database file as opencode 2.3.0 (and rally before 2.3.1) left it: the 59 migrations up to `job`, with a project
@@ -1032,7 +1098,7 @@ fn database_2_3_0(path: &std::path::Path) -> rusqlite::Connection {
 #[test]
 fn moves_plain_live_schedules_to_automations_and_drops_the_schedule_table() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("opencode.db");
+    let path = dir.path().join("rally.db");
     {
         let c = database_2_3_0(&path);
         let insert = |id: &str, when: &str, status: &str, check: Option<&str>, remaining: Option<i64>, name: Option<&str>| {
@@ -1133,7 +1199,7 @@ fn a_malformed_legacy_credential_file_is_skipped() {
     for content in ["not json", "[]", "null", "\"text\""] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("auth.json"), content).unwrap();
-        let db = Database::open(&dir.path().join("opencode.db"), dir.path()).unwrap();
+        let db = Database::open(&dir.path().join("rally.db"), dir.path()).unwrap();
         let n: i64 = db.with(|c| c.query_row("SELECT count(*) FROM credential", [], |r| r.get(0))).unwrap();
         assert_eq!(n, 0, "{content}");
 

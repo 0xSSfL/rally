@@ -15,9 +15,10 @@ ACP `Run \`rally auth login\`` / terminal-auth `command: "rally"`). Self-spawnin
 `serve --stdio`, service contenders) uses `std::env::current_exe()`.
 
 rally owns its provider/model config (`~/.config/rally/rally.json[c]`); `opencode.json[c]` is only a
-read-only fallback and is never written. Everything else that makes rally interchangeable with
+read-only fallback and is never written. Its own database is `rally.db` and its own log is
+`rally.log`, both in its own data directory. Everything else that makes rally interchangeable with
 opencode keeps the upstream value: XDG `…/opencode/` directories, `.opencode/` discovery,
-`OPENCODE_*` env vars, the DB file (`opencode.db`), log file, service registration/config files
+`OPENCODE_*` env vars, service registration/config files
 (`service*.json`) and port, lock
 files, the HTTP API and `x-opencode-*` headers, Basic-auth username `opencode`, ACP protocol ids
 (`opencode-login`, `opencode/...` `_meta` keys and extension method), plugin package names, the

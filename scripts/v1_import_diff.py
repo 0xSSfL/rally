@@ -39,6 +39,8 @@ def isolated_env(root, db):
     env.update({
         "HOME": home,
         "OPENCODE_TEST_HOME": home,
+        # One dict drives both binaries: rally reads RALLY_DB, upstream reads OPENCODE_DB.
+        "RALLY_DB": db,
         "OPENCODE_DB": db,
         "OPENCODE_PASSWORD": PASSWORD,
         "OPENCODE_DISABLE_MODELS_FETCH": "1",

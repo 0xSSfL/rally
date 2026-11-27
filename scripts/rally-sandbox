@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run rally with its own data/config/state/cache folders, so it never touches the data of an installed opencode
-# (opencode v1 uses the same ~/.local/share/opencode/opencode.db that rally would migrate to the v2 schema).
+# Run rally with its own data/config/state/cache folders, so it never touches the data of an installed opencode.
+# rally keeps its own rally.db and never opens opencode's data.
 #
 #   scripts/rally-sandbox [rally args...]        e.g.  scripts/rally-sandbox --standalone
 #

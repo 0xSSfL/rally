@@ -776,7 +776,7 @@ mod tests {
     fn imports_sessions_and_messages_and_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         let src = seed_opencode(dir.path());
-        let dest = dir.path().join("rally").join("opencode.db");
+        let dest = dir.path().join("rally").join("rally.db");
 
         let first = import_from_path(OPENCODE, &src, &dest).unwrap();
         assert_eq!(first.imported_sessions, 2);
@@ -800,7 +800,7 @@ mod tests {
         (sessions, messages)
     }
 
-    /// `opencode.db` → `opencode.db-wal` (SQLite appends the suffix; it is not an extension swap).
+    /// `rally.db` → `rally.db-wal` (SQLite appends the suffix; it is not an extension swap).
     fn sidecar(path: &Path, suffix: &str) -> PathBuf {
         PathBuf::from(format!("{}{suffix}", path.display()))
     }
@@ -830,7 +830,7 @@ mod tests {
         // Two seeded sessions plus the one only the WAL holds.
         assert_eq!(before_counts, (3, 3), "the fixture must be readable through its WAL");
 
-        let dest = dir.path().join("dest").join("opencode.db");
+        let dest = dir.path().join("dest").join("rally.db");
         let outcome = import_from_path(OPENCODE, &src, &dest).unwrap();
 
         // The guarantee: the user's database is byte-for-byte identical, and it still holds the same rows. The second
@@ -856,7 +856,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let src = seed_opencode(dir.path());
         assert_eq!(count_dest(&src, "credential"), 1);
-        let dest = dir.path().join("dest").join("opencode.db");
+        let dest = dir.path().join("dest").join("rally.db");
         import_from_path(OPENCODE, &src, &dest).unwrap();
         assert_eq!(count_dest(&dest, "credential"), 0, "credentials must not be duplicated");
         assert_eq!(count_dest(&dest, "account"), 0);
@@ -960,7 +960,7 @@ mod tests {
             r#"{"timestamp":"2026-01-02T03:04:11.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}}"#,
         ];
         std::fs::write(&file, lines.join("\n") + "\n").unwrap();
-        let dest = dir.path().join("dest").join("opencode.db");
+        let dest = dir.path().join("dest").join("rally.db");
 
         // The picker promises what the import delivers: detection counts by parsing, so harness blocks are
         // already excluded from the row the user sees.

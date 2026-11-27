@@ -581,12 +581,12 @@ When they're needed, rally downloads these into the opencode cache folder, the s
 
 ## Troubleshooting
 
-Logs are in `~/.local/share/opencode/log/opencode.log`.
+Logs are in `~/.local/share/rally/log/rally.log`.
 
 | Problem | What to do |
 |---|---|
 | A run ended before its tasks were done | `sh scripts/why-stopped.sh ses_…` shows, read-only, how the session's last runs ended: interrupted, model finished, or failed with a message |
-| A process crashed | Every panic is logged as `panicked` with its message and source line: `grep panicked ~/.local/share/opencode/log/opencode.log` |
+| A process crashed | Every panic is logged as `panicked` with its message and source line: `grep panicked ~/.local/share/rally/log/rally.log` |
 | The background service stopped | An open TUI starts it again by itself; `/restart` restarts it by hand. A stop by signal is logged as `server stopping signal=SIGTERM` (or SIGHUP, SIGINT); if that line is missing, it was killed with SIGKILL |
 | The service dies when you log out of SSH | If `loginctl show-user "$USER" -p KillUserProcesses` says `yes`, run `loginctl enable-linger "$USER"` |
 | The terminal is garbled after the TUI died | On a crash or a catchable signal, the TUI restores the terminal before exiting, like upstream. SIGKILL (for example from the out-of-memory killer) can't be caught: type `reset` and press Enter |

@@ -22,6 +22,21 @@ fn env_nonempty(key: &str) -> Option<PathBuf> {
     std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+/// Database file name (`cli/src/database-path.ts`), split out so it can be tested without touching
+/// process-global environment variables.
+///
+/// `env_override` is the `RALLY_DB` value and `disabled` is the `RALLY_DISABLE_CHANNEL_DB` switch.
+fn database_name(channel: &str, env_override: Option<&str>, disabled: bool) -> String {
+    if let Some(name) = env_override {
+        return name.to_string();
+    }
+    if crate::version::is_release_channel(channel) || channel == "prod" || disabled {
+        "rally.db".to_string()
+    } else {
+        format!("rally-{}.db", crate::version::sanitize(channel))
+    }
+}
+
 /// `os.homedir()`: `$HOME` on Unix; on Windows `%USERPROFILE%` (libuv reads it before asking the system), then
 /// the profile folder.
 pub fn os_home() -> PathBuf {
@@ -72,15 +87,13 @@ impl Global {
     }
 
     /// Database path (`cli/src/database-path.ts`).
+    ///
+    /// **Rally deviation:** upstream names this file `opencode.db`. rally names its own file
+    /// `rally.db` — upstream's `opencode.db` is another tool's file and is never opened.
     pub fn database(&self, channel: &str) -> PathBuf {
-        let filename = std::env::var("OPENCODE_DB").ok().unwrap_or_else(|| {
-            let disabled = matches!(std::env::var("OPENCODE_DISABLE_CHANNEL_DB").as_deref(), Ok("1") | Ok("true"));
-            if crate::version::is_release_channel(channel) || channel == "prod" || disabled {
-                "opencode.db".to_string()
-            } else {
-                format!("opencode-{}.db", crate::version::sanitize(channel))
-            }
-        });
+        let override_name = std::env::var("RALLY_DB").ok();
+        let disabled = matches!(std::env::var("RALLY_DISABLE_CHANNEL_DB").as_deref(), Ok("1") | Ok("true"));
+        let filename = database_name(channel, override_name.as_deref(), disabled);
         if filename == ":memory:" {
             return PathBuf::from(":memory:");
         }
@@ -91,13 +104,41 @@ impl Global {
     /// Log file (`observability.ts` `file(local, channel)`).
     pub fn log_file(&self, channel: &str) -> PathBuf {
         if channel == "local" {
-            self.log.join(format!("opencode-{}.log", crate::version::sanitize(channel)))
+            self.log.join(format!("rally-{}.log", crate::version::sanitize(channel)))
         } else {
-            self.log.join("opencode.log")
+            self.log.join("rally.log")
         }
     }
 
     pub fn locks(&self) -> PathBuf {
         self.state.join("locks")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::database_name;
+
+    #[test]
+    fn release_channels_use_the_plain_name() {
+        assert_eq!(database_name("latest", None, false), "rally.db");
+        assert_eq!(database_name("prod", None, false), "rally.db");
+    }
+
+    #[test]
+    fn non_release_channels_use_a_suffixed_name() {
+        assert_eq!(database_name("local", None, false), "rally-local.db");
+        assert_eq!(database_name("foo/bar", None, false), "rally-foo-bar.db");
+    }
+
+    #[test]
+    fn disable_switch_forces_the_plain_name() {
+        assert_eq!(database_name("local", None, true), "rally.db");
+    }
+
+    #[test]
+    fn env_override_wins_verbatim() {
+        assert_eq!(database_name("local", Some("/tmp/x.db"), false), "/tmp/x.db");
+        assert_eq!(database_name("local", Some(":memory:"), false), ":memory:");
     }
 }
