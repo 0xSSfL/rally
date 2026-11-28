@@ -1,6 +1,7 @@
 //! Shared support for replaying upstream recordings (see `tests/fixtures/upstream/README.md`).
 #![allow(dead_code)]
 
+pub mod approx;
 pub mod ext;
 
 use std::collections::VecDeque;

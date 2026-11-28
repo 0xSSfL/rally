@@ -180,6 +180,24 @@ markdown under `{agent,agents}/**/*.md` in a config root
 (`crates/rally-config/src/sources.rs`), i.e. `~/.config/rally/agent/*.md` or
 `.opencode/agent/*.md` in a project.
 
+A child is either **fresh** (today's behaviour: it sees only the prompt) or **forked**
+(`context: "fork"`), which seeds it with the parent's *completed* turns. The seed is prose
+only — user text and assistant text; tool calls, tool results and reasoning are dropped
+(`subagent_backend::transcript`), so a child inherits what the parent said, not what it saw.
+The cut is at the last assistant message with a terminal finish, so the in-flight turn that
+spawned the child is never included.
+
+The spawn goes through `subagent_backend::Backend`, with two in-process impls (`InProcess`,
+`InProcessFork`), so an out-of-process backend is one trait impl rather than a second
+hardcoded branch. The tool is not the authority, though: `rally-core` depends on
+`rally-tools`, so the checks the tool cannot make are `ToolHost` methods it calls —
+`session_transcript`, `subagent_spawn_allowed` (lineage authority),
+`subagent_running`, `session_children`, `session_set_name`. Names are claimed among the
+caller's children by reading the siblings and writing after the child exists; that is not
+atomic (no compare-and-set on metadata) and is deliberate — a name is a handle, not a lock.
+A team (Lead → teammate) needs `experimental.subagent_depth: 2`; the default `1` allows only
+one level.
+
 ## Sessions and storage
 
 - One SQLite database per machine: `~/.local/share/rally/rally.db`.

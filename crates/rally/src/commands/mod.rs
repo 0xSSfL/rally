@@ -1444,6 +1444,17 @@ mod tests {
             serde_json::json!({ "npm": "@opencode/ai/providers/openai-compatible", "options": { "baseURL": "http://127.0.0.1:11434/v1" } }),
             // `env` names variables on whichever machine evaluates them.
             serde_json::json!({ "npm": "@opencode/ai/providers/openai-compatible", "env": ["HMS1_API_KEY"], "options": { "baseURL": "https://api.example.com/v1" } }),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+    #[test]
+    fn the_turn_offer_does_not_carry_a_definition_the_peer_must_refuse() {
+        // The peer enforces these itself; not offering them keeps a legitimate offer from becoming a
+        // failed request that also loses the credential.
+        for provider in [
+            // A loopback endpoint is *this* machine's runtime; the peer must use its own.
+            serde_json::json!({ "npm": "@opencode/ai/providers/openai-compatible", "options": { "baseURL": "http://127.0.0.1:11434/v1" } }),
+            // `env` names variables on whichever machine evaluates them.
+            serde_json::json!({ "npm": "@opencode/ai/providers/openai-compatible", "env": ["HMS1_API_KEY"], "options": { "baseURL": "https://api.example.com/v1" } }),
             // `canonical` inherits an identity this machine signs in with.
             serde_json::json!({ "canonical": "openai", "npm": "@opencode/ai/providers/openai-compatible" }),
         ] {
@@ -1454,6 +1465,17 @@ mod tests {
             let config = provider_config(dir.path(), serde_json::json!({ "providers": { "p": provider } }));
             assert!(provider_definition(&config, "p").is_none(), "this one must not be offered: {provider}");
         }
+
+        // Negative control: the same native definition without `canonical` *is* offered, so the
+        // refusal above is `canonical`'s doing and not the native path dropping everything.
+        let dir = tempfile::tempdir().unwrap();
+        let config = provider_config(
+            dir.path(),
+            serde_json::json!({ "providers": { "p": {
+                "package": "@opencode/ai/providers/openai-compatible"
+            } } }),
+        );
+        assert!(provider_definition(&config, "p").is_some(), "without canonical it travels");
     }
 
     // `pair-remote-consent.test.ts`

@@ -307,7 +307,8 @@ Reusing it directly breaks three things:
 
 ## 5. Phases
 
-Each phase: one worktree, one branch, one PR, one `PHASES.md` entry.
+Each phase: one worktree, one branch, one PR, one `docs/phases/NN-slug.md` entry (no index —
+`AGENTS.md`, "Rule: keep everything documented").
 
 ```
 git worktree add wt/subagent-fork -b feat/subagent-fork
@@ -322,6 +323,16 @@ TMPDIR=/var/tmp/rally-tmp cargo test --workspace
 ---
 
 ### Phase A — Fork: seed the child with the parent's completed turns
+
+> **Landed** as `docs/phases/65-a-forked-subagent-is-seeded-with-its-parents-turns.md`, with one
+> scope cut worth knowing before reading on: the seed carries **prose only**. `transcript()`
+> keeps user text and assistant text and drops `AssistantContent::Tool` (calls *and* results)
+> and reasoning, on the grounds that the parent's tool traffic is its private working. So a
+> child inherits what the parent *said*, not what it *saw* — a handler signature the Lead only
+> learned from a `read` is **not** in the seed. This is the reason `AGENTS.md`'s "every brief is
+> self-contained" still holds for file-level detail. Reversing it would mean changing a merged
+> design decision and the test that pins it (`transcript_keeps_only_assistant_text`); recorded
+> here so the next reader does not assume the walkthrough's `[grep … ] [read … ]` block is real.
 
 **Value:** every brief shrinks. Today the child sees nothing, so the Lead re-types context on
 every dispatch — and `AGENTS.md` ("every brief is self-contained") exists only to compensate.
@@ -424,6 +435,22 @@ A's token duplication measurably hurts (→ Phase A′ below).
 
 ### Phase B — Names, ceiling, lineage authority
 
+> **Landed** as `docs/phases/66-a-subagent-has-a-name-a-ceiling-and-a-lineage.md`. Two placements
+> moved from what this section says, because the planned one was not buildable:
+>
+> - **Step 4's `spawn_allowed` is a `ToolHost` method, not a `rally-core` helper.**
+>   `rally-core` depends on `rally-tools`, not the reverse, so a tool cannot call into
+>   `rally-core`. The lineage intersection is `ToolHost::subagent_spawn_allowed`
+>   (`crates/rally-tools/src/host.rs`, default `Ok(true)`), implemented for real by `CoreHost`.
+>   The intersection logic itself is where step 4 wanted it; only the call path changed.
+> - **Step 1's name is claimed, not reserved synchronously.** The session store has no
+>   compare-and-set on metadata, so `claim_name` reads the caller's children and writes the name
+>   once the child exists (`subagent.rs`). Two simultaneous spawns with the same explicit name can
+>   both take it; the next spawn sees the collision and suffixes. Deliberate: a name is a handle,
+>   not a lock.
+> - **Step 3 is still open.** Nothing outside this plan tells a user a team needs
+>   `experimental.subagent_depth: 2`.
+
 **Value:** no more copying `ses_…` ids; no runaway spawning; a child can never ask for an agent
 the Lead was not allowed to spawn.
 
@@ -431,8 +458,8 @@ the Lead was not allowed to spawn.
 
 1. **Name.** `subagent` gains `name: Option<String>` (pattern `^[a-z][a-z0-9_-]{0,31}$`).
    - Default: derived from `description` (slugified, `-2`, `-3` on collision).
-   - Uniqueness: among children of the caller, checked and **reserved synchronously** at
-     admission — the call fails rather than promising a name later.
+   - Uniqueness: among children of the caller, checked and **claimed** at admission — a taken
+     name suffixes rather than fails, and a name whose every suffix is taken fails the call.
    - Storage: `metadata.agentName` on the child session (metadata already round-trips through
      `session.created`, no schema change). Expose in `list_agents` (Phase C).
 2. **Ceiling.** `experimental.subagent_max_active`, default `8`, counted across the caller's whole
@@ -445,9 +472,11 @@ the Lead was not allowed to spawn.
    the lineage: a child may spawn agent *X* only if the position is allowed for **every**
    ancestor, not just the immediate caller. dsh's rule: *parent/global grants do not imply child
    access.*
-   - New helper in `crates/rally-core/src/permission.rs` or `agent.rs`:
-     `fn spawn_allowed(session: &SessionInfo, agent_id: &str, agents: &Agents) -> Effect`
-     walking `parent_id` upward.
+   - New `ToolHost` method
+     `async fn subagent_spawn_allowed(&self, session_id: &str, agent_id: &str) -> Result<bool, String>`,
+     walking `parent_id` upward. **Not** a free function in `crates/rally-core/src/permission.rs`:
+     `rally-core` depends on `rally-tools`, so the dependency only permits the call in this
+     direction. `CoreHost` implements the intersection.
    - The subagent tool already walks the same chain for depth (`subagent.rs:143`) — extend that
      loop rather than writing a second walk.
 

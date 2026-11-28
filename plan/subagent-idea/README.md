@@ -1,7 +1,9 @@
 # `plan/subagent-idea/` — the subagent-teams proposal
 
-Proposals written down before any code exists. Nothing in this directory is tracked work, and
-nothing here should be quoted as current behaviour.
+Proposals written down before any code exists. The phase text below is the original design, not
+a spec of current behaviour; where a phase has landed, the **Status** table and the landed-notes
+record what actually shipped and what moved. For current behaviour, quote `context.md` and the
+linked `docs/phases/` entries.
 
 One idea per directory under `plan/`, so two unrelated proposals never share a README or a
 phase table.
@@ -15,7 +17,7 @@ phase table.
 
 ## What does not belong here
 
-- Anything already implemented — that goes in `PHASES.md` (index) + `docs/phases/NN-slug.md`.
+- Anything already implemented — that goes in `docs/phases/NN-slug.md`.
 - Anything in flight — that is a worktree `wt/<feature>` on branch `feat/<feature>`.
 - Workflow rules — those live in `AGENTS.md`.
 
@@ -23,13 +25,41 @@ phase table.
 
 1. Written here while the design is still being argued.
 2. When implementation starts, the plan becomes the brief for the subagents, and each phase
-   lands as **two files** as it completes (`AGENTS.md`, "when you finish a functionality"):
-   a row in the `PHASES.md` index table and `docs/phases/NN-slug.md` with the full entry.
-3. Once every phase of the plan has landed, delete this directory: `PHASES.md`, `docs/phases/`
-   and the code have superseded it.
+   lands as `docs/phases/NN-slug.md` with the full entry (`AGENTS.md`, "when you finish a
+   functionality"). There is no phase index: a change writes one file and nothing else in
+   `docs/`, so two branches never collide on a shared table.
+3. Once every phase of the plan has landed, delete this directory: `docs/phases/` and the code
+   have superseded it.
 
 A plan that outlives its implementation is stale documentation, the same way a merged
 worktree is a bug.
+
+## Status
+
+| Phase | State |
+|---|---|
+| D0 — the `write` lock gap | **landed** — `docs/phases/59-write-takes-the-transaction-lock.md` |
+| A — fork seed + `Backend` seam | **landed** — `docs/phases/65-a-forked-subagent-is-seeded-with-its-parents-turns.md` |
+| B — names, ceiling, lineage | **landed** — `docs/phases/66-a-subagent-has-a-name-a-ceiling-and-a-lineage.md` |
+| C — control tools | not started |
+| D — one worktree per task + `.rally/team.md` | not started |
+| E — CAS board as tools | not started (build last, likely never) |
+| A′ — optional seed reduction | not started, only if A's duplication hurts |
+
+Two placements moved during implementation, and one step did not land; the phase text below
+records each:
+
+- **`spawn_allowed` is a `ToolHost` method, not a `rally-core` free function.**
+  `rally-core` depends on `rally-tools`, not the other way round, so the subagent tool cannot
+  call into `rally-core`. Phase B step 4 wanted a helper in
+  `crates/rally-core/src/{permission,agent}.rs`; it is `ToolHost::subagent_spawn_allowed`
+  instead, implemented by `CoreHost`.
+- **A name is claimed, not reserved.** The session store has no compare-and-set on metadata, so
+  `claim_name` reads the siblings and writes the name after the child exists. Two simultaneous
+  spawns with the same explicit name can both take it. Phase B step 1 said "reserved
+  synchronously at admission"; that was not achievable and is not what landed.
+- **Phase B step 3 is not done.** No document yet tells a user that a team needs
+  `experimental.subagent_depth: 2`. It is still only in this plan and in the walkthrough.
 
 ## Files
 
