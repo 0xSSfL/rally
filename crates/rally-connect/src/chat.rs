@@ -116,6 +116,11 @@ pub enum ChatOp {
         /// `Decode`, so the wire is the config document and nothing parallel to it.
         #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
         providers: IndexMap<String, Value>,
+        /// The model the driver picked. It wins over this machine's session row for this turn
+        /// only: a remote chat's model choice is the caller's, not the server's (Phase 54 stops the
+        /// choice being persisted here, and this carries it for the turn instead).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<rally_core::turn_config::ModelRef>,
         /// How long the offer stays usable. Absent uses the responder's default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_secs: Option<u64>,
@@ -180,7 +185,7 @@ impl std::fmt::Debug for ChatOp {
                 .field("decision", decision)
                 .field("message", message)
                 .finish(),
-            ChatOp::TurnConfig { session, credentials, providers, ttl_secs } => f
+            ChatOp::TurnConfig { session, credentials, providers, model, ttl_secs } => f
                 .debug_struct("TurnConfig")
                 .field("session", session)
                 // Provider names only: a prefix, a length or a hash of the key is useless for
@@ -189,6 +194,7 @@ impl std::fmt::Debug for ChatOp {
                 // A definition can hold `settings.apiKey` and arbitrary auth headers, so it is
                 // redacted the same way: the provider ids, and nothing from their bodies.
                 .field("providers", &RedactedProviders(providers))
+                .field("model", model)
                 .field("ttl_secs", ttl_secs)
                 .finish(),
             ChatOp::Http { method, path, query, headers, body, stream, stream_id, cursor, close } => f
@@ -591,16 +597,19 @@ pub async fn answer_as(
             fleet.reply(request, *decision, message.clone()).await?;
             Ok(json!({ "ok": true }))
         }
-        ChatOp::TurnConfig { session, credentials, providers, ttl_secs } => {
+        ChatOp::TurnConfig { session, credentials, providers, model, ttl_secs } => {
             turn.admit(requester)?;
             // An unknown session is a typo or a stale chat id, exactly as for `Read`: answer it the
             // same way, rather than accepting a credential for a session that can never run a turn.
             db.session_get(session)
                 .map_err(|e| format!("reading session: {e}"))?
                 .ok_or_else(|| format!("session not found: {session}"))?;
-            // Empty credentials and no definitions are a no-op, not a request to clear: this op only
-            // ever adds, and clearing would be a different decision with nothing to say about it.
-            if credentials.is_empty() && providers.is_empty() {
+            // Nothing to apply is a no-op, not a request to clear: this op only ever adds, and
+            // clearing would be a different decision with nothing to say about it. A model with no
+            // credential and no definition is a real offer — a provider this machine already holds
+            // still needs the caller's pick of model, because Phase 54 keeps that pick on the
+            // caller's side rather than in this machine's session row.
+            if credentials.is_empty() && providers.is_empty() && model.is_none() {
                 return Ok(json!({ "session": session, "expires_in": 0 }));
             }
             // Every definition is checked before any of them is stored: a driver told *which*
@@ -617,7 +626,7 @@ pub async fn answer_as(
                 .map(Duration::from_secs)
                 .unwrap_or(rally_core::turn_config::DEFAULT_TTL)
                 .min(rally_core::turn_config::DEFAULT_TTL);
-            rally_core::turn_config::install(session, credentials.clone(), definitions, ttl);
+            rally_core::turn_config::install(session, credentials.clone(), definitions, model.clone(), ttl);
             Ok(json!({ "session": session, "expires_in": ttl.as_secs() }))
         }
         ChatOp::Http { method, path, query, headers, body, stream, stream_id, cursor, close } => {
@@ -1175,7 +1184,7 @@ mod tests {
     fn turn_op_with_ttl(session: &str, secret: &str, ttl_secs: Option<u64>) -> ChatOp {
         let mut credentials = IndexMap::new();
         credentials.insert("hms1".to_string(), key_credential(secret));
-        ChatOp::TurnConfig { session: session.to_string(), credentials, providers: IndexMap::new(), ttl_secs }
+        ChatOp::TurnConfig { session: session.to_string(), credentials, providers: IndexMap::new(), model: None, ttl_secs }
     }
 
     /// One carried provider definition, in the config document's own shape.
@@ -1193,6 +1202,7 @@ mod tests {
             session: session.to_string(),
             credentials: IndexMap::new(),
             providers: providers.into_iter().map(|(id, p)| (id.to_string(), p)).collect(),
+            model: None,
             ttl_secs: None,
         }
     }
@@ -1219,6 +1229,7 @@ mod tests {
             session: "ses_1".into(),
             credentials: IndexMap::new(),
             providers: IndexMap::new(),
+            model: None,
             ttl_secs: None,
         };
         let value = serde_json::to_value(&bare).unwrap();
@@ -1239,6 +1250,59 @@ mod tests {
         // And an absent `credentials` map stays absent rather than `{}`.
         assert!(value.get("credentials").is_none(), "{value}");
         assert_eq!(serde_json::from_value::<ChatOp>(value).unwrap(), op);
+    }
+
+    /// A model with no credential and no definition is a real offer, not an empty one: the peer may
+    /// already hold the provider and still need the caller's pick, because Phase 54 keeps a remote
+    /// chat's model choice on the caller's side instead of in this machine's session row.
+    #[tokio::test]
+    async fn a_model_alone_is_accepted_and_waiting() {
+        let session = "ses_turn_model_only";
+        let db = Database::memory().unwrap();
+        seed_session(&db, session, "Remote chat", 10);
+
+        let op = ChatOp::TurnConfig {
+            session: session.into(),
+            credentials: IndexMap::new(),
+            providers: IndexMap::new(),
+            model: Some(rally_core::turn_config::ModelRef {
+                id: "deepseek".into(),
+                provider_id: "cantrust".into(),
+                variant: None,
+            }),
+            ttl_secs: None,
+        };
+        let value = answer_as(&db, None, &machine(), &op, None, Some("dev_alice"), &accepting()).await.unwrap();
+
+        assert_eq!(value["session"], session);
+        assert!(value["expires_in"].as_u64().unwrap() > 0, "a model-only offer is not the no-op answer");
+        let taken = rally_core::turn_config::take(session).expect("the offer is there");
+        assert_eq!(taken.model.map(|m| format!("{}/{}", m.provider_id, m.id)).as_deref(), Some("cantrust/deepseek"));
+        assert!(taken.credentials.is_empty(), "and it carries no credential it was not given");
+    }
+
+    #[test]
+    fn a_carried_model_has_a_frozen_wire_shape() {
+        let op = ChatOp::TurnConfig {
+            session: "ses_1".into(),
+            credentials: IndexMap::new(),
+            providers: IndexMap::new(),
+            model: Some(rally_core::turn_config::ModelRef {
+                id: "deepseek".into(),
+                provider_id: "cantrust".into(),
+                variant: Some("high".into()),
+            }),
+            ttl_secs: None,
+        };
+        let value = serde_json::to_value(&op).unwrap();
+        // The same `ModelRef` the HTTP API and the session row use, `providerID` and all: one shape
+        // end to end, so a change there cannot drift here.
+        assert_eq!(value["model"], json!({ "id": "deepseek", "providerID": "cantrust", "variant": "high" }));
+        assert_eq!(serde_json::from_value::<ChatOp>(value).unwrap(), op);
+
+        // An absent model stays absent, so an A1/A2-only driver's frame is byte-for-byte unchanged.
+        let value = serde_json::to_value(turn_op("ses_1", "sk-wire")).unwrap();
+        assert!(value.get("model").is_none(), "{value}");
     }
 
     #[tokio::test]
@@ -1517,12 +1581,13 @@ mod tests {
         seed_session(&db, session, "Remote chat", 10);
         let mut earlier = IndexMap::new();
         earlier.insert("hms1".to_string(), key_credential("sk-earlier"));
-        rally_core::turn_config::install(session, earlier, IndexMap::new(), rally_core::turn_config::DEFAULT_TTL);
+        rally_core::turn_config::install(session, earlier, IndexMap::new(), None, rally_core::turn_config::DEFAULT_TTL);
 
         let op = ChatOp::TurnConfig {
             session: session.into(),
             credentials: IndexMap::new(),
             providers: IndexMap::new(),
+            model: None,
             ttl_secs: None,
         };
         let value = answer_as(&db, None, &machine(), &op, None, Some("dev_alice"), &accepting()).await.unwrap();

@@ -137,17 +137,17 @@ impl std::fmt::Debug for SwitchHook {
 /// them, so an offer still in flight can arrive after the peer already admitted the turn — which
 /// then runs on the peer's own config and the feature silently does nothing.
 #[derive(Clone)]
-pub struct TurnHook(Arc<dyn Fn(&RemoteMachine, &str, &str) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>);
+pub struct TurnHook(Arc<dyn Fn(&RemoteMachine, &str, &ModelRef) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>);
 
 impl TurnHook {
-    pub fn new(f: impl Fn(&RemoteMachine, &str, &str) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync + 'static) -> TurnHook {
+    pub fn new(f: impl Fn(&RemoteMachine, &str, &ModelRef) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync + 'static) -> TurnHook {
         TurnHook(Arc::new(f))
     }
 
-    /// Offer the driver's credential for `provider` to `machine`, for the turn `session` is about
-    /// to run. Resolves once the peer has answered; an error is the caller's to ignore.
-    pub fn offer(&self, machine: &RemoteMachine, session: &str, provider: &str) -> BoxFuture<'static, anyhow::Result<()>> {
-        (self.0)(machine, session, provider)
+    /// Offer the driver's credential and model choice to `machine`, for the turn `session` is
+    /// about to run. Resolves once the peer has answered; an error is the caller's to ignore.
+    pub fn offer(&self, machine: &RemoteMachine, session: &str, model: &ModelRef) -> BoxFuture<'static, anyhow::Result<()>> {
+        (self.0)(machine, session, model)
     }
 }
 
@@ -657,22 +657,31 @@ impl App {
     }
 
     /// What the prompt about to be sent needs so a driven peer runs its turn on this machine's
-    /// provider key: the hook, the machine, and the provider. `None` — and therefore an unchanged
-    /// prompt path — for a local turn, for a build with no hook, and when the machine or the
-    /// model's provider cannot be named. Skipping is silent on purpose: a peer that has not opted
-    /// in must never make sending a prompt fail.
+    /// provider key *and* this machine's model choice: the hook, the machine, and the model.
+    /// `None` — and therefore an unchanged prompt path — for a local turn, for a build with no
+    /// hook, and when the machine or the model cannot be named. Skipping is silent on purpose: a
+    /// peer that has not opted in must never make sending a prompt fail.
+    ///
+    /// The model travels with the offer because a remote chat's picker writes here, not to the
+    /// peer's session row: without it the peer would run whatever model *it* last had, which is
+    /// the exact substitution the picker promised not to make.
     ///
     /// The machine comes from [`App::driven_machine`], which only ever returns a real relay device
     /// id: the hook seals the key to whatever public key the relay lists under that id, so a target
     /// derived from a name could hand the key to the wrong machine.
-    pub fn turn_offer(&self) -> Option<(TurnHook, RemoteMachine, String)> {
+    pub fn turn_offer(&self) -> Option<(TurnHook, RemoteMachine, ModelRef)> {
         if !self.health_remote() {
             return None;
         }
         let hook = self.opts.turn.clone()?;
         let machine = self.driven_machine()?;
-        let provider = self.current_model()?.provider_id;
-        Some((hook, machine, provider))
+        let mut model = self.current_model()?;
+        // The variant is part of the choice, not decoration: `submit` writes it onto the model it
+        // persists, and a remote turn persists nothing, so without it the peer would run the model
+        // the caller picked at whatever effort *its* row holds — a different answer from the one
+        // the picker showed.
+        model.variant = self.current_variant();
+        Some((hook, machine, model))
     }
 
     /// The local group: the environment this TUI is connected to and its chats. It is the first

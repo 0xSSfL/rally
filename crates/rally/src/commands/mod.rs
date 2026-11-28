@@ -325,9 +325,9 @@ fn switch_env_hook() -> rally_tui::SwitchHook {
 /// because `rally_connect::http::start` spawns synchronously; nothing here does, so no `Handle` is
 /// looked up and there is no "no runtime" case to handle.
 fn turn_hook() -> rally_tui::TurnHook {
-    rally_tui::TurnHook::new(|m: &rally_tui::RemoteMachine, session: &str, provider: &str| {
+    rally_tui::TurnHook::new(|m: &rally_tui::RemoteMachine, session: &str, model: &rally_tui::ModelRef| {
         let machine_id = m.id.clone();
-        let (session, provider) = (session.to_string(), provider.to_string());
+        let (session, model) = (session.to_string(), model.clone());
         Box::pin(async move {
             use rally_connect::chat::{ChatOp, request};
             // A peer with no relay id cannot be addressed at all: the fleet never resolved it
@@ -338,22 +338,27 @@ fn turn_hook() -> rally_tui::TurnHook {
             if machine_id.is_empty() {
                 return Ok(());
             }
+            let provider = model.provider_id.clone();
             let config_dir = Global::resolve().config;
             let config = rally_connect::ConnectConfig::load_from(&config_dir)?
                 .ok_or_else(|| anyhow::anyhow!("run `rally connect setup` to drive another machine"))?;
             let key = provider_key(&config_dir, &provider);
             let definition = provider_definition(&config_dir, &provider);
-            // Nothing to say: a provider with neither a key nor a definition this machine could
-            // hand over. The prompt still runs, on the peer's own config.
-            if key.is_none() && definition.is_none() {
-                return Ok(());
-            }
             let mut credentials = indexmap::IndexMap::new();
             if let Some(key) = key {
                 credentials.insert(provider, rally_ai::credentials::CredentialValue::Key { key, metadata: None });
             }
             let providers = definition.into_iter().collect();
-            let op = ChatOp::TurnConfig { session, credentials, providers, ttl_secs: Some(60) };
+            // The model always travels, even when there is no credential or definition to hand
+            // over: the picker on this machine chose it, and a remote chat's choice is never
+            // written to the peer's session row (Phase 54). Sending it is the only thing that makes
+            // the peer run the model the caller picked instead of whatever it last ran.
+            let model = Some(rally_schema::types::ModelRef {
+                id: model.id,
+                provider_id: model.provider_id,
+                variant: model.variant,
+            });
+            let op = ChatOp::TurnConfig { session, credentials, providers, model, ttl_secs: Some(60) };
             // Two seconds, not eight: this offer sits on the critical path of every prompt and is
             // best-effort, so it has to fail fast. A peer that cannot acknowledge in two seconds
             // will not accept the key in time for the turn it is about to receive anyway, and
@@ -1366,15 +1371,16 @@ mod tests {
     }
 
     #[test]
-    fn the_turn_offer_sends_nothing_for_a_provider_without_a_key() {
+    fn a_provider_without_a_key_has_no_credential_to_offer() {
         let dir = tempfile::tempdir().unwrap();
         let config = provider_config(
             dir.path(),
             // A provider this machine has but holds no key for: `env` is read at request time, so
-            // there is no secret to hand over.
+            // there is no secret to hand over. The offer still goes out — it carries the model —
+            // but with no credential in it.
             serde_json::json!({ "provider": { "hms1": { "env": ["HMS1_API_KEY"], "options": { "baseURL": "http://hms1" } } } }),
         );
-        assert_eq!(provider_key(&config, "hms1"), None, "an empty offer is not an offer");
+        assert_eq!(provider_key(&config, "hms1"), None, "no key, so nothing to seal");
         assert_eq!(provider_key(&config, "unknown"), None, "and neither is a provider this machine lacks");
     }
 
@@ -1442,8 +1448,11 @@ mod tests {
             serde_json::json!({ "canonical": "openai", "npm": "@opencode/ai/providers/openai-compatible" }),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let config = provider_config(dir.path(), serde_json::json!({ "provider": { "p": provider } }));
-            assert!(provider_definition(&config, "p").is_none(), "this one must not be offered");
+            // The native `providers` key, not the legacy `provider` one: `canonical` is a v2 field
+            // and the legacy migration has nowhere to put it, so a legacy fixture silently drops
+            // it and the case would pass for the wrong reason.
+            let config = provider_config(dir.path(), serde_json::json!({ "providers": { "p": provider } }));
+            assert!(provider_definition(&config, "p").is_none(), "this one must not be offered: {provider}");
         }
     }
 

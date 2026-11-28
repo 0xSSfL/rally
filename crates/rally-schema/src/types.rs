@@ -14,7 +14,7 @@ pub struct LocationRef {
     pub workspace_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRef {
     pub id: String,
     #[serde(rename = "providerID")]

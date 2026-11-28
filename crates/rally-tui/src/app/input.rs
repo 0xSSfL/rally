@@ -1328,8 +1328,8 @@ impl App {
                     set("Creating a session failed");
                     let mut body = json!({ "id": sid2, "agent": agent_id, "location": { "directory": dir } });
                     // Same rule as the switch below: a session on another machine must not be
-                    // pinned to this PC's model. A new remote chat therefore runs on the peer's own
-                    // default model for its first turn, until Phase A carries the choice per turn.
+                    // pinned to this PC's model. The model the caller picked reaches that turn
+                    // through the turn offer (`chat.turn`), not through this machine's row.
                     if let Some(m) = &model2
                         && persist_model
                     {
@@ -1399,8 +1399,8 @@ impl App {
                 // If the peer admits the turn before the offer lands it runs on its own config and
                 // the feature silently does nothing — so the offer is awaited to completion first.
                 // A failure is ignored: a peer that has not opted in must not block local work.
-                if let Some((hook, machine, provider)) = &turn {
-                    let _ = hook.offer(machine, &sid2, provider).await;
+                if let Some((hook, machine, model)) = &turn {
+                    let _ = hook.offer(machine, &sid2, model).await;
                 }
                 c.prompt(&sid2, body).await?;
                 Ok(())

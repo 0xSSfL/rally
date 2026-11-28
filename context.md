@@ -184,6 +184,27 @@ display — never a write.
 - File sharing is one-way encrypted frames through the relay (`sync.rs`, `receive.rs`),
   landing in `~/.local/share/rally/share/<project>`.
 
+### The control plane: a driver carries its config for one turn
+
+Driving a chat on another machine means the turn runs **there**, resolving against
+**that** machine's config. The peer usually has neither the driver's key nor the
+model the driver picked, so each prompt is preceded by a `chat.turn` offer
+(`ChatOp::TurnConfig`) over the relay, sealed to the peer's X25519 key:
+
+- **credential** — the driver's key for the provider, used for that turn only;
+- **provider definition** — only for a provider the peer lacks, and only *adds* it
+  (never redefines one the peer already has), as a turn-local catalog overlay;
+- **model** — the picker's choice, *including its variant*, which outranks the
+  peer's session row for that turn.
+
+The offer is single-use (`rally_core::turn_config`: `install` → `begin_turn` →
+`turn_credentials`/`turn_providers`/`turn_model`, dropped when the turn ends) and
+expires, so an offer that misses its turn cannot leak into a later one. A model the
+peer cannot resolve is refused as *Model unavailable* rather than substituted — a
+remote chat's pick is never written to the peer's session row, so substituting
+would silently answer with a model the caller never chose. `fleet.accept_turn_config`
+and `fleet.trusted_devices` gate it on the peer (`rally connect config grant|revoke|list`).
+
 ## Known gaps (wanted, not built)
 
 1. **No startup check for missing CLIs.** A device advertises its CLIs to the relay,

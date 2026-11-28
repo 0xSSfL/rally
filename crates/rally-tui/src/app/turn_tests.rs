@@ -34,11 +34,13 @@ fn remote_app() -> App {
     a
 }
 
-/// A turn hook that records each offer and returns immediately.
+/// A turn hook that records each offer and returns immediately. The record is the machine, the
+/// session and the model as `provider/id`, so a test can tell *which* model was carried and not just
+/// which provider it belongs to.
 fn turn_hook(offers: &Arc<Mutex<Vec<(String, String, String)>>>) -> TurnHook {
     let sink = offers.clone();
-    TurnHook::new(move |m: &RemoteMachine, session: &str, provider: &str| {
-        let record = (m.id.clone(), session.to_string(), provider.to_string());
+    TurnHook::new(move |m: &RemoteMachine, session: &str, model: &ModelRef| {
+        let record = (m.id.clone(), session.to_string(), format!("{}/{}", model.provider_id, model.id));
         sink.lock().unwrap().push(record);
         Box::pin(async { Ok(()) })
     })
@@ -63,8 +65,8 @@ async fn a_remote_prompt_offers_the_drivers_key_once() {
 
     assert_eq!(
         offers.lock().unwrap().as_slice(),
-        &[("dev_b".to_string(), "ses_test".to_string(), "anthropic".to_string())],
-        "one offer, naming the machine, the session and the model's provider"
+        &[("dev_b".to_string(), "ses_test".to_string(), "anthropic/claude-sonnet".to_string())],
+        "one offer, naming the machine, the session and the model the driver picked"
     );
 }
 
@@ -126,7 +128,7 @@ async fn the_offer_is_awaited_before_the_prompt_is_sent() {
     let started = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
     let (s, r, out) = (started.clone(), release.clone(), seen.clone());
-    a.opts.turn = Some(TurnHook::new(move |_: &RemoteMachine, _: &str, _: &str| {
+    a.opts.turn = Some(TurnHook::new(move |_: &RemoteMachine, _: &str, _: &ModelRef| {
         let (s, r, out) = (s.clone(), r.clone(), out.clone());
         Box::pin(async move {
             s.store(true, Ordering::SeqCst);
@@ -166,7 +168,7 @@ async fn a_failed_offer_does_not_block_the_prompt() {
     a.tx = tx;
     a.client = crate::api::Client::new(&url, None, "/work/proj");
     session(&mut a);
-    a.opts.turn = Some(TurnHook::new(|_: &RemoteMachine, _: &str, _: &str| {
+    a.opts.turn = Some(TurnHook::new(|_: &RemoteMachine, _: &str, _: &ModelRef| {
         Box::pin(async { Err(anyhow::anyhow!("peer has not opted in")) })
     }));
 
@@ -226,7 +228,7 @@ async fn a_recorded_id_addresses_a_machine_the_snapshot_never_listed() {
 
     assert_eq!(
         offers.lock().unwrap().as_slice(),
-        &[("dev_b".to_string(), "ses_test".to_string(), "anthropic".to_string())],
+        &[("dev_b".to_string(), "ses_test".to_string(), "anthropic/claude-sonnet".to_string())],
         "the offer is addressed by the recorded id, not by the name"
     );
 }
@@ -260,7 +262,33 @@ async fn a_snapshot_entry_supplies_the_id_when_none_was_recorded() {
 
     assert_eq!(
         offers.lock().unwrap().as_slice(),
-        &[("dev_resolved".to_string(), "ses_test".to_string(), "anthropic".to_string())],
+        &[("dev_resolved".to_string(), "ses_test".to_string(), "anthropic/claude-sonnet".to_string())],
         "the snapshot's id is the address, and the name only found the entry"
+    );
+}
+
+/// The variant is part of the choice, not decoration on the model's name. A local turn persists it
+/// on the session row; a remote turn persists nothing, so without it the peer would run the model
+/// the caller picked at whatever effort *its* own row holds — the same model, a different answer.
+#[test]
+fn the_offer_carries_the_variant_the_driver_picked() {
+    let mut a = remote_app();
+    session(&mut a);
+    a.opts.turn = Some(turn_hook(&Arc::new(Mutex::new(Vec::new()))));
+
+    // `default` is the *absence* of a choice, not a variant called `default`: the picker stores it
+    // as a sentinel, and putting that string on the wire would ask the peer for a variant that does
+    // not exist.
+    a.models.set_variant("anthropic/claude-sonnet", Some("default"));
+    let (_, _, model) = a.turn_offer().expect("a remote app with a hook has something to offer");
+    assert_eq!((model.provider_id.as_str(), model.id.as_str()), ("anthropic", "claude-sonnet"));
+    assert_eq!(model.variant, None, "`default` means no choice, and must not travel as a name");
+
+    a.models.set_variant("anthropic/claude-sonnet", Some("high"));
+    let (_, _, model) = a.turn_offer().expect("a remote app with a hook has something to offer");
+    assert_eq!(
+        model.variant.as_deref(),
+        Some("high"),
+        "the effort the driver picked travels with the model it was picked for"
     );
 }
