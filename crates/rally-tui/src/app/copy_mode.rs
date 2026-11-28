@@ -31,21 +31,29 @@ pub struct CopyMode {
 }
 
 impl App {
-    /// `<leader>/`: start copy mode over the transcript (or the whole frame when there is none).
+    /// `<leader>/`: start copy mode over the transcript, the prompt on the Home route, or the whole
+    /// frame when neither has been drawn yet.
     pub fn enter_copy_mode(&mut self) {
         self.selection = None;
-        let frame = self.last_frame.as_ref().map(|b| b.area);
-        let tr = self.transcript_rect;
-        let area = if !tr.is_empty() {
-            tr
+        let frame = self.last_frame.as_ref().map(|b| b.area).unwrap_or(Rect::new(0, 0, self.size.0.max(1), self.size.1.max(1)));
+        // The chat first. On the Home route there is no transcript and the prompt is the only
+        // content, so falling back to the whole frame would put the logo, the footer and any dialog
+        // under the selection as well.
+        let pick = if !self.transcript_rect.is_empty() {
+            self.transcript_rect
+        } else if !self.prompt_rect.is_empty() {
+            self.prompt_rect
         } else {
-            frame.unwrap_or(Rect::new(0, 0, self.size.0.max(1), self.size.1.max(1)))
+            frame
         };
+        // A route change can leave the previous screen's rect behind, so never trust it past the
+        // frame that was actually drawn.
+        let area = pick.intersection(frame);
         if area.is_empty() {
             self.info("Nothing to copy");
             return;
         }
-        let cursor = if !tr.is_empty() { (tr.x, tr.bottom() - 1) } else { (area.x, area.bottom() - 1) };
+        let cursor = (area.x, area.bottom() - 1);
         self.copy_mode = Some(CopyMode { cursor, area, anchor: cursor, ..Default::default() });
         self.info("Copy mode: v select · y copy · esc quit");
         self.dirty = true;
@@ -204,9 +212,12 @@ impl App {
     /// and `y` finds text (`draw_selection` and `copy_selection` both require it).
     fn copy_sync_visual(&mut self) {
         let Some(cm) = self.copy_mode.as_ref() else { return };
-        let (visual, anchor, cursor) = (cm.visual, cm.anchor, cm.cursor);
+        let (visual, anchor, cursor, area) = (cm.visual, cm.anchor, cm.cursor, cm.area);
         self.selection = if visual {
-            Some(Selection { anchor, focus: cursor, dragged: true, active: false, bounds: None })
+            // The highlight and the copy are both driven by `bounds`: without it the rows between
+            // the ends span the whole screen and take the rail and the terminal with them. Keyboard
+            // copy mode needs the same pane confinement a mouse drag got in phase 65.
+            Some(Selection { anchor, focus: cursor, dragged: true, active: false, bounds: (!area.is_empty()).then_some(area) })
         } else {
             None
         };
@@ -436,12 +447,17 @@ mod tests {
 
     /// An app with a session, rendered once, whose copy area and frame are the given lines.
     fn with_lines(lines: &[&str], w: u16) -> App {
+        with_area(lines, w, Rect::new(0, 0, w, lines.len() as u16))
+    }
+
+    /// `with_lines` with the copy area set explicitly: a pane narrower than the frame, as when the
+    /// rail or the terminal shares the screen with the chat.
+    fn with_area(lines: &[&str], w: u16, area: Rect) -> App {
         let mut a = app();
         let _ = session(&mut a);
         let _ = render_buf(&mut a, 80, 24);
         a.last_frame = Some(frame(lines, w));
-        let h = lines.len() as u16;
-        a.transcript_rect = Rect::new(0, 0, w, h);
+        a.transcript_rect = area;
         a.enter_copy_mode();
         a
     }
@@ -455,6 +471,46 @@ mod tests {
     /// A shifted key as the terminal reports it: `name` lowercased, `shift` set.
     fn shift_key(name: &str) -> Stroke {
         Stroke { name: name.to_string(), shift: true, ..Default::default() }
+    }
+
+    #[test]
+    fn visual_yank_copies_only_the_copy_area() {
+        // 30 columns: the rail's text in 0..10, the chat in 10..30.
+        let lines = [
+            "RAIL rail chat alpha one 12345",
+            "RAIL rail chat beta two 67890 ",
+            "RAIL rail chat gamma three 42 ",
+        ];
+        let mut a = with_area(&lines, 30, Rect::new(10, 0, 20, 3));
+        press(&mut a, &["v", "k", "k", "y"]);
+        let text = copied().expect("nothing copied");
+        assert!(text.contains("chat alpha one"), "the chat text is missing:\n{text}");
+        assert!(text.contains("chat beta two"), "the chat text is missing:\n{text}");
+        assert!(!text.contains("RAIL") && !text.contains("rail"), "the rail leaked into the copy:\n{text}");
+    }
+
+    #[test]
+    fn copy_mode_on_home_targets_the_prompt_not_the_whole_frame() {
+        let mut a = app();
+        let _ = render_buf(&mut a, 80, 24);
+        assert!(a.transcript_rect.is_empty(), "the Home route has no transcript");
+        let prompt = a.prompt_rect;
+        assert!(!prompt.is_empty(), "the Home route drew no prompt");
+        a.enter_copy_mode();
+        let cm = a.copy_mode.clone().expect("copy mode");
+        assert_eq!(cm.area, prompt, "copy mode must target the prompt, not the frame");
+    }
+
+    #[test]
+    fn enter_copy_mode_clamps_a_stale_rect_to_the_frame() {
+        let mut a = app();
+        let _ = session(&mut a);
+        let _ = render_buf(&mut a, 80, 24);
+        a.transcript_rect = Rect::new(60, 20, 40, 20);
+        a.enter_copy_mode();
+        let cm = a.copy_mode.clone().expect("copy mode");
+        assert!(cm.area.right() <= 80, "area {:?} reaches past the frame width", cm.area);
+        assert!(cm.area.bottom() <= 24, "area {:?} reaches past the frame height", cm.area);
     }
 
     #[test]
