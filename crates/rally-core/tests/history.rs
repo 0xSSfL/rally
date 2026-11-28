@@ -226,6 +226,63 @@ fn falls_back_to_an_earlier_compatible_native_or_local_checkpoint() {
     assert!(!history::is_native_compaction(&local[0]));
 }
 
+/// A `/responses/compact` window echoes the leading developer message; the Responses lowering drops that one
+/// echo because the replay leads with its own system prompt.
+#[test]
+fn native_window_drops_the_echoed_developer_message() {
+    let (db, sid) = setup();
+    user(&db, &sid, "original request");
+    compact(
+        &db,
+        &sid,
+        Some(json!({"messages": [
+            {"role": "system", "content": [{"type": "text", "text": "You are concise."}]},
+            {"role": "user", "content": [{"type": "text", "text": "before"}]},
+            {"role": "assistant", "content": [{"type": "compaction", "provider": "openai", "encrypted": "opaque"}]},
+        ]})),
+        model(),
+        None,
+    );
+    user(&db, &sid, "continue");
+
+    let replayed = history::load(&db, &sid, Boundary::Model(&model())).unwrap();
+    let settings = json!({"apiKey": "test"}).as_object().unwrap().clone();
+    let language_model = rally_ai::providers::language_model("@opencode/ai/providers/openai/responses", "gpt", &settings).unwrap();
+    let mut req = rally_ai::LLMRequest::new(language_model).system("You are concise.");
+    req.messages = to_llm_messages(&replayed, &model(), None);
+    let fields = rally_ai::protocols::open_responses::lower_conversation(
+        &req,
+        &rally_ai::protocols::open_responses::Adapter::base(),
+    )
+    .unwrap();
+    let input = fields.get("input").and_then(Option::as_ref).unwrap().as_array().unwrap();
+    assert_eq!(input.iter().filter(|i| i["role"] == "developer").count(), 1);
+    assert_eq!(input[0]["content"], json!("You are concise."));
+    assert_eq!(input[2]["type"], "compaction");
+}
+
+/// The window decode is protocol neutral: a non-Responses native window keeps its own system message.
+#[test]
+fn non_responses_native_window_keeps_its_system_message() {
+    let window = json!({"messages": [
+        {"role": "system", "content": [{"type": "text", "text": "Anthropic system context"}]},
+        {"role": "user", "content": [{"type": "text", "text": "before"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "after"}]},
+    ]});
+    let decoded = history::decode_window(&window["messages"]).unwrap();
+    assert_eq!(decoded[0].role, Role::System);
+    assert_eq!(decoded.len(), 3);
+
+    let (db, sid) = setup();
+    user(&db, &sid, "original request");
+    compact(&db, &sid, Some(window), model(), None);
+    user(&db, &sid, "continue");
+    let replayed = history::load(&db, &sid, Boundary::Model(&model())).unwrap();
+    let lowered = to_llm_messages(&replayed, &model(), None);
+    assert!(lowered.iter().any(|m| m.role == Role::System && m.content.iter().any(|p| matches!(p, ContentPart::Text(t) if t.text == "Anthropic system context"))));
+    assert_eq!(texts(&replayed), vec!["Anthropic system context", "before", "after", "continue"]);
+}
+
 #[test]
 fn skips_a_malformed_native_window_and_replays_the_history_before_it() {
     let (db, sid) = setup();

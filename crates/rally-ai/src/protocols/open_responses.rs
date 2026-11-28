@@ -535,15 +535,28 @@ fn lower_messages(request: &LLMRequest, adapter: &Adapter) -> Result<Vec<Value>,
     Ok(input)
 }
 
-/// `lowerConversation`: `model`, `input`, `instructions?`.
+/// `lowerConversation`: `model`, `input`. GPT-6.2 never caches top-level `instructions`, so the system prompt
+/// leads `input` as a developer message on every Responses route (including compaction, which reads that prefix).
 pub fn lower_conversation(request: &LLMRequest, adapter: &Adapter) -> Result<Fields, AIError> {
-    let instructions = shared::join_text(request.system.iter().map(|p| p.text.as_str()));
+    let system = shared::join_text(request.system.iter().map(|p| p.text.as_str()));
+    let mut input = Vec::new();
+    if !system.is_empty() {
+        input.push(json!({"type": "message", "role": "developer", "content": system}));
+    }
+    let mut messages = lower_messages(request, adapter)?;
+    // A Responses compaction echoes the leading developer message back in its replacement window. Only when
+    // replaying a compaction, drop that one duplicate: the request above leads with its own system prompt.
+    // Other system messages and other protocols' windows are left alone.
+    if input.len() == 1
+        && request.messages.iter().any(|m| m.content.iter().any(|p| matches!(p, ContentPart::Compaction(_))))
+        && messages.first() == input.first()
+    {
+        messages.remove(0);
+    }
+    input.extend(messages);
     let mut f = Fields::new();
     f.insert("model".into(), Some(json!(request.model.id)));
-    f.insert("input".into(), Some(Value::Array(lower_messages(request, adapter)?)));
-    if !instructions.is_empty() {
-        f.insert("instructions".into(), Some(json!(instructions)));
-    }
+    f.insert("input".into(), Some(Value::Array(input)));
     Ok(f)
 }
 

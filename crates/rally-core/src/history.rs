@@ -38,7 +38,8 @@ pub fn native_window(message: &Message) -> Option<&Value> {
     }
 }
 
-/// `NativeWindow`: a native compaction's window, canonical AI messages stored as JSON.
+/// `NativeWindow`: a native compaction's window, canonical AI messages stored as JSON. Decoding is protocol
+/// neutral: a Responses developer echo is dropped later, when the Responses lowering replays the window.
 pub fn decode_window(messages: &Value) -> Option<Vec<rally_ai::types::Message>> {
     serde_json::from_value(messages.clone()).ok()
 }
