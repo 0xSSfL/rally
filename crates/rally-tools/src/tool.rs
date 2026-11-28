@@ -93,6 +93,10 @@ pub struct DefinitionContext {
     pub subagents: Option<Vec<SubagentSummary>>,
     /// Web search selection is `false`.
     pub websearch_disabled: bool,
+    /// Whether the calling session is a lead: a root session, or the root of its own task
+    /// (a session whose metadata names it as a task owner). Control tools are advertised
+    /// only to leads. Defaults to `false` for tests that build a context by hand.
+    pub session_is_task_root: bool,
 }
 
 impl DefinitionContext {

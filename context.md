@@ -198,6 +198,15 @@ atomic (no compare-and-set on metadata) and is deliberate — a name is a handle
 A team (Lead → teammate) needs `experimental.subagent_depth: 2`; the default `1` allows only
 one level.
 
+Phase C adds four control tools in `crates/rally-tools/src/tools/subagent_control.rs` —
+`list_agents`, `send_message`, `interrupt_agent`, `wait_agent` — so a Lead can see, steer, stop
+and wait on its own subtree. Authority is a runtime descendant walk; the tools are advertised
+only to a lead (`DefinitionContext::session_is_task_root`, wired in `rally-core::runner`), and
+the runtime check refuses a direct call from a leaf anyway. `wait_agent` subscribes through
+`ToolHost::session_event_subscribe` (implemented by `CoreHost` over the session bus) and
+returns `{"status":"timeout"}` as a successful result, never an error. "Task root" currently
+falls back to depth 0 because no metadata marker is written yet.
+
 ## Sessions and storage
 
 - One SQLite database per machine: `~/.local/share/rally/rally.db`.

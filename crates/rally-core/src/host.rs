@@ -366,6 +366,12 @@ impl ToolHost for CoreHost {
             || self.app.jobs.get(session_id).is_some_and(|j| j.status == JobStatus::Running)
     }
 
+    /// A live subscription to the host's event bus. `wait_agent` filters the shared
+    /// [`rally_schema::event::Envelope`] values for `session.inbox.delivered`.
+    fn session_event_subscribe(&self) -> Option<tokio::sync::broadcast::Receiver<std::sync::Arc<rally_schema::event::Envelope>>> {
+        Some(self.app.bus.subscribe())
+    }
+
     /// The lineage intersection: the caller's position and every ancestor's, resolved to the agent each
     /// session runs, then [`crate::agent::spawn_allowed`].
     ///

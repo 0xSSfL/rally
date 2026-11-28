@@ -495,6 +495,22 @@ the Lead was not allowed to spawn.
 
 ### Phase C — Control tools: turn the Lead into a manager
 
+> **Landed** as `docs/phases/72-phase-c-control-tools.md`. Two placements in the text below did not
+> survive implementation:
+>
+> - The "depends on A's `Backend` seam" paragraph is wrong about what that seam does. A's
+>   `subagent_backend::Backend` is **spawn dispatch**; control authority lives in the tools'
+>   descendant walk, with one new `ToolHost` method (`session_event_subscribe`) for `wait_agent`.
+> - `advertisedTo` was a design sketch, not an upstream schema field. The existing `advertised()`
+>   mechanism hides the four tools from a leaf. `DefinitionContext::session_is_task_root` is set
+>   for a root session or a session with a `taskOwner`/`taskRoot`/`agentTask` metadata marker; no
+>   marker is written yet, so "task root" currently falls back to depth 0. The runtime ancestor
+>   check remains the enforcement.
+>
+> `list_agents` reports running/idle via `ToolHost::subagent_running` rather than reading
+> `Jobs::get` directly (the tool cannot reach `rally-core`); `wait_agent` listens for real
+> `session.inbox.delivered` envelopes on the bus rather than subscribing to an event-name string.
+
 **Value:** the biggest behaviour change per line, because every primitive already exists.
 Turns "end your turn and hope" into real management.
 

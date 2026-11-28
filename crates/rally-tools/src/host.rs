@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use rally_schema::{Metadata, ModelRef};
+use rally_schema::{Metadata, ModelRef, event::Envelope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -527,6 +527,16 @@ pub trait ToolHost: Send + Sync {
     /// per-call permission check. `CoreHost` implements the real intersection.
     async fn subagent_spawn_allowed(&self, _session_id: &str, _agent_id: &str) -> Result<bool, String> {
         Ok(true)
+    }
+
+    /// Subscribe to the host's session event bus. `wait_agent` listens for
+    /// `session.inbox.delivered` events on the caller's session; a host with no bus
+    /// reports the capability unavailable and the tool returns a benign timeout.
+    ///
+    /// The boxed receiver yields shared [`Envelope`] values, the same type the real bus
+    /// broadcasts. The default returns `None` so every existing host keeps working.
+    fn session_event_subscribe(&self) -> Option<tokio::sync::broadcast::Receiver<std::sync::Arc<Envelope>>> {
+        None
     }
 
     // ---------------------------------------------------------------- shell
