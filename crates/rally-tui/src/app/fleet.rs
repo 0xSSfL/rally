@@ -844,6 +844,10 @@ impl App {
                     }
                     app.fleet.snapshot = Some(snapshot);
                     app.fleet.error = None;
+                    // A poll can reorder the chats under the cursor. Follow the open session while
+                    // the rail does not own the keyboard; while it does, the cursor stays the
+                    // user's to move.
+                    app.sync_fleet_selection_unfocused();
                 }
                 Err(e) => app.fleet.error = Some(crate::api::error_message(&e)),
             }
@@ -876,6 +880,56 @@ impl App {
         if let Some(pos) = pos {
             self.fleet.selected = pos;
             self.dirty = true;
+        }
+    }
+
+    /// The position in `selectable` the rail draws as highlighted, from the same groups and rows
+    /// the draw pass uses.
+    ///
+    /// The cursor is the highlight only while the rail owns the keyboard — arrows, `enter` and the
+    /// numbered jump must act on exactly the row drawn as selected. Otherwise the highlight follows
+    /// the session in the main pane (resolved through the store root), so a fleet poll or a session
+    /// refresh that reorders `local_chats()` cannot leave the white row on a different chat than
+    /// the transcript. A session with no row on the rail (Home, or a chat that was read) falls back
+    /// to the clamped cursor. The busy dot is independent: it is computed from each chat's own
+    /// status, never from this position.
+    pub(super) fn fleet_highlight_pos(&self, groups: &[MachineGroup], rows: &[FleetRow], selectable: &[usize]) -> Option<usize> {
+        if selectable.is_empty() {
+            return None;
+        }
+        let cursor = self.fleet.selected.min(selectable.len() - 1);
+        if self.fleet.focus {
+            return Some(cursor);
+        }
+        let open = self.session_id().map(|id| self.store.root(id));
+        let on_rail = open.and_then(|id| {
+            selectable.iter().position(|&r| match rows[r] {
+                FleetRow::Chat(g, c) => groups[g].chats[c].machine.is_none() && groups[g].chats[c].id == id,
+                _ => false,
+            })
+        });
+        Some(on_rail.unwrap_or(cursor))
+    }
+
+    /// The id of the chat the rail highlights, when that row is a chat. Named by id rather than by
+    /// index so callers (and tests) cannot mistake a position for a session after the list moves.
+    #[cfg(test)]
+    pub(super) fn fleet_highlighted_chat(&self) -> Option<String> {
+        let groups = self.fleet_groups();
+        let rows = fleet_rows(&groups);
+        let selectable = selectable_rows(&rows);
+        let row = *selectable.get(self.fleet_highlight_pos(&groups, &rows, &selectable)?)?;
+        match rows[row] {
+            FleetRow::Chat(g, c) => Some(groups[g].chats[c].id.clone()),
+            _ => None,
+        }
+    }
+
+    /// Follow the open session after a refresh changed the rail's rows, but never while the rail
+    /// owns the keyboard: there the cursor is the user's, not ours to move.
+    pub(super) fn sync_fleet_selection_unfocused(&mut self) {
+        if !self.fleet.focus {
+            self.sync_fleet_selection();
         }
     }
 
@@ -1253,6 +1307,7 @@ impl App {
         if let Some(id) = remembered.filter(|id| here(id)) {
             self.navigate(Route::Session(id));
         }
+        self.sync_fleet_selection_unfocused();
         self.dirty = true;
     }
 
@@ -1467,7 +1522,12 @@ impl App {
             })
             .copied();
         let selected_bg = t.background.action.primary.selected;
-        let sel_row = selectable.get(self.fleet.selected.min(selectable.len().saturating_sub(1))).copied();
+        // One highlight for the drawn row, the scroll and the mouse targets: focused it is the
+        // positional cursor, unfocused it is the open session's row. `pos_of_row` above numbers
+        // those same selectable rows, so a hit always names the row actually drawn as selected.
+        let sel_row = self
+            .fleet_highlight_pos(&groups, &rows, &selectable)
+            .and_then(|pos| selectable.get(pos).copied());
         // One padding row at the top, as in the single-level rail.
         let top = area.y + 1;
         let visible = area.bottom().saturating_sub(top) as usize;
