@@ -181,6 +181,8 @@ async fn initialize(
             root_uri: file_url(options.directory),
             without_roots: !options.roots,
             events: options.events,
+            // The flag is read at handshake time by the location's MCP service (see `rally_core::mcp::manager`).
+            skills: crate::skill::enabled(),
         },
     );
     let name = server.to_string();
@@ -426,6 +428,26 @@ impl Connection {
         let options = self.catalog_options();
         let items = self.list("list MCP prompts", || self.client.list_prompts(&options)).await?;
         Ok(items.into_iter().filter_map(|v| v.as_object().cloned()).collect())
+    }
+
+    /// Experimental MCP Skills: every valid skill the connected server lists. Invalid entries are
+    /// skipped; no file is read until a skill or one of its files is used.
+    pub async fn skills(&self) -> Result<Vec<crate::skill::Skill>, McpError> {
+        let options = self.catalog_options();
+        let items = self.list("list MCP skills", || self.client.list_skills(&options)).await?;
+        Ok(crate::skill::parse_list(&Value::Array(items)).0)
+    }
+
+    /// `skills/get`: confirm a skill named only by its `SKILL.md` URI, even if it was not listed.
+    pub async fn get_skill(&self, uri: &str) -> Result<crate::skill::Skill, McpError> {
+        let result = self.request("get MCP skill", "skills/get", json!({ "uri": uri }), false, None).await?;
+        crate::skill::parse_get(&result).ok_or_else(|| McpError::other(format!("Invalid result for skills/get: {result}")))
+    }
+
+    /// One verified skill file: `resources/read` on the server that serves it.
+    pub async fn read_skill_file(&self, uri: &str) -> Result<String, McpError> {
+        let result = self.request("read MCP skill file", "resources/read", json!({ "uri": uri }), false, None).await?;
+        crate::skill::read_result_text(&result).ok_or_else(|| McpError::other(format!("Invalid result for resources/read: {result}")))
     }
 
     pub async fn resources(&self) -> Result<Vec<Map<String, Value>>, McpError> {

@@ -848,8 +848,22 @@ impl ReadTool {
             Err(message) => return Err(ToolError::with_cause(leaf, ErrorCause::Error(message))),
         };
         super::assert(ctx, "skill", vec![skill.id.clone()], Some(vec![skill.id.clone()]), None).await.map_err(super::perm(leaf.clone()))?;
-        super::assert(ctx, "read", vec![parsed.uri.clone()], Some(vec!["*".into()]), None).await.map_err(super::perm(leaf))?;
-        let output = match VirtualFiles::new(&skill.content, &skill.files).read(&parsed.target, &input.path, page) {
+        super::assert(ctx, "read", vec![parsed.uri.clone()], Some(vec!["*".into()]), None).await.map_err(super::perm(leaf.clone()))?;
+        let rel = parsed.target.trim_start_matches('/');
+        let output = if crate::tools::skill::is_mcp(&skill) {
+            // An MCP skill's files live on its server; its in-memory `files` only carry their names.
+            let bytes = match ctx.host.read_skill_file(&skill.id, rel).await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Err(not_found()),
+                Err(message) => return Err(ToolError::with_cause(leaf.clone(), ErrorCause::Error(message))),
+            };
+            let name = FileName { uri: input.path.clone(), name: rel.rsplit('/').next().unwrap_or(rel).to_string() };
+            let whole = bytes.clone();
+            read_file(std::io::Cursor::new(bytes), whole.len() as u64, move || Ok(whole), name, &input.path, page)
+        } else {
+            VirtualFiles::new(&skill.content, &skill.files).read(&parsed.target, &input.path, page)
+        };
+        let output = match output {
             Ok(output) => output,
             Err(ReadError::NotFound) => return Err(not_found()),
             Err(error) => return Err(map_read_error(error, &input.path)),
@@ -916,6 +930,9 @@ impl Tool for ReadTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use crate::ToolHost;
+    use std::sync::Arc;
 
     fn text(output: &ReadOutput, path: &str, offset: Option<i64>) -> String {
         match &to_model_content(path, offset, output)[0] {
@@ -1523,5 +1540,76 @@ mod tests {
             listing.to_json(),
             json!({"type": "directory", "entries": [format!("folder{sep}"), "document.pdf", "pixel", "pixel.txt"]})
         );
+    }
+
+    struct McpSkillHost;
+
+    #[async_trait]
+    impl ToolHost for McpSkillHost {
+        async fn ask_permission(&self, _request: crate::host::PermissionRequest) -> Result<(), crate::host::PermissionError> {
+            Ok(())
+        }
+
+        async fn get_skill(&self, id: &str) -> Result<Option<crate::host::SkillInfo>, String> {
+            if id != "docs:deploy" {
+                return Ok(None);
+            }
+            let meta = json!({
+                "server": "docs",
+                "version": "sha256:abc",
+                "uri": "skill://acme/deploy/SKILL.md",
+                "files": ["scripts/run.sh"],
+            });
+            let encoded = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&meta).unwrap());
+            Ok(Some(crate::host::SkillInfo {
+                id: id.into(),
+                name: id.into(),
+                description: None,
+                path: format!("skill://{id}/SKILL.md#{encoded}").into(),
+                content: "# Deploy".into(),
+                files: vec![("scripts/run.sh".into(), String::new())],
+            }))
+        }
+
+        async fn read_skill_file(&self, id: &str, file: &str) -> Result<Option<Vec<u8>>, String> {
+            assert_eq!(id, "docs:deploy");
+            assert_eq!(file, "scripts/run.sh");
+            Ok(Some(b"echo deploy\n".to_vec()))
+        }
+    }
+
+    /// An MCP skill's virtual files carry names, not content: `read` must fetch the bytes from the server.
+    #[tokio::test]
+    async fn reads_an_mcp_skill_file_from_its_server() {
+        let dir = std::path::Path::new("/tmp");
+        let mut global = rally_util::Global::resolve();
+        global.data = dir.join(".data");
+        global.bin = dir.join(".bin");
+        global.home = dir.join(".home");
+        let ctx = ToolContext {
+            session_id: "ses_test".into(),
+            message_id: "msg_test".into(),
+            call_id: "call_1".into(),
+            agent: "build".into(),
+            directory: dir.to_path_buf(),
+            worktree: dir.to_path_buf(),
+            project_id: "prj".into(),
+            workspace_id: None,
+            global: Arc::new(global),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            stop: Default::default(),
+            progress: Arc::new(|_| {}),
+            config: Arc::new(crate::tool::ToolConfig::default()),
+            host: Arc::new(McpSkillHost),
+        };
+        let result = ReadTool
+            .execute(json!({"path": "skill://docs:deploy/scripts/run.sh"}), ctx)
+            .await
+            .unwrap();
+        let text = match &result.content[0] {
+            ToolContent::Text { text } => text.clone(),
+            other => panic!("expected text content, got {other:?}"),
+        };
+        assert!(text.contains("echo deploy"), "{text}");
     }
 }

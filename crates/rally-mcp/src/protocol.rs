@@ -106,6 +106,20 @@ pub struct ClientConfig {
     pub without_roots: bool,
     /// Declares MCP Events (`extensions: {"io.modelcontextprotocol/events": {}}`) and routes its notifications.
     pub events: bool,
+    /// Declares the MCP Skills extension (`io.modelcontextprotocol/skills`), gated by rally's `mcp_skills` flag.
+    pub skills: bool,
+}
+
+/// The `extensions` capability object for the draft extensions this client declares.
+pub fn extension_capabilities(events: bool, skills: bool) -> Option<Value> {
+    let mut extensions = Map::new();
+    if events {
+        extensions.insert(EVENTS_EXTENSION.into(), json!({}));
+    }
+    if skills {
+        extensions.insert(crate::skill::SKILLS_EXTENSION.into(), json!({}));
+    }
+    (!extensions.is_empty()).then(|| Value::Object(extensions))
 }
 
 enum Pending {
@@ -149,8 +163,8 @@ impl Client {
         if !config.without_roots {
             capabilities.insert("roots".into(), json!({}));
         }
-        if config.events {
-            capabilities.insert("extensions".into(), json!({ EVENTS_EXTENSION: {} }));
+        if let Some(extensions) = extension_capabilities(config.events, config.skills) {
+            capabilities.insert("extensions".into(), extensions);
         }
         let client = Arc::new(Self {
             transport,
@@ -1075,6 +1089,16 @@ impl Client {
         self.list_all("resources/templates/list", "resourceTemplates", options).await
     }
 
+    /// Experimental MCP Skills (SEP-2640): the paginated `skills/list` catalog.
+    pub async fn list_skills(&self, options: &RequestOptions) -> Result<Vec<Value>, McpError> {
+        self.list_all("skills/list", "skills", options).await
+    }
+
+    /// Experimental MCP Skills: confirm one skill by its `SKILL.md` URI without reading any file.
+    pub async fn get_skill(&self, uri: &str, options: &RequestOptions) -> Result<Value, McpError> {
+        self.request("skills/get", Some(json!({"uri": uri})), options).await
+    }
+
     pub fn has_resources(&self) -> bool {
         self.has_capability("resources")
     }
@@ -1161,6 +1185,17 @@ fn classify_rpc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_capabilities_declare_each_draft_extension() {
+        assert_eq!(extension_capabilities(false, false), None);
+        assert_eq!(extension_capabilities(true, false), Some(json!({"io.modelcontextprotocol/events": {}})));
+        assert_eq!(extension_capabilities(false, true), Some(json!({"io.modelcontextprotocol/skills": {}})));
+        assert_eq!(
+            extension_capabilities(true, true),
+            Some(json!({"io.modelcontextprotocol/events": {}, "io.modelcontextprotocol/skills": {}}))
+        );
+    }
 
     #[test]
     fn probe_classification() {

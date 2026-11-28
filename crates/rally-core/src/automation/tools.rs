@@ -19,11 +19,38 @@ static SCHEMAS: LazyLock<Vec<(String, Value, Value)>> = LazyLock::new(|| {
     let list: Vec<Value> = serde_json::from_str(include_str!("../../../../assets/automation/tools.json")).expect("automation tool schemas");
     list.into_iter()
         .map(|v| {
-            (
-                v["name"].as_str().unwrap_or_default().to_string(),
-                v.get("inputSchema").cloned().unwrap_or(Value::Null),
-                v.get("outputSchema").cloned().unwrap_or(Value::Null),
-            )
+            let mut input = v.get("inputSchema").cloned().unwrap_or(Value::Null);
+            let mut output = v.get("outputSchema").cloned().unwrap_or(Value::Null);
+            if v["name"].as_str() == Some("automation_create") {
+                // The asset is the upstream two-member action union; a shell action is a third member of the same
+                // tagged union. Keeping the injection here leaves the shared schema asset untouched.
+                if let Some(any_of) = input["properties"]["action"]["anyOf"].as_array_mut() {
+                    any_of.push(json!({
+                        "type": "object",
+                        "properties": {
+                            "type": {"type": "string", "enum": ["shell"]},
+                            "command": {"type": "string", "minLength": 1, "description": "The fixed shell command to run on each trigger without a model."}
+                        },
+                        "required": ["type", "command"],
+                        "additionalProperties": false
+                    }));
+                }
+                input["properties"]["action"]["description"] = json!(
+                    "What it does: { type: \"prompt\", prompt, to? } sends a prompt; { type: \"code\", code, args? } runs Code Mode with no model; { type: \"shell\", command } runs a fixed shell command with no model."
+                );
+                if let Some(any_of) = output["properties"]["action"]["anyOf"].as_array_mut() {
+                    any_of.push(json!({
+                        "type": "object",
+                        "properties": {
+                            "type": {"type": "string", "enum": ["shell"]},
+                            "command": {"type": "string"}
+                        },
+                        "required": ["type", "command"],
+                        "additionalProperties": false
+                    }));
+                }
+            }
+            (v["name"].as_str().unwrap_or_default().to_string(), input, output)
         })
         .collect()
 });
@@ -53,7 +80,7 @@ impl Kind {
     fn description(self) -> &'static str {
         match self {
             Kind::Create => {
-                "Run a prompt or Code Mode action on a timer or a connected MCP server's push event. A prompt can target this session, another session in this project or a new subagent child. Code runs without a model and can return one send: { send: { prompt } } steers this session; add to: { subagent } inside send for a permitted quiet child. Omit send to stay quiet."
+                "Run a prompt, Code Mode action or fixed shell command on a timer or a connected MCP server's push event. A prompt can target this session, another session in this project or a new subagent child. Code runs without a model and can return one send: { send: { prompt } } steers this session; add to: { subagent } inside send for a permitted quiet child. Omit send to stay quiet. A shell action runs its command without a model, approved once here and unattended afterwards."
             }
             Kind::List => "List this project's automations with their status and next run, and the current time.",
             Kind::Pause => "Pause an automation. It keeps its settings and does not run until resumed.",
@@ -151,17 +178,21 @@ pub fn summary(view: &Value) -> String {
         _ => format!("on {} {}", s(trigger, "server"), s(trigger, "event")),
     };
     let action = &view["action"];
-    let action = if action["type"] == "prompt" {
-        let to = &action["to"];
-        let target = match to.get("session").and_then(Value::as_str) {
-            Some(session) => session.to_string(),
-            None => format!("subagent {}", s(to, "subagent")),
-        };
-        format!("prompt {target}: {}", Value::from(clip(&s(action, "prompt"))))
-    } else {
-        let code = s(action, "code");
-        let line = code.split('\n').find(|l| !js_trim(l).is_empty()).map(js_trim).unwrap_or_default();
-        format!("code: {}", Value::from(clip(line)))
+    let action = match action["type"].as_str().unwrap_or_default() {
+        "prompt" => {
+            let to = &action["to"];
+            let target = match to.get("session").and_then(Value::as_str) {
+                Some(session) => session.to_string(),
+                None => format!("subagent {}", s(to, "subagent")),
+            };
+            format!("prompt {target}: {}", Value::from(clip(&s(action, "prompt"))))
+        }
+        "shell" => format!("shell: {}", Value::from(clip(&s(action, "command")))),
+        _ => {
+            let code = s(action, "code");
+            let line = code.split('\n').find(|l| !js_trim(l).is_empty()).map(js_trim).unwrap_or_default();
+            format!("code: {}", Value::from(clip(line)))
+        }
     };
     let mut parts = vec![format!("{} \"{}\": {trigger} ({})", s(view, "id"), s(view, "name"), s(view, "tz")), s(view, "status")];
     if let Some(next) = view.get("nextDueAt").and_then(Value::as_str).filter(|n| !n.is_empty()) {

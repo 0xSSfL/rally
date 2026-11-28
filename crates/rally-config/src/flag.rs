@@ -31,6 +31,10 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "Enable experimental MCP Events, a draft MCP extension: declare support to MCP servers and read the events of servers that offer them.",
     ),
     (
+        "mcp_skills",
+        "Load skills from MCP servers that offer them (the io.modelcontextprotocol/skills extension), named <server>:<skill>. A server that offers skills no longer has its instructions included.",
+    ),
+    (
         "full_codemode",
         "Enable the full Code Mode work in progress. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=full_codemode or experimental.full_codemode: true.",
     ),
@@ -151,7 +155,7 @@ mod tests {
     fn registry_order_and_retired_keys() {
         assert_eq!(
             REGISTRY.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
-            ["todo", "media_blob", "automations", "artifacts", "video_generate", "console_watches", "mcp_events", "full_codemode"]
+            ["todo", "media_blob", "automations", "artifacts", "video_generate", "console_watches", "mcp_events", "mcp_skills", "full_codemode"]
         );
         assert_eq!(resolve(&[], "latest", None).keys().copied().collect::<Vec<_>>(), REGISTRY.iter().map(|(k, _)| *k).collect::<Vec<_>>());
         // 2.3.1 retires these two flags (their behaviour is the default now) and `codemode_vm` (2.3.0).

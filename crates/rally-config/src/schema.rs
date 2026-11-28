@@ -226,6 +226,28 @@ pub fn is_hex_color(s: &str) -> bool {
     s.len() == 7 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// `Agent.Info.instructions`: text added to the default prompt while this agent is selected.
+/// A plain string is introduced under the agent's name and withdrawn when the session switches away;
+/// `{ selected, unselected }` sends both texts exactly as written.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum AgentInstructions {
+    Text(String),
+    Selected { selected: String, unselected: String },
+}
+
+impl Decode for AgentInstructions {
+    fn decode(value: &Value) -> Option<Self> {
+        if let Some(text) = value.as_str() {
+            return Some(Self::Text(text.into()));
+        }
+        let o = record(value)?;
+        // The object form is a struct with two required string fields upstream: a missing one
+        // invalidates the whole value rather than defaulting to an empty text.
+        Some(Self::Selected { selected: opt(o, "selected")??, unselected: opt(o, "unselected")?? })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct Agent {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -234,6 +256,9 @@ pub struct Agent {
     pub request: Option<Request>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
+    /// Not the top-level `Config.instructions` below: this belongs to one agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<AgentInstructions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -251,8 +276,19 @@ pub struct Agent {
 }
 
 /// Field names of `ConfigAgent.Info` (used by Markdown v1 detection).
-pub const AGENT_FIELDS: &[&str] =
-    &["model", "request", "system", "description", "mode", "hidden", "color", "steps", "disabled", "permissions"];
+pub const AGENT_FIELDS: &[&str] = &[
+    "model",
+    "request",
+    "system",
+    "instructions",
+    "description",
+    "mode",
+    "hidden",
+    "color",
+    "steps",
+    "disabled",
+    "permissions",
+];
 
 impl Decode for Agent {
     fn decode(value: &Value) -> Option<Self> {
@@ -263,6 +299,7 @@ impl Decode for Agent {
             model: opt(o, "model")?,
             request: opt(o, "request")?,
             system: opt(o, "system")?,
+            instructions: opt(o, "instructions")?,
             description: opt(o, "description")?,
             mode: opt(o, "mode")?,
             hidden: opt(o, "hidden")?,
@@ -1797,6 +1834,9 @@ pub struct Experimental {
     /// Flag: experimental MCP Events, a draft MCP extension (accepted; not ported).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_events: Option<bool>,
+    /// Flag: load skills from MCP servers that offer the `io.modelcontextprotocol/skills` extension.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_skills: Option<bool>,
     /// Opt-in-only flag: the full Code Mode work in progress (accepted; not ported).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_codemode: Option<bool>,
@@ -1837,6 +1877,7 @@ impl Experimental {
             "video_generate" => self.video_generate,
             "console_watches" => self.console_watches,
             "mcp_events" => self.mcp_events,
+            "mcp_skills" => self.mcp_skills,
             "full_codemode" => self.full_codemode,
             "schedules" => self.schedules,
             _ => None,
@@ -1858,6 +1899,7 @@ impl Decode for Experimental {
             video_generate: opt(o, "video_generate")?,
             console_watches: opt(o, "console_watches")?,
             mcp_events: opt(o, "mcp_events")?,
+            mcp_skills: opt(o, "mcp_skills")?,
             full_codemode: opt(o, "full_codemode")?,
             schedules: opt(o, "schedules")?,
             part_rows: opt(o, "part_rows")?,

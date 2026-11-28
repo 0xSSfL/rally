@@ -15,6 +15,7 @@ pub mod naming;
 pub mod oauth;
 pub mod pool;
 pub mod protocol;
+pub mod skill;
 pub mod tool_check;
 pub mod transport;
 pub mod types;

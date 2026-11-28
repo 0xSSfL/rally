@@ -26,6 +26,33 @@ pub struct Request {
     pub body: Map<String, Value>,
 }
 
+/// `Agent.Info.instructions` (upstream #63669): text added to the default prompt while this agent is
+/// selected, not a replacement for `system`. A string is introduced under the agent's name and withdrawn
+/// when the session switches away; `{ selected, unselected }` sends both texts exactly as written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AgentInstructions {
+    Text(String),
+    Selected { selected: String, unselected: String },
+}
+
+impl AgentInstructions {
+    /// The text shown while the agent is selected.
+    pub fn active(&self) -> &str {
+        match self {
+            Self::Text(text) | Self::Selected { selected: text, .. } => text,
+        }
+    }
+
+    /// The text shown once when the session switches away.
+    pub fn inactive(&self) -> &str {
+        match self {
+            Self::Text(_) => "",
+            Self::Selected { unselected, .. } => unselected,
+        }
+    }
+}
+
 /// `Agent.Info`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Agent {
@@ -36,6 +63,9 @@ pub struct Agent {
     pub request: Request,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
+    /// Added to the prompt while selected; unlike `system`, it does not replace the default prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<AgentInstructions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub mode: Mode,
@@ -60,6 +90,7 @@ impl Agent {
             model: None,
             request: Request::default(),
             system: None,
+            instructions: None,
             description: None,
             mode: Mode::Primary,
             hidden: false,
@@ -70,6 +101,8 @@ impl Agent {
                 rule("read", "*.env", Effect::Ask),
                 rule("read", "*.env.*", Effect::Ask),
                 rule("read", "*.env.example", Effect::Allow),
+                // A versioned MCP skill is approved per version: the rule matches `id@sha256:...`.
+                rule("skill", "*@sha256:*", Effect::Ask),
             ],
         }
     }
@@ -172,6 +205,12 @@ impl Agents {
             i.name = "Plan".into();
             i.description = Some("Read-only agent for exploring the codebase and planning work before implementation.".into());
             i.mode = Mode::Primary;
+            // Plan mode is now this agent's instructions: the shared instruction machinery introduces
+            // them while it is selected and withdraws them once when the session switches away.
+            i.instructions = Some(AgentInstructions::Selected {
+                selected: plan_enter(),
+                unselected: PLAN_UNSELECTED.to_string(),
+            });
             i.permissions.extend([
                 rule("question", "*", Allow),
                 rule("edit", "*", Deny),
@@ -214,11 +253,12 @@ impl Agents {
     }
 }
 
-pub const PLAN_ENTER: &str = "<system-reminder>\nYou are in Plan mode. Discuss the plan with the user directly in the conversation. Do not create or update plan files unless the user explicitly asks you to; when they do, write them only in:\n${directory}\n\nDo not modify any other files or ask a subagent to do so.\n\nYou remain in Plan mode until the user switches agents. If the user asks you to implement changes, do not do so. Tell them they need to switch agents.\n</system-reminder>";
-pub const PLAN_LEAVE: &str = "<system-reminder>\nYou are NO LONGER in Plan mode. The previous Plan restrictions no longer apply. Any Plan mode instructions from earlier in this conversation are no longer active.\n</system-reminder>";
+/// Plan-mode text shown while the `plan` agent is selected (upstream `plugin/plan.ts`).
+pub const PLAN_SELECTED: &str = "You are in Plan mode. Discuss the plan with the user directly in the conversation. Do not create or update plan files unless the user explicitly asks you to; when they do, write them only in:\n${directory}\n\nDo not modify any other files or ask a subagent to do so.\n\nYou remain in Plan mode until the user switches agents. If the user asks you to implement changes, do not do so. Tell them they need to switch agents.";
+pub const PLAN_UNSELECTED: &str = "You are no longer the Plan agent, so you are NO LONGER in Plan mode. The previous Plan restrictions no longer apply. Any Plan mode instructions from earlier in this conversation are no longer active.";
 
 pub fn plan_enter() -> String {
-    PLAN_ENTER.replace("${directory}", &plan_dir().display().to_string())
+    PLAN_SELECTED.replace("${directory}", &plan_dir().display().to_string())
 }
 
 #[cfg(test)]
@@ -263,5 +303,33 @@ mod tests {
     fn a_rule_naming_another_agent_does_not_refuse_this_one() {
         let ancestors = [agent(vec![rule("subagent", "review", Effect::Deny)])];
         assert!(spawn_allowed(&ancestors, "explore"));
+    }
+
+    #[test]
+    fn default_agent_asks_for_each_versioned_skill() {
+        let default = Agent::default_for("build");
+        assert_eq!(
+            crate::permission::evaluate("skill", "team:deploy@sha256:abc", &default.permissions).effect,
+            Effect::Ask
+        );
+        // Unversioned, user-authored skills stay allowed.
+        assert_eq!(crate::permission::evaluate("skill", "deploy", &default.permissions).effect, Effect::Allow);
+    }
+
+    #[test]
+    fn plan_mode_uses_agent_instructions() {
+        let plan = Agents::builtin().items.get("plan").cloned().unwrap();
+        let instructions = plan.instructions.expect("plan has instructions");
+        assert!(instructions.active().contains("You are in Plan mode"));
+        assert!(instructions.active().contains(&plan_dir().display().to_string()));
+        assert_eq!(instructions.inactive(), PLAN_UNSELECTED);
+        assert!(plan.system.is_none(), "instructions are added to the prompt, not a system override");
+    }
+
+    #[test]
+    fn instructions_texts_are_exact_for_selected_variant() {
+        let instr = AgentInstructions::Selected { selected: "Plan rules".into(), unselected: "Left Plan".into() };
+        assert_eq!(instr.active(), "Plan rules");
+        assert_eq!(instr.inactive(), "Left Plan");
     }
 }

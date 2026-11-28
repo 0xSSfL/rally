@@ -3,6 +3,12 @@
 
 use rally_ai::types::{ContentPart, Message, ToolContent, ToolResultValue};
 
+/// Upstream #65034: instruction updates are harness messages, wrapped so the model tells them apart
+/// from user-authored text, in every prompt family.
+pub fn system_update(text: &str) -> String {
+    format!("<system-update>\n{text}\n</system-update>")
+}
+
 pub const SYSTEM: &str = include_str!("../../../assets/prompt/system/default.txt");
 const GPT: &str = include_str!("../../../assets/prompt/system/gpt.txt");
 const ASTRA: &str = include_str!("../../../assets/prompt/system/gpt-astra.txt");
@@ -255,6 +261,11 @@ pub fn bound_images(messages: &mut [Message]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn instruction_updates_are_tagged_as_harness_messages() {
+        assert_eq!(system_update("Do the thing."), "<system-update>\nDo the thing.\n</system-update>");
+    }
+
     #[test]
     fn limits() {
         assert_eq!(output_limit(0, 0, None, 0.0), 32_000);

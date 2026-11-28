@@ -88,16 +88,22 @@ pub enum Outcome {
     /// `state` is `None` when the program left it out (the stored state is kept).
     Ok { state: Option<Value>, done: bool, send: Option<Send>, output: Option<String> },
     /// `invalid`: the program cannot succeed on a retry, e.g. a parse error or an unknown tool.
-    Failed { error: String, output: Option<String>, invalid: bool },
+    /// `unavailable`: a tool the program names is missing from the catalog right now, so the run is skipped, not
+    /// counted and never paused (#66422).
+    Failed { error: String, output: Option<String>, invalid: bool, unavailable: bool },
 }
 
 impl Outcome {
     fn failed(error: impl Into<String>) -> Outcome {
-        Outcome::Failed { error: error.into(), output: None, invalid: false }
+        Outcome::Failed { error: error.into(), output: None, invalid: false, unavailable: false }
     }
 
     fn invalid(error: impl Into<String>) -> Outcome {
-        Outcome::Failed { error: error.into(), output: None, invalid: true }
+        Outcome::Failed { error: error.into(), output: None, invalid: true, unavailable: false }
+    }
+
+    fn unavailable(error: impl Into<String>) -> Outcome {
+        Outcome::Failed { error: error.into(), output: None, invalid: false, unavailable: true }
     }
 }
 
@@ -308,7 +314,8 @@ async fn run_once(automations: &Automations, session: &SessionInfo, action: &Val
     };
     let resolved = match resolve_tools(&env, &paths).await {
         Ok(actions) => actions,
-        Err(error) => return Ok(Outcome::invalid(error)),
+        // A plugin or MCP tool can disappear between creation and a run: skip this slot, keep the automation active.
+        Err(error) => return Ok(Outcome::unavailable(error)),
     };
     let mut actions = vec!["execute".to_string()];
     actions.extend(resolved);
@@ -351,7 +358,7 @@ async fn run_once(automations: &Automations, session: &SessionInfo, action: &Val
                 error.kind,
                 DiagnosticKind::ParseError | DiagnosticKind::UnsupportedSyntax | DiagnosticKind::UnknownTool | DiagnosticKind::InvalidToolInput
             ) || error.message.contains("needs approval");
-            Ok(Outcome::Failed { error: error.message, output: output(logs.as_ref()), invalid })
+            Ok(Outcome::Failed { error: error.message, output: output(logs.as_ref()), invalid, unavailable: false })
         }
         ExecResult::Success { value, logs, .. } => {
             let output = output(logs.as_ref());
@@ -360,6 +367,7 @@ async fn run_once(automations: &Automations, session: &SessionInfo, action: &Val
                     error: format!("An automation must return nothing or {{ state?, done?, send? }}: SchemaError({failure})"),
                     output,
                     invalid: true,
+                    unavailable: false,
                 }),
                 Ok((state, done, send)) => Ok(Outcome::Ok { state, done, send, output }),
             }

@@ -262,6 +262,8 @@ async fn http_handshake_sse_session_and_expiry() {
         assert_eq!(body["method"], "initialize");
         assert_eq!(body["params"]["clientInfo"], json!({"name": "opencode", "version": "test"}));
         assert_eq!(body["params"]["protocolVersion"], "2025-11-25");
+        // The MCP Skills extension is opt-in (`mcp_skills` flag); without it the handshake declares no
+        // extensions. With the flag on, `io.modelcontextprotocol/skills` is declared alongside roots.
         assert_eq!(body["params"]["capabilities"], json!({"roots": {}}));
         assert!(header(headers, "mcp-session-id").is_none());
         assert_eq!(header(headers, "accept").as_deref(), Some("application/json, text/event-stream"));
