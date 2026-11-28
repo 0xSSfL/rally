@@ -1,7 +1,7 @@
 //! Generated from upstream `src/config/keybind.ts` (Definitions): id, default, description.
 
 pub const DEFINITIONS: &[(&str, &str, &str)] = &[
-    ("leader", "ctrl+x", "Leader key for keybind combinations"),
+    ("leader", "ctrl+space", "Leader key for keybind combinations"),
     ("app.exit", "ctrl+c,ctrl+d,<leader>q", "Exit the application"),
     ("app.clear", "ctrl+l", "Clear the screen in mini"),
     ("app.debug", "none", "Toggle debug panel"),
@@ -81,8 +81,8 @@ pub const DEFINITIONS: &[(&str, &str, &str)] = &[
     // `ctrl+tab` walks the rail's active chats (every machine), not the open tabs: the rail is the
     // list a reader is looking at, and the old `ctrl+tab` (next open tab) had no way to reach a
     // chat on another machine. That trade-off is deliberate — cycling open tabs now has no
-    // keystroke, so `session.tab.next` / `session.tab.previous` are `none`. `<leader>1…9` and
-    // `ctrl+1…9` still select a tab directly, and both commands stay in the palette.
+    // keystroke, so `session.tab.next` / `session.tab.previous` are `none`. `ctrl+1…9` / `ctrl+0`
+    // still select a tab directly; the leader+digit forms are gone at the user's request.
     ("fleet.next", "ctrl+tab", "Next active chat in the rail"),
     ("fleet.previous", "ctrl+shift+tab", "Previous active chat in the rail"),
     ("session.timeline", "<leader>shift+g", "Show session timeline"),
@@ -107,25 +107,27 @@ pub const DEFINITIONS: &[(&str, &str, &str)] = &[
     ("session.child.previous", "left", "Go to previous child session"),
     ("session.parent", "up", "Go to parent session"),
     ("session.pin.toggle", "ctrl+f", "Pin or unpin session in the session list"),
-    ("session.quick_switch.1", "<leader>1", "Switch to session in quick slot 1"),
-    ("session.quick_switch.2", "<leader>2", "Switch to session in quick slot 2"),
-    ("session.quick_switch.3", "<leader>3", "Switch to session in quick slot 3"),
-    ("session.quick_switch.4", "<leader>4", "Switch to session in quick slot 4"),
-    ("session.quick_switch.5", "<leader>5", "Switch to session in quick slot 5"),
-    ("session.quick_switch.6", "<leader>6", "Switch to session in quick slot 6"),
-    ("session.quick_switch.7", "<leader>7", "Switch to session in quick slot 7"),
-    ("session.quick_switch.8", "<leader>8", "Switch to session in quick slot 8"),
-    ("session.quick_switch.9", "<leader>9", "Switch to session in quick slot 9"),
-    ("session.tab.select.1", "<leader>1,ctrl+1", "Switch to session tab 1"),
-    ("session.tab.select.2", "<leader>2,ctrl+2", "Switch to session tab 2"),
-    ("session.tab.select.3", "<leader>3,ctrl+3", "Switch to session tab 3"),
-    ("session.tab.select.4", "<leader>4,ctrl+4", "Switch to session tab 4"),
-    ("session.tab.select.5", "<leader>5,ctrl+5", "Switch to session tab 5"),
-    ("session.tab.select.6", "<leader>6,ctrl+6", "Switch to session tab 6"),
-    ("session.tab.select.7", "<leader>7,ctrl+7", "Switch to session tab 7"),
-    ("session.tab.select.8", "<leader>8,ctrl+8", "Switch to session tab 8"),
-    ("session.tab.select.9", "<leader>9,ctrl+9", "Switch to session tab 9"),
-    ("session.tab.select.10", "<leader>0,ctrl+0", "Switch to session tab 10"),
+    // Leader+digit bindings were removed at the user's request. The ids stay defined (palette and
+    // config keep their names) but unbound, like `session.tab.next/previous`.
+    ("session.quick_switch.1", "none", "Switch to session in quick slot 1"),
+    ("session.quick_switch.2", "none", "Switch to session in quick slot 2"),
+    ("session.quick_switch.3", "none", "Switch to session in quick slot 3"),
+    ("session.quick_switch.4", "none", "Switch to session in quick slot 4"),
+    ("session.quick_switch.5", "none", "Switch to session in quick slot 5"),
+    ("session.quick_switch.6", "none", "Switch to session in quick slot 6"),
+    ("session.quick_switch.7", "none", "Switch to session in quick slot 7"),
+    ("session.quick_switch.8", "none", "Switch to session in quick slot 8"),
+    ("session.quick_switch.9", "none", "Switch to session in quick slot 9"),
+    ("session.tab.select.1", "ctrl+1", "Switch to session tab 1"),
+    ("session.tab.select.2", "ctrl+2", "Switch to session tab 2"),
+    ("session.tab.select.3", "ctrl+3", "Switch to session tab 3"),
+    ("session.tab.select.4", "ctrl+4", "Switch to session tab 4"),
+    ("session.tab.select.5", "ctrl+5", "Switch to session tab 5"),
+    ("session.tab.select.6", "ctrl+6", "Switch to session tab 6"),
+    ("session.tab.select.7", "ctrl+7", "Switch to session tab 7"),
+    ("session.tab.select.8", "ctrl+8", "Switch to session tab 8"),
+    ("session.tab.select.9", "ctrl+9", "Switch to session tab 9"),
+    ("session.tab.select.10", "ctrl+0", "Switch to session tab 10"),
     ("stash.delete", "ctrl+d", "Delete stash entry"),
     ("model.dialog.provider", "ctrl+a", "Open provider list from model dialog"),
     ("model.dialog.favorite", "ctrl+f", "Toggle model favorite status"),

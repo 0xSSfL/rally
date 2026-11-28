@@ -1,5 +1,6 @@
-//! The `ctrl+x` prefix map: every binding resolves to a real, dispatchable command, no two bindings
-//! collide, and the help dialog lists them.
+//! The leader prefix map: every binding resolves to a real, dispatchable command, no two bindings
+//! collide, and the help dialog lists them. Keys are built from the keymap's leader so the tests
+//! follow a user override (or a built-in default change) instead of pinning one literal chord.
 
 use super::tests::{app, render, session};
 use super::*;
@@ -34,11 +35,16 @@ fn leader_bindings() -> Vec<(&'static str, String, crate::keymap::Sequence)> {
     out
 }
 
-/// A whole prefix-map key: the leader stroke followed by the parsed remainder.
+/// A whole prefix-map key: the built-in leader stroke followed by the parsed remainder.
 fn prefix_key(rest: &str) -> crate::keymap::Sequence {
-    let mut seq = vec![Stroke::ctrl("x")];
+    let mut seq = vec![Keybinds::new(None, 2000, true).leader];
     seq.extend(crate::keymap::parse_sequence(rest).expect("parses"));
     seq
+}
+
+/// A formatted leader chord, e.g. `ctrl+space n` with the shipped default.
+fn keys(kb: &Keybinds, rest: &str) -> String {
+    if rest.is_empty() { kb.leader_text.clone() } else { format!("{} {rest}", kb.leader_text) }
 }
 
 #[test]
@@ -58,14 +64,12 @@ fn no_two_leader_bindings_collide() {
     // Two ids on one stroke sequence means whichever the dispatch loops over first wins and the other is
     // unreachable. Compare the full stroke (name + modifiers), so `shift+f` and `f` stay distinct.
     //
-    // `session.quick_switch.N` and `session.tab.select.N` deliberately share `<leader>N`: they are
-    // mutually exclusive by mode (tabs off vs on), which the dispatch layer enforces before matching.
+    // No leader+digit bindings survive, so the quick-switch/tab-select overlap is gone too.
     // `app.exit`'s `<leader>q` is upstream's fallback behind `session.queued_prompts`: the queue handles
     // the key when it has entries and returns false otherwise, so exit runs.
     let upstream_overlap = |a: &str, b: &str| {
-        let mode_pair = |x: &str| x.starts_with("session.quick_switch.") || x.starts_with("session.tab.select.");
         let exit_pair = |x: &str| x == "app.exit" || x == "session.queued_prompts";
-        (mode_pair(a) && mode_pair(b)) || (exit_pair(a) && exit_pair(b))
+        exit_pair(a) && exit_pair(b)
     };
     let mut seen: std::collections::HashMap<crate::keymap::Sequence, &'static str> = Default::default();
     let mut clashes = Vec::new();
@@ -80,31 +84,32 @@ fn no_two_leader_bindings_collide() {
 }
 
 #[test]
-fn the_requested_keymap_is_reachable_from_ctrl_x() {
+fn the_requested_keymap_is_reachable_from_the_leader() {
     // The user's final map, verbatim. It overrides the upstream defaults: where a wanted letter was
     // already taken, the upstream command moved to a free key (checked in the table below).
     let kb = Keybinds::new(None, 2000, true);
+    assert_eq!(kb.leader_text, "ctrl+space", "the built-in leader changed with the user's decision");
     let expected = [
-        ("session.new", "ctrl+x n"),
-        ("session.list", "ctrl+x l"),
-        ("session.tab.close", "ctrl+x w"),
-        ("model.list", "ctrl+x m"),
-        ("help.show", "ctrl+x ?"),
-        ("provider.add", "ctrl+x a"),
-        ("provider.connect", "ctrl+x c"),
-        ("terminal.toggle", "ctrl+x t"),
-        ("session.import", "ctrl+x i"),
-        ("fleet.focus", "ctrl+x e"),
-        ("fleet.refresh", "ctrl+x shift+e"),
-        ("usage.show", "ctrl+x u"),
-        ("session.rename", "ctrl+x r"),
-        ("open.menu", "ctrl+x o"),
-        ("agent.list", "ctrl+x g"),
-        ("opencode.settings", "ctrl+x s"),
-        ("location.reload", "ctrl+x shift+r"),
+        ("session.new", "n"),
+        ("session.list", "l"),
+        ("session.tab.close", "w"),
+        ("model.list", "m"),
+        ("help.show", "?"),
+        ("provider.add", "a"),
+        ("provider.connect", "c"),
+        ("terminal.toggle", "t"),
+        ("session.import", "i"),
+        ("fleet.focus", "e"),
+        ("fleet.refresh", "shift+e"),
+        ("usage.show", "u"),
+        ("session.rename", "r"),
+        ("open.menu", "o"),
+        ("agent.list", "g"),
+        ("opencode.settings", "s"),
+        ("location.reload", "shift+r"),
     ];
-    for (id, keys) in expected {
-        assert_eq!(kb.shortcut(id), keys, "{id}");
+    for (id, rest) in expected {
+        assert_eq!(kb.shortcut(id), keys(&kb, rest), "{id}");
     }
     // Every one of these is a real command key under the leader, not just a formatted string.
     for (id, _) in expected {
@@ -119,20 +124,20 @@ fn the_displaced_upstream_commands_kept_a_home() {
     let kb = Keybinds::new(None, 2000, true);
     let expected = [
         // `agent.list` now has a single home: `<leader>g`, the key the map above gives it.
-        ("agent.list", "ctrl+x g"),
-        ("session.compact", "ctrl+x shift+c"),
+        ("agent.list", "g"),
+        ("session.compact", "shift+c"),
         // `<leader>down` became reasoning effort, so the terminal picker took its place on the key
         // `terminal.toggle` vacated.
-        ("terminal.select", "ctrl+x shift+t"),
-        ("prompt.images.view", "ctrl+x shift+i"),
-        ("prompt.editor", "ctrl+x v"),
-        ("session.undo", "ctrl+x z"),
-        ("session.redo", "ctrl+x shift+z"),
-        ("session.timeline", "ctrl+x shift+g"),
-        ("opencode.status", "ctrl+x shift+s"),
+        ("terminal.select", "shift+t"),
+        ("prompt.images.view", "shift+i"),
+        ("prompt.editor", "v"),
+        ("session.undo", "z"),
+        ("session.redo", "shift+z"),
+        ("session.timeline", "shift+g"),
+        ("opencode.status", "shift+s"),
     ];
-    for (id, keys) in expected {
-        assert_eq!(kb.shortcut_all(id), keys, "{id}");
+    for (id, rest) in expected {
+        assert_eq!(kb.shortcut_all(id), keys(&kb, rest), "{id}");
     }
     for (id, _) in expected {
         assert!(is_dispatchable(id), "{id} is bound but unreachable");
@@ -144,14 +149,34 @@ fn the_displaced_upstream_commands_kept_a_home() {
 }
 
 #[test]
+fn leader_digit_bindings_are_gone_but_plain_ctrl_digits_stay() {
+    // The user does not use the leader+digit map: those sequences must do nothing at all, while
+    // ctrl+1…9 / ctrl+0 still select tabs.
+    let kb = Keybinds::new(None, 2000, true);
+    let unbound: Vec<&str> = leader_bindings().into_iter().filter(|(id, _, _)| id.chars().last().is_some_and(|c| c.is_ascii_digit())).map(|(id, _, _)| id).collect();
+    assert!(unbound.is_empty(), "leader+digit bindings survived: {unbound:?}");
+    for n in 1..=9 {
+        let d = n.to_string();
+        assert!(kb.get(&format!("session.quick_switch.{n}")).is_empty(), "quick switch {n} still bound");
+        assert_eq!(kb.match_command(&format!("session.quick_switch.{n}"), &prefix_key(&d)), crate::keymap::Match::None);
+        assert_eq!(kb.shortcut(&format!("session.tab.select.{n}")), format!("ctrl+{d}"));
+        assert_eq!(kb.match_command(&format!("session.tab.select.{n}"), &prefix_key(&d)), crate::keymap::Match::None);
+        assert_eq!(kb.match_command(&format!("session.tab.select.{n}"), &[Stroke::ctrl(&d)]), crate::keymap::Match::Full);
+    }
+    assert_eq!(kb.shortcut("session.tab.select.10"), "ctrl+0");
+    assert_eq!(kb.match_command("session.tab.select.10", &prefix_key("0")), crate::keymap::Match::None);
+    assert_eq!(kb.match_command("session.tab.select.10", &[Stroke::ctrl("0")]), crate::keymap::Match::Full);
+}
+
+#[test]
 fn leader_t_opens_the_terminal_and_leader_down_cycles_effort() {
     // The keys the user asked for, checked against the shipped table and against the dispatcher.
     let kb = Keybinds::new(None, 2000, true);
-    assert_eq!(kb.shortcut_all("terminal.toggle"), "ctrl+x t");
-    assert_eq!(kb.shortcut_all("variant.cycle"), "ctrl+t, ctrl+x ↓");
-    assert_eq!(kb.shortcut_all("terminal.close"), "ctrl+x ↑");
+    assert_eq!(kb.shortcut_all("terminal.toggle"), keys(&kb, "t"));
+    assert_eq!(kb.shortcut_all("variant.cycle"), format!("ctrl+t, {}", keys(&kb, "↓")));
+    assert_eq!(kb.shortcut_all("terminal.close"), keys(&kb, "↑"));
     assert_eq!(kb.shortcut_all("variant.list"), "");
-    assert_eq!(kb.shortcut_all("terminal.select"), "ctrl+x shift+t");
+    assert_eq!(kb.shortcut_all("terminal.select"), keys(&kb, "shift+t"));
     // Not merely formatted strings: each sequence resolves to the id that owns it.
     for (id, rest) in [("terminal.toggle", "t"), ("terminal.close", "up")] {
         assert_eq!(kb.match_command(id, &prefix_key(rest)), crate::keymap::Match::Full, "{id}");
@@ -182,7 +207,8 @@ fn terminal_app(terminals: &[(&str, &str)]) -> (App, String) {
 
 /// The keystroke a user types: the leader, then `key`.
 fn press(a: &mut App, key: &str) {
-    a.on_key(Stroke::ctrl("x"));
+    let leader = a.keybinds.leader.clone();
+    a.on_key(leader);
     a.on_key(Stroke::key(key));
 }
 
@@ -228,8 +254,8 @@ fn leader_up_still_closes_the_terminal() {
     let (mut a, sid) = terminal_app(&[("pty_1", "Terminal 1")]);
     a.terminal_open = true;
     a.select_terminal(&sid, Some("pty_1"));
-    // A focused pane owns every key, `ctrl+x` included, so the prompt has to hold the keyboard for
-    // the leader to reach the keymap at all.
+    // A focused pane owns every key, the leader included, so the prompt has to hold the keyboard
+    // for the leader to reach the keymap at all.
     a.right_focus = false;
     assert_eq!(a.terminal_visible().as_deref(), Some("pty_1"));
     press(&mut a, "up");
@@ -267,9 +293,6 @@ fn every_prefix_key_matches_its_command() {
     // Walk the whole map and check the dispatcher resolves each key to exactly the id that owns it.
     let kb = Keybinds::new(None, 2000, true);
     for (id, binding, _) in leader_bindings() {
-        if id.starts_with("session.quick_switch.") {
-            continue; // shares its key with `session.tab.select.N`, mode-exclusive
-        }
         let rest = binding.trim_start_matches("<leader>");
         let seq = prefix_key(rest);
         assert_eq!(kb.match_command(id, &seq), crate::keymap::Match::Full, "{binding} -> {id}");
@@ -278,10 +301,10 @@ fn every_prefix_key_matches_its_command() {
 
 #[test]
 fn shift_distinct_letters_do_not_collide() {
-    // `ctrl+x shift+e` refreshes the fleet, `ctrl+x e` focuses it: the parser must keep `shift` on the
-    // second stroke or the two would be one binding.
+    // `<leader>shift+e` refreshes the fleet, `<leader>e` focuses it: the parser must keep `shift` on
+    // the second stroke or the two would be one binding.
     let kb = Keybinds::new(None, 2000, true);
-    let leader = Stroke::ctrl("x");
+    let leader = kb.leader.clone();
     let e = Stroke::key("e");
     let mut shift_e = Stroke::key("e");
     shift_e.shift = true;
@@ -296,13 +319,15 @@ fn shift_distinct_letters_do_not_collide() {
 fn help_lists_the_prefix_map() {
     let mut a = app();
     let _ = session(&mut a);
+    let kb = Keybinds::new(None, 2000, true);
     a.run_command("help.show", None);
     let lines = render(&mut a, 100, 44);
     let joined = lines.join("\n");
     // The dialog names the leader and lists real bindings from the map.
-    assert!(joined.contains("ctrl+x …"), "no prefix header:\n{joined}");
-    for keys in ["ctrl+x n", "ctrl+x e", "ctrl+x ?"] {
-        assert!(joined.contains(keys), "{keys} missing from help:\n{joined}");
+    assert!(joined.contains(&format!("{} …", kb.leader_text)), "no prefix header:\n{joined}");
+    for rest in ["n", "e", "?"] {
+        let chord = keys(&kb, rest);
+        assert!(joined.contains(&chord), "{chord} missing from help:\n{joined}");
     }
     assert!(joined.contains("New session") || joined.contains("Create a new session"), "descriptions missing:\n{joined}");
 }

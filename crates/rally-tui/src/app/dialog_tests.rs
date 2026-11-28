@@ -10,6 +10,12 @@ fn row<'a>(lines: &'a [String], needle: &str) -> &'a str {
     lines.iter().find(|l| l.contains(needle)).map(|s| s.as_str()).unwrap_or_else(|| panic!("no row with {needle:?}:\n{}", lines.join("\n")))
 }
 
+/// The built-in leader chord, so a default change does not break layout assertions.
+fn leader_chord(rest: &str) -> String {
+    let kb = crate::keymap::Keybinds::new(None, 2000, true);
+    format!("{} {rest}", kb.leader_text)
+}
+
 fn col(line: &str, needle: &str) -> usize {
     let byte = line.find(needle).unwrap_or_else(|| panic!("{needle:?} not in {line:?}"));
     crate::util::locale::width(&line[..byte])
@@ -39,10 +45,11 @@ fn help_and_alert_use_the_dialog_inset() {
     assert!(lines[y + 1].trim().is_empty());
     assert!(lines[y + 2].contains("Press ctrl+p") && lines[y + 2].contains("in any context."));
     assert!(lines[y + 3].trim().is_empty());
-    assert!(lines[y + 4].contains("ctrl+x …"), "{:?}", lines[y + 4]);
+    let leader = crate::keymap::Keybinds::new(None, 2000, true).leader_text.clone();
+    assert!(lines[y + 4].contains(&format!("{leader} …")), "{:?}", lines[y + 4]);
     // The prefix map is longer than the dialog, so the list fills the body and scrolls:
     // the `ok` button is below the fold rather than at the end of a short page.
-    assert!(lines[y + 5].contains("ctrl+x"), "{:?}", lines[y + 5]);
+    assert!(lines[y + 5].contains(&leader), "{:?}", lines[y + 5]);
     assert!(!lines.iter().any(|l| l.contains(" ok")), "the button should be past the fold");
 }
 
@@ -117,7 +124,7 @@ fn help_search_filters() {
     let joined = lines.join("\n");
     assert!(joined.contains("Search: usage"), "{joined}");
     assert!(joined.contains("usage"), "the usage row is missing:\n{joined}");
-    assert!(!joined.contains("ctrl+x n"), "an unrelated row survived the search:\n{joined}");
+    assert!(!joined.contains(&leader_chord("n")), "an unrelated row survived the search:\n{joined}");
     a.on_key(Stroke::key("return"));
     // `enter` accepts: the filter stays, the field closes.
     let (query, searching) = help_query(&a);
@@ -147,9 +154,10 @@ fn help_search_multi_term() {
     for keys in &hits {
         assert!(joined.contains(keys.as_str()), "a search hit, {keys:?}, is missing:\n{joined}");
     }
-    assert!(!joined.contains("ctrl+x n"), "an unrelated row survived:\n{joined}");
+    let new_key = leader_chord("n");
+    assert!(!joined.contains(&new_key), "an unrelated row survived:\n{joined}");
     assert!(crate::ui::dialog::help_matches("session.message.previous", "alt+up", "Navigate to previous message", "alt up"));
-    assert!(!crate::ui::dialog::help_matches("session.new", "ctrl+x n", "Create a new session", "alt up"));
+    assert!(!crate::ui::dialog::help_matches("session.new", &new_key, "Create a new session", "alt up"));
 }
 
 #[test]
@@ -282,7 +290,7 @@ fn tab_no_longer_focuses_dialog_actions() {
         _ => panic!("not a select"),
     }
     let lines = render(&mut a, 100, 30);
-    assert!(contains(&lines, "delete ctrl+d  rename ctrl+x r"), "{}", lines.join("\n"));
+    assert!(contains(&lines, &format!("delete ctrl+d  rename {}", leader_chord("r"))), "{}", lines.join("\n"));
 }
 
 fn model(provider: &str, id: &str, name: &str, free: bool) -> ModelInfo {

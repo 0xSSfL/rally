@@ -1,5 +1,5 @@
 //! The fleet: the always-on rail shows the connected environment first, then every other machine
-//! with its chats, while the centered `ctrl+x e` picker is the switching surface. Also covers
+//! with its chats, while the centered `ctrl+space e` picker is the switching surface. Also covers
 //! failures that stay contained, the attention dot, the wire contract and the rail's width gate.
 
 use super::fleet::{chat_rows, fleet_rows, fleet_content_width, selectable_rows, parse_fleet_machine, remote_status, Fleet, FleetChat, FleetRow, FleetSnapshot, FleetSource, MachineGroup, LOCAL_MACHINE, FLEET_EMPTY_HINT, FLEET_RAIL_MIN_WIDTH, PendingPermission, RemoteMachine, RemoteSession, SwitchHook};
@@ -706,7 +706,7 @@ fn the_rail_gate_is_exactly_sidebar_plus_content_width() {
 #[test]
 fn fleet_rail_fits_a_ninety_two_column_pane() {
     // Regression: a 92-column pane (a split tmux window) has room for the rail and a readable
-    // transcript. The old gate asked for rail + 64 and silently ate `ctrl+x e`.
+    // transcript. The old gate asked for rail + 64 and silently ate `ctrl+space e`.
     let mut a = horizontal_fleet_app();
     a.size = (92, 47);
     assert!(a.fleet_rail(), "92 columns fits a 30-column rail plus content");
@@ -1997,7 +1997,8 @@ fn fleet_jump_to_an_unreachable_machine_says_so_and_does_not_switch() {
 fn ctrl_tab_cycles_the_rail_and_alt_digits_are_gone() {
     // The arrangement this area exists to document: `ctrl+tab` walks the rail's active chats (every
     // machine), and it is no longer the tab list — cycling open tabs has no keystroke at all, which
-    // is the deliberate trade-off. `alt+N` is gone entirely, and `ctrl+1…9` still select a tab.
+    // is the deliberate trade-off. `alt+N` and leader+digit are gone; `ctrl+1…9` / `ctrl+0` still
+    // select a tab.
     let kb = Keybinds::new(None, 2000, true);
     assert_eq!(kb.shortcut_all("fleet.next"), "ctrl+tab");
     assert_eq!(kb.shortcut_all("fleet.previous"), "ctrl+shift+tab");
@@ -2013,10 +2014,17 @@ fn ctrl_tab_cycles_the_rail_and_alt_digits_are_gone() {
         assert!(kb.get(&id).is_empty(), "{id} still has a binding");
         assert_eq!(kb.shortcut(&id), "");
         assert_eq!(kb.match_command(&id, &[Stroke { meta: true, ..Stroke::key(&n.to_string()) }]), crate::keymap::Match::None);
-        // And the tab keys still belong to the tabs.
-        assert_eq!(kb.shortcut(&format!("session.tab.select.{n}")), format!("ctrl+x {n}"));
-        assert_eq!(kb.shortcut_all(&format!("session.tab.select.{n}")), format!("ctrl+x {n}, ctrl+{n}"));
+        // Leader+digit selects nothing now; the plain ctrl+digit still belongs to the tabs.
+        assert!(kb.get(&format!("session.quick_switch.{n}")).is_empty());
+        let id = format!("session.tab.select.{n}");
+        assert_eq!(kb.shortcut(&id), format!("ctrl+{n}"));
+        assert_eq!(kb.shortcut_all(&id), format!("ctrl+{n}"));
+        assert_eq!(kb.match_command(&id, &[kb.leader.clone(), Stroke::key(&n.to_string())]), crate::keymap::Match::None);
+        assert_eq!(kb.match_command(&id, &[Stroke::ctrl(&n.to_string())]), crate::keymap::Match::Full);
     }
+    assert_eq!(kb.shortcut("session.tab.select.10"), "ctrl+0");
+    assert_eq!(kb.match_command("session.tab.select.10", &[kb.leader.clone(), Stroke::key("0")]), crate::keymap::Match::None);
+    assert_eq!(kb.match_command("session.tab.select.10", &[Stroke::ctrl("0")]), crate::keymap::Match::Full);
 }
 
 // ---- `ctrl+tab` cycles the rail's active chats ------------------------------

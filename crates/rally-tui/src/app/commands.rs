@@ -113,6 +113,54 @@ pub fn settings() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>, 
 }
 
 impl App {
+    /// Create an empty session and show it, with no prompt yet. `session.new` on Home and
+    /// `terminal.toggle` with no session both need a real session row before they can do anything
+    /// useful (a terminal is session-scoped), so this shares `App::submit`'s optimistic-admit
+    /// pattern: the row is visible synchronously, the server row is created in the background.
+    /// Returns the new id; on a failed create the local row is removed again.
+    pub fn new_blank_session(&mut self) -> String {
+        let id = crate::util::session_id();
+        let directory = self.location_dir();
+        let location = LocationRef { directory: directory.clone(), workspace_id: None };
+        let agent = self.current_agent().map(|a| a.id);
+        let model = self.current_model().filter(|_| self.on_this_machine());
+        self.store.admit_session(&id, location, agent.clone(), model.clone());
+        let mut body = json!({ "id": id, "location": { "directory": directory } });
+        if let Some(a) = &agent {
+            body["agent"] = json!(a);
+        }
+        if let Some(m) = &model {
+            if let Ok(v) = serde_json::to_value(m) {
+                body["model"] = v;
+            }
+        }
+        let c = self.client.clone();
+        let sid = id.clone();
+        let failed_id = id.clone();
+        let env = self.opts.environment.clone();
+        self.spawn(
+            async move {
+                c.session_create(body).await?;
+                if !env.is_empty() {
+                    c.environment(&sid, serde_json::to_value(&env)?).await?;
+                }
+                Ok(())
+            },
+            move |app, r| {
+                if let Err(e) = r {
+                    app.store.outbox.remove(&failed_id);
+                    app.store.remove_session(&failed_id);
+                    if app.session_id() == Some(failed_id.as_str()) {
+                        app.navigate(Route::Home);
+                    }
+                    app.toast(Toast::new("error", crate::api::error_message(&e)).title("Creating a session failed"));
+                }
+            },
+        );
+        self.navigate(Route::Session(id.clone()));
+        id
+    }
+
     /// Reachable commands in palette order (session route, prompt, frame, app).
     pub fn commands(&self) -> Vec<Cmd> {
         let mut v: Vec<Cmd> = Vec::new();
@@ -336,7 +384,14 @@ impl App {
                     self.close_tab(&root);
                 }
                 self.dialogs.clear();
-                self.navigate(Route::Home);
+                // From Home there is no session to clear and no prompt to turn into one: creating
+                // nothing left the user on the empty welcome screen with no feedback. Make the
+                // session here, the same way the first prompt does, and show it.
+                if id == "session.new" && sid.is_none() {
+                    self.new_blank_session();
+                } else {
+                    self.navigate(Route::Home);
+                }
             }
             "open.menu" => self.open_open_dialog(),
             "model.list" => self.open_model_dialog(None),
@@ -730,7 +785,9 @@ impl App {
                 }
             }
             "terminal.toggle" => {
-                let Some(s) = sid else { return false };
+                // Terminals belong to a session. From Home, make one first so the key opens a
+                // shell instead of doing nothing and leaking `t` into the composer.
+                let s = sid.unwrap_or_else(|| self.new_blank_session());
                 // `terminal.toggle` used to open blindly, which is how `<leader>shift+t` and
                 // `<leader>down` both ended up opening terminals. It is now "open terminal", and the
                 // rule is: a terminal that already exists gets the picker (its titles plus

@@ -308,7 +308,8 @@ fn palette_dialog() {
     assert!(contains(&lines, "Search"));
     assert!(contains(&lines, "Suggested"));
     assert!(contains(&lines, "Switch model"), "{joined}");
-    assert!(contains(&lines, "ctrl+x m"), "{joined}");
+    let model_key = format!("{} m", a.keybinds.leader_text);
+    assert!(contains(&lines, &model_key), "{joined}");
     // Title at x = dialog left + 4.
     let row = lines.iter().find(|l| l.contains("Commands")).unwrap();
     assert_eq!(row.find("Commands").unwrap(), (100 - 60) / 2 + 4);
@@ -326,17 +327,18 @@ fn palette_dialog() {
 fn leader_sequences() {
     let mut a = app();
     session(&mut a);
-    a.on_key(Stroke::ctrl("x"));
+    let leader = a.keybinds.leader.clone();
+    a.on_key(leader.clone());
     assert_eq!(a.pending_keys.len(), 1);
     a.on_key(Stroke::key("n"));
     assert_eq!(a.route, Route::Home);
     assert!(a.pending_keys.is_empty());
     // Leader then an unbound key: typed into the prompt. (`k` is on no leader binding.)
-    a.on_key(Stroke::ctrl("x"));
+    a.on_key(leader.clone());
     a.on_key(Stroke::key("k"));
     assert_eq!(a.editor.text, "k");
     // Leader then escape clears without typing.
-    a.on_key(Stroke::ctrl("x"));
+    a.on_key(leader);
     a.on_key(Stroke::key("escape"));
     assert!(a.pending_keys.is_empty());
     assert_eq!(a.editor.text, "k");
@@ -348,7 +350,7 @@ fn huge_leader_timeout_does_not_overflow() {
     let mut a = app();
     a.config.set("leader", Some(json!({ "timeout": 1e300 })));
     a.keybinds = a.config.keybinds();
-    a.on_key(Stroke::ctrl("x"));
+    a.on_key(a.keybinds.leader.clone());
     assert_eq!(a.pending_keys.len(), 1);
     a.tick();
     assert_eq!(a.pending_keys.len(), 1);
@@ -1075,6 +1077,57 @@ fn busy_status_animated_spinner() {
     let row = busy_row(&lines);
     let glyph = row.trim().chars().next().unwrap().to_string();
     assert!(crate::ui::text::SPINNER_FRAMES.contains(&glyph.as_str()), "{row}");
+}
+
+/// A running tool row caches its transcript line with the spinner *placeholder*. The end-of-draw
+/// pass must still see that placeholder: passing a fixed frame to `draw_line_iter` used to bake
+/// frame 0 into the buffer, so the transcript spinner froze while the busy status line animated.
+#[test]
+fn transcript_spinner_animates_without_rebuilding_cached_rows() {
+    let mut a = app();
+    a.config.set("animations", Some(json!(true)));
+    let sid = session(&mut a);
+    let msgs: Vec<Message> = serde_json::from_value(json!([
+        {"id":"msg_spin_user","type":"user","text":"read the parser","time":{"created":1000}},
+        {"id":"msg_spin_tools","type":"assistant","agent":"build","time":{"created":2000},
+         "content":[{"type":"tool","id":"call_read","name":"read","time":{"created":2000},
+                     "state":{"status":"running","input":{"path":"/work/proj/src/parser.ts"}}}]}
+    ]))
+    .unwrap();
+    a.store.messages.insert(sid, msgs);
+    a.tcache = Default::default();
+
+    let spinner_at = |buf: &ratatui::buffer::Buffer| -> (u16, u16) {
+        for y in 0..40 {
+            let row: String = (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect();
+            if row.contains("Running read…") {
+                for x in 0..100 {
+                    if crate::ui::text::SPINNER_FRAMES.contains(&buf[(x, y)].symbol()) {
+                        return (x, y);
+                    }
+                }
+            }
+        }
+        panic!("no spinner next to the running tool row:\n{}", (0..40).map(|y| (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n"));
+    };
+
+    a.start = Instant::now();
+    let first = render_buf(&mut a, 100, 40);
+    let (x, y) = spinner_at(&first);
+    let expected_first = a.spinner_frame().to_string();
+    assert_eq!(first[(x, y)].symbol(), expected_first, "the transcript row can use any frame, but it must be the current one");
+    let rows = a.tcache.len();
+    let rendered = a.tcache.stats.rendered;
+
+    // Three phases later (~240 ms): the same cell must show a different frame, with the cached
+    // line layout untouched — that is the whole reason the placeholder survives into the draw.
+    a.start = Instant::now() - Duration::from_millis(240);
+    let second = render_buf(&mut a, 100, 40);
+    let expected_second = a.spinner_frame().to_string();
+    assert_eq!(second[(x, y)].symbol(), expected_second);
+    assert_ne!(second[(x, y)].symbol(), first[(x, y)].symbol(), "the transcript spinner was frozen");
+    assert_eq!(a.tcache.len(), rows, "the cached row count changed with the phase");
+    assert_eq!(a.tcache.stats.rendered, rendered, "an animation frame rebuilt cached rows");
 }
 
 #[test]

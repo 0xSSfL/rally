@@ -890,6 +890,11 @@ impl App {
     }
 
     fn draw_transcript(&mut self, buf: &mut Buffer, area: Rect, _t: &Theme, sid: &str, width: usize) {
+        // Rows are cached with the placeholder, not with a frame: `draw_line_iter` replaces any
+        // placeholder it sees immediately, so passing a fixed frame here used to bake frame 0 into
+        // the buffer before `replace_spinners` ran at the end of `draw`. Keep the glyph intact so
+        // the end-of-draw pass can supply the current phase without re-rendering cached rows.
+        let spinner = SPINNER_GLYPH.to_string();
         self.transcript_rect = area;
         if area.height == 0 {
             return;
@@ -905,7 +910,7 @@ impl App {
             // the window is addressed from the bottom (it lies entirely in the rendered part).
             self.transcript_lines = usize::MAX / 2;
             let lines = self.tcache.window_bottom(from_bottom, h, slack);
-            let hits = draw_line_iter(buf, area, lines.into_iter(), SPINNER_FRAMES[0]);
+            let hits = draw_line_iter(buf, area, lines.into_iter(), &spinner);
             self.hits.extend(hits);
             return;
         }
@@ -919,7 +924,7 @@ impl App {
         let offset = max - from_bottom;
         let visible = total.saturating_sub(offset).min(h);
         let lines = self.tcache.iter_from(offset).chain(std::iter::repeat(&SLINE_BLANK)).take(visible);
-        let hits = draw_line_iter(buf, area, lines, SPINNER_FRAMES[0]);
+        let hits = draw_line_iter(buf, area, lines, &spinner);
         self.hits.extend(hits);
     }
 

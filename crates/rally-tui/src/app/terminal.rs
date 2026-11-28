@@ -2,7 +2,7 @@
 //! (`src/component/terminal-pane.tsx`, `src/context/session-terminals.tsx`, spec 06 §9.2).
 
 use super::{App, Toast};
-use crate::keymap::Stroke;
+use crate::keymap::{Match, Stroke};
 use crate::theme::{Rgba, Theme, color::rgb_to_oklch};
 use crate::ui::text::*;
 use futures::{SinkExt, StreamExt};
@@ -491,13 +491,48 @@ impl App {
 
     /// Forward a key to the focused terminal; false when not applicable.
     ///
-    /// A focused pane owns every key, the leader included: the pane is a separate space the user
-    /// focused on purpose, and a leader that silently swallowed `ctrl+x` (a key lots of programs use
-    /// themselves) would make it unusable. The trade-off is that `<leader>q` and the other leader
-    /// bindings stop firing while the terminal has focus — focus the chat first to use them. A
-    /// half-typed leader sequence still finishes in the app (`pending_keys`), so its first key is
-    /// never typed into the pane.
+    /// A focused pane owns every key, the leader included: it is a separate space the user focused
+    /// on purpose, and a leader that silently swallowed (a key lots of programs use themselves)
+    /// would make it unusable. The leader is still *sent* to the PTY here, but it also seeds a
+    /// pane-originated pending sequence (`terminal_leader_pending`). On the follower, only the
+    /// narrow allowlist below may fire an app command — `pane.focus.left` to escape to the chat and
+    /// `terminal.close` / `terminal.toggle` to close the pane. Every other follower clears the
+    /// pending sequence and goes to the shell, so the rest of the leader map stays out of the pane.
+    /// A half-typed app sequence (one that started in the chat) still finishes in the app, because
+    /// the pane never claims a key while `pending_keys` already holds one.
     pub fn terminal_key(&mut self, s: &Stroke) -> bool {
+        // A pending sequence whose leader came from the chat is the app's, not ours.
+        if self.terminal_leader_pending && self.pending_keys.is_empty() {
+            self.terminal_leader_pending = false;
+        }
+        // If focus moved (a dialog opened, the pane was closed) while the leader was pending, drop
+        // the sequence rather than let an arbitrary follower fire a leader binding after the fact.
+        if self.terminal_leader_pending && !self.terminal_focused() {
+            self.terminal_leader_pending = false;
+            self.pending_keys.clear();
+            self.pending_deadline = None;
+            return false;
+        }
+        if self.terminal_leader_pending {
+            let mut seq = self.pending_keys.clone();
+            seq.push(s.clone());
+            let escape = ["pane.focus.left", "terminal.close", "terminal.toggle"]
+                .into_iter()
+                .any(|id| self.keybinds.match_command(id, &seq) == Match::Full);
+            self.terminal_leader_pending = false;
+            if escape {
+                // Leave `pending_keys` for `on_key` to dispatch: it rebuilds `seq` from it.
+                return false;
+            }
+            self.pending_keys.clear();
+            self.pending_deadline = None;
+            let Some(pty) = self.terminal_visible() else { return true };
+            let Some(bytes) = encode_key(s) else { return true };
+            if let Some(st) = self.terminal_states.get_mut(&pty) {
+                st.input(&bytes);
+            }
+            return true;
+        }
         if !self.terminal_focused() {
             return false;
         }
@@ -506,6 +541,17 @@ impl App {
         }
         let Some(pty) = self.terminal_visible() else { return false };
         let Some(bytes) = encode_key(s) else { return true };
+        if self.keybinds.is_leader(s) {
+            // Send it as an ordinary key (ctrl+space is NUL), then arm the escape hatch. The
+            // follower decides whether this was a shell chord or one of the allowlisted exits.
+            if let Some(st) = self.terminal_states.get_mut(&pty) {
+                st.input(&bytes);
+            }
+            self.pending_keys = vec![s.clone()];
+            self.pending_deadline = Some(std::time::Instant::now().checked_add(std::time::Duration::from_millis(self.keybinds.leader_timeout_ms)).unwrap_or(std::time::Instant::now()));
+            self.terminal_leader_pending = true;
+            return true;
+        }
         if let Some(st) = self.terminal_states.get_mut(&pty) {
             st.input(&bytes);
         }
@@ -613,7 +659,8 @@ mod tests {
         let mut s = Stroke::key("x");
         s.meta = true;
         assert_eq!(encode_key(&s), Some(b"\x1bx".to_vec()));
-        // `ctrl+x` is rally's leader, and in the pane it is just `^X`: the pane owns every key.
+        // A leader is an ordinary key in the pane: ctrl+space is NUL, the old ctrl+x was ^X.
+        assert_eq!(encode_key(&Stroke::ctrl("space")), Some(b"\x00".to_vec()));
         assert_eq!(encode_key(&Stroke::ctrl("x")), Some(b"\x18".to_vec()));
         // The escape path into the pane is untouched by that.
         assert_eq!(encode_key(&Stroke::key("escape")), Some(b"\x1b".to_vec()));
@@ -687,24 +734,76 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_x_reaches_the_focused_terminal_instead_of_the_leader() {
+    fn leader_reaches_the_focused_terminal_instead_of_the_leader() {
         let mut a = terminal_app();
-        let x = Stroke::ctrl("x");
-        assert!(a.keybinds.is_leader(&x), "the default leader is the key under test");
-        assert!(a.terminal_key(&x), "the leader no longer short-circuits the pane");
-        assert_eq!(sent(&a), b"\x18".to_vec());
-        // `escape` still reaches the pane too.
-        assert!(a.terminal_key(&Stroke::key("escape")));
+        let leader = a.keybinds.leader.clone();
+        assert_eq!(leader, Stroke::ctrl("space"), "the default leader is the key under test");
+        assert!(a.keybinds.is_leader(&leader));
+        a.on_key(leader.clone());
+        assert_eq!(sent(&a), b"\x00".to_vec(), "the leader still reaches the shell");
+        assert_eq!(a.pending_keys, vec![leader.clone()], "the pane seeded the escape sequence");
+        assert!(a.terminal_leader_pending);
+        // A second leader is an ordinary follower: it goes to the shell, not to the keymap.
+        a.on_key(leader);
+        assert_eq!(sent(&a), b"\x00".to_vec(), "a bare leader still reaches the shell");
+        assert!(a.pending_keys.is_empty() && !a.terminal_leader_pending);
+        assert!(a.terminal_focused(), "the pane kept focus");
+        // `escape` still reaches the pane as a plain key.
+        a.on_key(Stroke::key("escape"));
         assert_eq!(sent(&a), b"\x1b".to_vec());
     }
 
     #[test]
-    fn ctrl_x_without_the_terminal_focused_is_still_the_leader() {
+    fn pane_leader_left_returns_focus_to_the_chat() {
+        let mut a = terminal_app();
+        a.on_key(a.keybinds.leader.clone());
+        a.on_key(Stroke::key("left"));
+        assert!(!a.right_focus, "the leader-left sequence escaped to the prompt");
+        assert!(a.pending_keys.is_empty() && !a.terminal_leader_pending);
+        assert_eq!(sent(&a), b"\x00".to_vec(), "only the leader went to the shell");
+    }
+
+    #[test]
+    fn pane_leader_up_closes_the_pane() {
+        let mut a = terminal_app();
+        a.on_key(a.keybinds.leader.clone());
+        a.on_key(Stroke::key("up"));
+        assert_eq!(a.terminal_visible(), None, "leader-up closed the terminal");
+        assert!(!a.right_focus);
+        assert!(a.pending_keys.is_empty() && !a.terminal_leader_pending);
+    }
+
+    #[test]
+    fn pane_leader_t_closes_the_focused_pane() {
+        let mut a = terminal_app();
+        a.on_key(a.keybinds.leader.clone());
+        a.on_key(Stroke::key("t"));
+        assert_eq!(a.terminal_visible(), None, "the toggle-close case stayed reachable");
+        assert!(!a.right_focus);
+    }
+
+    #[test]
+    fn pane_leader_other_followers_still_reach_the_shell() {
+        let mut a = terminal_app();
+        let sid = a.session_id().unwrap().to_string();
+        a.on_key(a.keybinds.leader.clone());
+        a.on_key(Stroke::key("b"));
+        assert_eq!(sent(&a), b"b".to_vec(), "an unlisted follower was forwarded as a plain key");
+        assert!(a.terminal_focused(), "the leader-b binding did not steal focus");
+        assert!(a.dialogs.is_empty());
+        assert_eq!(a.views.get(&sid).and_then(|v| v.sidebar_open), None, "the sidebar binding did not fire");
+        assert!(a.pending_keys.is_empty() && !a.terminal_leader_pending);
+    }
+
+    #[test]
+    fn leader_without_the_terminal_focused_is_still_the_leader() {
         let mut a = terminal_app();
         a.right_focus = false;
-        assert!(!a.terminal_key(&Stroke::ctrl("x")));
-        a.on_key(Stroke::ctrl("x"));
-        assert_eq!(a.pending_keys, vec![Stroke::ctrl("x")], "the leader sequence starts");
+        let leader = a.keybinds.leader.clone();
+        assert!(!a.terminal_key(&leader));
+        a.on_key(leader.clone());
+        assert_eq!(a.pending_keys, vec![leader], "the leader sequence starts");
+        assert!(!a.terminal_leader_pending);
         assert!(a.terminal_states["pty_1"].pending.is_empty());
     }
 
