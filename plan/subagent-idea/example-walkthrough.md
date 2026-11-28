@@ -127,13 +127,19 @@ subagent { "name": "verify", "agent": "general", "context": "fork",
 Three calls, **one** `git worktree add`, **one** branch. Underneath, in order:
 
 1. **`context: "fork"`** — `history::load(parent, Boundary::Model(model))` rendered the Lead's
-   completed turns into a `<parent-transcript>` block. So `ratelimit` already knows the handler
-   signature, the module layout and the existing middleware style, without the Lead retyping it.
+   completed turns into a `<parent-transcript>` block. The seed carries the parent's **prose
+   only**: user text and assistant text. Tool calls and tool results are dropped on purpose
+   (`subagent_backend::transcript`), so `ratelimit` inherits what the Lead *said*, not what it
+   *saw* — it knows the goal and the decisions, not the handler signature or the module layout.
+   Those still have to be in the prompt or re-read by the child.
 2. **`workspace: "task"` + `task: "rate-limiting"`** — the first call found no
    `subagent-task:<root>:rate-limiting` row, created the worktree from the Lead's `HEAD`, wrote
    the row, and reported `taskCreated: true`. The second and third read the row and reused the
    directory and branch. **No second checkout, no second `target/`, no second branch to merge.**
-3. **`name`** — reserved synchronously among the Lead's children.
+3. **`name`** — claimed among the Lead's children by reading the siblings and then writing the
+   name once the child exists. Not atomic (the session store has no compare-and-set on
+   metadata), and deliberately so: a name is a handle, not a lock. Two simultaneous spawns with
+   the same explicit name can both take it; the next spawn sees the collision and suffixes.
 
 Here is what `ratelimit`'s first message looks like:
 
@@ -141,7 +147,8 @@ Here is what `ratelimit`'s first message looks like:
 <parent-transcript>
 user: Add rate limiting to the /api/quote endpoint, with tests. Don't touch the
       uncommitted pricing work.
-assistant: [grep api/quote → 3 matches] [read src/routes/quote.rs] ...
+assistant: I'll put the limiter in src/middleware next to auth and logging, then wire it
+           on the quote route only. Pricing work is untouched.
 </parent-transcript>
 
 You are a subagent. Continue from the transcript above and do the task below.
@@ -149,6 +156,9 @@ You are a subagent. Continue from the transcript above and do the task below.
 Write src/middleware/ratelimit.rs ... add it to src/middleware/mod.rs ...
 </task>
 ```
+
+The transcript is the Lead's *words*, not its tool traffic. The `grep` and `read` results from
+step 2 do not appear; that is why the `<task>` still names the files and the pattern to copy.
 
 ### They share the files, so what stops them clobbering each other?
 

@@ -4,6 +4,8 @@
 //! host error texts, the libm-backed functions, `hypot`/`pow`/`round`, and `sumPrecise` (sampled from fuzzing
 //! against the host).
 
+#[path = "common/approx.rs"]
+mod approx;
 #[path = "common/dump.rs"]
 mod dump;
 
@@ -13,29 +15,12 @@ use rally_codemode::codemode::{CodeMode, ExecutionLimits};
 use rally_codemode::host::NoTools;
 use serde_json::Value as Json;
 
-/// JSON equality with numbers compared as doubles (an integral result may be an integer or a float).
-fn same(a: &Json, b: &Json) -> bool {
-    match (a, b) {
-        (Json::Number(x), Json::Number(y)) => x.as_f64() == y.as_f64(),
-        (Json::Array(x), Json::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
-        (Json::Object(x), Json::Object(y)) => {
-            x.len() == y.len() && x.iter().zip(y.iter()).all(|((k, v), (l, w))| k == l && same(v, w))
-        }
-        _ => a == b,
-    }
-}
-
 /// The transcendental `Math` functions come from the platform's libm, in JavaScriptCore as in rally, so their last
-/// digits depend on the platform. The expected results were recorded with Bun on Linux x86_64 (glibc); elsewhere the
-/// cases that call them are skipped, since upstream on that platform prints that platform's digits too.
-const LIBM: &[&str] = &[
-    "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "log",
-    "log2", "log10", "log1p", "exp", "expm1", "cbrt", "pow", "hypot",
-];
-
-fn libm_dependent(code: &str) -> bool {
-    !cfg!(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))
-        && LIBM.iter().any(|f| code.contains(&format!("Math.{f}(")) || code.contains(&format!("\"{f}\"")) || code.contains(&format!("'{f}'")))
+/// digits depend on the platform. The expected results were recorded on an older glibc; a newer one may round the
+/// same function differently, and correctly (glibc 2.43 returns `1.3169578969248168` for `Math.acosh(2)`, one ULP
+/// above the recording). A case that calls them may therefore differ from its expected value by one ULP.
+fn libm_case(code: &str) -> bool {
+    approx::libm_dependent(code)
 }
 
 /// Runs every `(program, upstream result JSON)` pair and reports all mismatches at once.
@@ -43,14 +28,11 @@ fn check(cases: &[(&str, &str)]) {
     let runtime = CodeMode::new(Vec::new(), Arc::new(NoTools), Vec::new(), ExecutionLimits::default()).unwrap();
     let mut failures = Vec::new();
     for (code, expected) in cases {
-        if libm_dependent(code) {
-            eprintln!("skipped on this platform (libm-dependent): {}", code.lines().next().unwrap_or_default());
-            continue;
-        }
         dump::case("stdlib_number", code, expected);
         let actual = runtime.execute_blocking(code).to_json();
         let expected: Json = serde_json::from_str(expected).expect("expected JSON");
-        if !same(&actual, &expected) {
+        let tolerance = if libm_case(code) { 1 } else { 0 };
+        if !approx::json_eq_within(&actual, &expected, tolerance) {
             failures.push(format!("program: {code}\n  expected: {expected}\n  actual:   {actual}"));
         }
     }

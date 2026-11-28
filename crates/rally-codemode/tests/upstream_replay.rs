@@ -11,6 +11,7 @@ mod common;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use common::approx::{json_eq_within, libm_dependent};
 use common::*;
 use rally_codemode::codemode::CodeMode;
 use serde_json::Value as Json;
@@ -53,34 +54,33 @@ pub async fn replay(record: &Json) -> Option<String> {
         Err(e) => return Some(format!("make failed: {e}")),
     };
     let code = record["code"].as_str().unwrap_or("");
-    let ours = match tokio::time::timeout(std::time::Duration::from_secs(20), runtime.execute(code)).await {
+    // A liveness guard, not a speed assertion: it catches a replay that never finishes. `cargo test` builds
+    // unoptimized, where a recorded program that is fine in a release build (a two-million-iteration loop takes
+    // ~20 s here) can brush against a tight limit, so it is set well above any recorded program's real cost.
+    let budget = std::time::Duration::from_secs(120);
+    let ours = match tokio::time::timeout(budget, runtime.execute(code)).await {
         Ok(result) => result.to_json(),
-        Err(_) => return Some("replay timed out".into()),
+        Err(_) => return Some(format!("replay timed out after {}s", budget.as_secs())),
     };
     let expected = decode(&record["result"]).unwrap_or(Json::Null);
     let crossed = host.crossing_mismatches();
-    if json_eq(&ours, &expected) && crossed.is_empty() {
+    // A program that reaches the platform's libm may land one ULP from its recording; anything else stays exact.
+    let tolerance = if libm_dependent(code) { 1 } else { 0 };
+    if json_eq_within(&ours, &expected, tolerance) && crossed.is_empty() {
         None
     } else {
         Some(format!("expected {expected}\n     got {ours}{}", crossed.join("")))
     }
 }
 
-/// The transcendental `Math` functions come from the platform's libm, in JavaScriptCore as in rally, so their last
-/// digits depend on the platform. The recordings come from Bun on Linux x86_64 (glibc); elsewhere a mismatch in a
-/// program that calls them counts as a known divergence, since upstream there prints that platform's digits too.
-fn libm_dependent(code: &str) -> bool {
-    const LIBM: &[&str] = &[
-        "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "log",
-        "log2", "log10", "log1p", "exp", "expm1", "cbrt", "pow", "hypot",
-    ];
-    !cfg!(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))
-        && LIBM.iter().any(|f| code.contains(&format!("Math.{f}(")) || code.contains(&format!("\"{f}\"")) || code.contains(&format!("'{f}'")))
-}
-
 /// Replays every replayable record of one corpus against its divergence list; panics on any unlisted mismatch and on
 /// any batch-tagged entry that now matches.
 async fn replay_corpus(dir: std::path::PathBuf, skip_file: &str) {
+    // The recordings were made with the host in UTC, and the host time zone is process-wide, so a corpus is replayed
+    // with `TZ=UTC` rather than whatever zone the machine happens to be in (see `stdlib_date.rs` for the same rule).
+    // SAFETY: `upstream_replay.rs` runs one corpus at a time, and every record it replays runs on a fresh interpreter
+    // thread that reads the zone anew.
+    unsafe { std::env::set_var("TZ", "UTC") };
     let skips = skips(skip_file);
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
@@ -120,7 +120,6 @@ async fn replay_corpus(dir: std::path::PathBuf, skip_file: &str) {
                     }
                 }
                 Some(_) if listed.is_some() => skipped += 1,
-                Some(_) if libm_dependent(record["code"].as_str().unwrap_or("")) => skipped += 1,
                 Some(diff) => failures.push(format!(
                     "{file}\t{seq}\t{}\n  code: {}\n  {diff}",
                     record["test"].as_str().unwrap_or(""),
