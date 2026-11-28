@@ -4,6 +4,7 @@ pub mod edit;
 pub mod glob;
 pub mod grep;
 pub mod image_generate;
+pub mod machine;
 pub mod mcp;
 pub mod mcp_resource;
 pub mod opencode;
@@ -88,6 +89,7 @@ pub fn builtin(services: &Services) -> (Vec<Arc<dyn crate::tool::Tool>>, Vec<cra
         Arc::new(image_generate::ImageGenerateTool::new(services.http.clone())),
     ];
     tools.extend(opencode::tools());
+    tools.extend(machine::tools());
     tools.extend(mcp_resource::tools());
     tools.push(Arc::new(question::QuestionTool));
     tools.push(Arc::new(read::ReadTool));
@@ -98,7 +100,7 @@ pub fn builtin(services: &Services) -> (Vec<Arc<dyn crate::tool::Tool>>, Vec<cra
     tools.push(Arc::new(webfetch::WebFetchTool::new()));
     tools.push(Arc::new(websearch::WebSearchTool::new(services.websearch.clone())));
     tools.push(Arc::new(write::WriteTool::new(services.formatter.clone())));
-    (tools, vec![opencode::namespace()])
+    (tools, vec![opencode::namespace(), machine::namespace()])
 }
 
 /// Register all built-ins into a registry.

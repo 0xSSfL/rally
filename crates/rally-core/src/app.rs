@@ -39,6 +39,10 @@ pub struct App {
     /// `Session.move(sessionID, directory)` with steer delivery (set by the server, which owns the locations a move
     /// loads); the `opencode.session_move` tool moves sessions through it.
     pub session_mover: OnceLock<SessionMover>,
+    /// The last Connect fleet snapshot, read by `machine.list`. Set by the binary that links
+    /// `rally-connect`; the core must never fetch or parse relay state itself. A host that does
+    /// not link Connect leaves this unset and the tool reports an empty fleet.
+    pub fleet_devices: OnceLock<FleetDevices>,
     /// `Project.activate`'s once-a-minute throttle, per project.
     pub project_activity: crate::project::Activity,
     /// MCP connections shared across this process's Locations (`McpPool`, servers with `pool: true`).
@@ -51,6 +55,11 @@ pub struct App {
 /// Moves a session to an absolute directory; the error is the move's failure message.
 pub type SessionMover =
     Arc<dyn Fn(String, String) -> futures::future::BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+/// Read the fleet snapshot. The provider installed by the binary uses only the existing Connect
+/// fleet fetch (reusing its cache when fresh); a host with no Connect state answers empty.
+pub type FleetDevices =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, Vec<rally_tools::host::FleetDevice>> + Send + Sync>;
 
 struct PermCtx {
     db: Database,
@@ -169,6 +178,7 @@ impl App {
             version,
             wellknown: OnceLock::new(),
             session_mover: OnceLock::new(),
+            fleet_devices: OnceLock::new(),
             project_activity: Default::default(),
             mcp_pool: rally_mcp::McpPool::new(),
             scheduler: crate::scheduler::Scheduler::new(),

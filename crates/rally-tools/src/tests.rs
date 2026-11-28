@@ -1187,7 +1187,8 @@ async fn registry_snapshot_and_execute() {
     let snapshot = registry.snapshot(&rules);
     let names: Vec<String> = snapshot.registered_definitions().into_iter().map(|d| d.name).collect();
     assert_eq!(names, vec!["edit", "experimental_image_generate", "glob", "grep", "patch", "question", "read", "shell", "skill", "subagent", "todowrite", "websearch", "write"]);
-    assert_eq!(snapshot.codemode.len(), 8);
+    // opencode.* (6), mcp_resource.* (1), machine.list (1)
+    assert_eq!(snapshot.codemode.len(), 9);
     let claude = DefinitionContext { model_id: Some("claude-sonnet".into()), shell: Some("/bin/bash".into()), ..Default::default() };
     let defs = snapshot.definitions(&claude, None);
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
