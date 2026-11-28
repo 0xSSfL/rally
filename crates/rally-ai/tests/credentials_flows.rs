@@ -191,7 +191,7 @@ fn exact_authorize_urls() {
     );
     assert_eq!(
         flows::codex::authorize_url("https://auth.openai.com", "http://localhost:1455/auth/callback", &pkce, "ST"),
-        "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid+profile+email+offline_access&code_challenge=CHAL&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state=ST&originator=opencode"
+        "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid+profile+email+offline_access+api.connectors.read+api.connectors.invoke&code_challenge=CHAL&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state=ST&originator=opencode"
     );
     assert_eq!(flows::snowflake::scope_for_role(""), "refresh_token");
     assert_eq!(flows::snowflake::scope_for_role("ANALYST_1"), "refresh_token session:role:ANALYST_1");

@@ -439,7 +439,7 @@ impl Plugins {
             local: crate::local_providers::LocalProviders::new(bus.clone(), me.clone()),
             db,
             copilot: crate::copilot::Copilot::new(bus.clone(), version),
-            openai: Arc::new(crate::openai::OpenAi::new()),
+            openai: crate::openai::OpenAi::new(bus.clone(), version),
             azure: Arc::default(),
             browsers: crate::browser::Browsers::new(bus.clone(), version),
             warming: crate::warming::Warming::new(),

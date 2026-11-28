@@ -6,7 +6,12 @@
 //!
 //! Each plugin reads the `openai` integration's active connection when it loads and again when the
 //! integration's credential switches; [`SignIn`] is that loaded state.
+//!
+//! Under a Codex sign-in the models offered are the ones the account's `/models` answer lists with
+//! `visibility: "list"` ([`super::codex_models`]) — not a guess from model ids. The runtime fetches
+//! that list and hands it in as [`OpenAi::models`]; the bundled copy is the fallback.
 
+use super::codex_models::{CodexCatalog, CodexModel, Visibility, split_mode};
 use super::registry::{CatalogPlugin, ModelEditor, ProviderEditor};
 use super::types::{HeaderMap, Limit, ModelInfo, merge_headers, merge_overlay};
 use crate::credentials::CredentialValue;
@@ -15,6 +20,7 @@ use crate::json::Object;
 use crate::types::Compatibility;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 pub const PROVIDER_ID: &str = "openai";
 pub const INTEGRATION_ID: &str = "openai";
@@ -29,11 +35,8 @@ pub const CODEX_BASE_URL: &str = codex::CODEX_BASE_URL;
 /// Token sharing's base URL (`resource`).
 pub const TOKEN_SHARING_BASE_URL: &str = chatgpt::RESOURCE;
 
-/// Codex rejects gpt-5.5 and older models, including gpt-5.3-codex-spark, for ChatGPT accounts; these
-/// newer ones are rejected too (`codexDisallowed`).
-pub const CODEX_DISALLOWED: &[&str] = &["gpt-5.6"];
-
 /// The image models the Codex client generates and edits with on the Codex login (`codexImageModels`).
+/// The `/models` endpoint does not list image models, so the allow-list does not apply to them.
 pub const CODEX_IMAGE_MODELS: &[&str] = &["gpt-image-2"];
 
 /// The catalog models token sharing keeps (`fallbackModels`).
@@ -62,7 +65,8 @@ pub const FALLBACK_MODELS: &[&str] = &[
     "gpt-6.2-sol-fast",
 ];
 
-/// The OAuth methods the context caps apply to.
+/// The OAuth methods the context caps apply to: the token-sharing window, now that Codex takes its
+/// window from the `/models` catalog.
 pub const CAPPED_METHODS: &[&str] = &[codex::BROWSER_METHOD_ID, codex::HEADLESS_METHOD_ID, chatgpt::METHOD_ID];
 
 /// Default ChatGPT plan input window (`legacyInput`).
@@ -123,14 +127,6 @@ fn gpt_version(api_id: &str) -> Option<(f64, f64)> {
     let major = captures[1].parse::<f64>().ok()?;
     let minor = captures.get(2).map_or(Some(0.0), |m| m.as_str().parse::<f64>().ok())?;
     Some((major, minor))
-}
-
-/// Whether Codex serves `api_id` to a ChatGPT account: newer than gpt-5.5 and not disallowed.
-pub fn codex_eligible(api_id: &str) -> bool {
-    if CODEX_DISALLOWED.contains(&api_id) {
-        return false;
-    }
-    gpt_version(api_id).is_some_and(|(major, minor)| major > 5.0 || (major == 5.0 && minor > 5.0))
 }
 
 /// The input cap of a ChatGPT plan model (`cap`): 500k for gpt-6.1 and later and for ids that are not
@@ -219,6 +215,19 @@ pub struct OpenAi {
     pub sign_in: SignIn,
     /// Config documents' `providers` objects (for a configured base URL).
     pub sections: Vec<Value>,
+    /// The account's live `/models` list, fetched by the runtime and handed in. `None` falls back to
+    /// [`CodexCatalog::bundled`].
+    pub models: Option<Arc<CodexCatalog>>,
+}
+
+impl OpenAi {
+    /// The catalog to filter against: the fetched list, else the bundled copy.
+    fn catalog(&self) -> &CodexCatalog {
+        match &self.models {
+            Some(models) => models,
+            None => CodexCatalog::bundled(),
+        }
+    }
 }
 
 impl CatalogPlugin for OpenAi {
@@ -251,15 +260,19 @@ impl CatalogPlugin for OpenAi {
         if !matches!(self.sign_in, SignIn::Codex { .. }) {
             return;
         }
-        // ChatGPT-plan tokens only authorize codex-eligible models, and the subscription covers
-        // usage, so hide the rest and zero the cost.
+        // A ChatGPT plan serves exactly what its `/models` answer lists as visible (and the speed
+        // tiers those entries advertise), and the subscription covers usage, so hide the rest and
+        // zero the cost. No version arithmetic on model ids.
+        let catalog = self.catalog();
+        let mut seen: Vec<String> = vec![];
         for (pid, mid) in editor.list(Some(PROVIDER_ID)) {
             editor.update(&pid, &mid, |model| {
                 if pro(model) {
                     model.enabled = false;
                     return;
                 }
-                // The image models the Codex client generates and edits with on the Codex login.
+                // The image models the Codex client generates and edits with on the Codex login. The
+                // `/models` endpoint does not list image models, so the allow-list does not apply.
                 if model.kind.as_deref() == Some("image") {
                     if CODEX_IMAGE_MODELS.contains(&model.model_id.as_str()) {
                         model.cost = vec![];
@@ -268,13 +281,53 @@ impl CatalogPlugin for OpenAi {
                     }
                     return;
                 }
-                if !codex_eligible(&model.model_id) {
+                // The row's own id: models.dev gives a mode row (`-fast`, `-pro`, …) the base slug as
+                // `model_id`, so only `id` distinguishes them.
+                let Some(entry) = codex_entry(catalog, &model.id) else {
                     model.enabled = false;
                     return;
-                }
+                };
+                seen.push(model.id.clone());
                 model.cost = vec![];
+                model.name = entry.display_name.clone();
+                apply_window(model, entry);
             });
         }
+        // A model the models.dev snapshot does not have yet still appears: the catalog is the source
+        // of truth, so its visible slugs are added (and `rewrite_model` fills in the rest).
+        for entry in catalog.visible() {
+            if seen.iter().any(|id| id == &entry.slug) {
+                continue;
+            }
+            if editor.get(PROVIDER_ID, &entry.slug).is_some() {
+                continue;
+            }
+            editor.update(PROVIDER_ID, &entry.slug, |model| {
+                model.enabled = true;
+                model.name = entry.display_name.clone();
+                model.cost = vec![];
+                apply_window(model, entry);
+            });
+        }
+    }
+}
+
+/// The catalog entry a model id resolves to: the slug itself, or `<slug>-<mode>` where the slug is
+/// visible and `mode` is a speed tier it advertises (`-fast` stays, `-flex`/`-pro`/`-ultrafast` do not).
+fn codex_entry<'a>(catalog: &'a CodexCatalog, api_id: &str) -> Option<&'a CodexModel> {
+    let visible = |entry: &'a CodexModel| (entry.visibility == Visibility::List).then_some(entry);
+    match split_mode(api_id) {
+        Some((base, mode)) => visible(catalog.get(base)?).filter(|entry| entry.supports_mode(mode)),
+        None => visible(catalog.get(api_id)?),
+    }
+}
+
+/// Codex's own window arithmetic: the input cap is the usable fraction of the real context window,
+/// and the output limit stays as models.dev has it.
+fn apply_window(model: &mut ModelInfo, entry: &CodexModel) {
+    if let Some(window) = entry.context_window {
+        model.limit.context = window;
+        model.limit.input = entry.usable_context_window();
     }
 }
 
@@ -295,7 +348,9 @@ pub fn capped_limit(api_id: &str, limit: &Limit) -> Option<Limit> {
 
 impl CatalogPlugin for OpenAiContextCaps {
     fn models(&mut self, editor: &mut ModelEditor<'_>) {
-        if !self.sign_in.chatgpt() {
+        // A Codex sign-in takes its window from the `/models` catalog; capping it here would
+        // overwrite the real 500k/272k with the plan heuristic.
+        if matches!(self.sign_in, SignIn::Codex { .. }) || !self.sign_in.chatgpt() {
             return;
         }
         for (pid, mid) in editor.list(Some(PROVIDER_ID)) {
@@ -388,16 +443,6 @@ pub fn token_sharing_forbids_retry(response_body: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn codex_eligibility() {
-        for id in ["gpt-5.6-sol", "gpt-6-astra", "gpt-5.10", "gpt-6.1-sol", "gpt-7"] {
-            assert!(codex_eligible(id), "{id}");
-        }
-        for id in ["gpt-5.5", "gpt-5.3-codex-spark", "gpt-5.4", "gpt-5.6", "gpt-4.1", "gpt-5", "gpt-5.04-astra", "gpt-4.99", "o3"] {
-            assert!(!codex_eligible(id), "{id}");
-        }
-    }
 
     #[test]
     fn caps() {

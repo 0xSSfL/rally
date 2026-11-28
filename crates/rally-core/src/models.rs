@@ -858,30 +858,39 @@ impl Models {
             (Some(plugins), Some(key)) => plugins.copilot_enabled(key),
             _ => false,
         };
-        let finish = |copilot_revision: u64| {
+        // The OpenAI plugin's Codex model list is an input too: its revision changes when the
+        // account's `/models` answer is loaded or replaced.
+        let codex = openai_on && matches!(sign_in, catalog::openai::SignIn::Codex { .. });
+        let finish = |copilot_revision: u64, codex_revision: u64| {
             use std::hash::{Hash, Hasher};
             let mut fingerprint = fingerprint.clone();
             copilot.hash(&mut fingerprint);
             copilot_revision.hash(&mut fingerprint);
+            codex.hash(&mut fingerprint);
+            codex_revision.hash(&mut fingerprint);
             fingerprint.finish()
         };
         let copilot_revision = |host: &Arc<crate::plugins::Plugins>| if copilot { host.copilot.revision() } else { 0 };
-        let current = finish(host.as_ref().map(copilot_revision).unwrap_or(0));
+        let codex_revision = |host: &Arc<crate::plugins::Plugins>| if codex { host.openai.revision() } else { 0 };
+        let current = finish(
+            host.as_ref().map(copilot_revision).unwrap_or(0),
+            host.as_ref().map(codex_revision).unwrap_or(0),
+        );
         if let Some((built, data, catalog)) = &*state.catalog.lock()
             && *built == current
             && Arc::ptr_eq(data, &snapshots)
         {
             return Ok(catalog.clone());
         }
-        let store = |revision: u64, catalog: Catalog| {
-            *state.catalog.lock() = Some((finish(revision), snapshots.clone(), catalog.clone()));
+        let store = |revision: u64, codex_revision: u64, catalog: Catalog| {
+            *state.catalog.lock() = Some((finish(revision, codex_revision), snapshots.clone(), catalog.clone()));
             state.builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             release_freed_memory();
             Ok(catalog)
         };
         // Upstream registers the OpenCode Zen provider plugin among the provider plugins, before the
         // configured-provider plugin (core/src/plugin/internal.ts `pre`/`post`).
-        let build = |copilot: Option<catalog::copilot::State>| {
+        let build = |copilot: Option<catalog::copilot::State>, codex_models: Option<Arc<rally_ai::catalog::codex_models::CodexCatalog>>| {
             let mut plugins: Vec<Box<dyn catalog::CatalogPlugin + Send>> = vec![
                 Box::new(catalog::ModelsDevPlugin::new(&snapshots)),
                 Box::new(catalog::DataPlugins::new(configured.clone())),
@@ -908,7 +917,11 @@ impl Models {
             plugins.push(Box::new(catalog::plugins::ResponsesWebSockets));
             // opencode.provider.openai (Codex) and opencode.provider.openai-context-caps.
             if openai_on {
-                plugins.push(Box::new(catalog::openai::OpenAi { sign_in: sign_in.clone(), sections: sections.clone() }));
+                plugins.push(Box::new(catalog::openai::OpenAi {
+                    sign_in: sign_in.clone(),
+                    sections: sections.clone(),
+                    models: codex_models,
+                }));
             }
             if caps_on {
                 plugins.push(Box::new(catalog::openai::OpenAiContextCaps { sign_in: sign_in.clone() }));
@@ -928,15 +941,17 @@ impl Models {
             plugins
         };
         let (Some(plugins_host), Some(key)) = (host, key) else {
-            let mut plugins = build(Some(catalog::copilot::State::default()));
+            let mut plugins = build(Some(catalog::copilot::State::default()), None);
             let post = plugins.len() - 2;
-            return store(0, Catalog::build_staged(&mut plugins, post, &access, async |r| r, async |m, d, _| (m, d)).await);
+            return store(0, 0, Catalog::build_staged(&mut plugins, post, &access, async |r| r, async |m, d, _| (m, d)).await);
         };
         let key = key.to_string();
         let mut first = true;
         loop {
             let revision = copilot_revision(&plugins_host);
-            let mut plugins = build(copilot.then(|| plugins_host.copilot.state(&key)));
+            let codex_revision = codex_revision(&plugins_host);
+            let models = if codex { plugins_host.openai.catalog(&key) } else { None };
+            let mut plugins = build(copilot.then(|| plugins_host.copilot.state(&key)), models);
             let post = plugins.len() - 2;
             let (p1, k1, p2, k2) = (plugins_host.clone(), key.clone(), plugins_host.clone(), key.clone());
             let catalog = Catalog::build_staged(
@@ -947,15 +962,22 @@ impl Models {
                 async move |models, default, records| p2.model_records(&k2, models, default, records).await,
             )
             .await;
-            if !copilot || !first {
-                return store(revision, catalog);
+            if !first || !(copilot || codex) {
+                return store(revision, codex_revision, catalog);
             }
             first = false;
-            // The plugin loads when the location first needs it (upstream: on activation); the first
-            // build waits for that load and is redone when it changed the state.
-            let headers = catalog.provider(catalog::copilot::PROVIDER_ID).and_then(|p| p.headers.clone());
-            if !plugins_host.copilot.register(&key, integrations, headers).await {
-                return store(revision, catalog);
+            // The plugins load when the location first needs them (upstream: on activation); the
+            // first build waits for those loads and is redone when one changed the state.
+            let mut changed = false;
+            if copilot {
+                let headers = catalog.provider(catalog::copilot::PROVIDER_ID).and_then(|p| p.headers.clone());
+                changed |= plugins_host.copilot.register(&key, integrations, headers).await;
+            }
+            if codex {
+                changed |= plugins_host.openai.register(&key, integrations).await;
+            }
+            if !changed {
+                return store(revision, codex_revision, catalog);
             }
         }
     }

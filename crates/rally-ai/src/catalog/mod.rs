@@ -8,6 +8,8 @@
 //! * [`config`]: custom providers from config and the v1 `provider` migration.
 //! * [`plugins`]: data-only effects of core provider plugins.
 //! * [`local`]: the provider transform of the LM Studio, Ollama and vLLM discovery plugins.
+//! * [`codex_models`]: Codex's model allow-list (`GET /backend-api/codex/models`) and the bundled
+//!   copy of it.
 //! * [`openai`]: the Codex, ChatGPT token-sharing and ChatGPT input-cap effects of the OpenAI sign-ins.
 //! * [`resolve`]: catalog model → runtime [`crate::LanguageModel`].
 //!
@@ -20,6 +22,7 @@
 //! let resolved = catalog.resolve("anthropic", "claude-sonnet-4-5", Some("high"), credential.as_ref())?;
 //! ```
 
+pub mod codex_models;
 pub mod config;
 pub mod copilot;
 pub mod local;
