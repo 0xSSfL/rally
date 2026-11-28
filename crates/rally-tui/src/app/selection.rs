@@ -16,8 +16,9 @@ pub struct Selection {
     /// The left button is still down.
     pub active: bool,
     /// The only region this selection may paint or extract text from. A message navigation
-    /// (`alt+↑`) selects the transcript pane, so the rows between its ends must not reach the left
-    /// rail; a mouse drag keeps selecting edge to edge and so leaves this `None` (unrestricted).
+    /// (`alt+↑`) selects the transcript pane and a mouse drag the pane it started in, so the rows
+    /// between its ends never reach a neighbouring pane (the rail, the terminal, the sidebar);
+    /// only a selection over no pane at all (a dialog, a non-session route) leaves this `None`.
     pub bounds: Option<Rect>,
 }
 
@@ -187,7 +188,51 @@ impl App {
     /// Left button down: start a new (empty) selection.
     pub fn selection_down(&mut self, x: u16, y: u16) {
         self.selection_from_nav = false;
-        self.selection = Some(Selection { anchor: (x, y), focus: (x, y), dragged: false, active: true, bounds: None });
+        // The pane is decided once, at button-down: the pointer may cross panes during the drag and
+        // the frame's rects may change under it, but the drag belongs to the pane it started in.
+        let bounds = self.pane_bounds_at(x, y);
+        self.selection = Some(Selection { anchor: (x, y), focus: (x, y), dragged: false, active: true, bounds });
+    }
+
+    /// The one region a drag anchored at `(x, y)` may paint and copy: the pane that point is in.
+    /// Each pane is its own selection space, so a chat drag never sweeps the terminal, the diff
+    /// panel, the sidebar or the rail (and the reverse). `None` means no region applies — no
+    /// session on screen, or a modal dialog, whose selection keeps working across the frame.
+    fn pane_bounds_at(&self, x: u16, y: u16) -> Option<Rect> {
+        if !self.dialogs.is_empty() {
+            return None;
+        }
+        let inside = |r: &Rect| !r.is_empty() && x >= r.x && x < r.right() && y >= r.y && y < r.bottom();
+        // `terminal_rect` is only assigned by the pane branches, so it is stale once no pane is
+        // open: the predicate, not the rect, says whether a right pane is really on screen.
+        let right_open = self.terminal_visible().is_some() || self.active_panel().is_some();
+        if right_open && inside(&self.terminal_rect) {
+            return Some(self.terminal_rect);
+        }
+        if inside(&self.sidebar_rect) {
+            return Some(self.sidebar_rect);
+        }
+        let area = self.session_rect;
+        if area.is_empty() {
+            // No session on screen (home, plugin route): nothing to clamp to, as before.
+            return None;
+        }
+        if x < area.x {
+            // The rail: the columns left of the session's content, on the session's rows.
+            let rail = Rect::new(0, area.y, area.x, area.height);
+            return (!rail.is_empty()).then_some(rail);
+        }
+        // The chat: the session's content minus whatever is docked on its right. A docked sidebar
+        // is as much its own pane as the terminal/diff panel, so a chat drag stops before it too.
+        let mut right = area.right();
+        if right_open {
+            right = right.min(self.terminal_rect.x);
+        }
+        if !self.sidebar_rect.is_empty() {
+            right = right.min(self.sidebar_rect.x);
+        }
+        let chat = Rect::new(area.x, area.y, right.saturating_sub(area.x), area.height);
+        (!chat.is_empty()).then_some(chat)
     }
 
     /// Left drag: extend the selection. Returns true when a selection is being dragged.
@@ -279,6 +324,7 @@ mod tests {
     use super::super::tests::{app, render_buf, session};
     use super::*;
     use crate::keymap::Stroke;
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -417,21 +463,233 @@ mod tests {
     }
 
     #[test]
-    fn a_mouse_drag_still_selects_a_middle_row_edge_to_edge() {
+    fn a_mouse_drag_selects_the_chat_edge_to_edge_without_the_rail() {
         let (mut a, mut term) = railed();
         let r = a.transcript_rect;
-        assert!(r.x > 0 && r.y + 2 < 30, "room for three rows with a rail: {r:?}");
+        let rail = a.session_rect.x;
+        assert!(rail > 0 && r.y + 2 < 30, "room for three rows with a rail: {r:?}");
         let mid = r.y + 1;
         term.draw(|f| a.draw(f)).unwrap();
         assert!(!reversed(term.backend().buffer(), 0, mid), "nothing is highlighted before the drag");
-        // A drag inside the transcript: the rows between its ends span the whole width, the rail
-        // included. That is mouse behaviour and must not change.
-        a.selection_down(4, r.y);
-        assert!(a.selection_drag(4, r.y + 2));
+        // A drag inside the chat still spans its rows edge to edge — that is mouse behaviour and
+        // must not change — but the drag now belongs to the chat pane, so the rail columns it
+        // used to sweep stay clean. This is the intended post-fix behaviour.
+        a.selection_down(r.x + 2, r.y);
+        assert!(a.selection_drag(r.x + 2, r.y + 2));
         term.draw(|f| a.draw(f)).unwrap();
         let buf = term.backend().buffer();
-        assert!(reversed(buf, 0, mid), "a mouse drag across rows selects the row edge to edge");
+        for x in 0..rail {
+            assert!(!reversed(buf, x, mid), "({x}, {mid}) is the rail and must not be highlighted");
+        }
+        assert!(reversed(buf, rail, mid), "the chat still selects from its own left edge");
         assert!(reversed(buf, buf.area.right() - 1, mid), "…out to the other edge too");
+    }
+
+    /// An app with a terminal pane beside the chat, holding text of its own so a leak into it is
+    /// visible. Drawn twice like [`railed`], so both panes' rects and contents are real.
+    fn terminalled() -> (App, Terminal<TestBackend>) {
+        let mut a = perf_app();
+        let sid = long_session(&mut a, 20);
+        a.terminal_open = true;
+        a.terminal_lists.insert(sid.clone(), vec![serde_json::json!({"id": "pty_1", "title": "Terminal", "sessionID": sid})]);
+        a.select_terminal(&sid, Some("pty_1"));
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        a.transcript_complete();
+        // Feed the terminal after the first frame: the draw sizes its screen, so the text lands on
+        // rows the test can point at.
+        if let Some(st) = a.terminal_states.get_mut("pty_1") {
+            st.process(b"TERMINAL-ONLY-TEXT\r\nsecond row\r\nthird row\r\n");
+        }
+        term.draw(|f| a.draw(f)).unwrap();
+        (a, term)
+    }
+
+    fn mouse(kind: MouseEventKind, x: u16, y: u16) -> MouseEvent {
+        MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE }
+    }
+
+    /// The rows of the buffer restricted to a per-row column range, joined as [`Selection::text`]
+    /// joins them.
+    fn slice_rows(buf: &Buffer, rows: std::ops::RangeInclusive<u16>, cols: impl Fn(u16) -> std::ops::Range<u16>) -> String {
+        rows.map(|y| slice(buf, cols(y), y..=y)).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn a_chat_drag_with_a_terminal_open_never_paints_or_copies_the_terminal() {
+        let (mut a, mut term) = terminalled();
+        let (r, t) = (a.transcript_rect, a.terminal_rect);
+        let left = a.session_rect.x;
+        assert!(t.x > left && t.width > 0, "the terminal must sit beside the chat: terminal {t:?}, session {:?}", a.session_rect);
+        assert!(r.y + 3 < 30, "room for three rows: {r:?}");
+        let (y0, y1) = (r.y, r.y + 2);
+        // The real mouse path: button down in the chat, drag down two rows, release.
+        a.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 4, y0));
+        a.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 4, y1));
+        a.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 4, y1));
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        for y in y0..=y1 {
+            for x in t.x..t.right() {
+                assert!(!reversed(&buf, x, y), "({x}, {y}) is in the terminal pane at {} and must not be highlighted", t.x);
+            }
+        }
+        // The chat itself is still selected edge to edge on the middle row.
+        let mid = y0 + 1;
+        assert!(reversed(&buf, left, mid), "the chat's own first column is still highlighted");
+        assert!(reversed(&buf, t.x - 1, mid), "…up to the terminal's edge");
+        let got = a.selection_text().expect("the drag copies");
+        // Anchor row starts at the anchor column, the rows between span the chat, the last ends at
+        // the focus column — edge to edge inside the chat, never past its right border.
+        let expected = slice_rows(&buf, y0..=y1, |y| if y == y0 { 4..t.x } else if y == y1 { left..5 } else { left..t.x });
+        assert_eq!(got, expected, "the copy is the chat's columns only");
+        // Non-vacuous: the terminal really holds text inside those rows, and an unbounded span
+        // (the behaviour before the clamp) picks it up.
+        let term_text = slice(&buf, t.x..t.right(), y0..=y1);
+        assert!(term_text.contains("second row"), "the fixture must draw text in the terminal: {term_text:?}");
+        let unbounded = Selection { bounds: None, ..a.selection.clone().unwrap() };
+        assert!(unbounded.text(&buf).contains("second row"), "an unbounded drag reaches the terminal, so the clamp is what stops it");
+        assert!(!got.contains("second row") && !got.contains("TERMINAL-ONLY-TEXT"), "the copy must not contain terminal text: {got:?}");
+    }
+
+    #[test]
+    fn a_drag_anchored_in_the_terminal_never_paints_or_copies_the_chat() {
+        let (mut a, mut term) = terminalled();
+        let (r, t) = (a.transcript_rect, a.terminal_rect);
+        assert!(t.x > a.session_rect.x, "the terminal must sit beside the chat: {t:?}");
+        let (y0, y1) = (r.y, r.y + 2);
+        // The terminal pane handles its own button-down (it is an interactive surface), so the
+        // clamp is installed by calling the same entry point `on_mouse` uses.
+        a.selection_down(t.x + 2, y0);
+        assert!(a.selection_drag(t.x + 2, y1));
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        for y in y0..=y1 {
+            for x in 0..t.x {
+                assert!(!reversed(&buf, x, y), "({x}, {y}) is left of the terminal at {} and must not be highlighted", t.x);
+            }
+        }
+        let mid = y0 + 1;
+        assert!(reversed(&buf, t.x, mid), "the terminal selects from its own left edge");
+        let got = a.selection_text().expect("the drag copies");
+        let expected = slice_rows(&buf, y0..=y1, |y| {
+            if y == y0 {
+                t.x + 2..t.right()
+            } else if y == y1 {
+                t.x..t.x + 3
+            } else {
+                t.x..t.right()
+            }
+        });
+        assert_eq!(got, expected, "the copy is the terminal's columns only");
+        assert!(got.contains("second row"), "the terminal's own text is copied: {got:?}");
+        let unbounded = Selection { bounds: None, ..a.selection.clone().unwrap() };
+        assert_ne!(unbounded.text(&buf), got, "an unbounded drag sweeps the chat, so the clamp is what stops it");
+    }
+
+    #[test]
+    fn a_chat_drag_with_the_rail_never_paints_or_copies_the_rail() {
+        let (mut a, mut term) = railed();
+        let r = a.transcript_rect;
+        let rail = a.session_rect.x;
+        assert!(rail > 0 && r.y + 3 < 30, "the fixture needs a left rail and three rows: {r:?}");
+        let (y0, y1) = (r.y, r.y + 2);
+        let x = r.x + 2;
+        a.selection_down(x, y0);
+        assert!(a.selection_drag(x, y1));
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        for y in y0..=y1 {
+            for c in 0..rail {
+                assert!(!reversed(&buf, c, y), "({c}, {y}) is in the rail and must not be highlighted");
+            }
+        }
+        assert!(reversed(&buf, rail, y0 + 1), "the chat still selects from its own left edge");
+        let got = a.selection_text().expect("the drag copies");
+        let right = a.session_rect.right();
+        let expected = slice_rows(&buf, y0..=y1, |y| if y == y0 { x..right } else if y == y1 { rail..x + 1 } else { rail..right });
+        assert_eq!(got, expected, "the copy is the chat's columns only");
+        // Non-vacuous: the rail really holds text on those rows, and an unbounded drag reaches it.
+        let rail_text = slice(&buf, 0..rail, y0..=y1);
+        assert!(rail_text.contains("Long session"), "the fixture must draw rail text in those rows: {rail_text:?}");
+        let unbounded = Selection { bounds: None, ..a.selection.clone().unwrap() };
+        assert!(unbounded.text(&buf).contains("Long session"), "an unbounded drag reaches the rail, so the clamp is what stops it");
+        assert!(!got.contains("Long session") && !got.contains("New session"), "the copy must not contain rail text: {got:?}");
+    }
+
+    #[test]
+    fn a_drag_anchored_in_the_rail_stays_in_the_rail() {
+        let (mut a, mut term) = railed();
+        let r = a.transcript_rect;
+        let rail = a.session_rect.x;
+        assert!(rail > 2 && r.y + 3 < 30, "the fixture needs a left rail and three rows: {r:?}");
+        let (y0, y1) = (r.y, r.y + 2);
+        a.selection_down(2, y0);
+        assert!(a.selection_drag(2, y1));
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        for y in y0..=y1 {
+            for x in rail..buf.area.right() {
+                assert!(!reversed(&buf, x, y), "({x}, {y}) is in the chat and must not be highlighted");
+            }
+        }
+        let mid = y0 + 1;
+        assert!(reversed(&buf, 0, mid), "the rail selects from its own first column");
+        let got = a.selection_text().expect("the drag copies");
+        let expected = slice_rows(&buf, y0..=y1, |y| if y == y0 { 2..rail } else if y == y1 { 0..3 } else { 0..rail });
+        assert_eq!(got, expected, "the copy is the rail's columns only");
+        let rail_text = slice(&buf, 0..rail, y0..=y1);
+        assert!(rail_text.contains("Long session"), "the fixture must draw rail text: {rail_text:?}");
+        // Non-vacuous: an unbounded drag of the same span reaches the chat.
+        let unbounded = Selection { bounds: None, ..a.selection.clone().unwrap() };
+        assert_ne!(unbounded.text(&buf), got, "an unbounded drag sweeps the chat, so the clamp is what stops it");
+    }
+
+    #[test]
+    fn a_chat_drag_with_the_sidebar_open_never_paints_or_copies_the_sidebar() {
+        let mut a = perf_app();
+        let _ = long_session(&mut a, 20);
+        let mut term = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        a.transcript_complete();
+        term.draw(|f| a.draw(f)).unwrap();
+        let (r, sb) = (a.transcript_rect, a.sidebar_rect);
+        assert!(!sb.is_empty() && sb.x > r.right() - 1, "the fixture needs a sidebar right of the chat: sidebar {sb:?}, transcript {r:?}");
+        let (y0, y1) = (r.y, r.y + 2);
+        a.selection_down(4, y0);
+        assert!(a.selection_drag(4, y1));
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        for y in y0..=y1 {
+            for x in sb.x..sb.right() {
+                assert!(!reversed(&buf, x, y), "({x}, {y}) is in the sidebar at {} and must not be highlighted", sb.x);
+            }
+        }
+        assert!(reversed(&buf, 4, y0 + 1), "the chat still selects across its middle row");
+        let got = a.selection_text().expect("the drag copies");
+        let expected = slice_rows(&buf, y0..=y1, |y| if y == y0 { 4..sb.x } else if y == y1 { 0..5 } else { 0..sb.x });
+        assert_eq!(got, expected, "the copy is the chat's columns only");
+        let side = slice(&buf, sb.x..sb.right(), y0..=y1);
+        assert!(side.contains("Long session"), "the fixture must draw the session title in the sidebar: {side:?}");
+        assert!(!got.contains("Long session"), "the copy must not contain sidebar text: {got:?}");
+        let unbounded = Selection { bounds: None, ..a.selection.clone().unwrap() };
+        assert_ne!(unbounded.text(&buf), got, "an unbounded drag sweeps the sidebar, so the clamp is what stops it");
+    }
+
+    #[test]
+    fn a_drag_with_no_session_on_screen_stays_unbounded() {
+        let mut a = perf_app();
+        assert_eq!(a.route, crate::Route::Home);
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        assert!(a.pane_bounds_at(5, 5).is_none(), "the home route has no pane to clamp to");
+        a.selection_down(4, 3);
+        assert!(a.selection.clone().unwrap().bounds.is_none());
+        assert!(a.selection_drag(4, 5));
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        assert!(reversed(buf, 0, 4), "with no session the drag still spans the row edge to edge");
+        assert!(reversed(buf, buf.area.right() - 1, 4), "…out to the other edge");
     }
 
     #[test]

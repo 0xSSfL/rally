@@ -34,6 +34,8 @@ pub(super) const GLOBAL: &[&str] = &[
     "session.tab.reopen",
     "fleet.focus",
     "fleet.refresh",
+    "fleet.next",
+    "fleet.previous",
     "session.page.up",
     "session.page.down",
     "session.line.up",
@@ -342,11 +344,6 @@ impl App {
             for i in 1..=9 {
                 ids.push(Box::leak(format!("session.quick_switch.{i}").into_boxed_str()));
             }
-            // `alt+N`: the Nth active chat on any machine (`fleet.jump.N`). Synthesized like the
-            // tab-select family, so the nine ids need no registry of their own.
-            for i in 1..=9 {
-                ids.push(Box::leak(format!("fleet.jump.{i}").into_boxed_str()));
-            }
             if self.prompt_active() {
                 ids.extend_from_slice(INPUT);
             }
@@ -546,7 +543,6 @@ impl App {
             }
             _ if id.starts_with("session.tab.select.") => self.config.tabs_enabled() && self.run_command(id, None),
             _ if id.starts_with("session.quick_switch.") => !self.config.tabs_enabled() && self.run_command(id, None),
-            _ if id.starts_with("fleet.jump.") => self.run_command(id, None),
             _ => self.run_command(id, None),
         }
     }
@@ -760,6 +756,20 @@ impl App {
             && f.editing
         {
             f.text.push_str(text);
+            return;
+        }
+        // A focused terminal pane is its own space: the paste is typed into the program, never into
+        // the chat composer the pane sits beside. Same guard as `terminal_key`, so keys and paste
+        // cannot disagree about who owns the input. `paste_files` is the composer's business: a path
+        // pasted into a program stays a path, and the text is otherwise byte-faithful.
+        if self.terminal_focused() {
+            let normalized = crate::util::locale::strip_ansi(text).replace("\r\n", "\n").replace('\r', "\n");
+            let Some(pty) = self.terminal_visible() else { return };
+            let bracketed = self.terminal_states.get(&pty).is_some_and(|st| st.parser.screen().bracketed_paste());
+            let payload = super::terminal::paste_payload(&normalized, bracketed);
+            if let Some(st) = self.terminal_states.get_mut(&pty) {
+                st.input(&payload);
+            }
             return;
         }
         if !self.prompt_active() {
