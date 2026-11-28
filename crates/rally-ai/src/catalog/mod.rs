@@ -33,6 +33,7 @@ pub mod openai;
 pub mod plugins;
 pub mod registry;
 pub mod resolve;
+pub mod speed;
 pub mod transforms;
 pub mod types;
 pub mod variant;

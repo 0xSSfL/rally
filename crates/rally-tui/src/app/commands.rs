@@ -205,6 +205,15 @@ impl App {
         let mut variant = cmd("variant.list", "Switch model variant", "Agent").slash("variants").aliases(&["thinking", "effort"]);
         variant.palette = has_variants;
         v.push(variant);
+        // Speeds are only offered for a model that has other speeds, so nothing about speeds shows
+        // for the rest (upstream #65749). The keybinds exist but are unbound by default.
+        let has_speeds = !self.speeds().is_empty();
+        let mut cycle_speed = cmd("speed.cycle", "Speed cycle", "Agent");
+        cycle_speed.palette = has_speeds;
+        v.push(cycle_speed);
+        let mut list_speed = cmd("speed.list", "Switch model speed", "Agent").slash("speed").aliases(&["fast"]);
+        list_speed.palette = has_speeds;
+        v.push(list_speed);
         v.push(cmd("agent.cycle.reverse", "Agent cycle reverse", "Agent").hidden());
         let connected = self.has_connected_provider();
         v.push(cmd("provider.connect", "Connect an integration", "Integration").slash("connect").suggested(!connected));
@@ -444,6 +453,36 @@ impl App {
                 s.flat = true;
                 s.current = Some(self.current_variant().unwrap_or_else(|| "default".into()));
                 self.open_dialog(Dialog::select("variant", s, Size::Medium));
+            }
+            "speed.cycle" => {
+                let speeds = self.speeds();
+                if speeds.is_empty() {
+                    self.toast(Toast::new("info", "The current model does not support any speeds.").title("No speeds available"));
+                    return true;
+                }
+                let next = super::speed::cycle(self.current_speed().as_deref(), &speeds);
+                self.set_speed(next.as_deref());
+            }
+            "speed.list" => {
+                let speeds = self.speeds();
+                if speeds.is_empty() {
+                    self.toast(Toast::new("info", "The current model does not support any speeds.").title("No speeds available"));
+                    return true;
+                }
+                let opts = super::speed::options(&speeds, self.current_speed().as_deref())
+                    .into_iter()
+                    .map(|(title, value, footer)| {
+                        let mut o = Opt::new(title, value);
+                        if let Some(footer) = footer {
+                            o = o.foot(footer);
+                        }
+                        o
+                    })
+                    .collect();
+                let mut s = Select::new("Select speed", opts);
+                s.flat = true;
+                s.current = Some(self.current_speed().unwrap_or_else(|| super::speed::STANDARD.into()));
+                self.open_dialog(Dialog::select("speed", s, Size::Medium));
             }
             "model.cycle_recent" | "model.cycle_recent_reverse" => {
                 let list = self.picker_models();
@@ -1214,7 +1253,13 @@ impl App {
     /// On another machine the list is [`App::picker_models`]: this PC's models are appended, marked
     /// `· from this PC`. A model both sides have appears once, with the env's metadata.
     pub(super) fn model_dialog(&mut self, provider: Option<String>, priority: Vec<String>) {
-        let models: Vec<ModelInfo> = self.picker_models().into_iter().filter(|m| m.status != "deprecated" && provider.as_ref().is_none_or(|p| &m.provider_id == p)).collect();
+        // A speed is picked with `/speed`, not as another entry in the model list (upstream #65749).
+        let models: Vec<ModelInfo> = self
+            .picker_models()
+            .into_iter()
+            .filter(|m| m.speed().is_none())
+            .filter(|m| m.status != "deprecated" && provider.as_ref().is_none_or(|p| &m.provider_id == p))
+            .collect();
         let providers = self.providers();
         let pname = |id: &str| providers.iter().find(|p| p.id == id).map(|p| p.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| id.to_string());
         let connected = self.has_connected_provider();

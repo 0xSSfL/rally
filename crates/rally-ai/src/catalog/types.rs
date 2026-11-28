@@ -669,8 +669,18 @@ pub fn merge_headers(base: Option<&HeaderMap>, overlay: Option<&HeaderMap>) -> O
 
 /// The `Provider.Settings` fields OpenCode reads itself; every other key is a provider option for the package.
 /// `tls` (the client certificate, 2.3.0) is one of them, so it is never sent as a provider option.
-pub const SETTINGS_KEYS: &[&str] =
-    &["timeout", "headerTimeout", "chunkTimeout", "compaction", "cache", "transport", "encoding", "tls"];
+pub const SETTINGS_KEYS: &[&str] = &[
+    "timeout",
+    "headerTimeout",
+    "chunkTimeout",
+    "compaction",
+    "cache",
+    "transport",
+    "encoding",
+    "tls",
+    // rally-only marker for a speed entry (`catalog/speed.rs`); never a provider option.
+    super::speed::SPEED_SETTINGS_KEY,
+];
 /// Provider-only settings that models do not inherit (the `Provider.Settings` fields `Model.Settings` lacks).
 pub const PROVIDER_ONLY_KEYS: &[&str] = &["timeout", "headerTimeout", "chunkTimeout", "transport", "tls"];
 

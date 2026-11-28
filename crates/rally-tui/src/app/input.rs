@@ -82,6 +82,8 @@ pub(super) const BASE: &[&str] = &[
     "agent.cycle.reverse",
     "variant.cycle",
     "variant.list",
+    "speed.cycle",
+    "speed.list",
     "mcp.list",
     "usage.show",
     "provider.add",
@@ -1661,6 +1663,10 @@ impl App {
                     m.variant = if v == "default" { None } else { Some(v.into()) };
                     self.set_model(m, false);
                 }
+            }
+            "speed" => {
+                self.dialogs.clear();
+                self.set_speed((v != super::speed::STANDARD).then_some(v));
             }
             "model" => {
                 self.dialogs.clear();

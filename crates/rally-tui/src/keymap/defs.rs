@@ -149,6 +149,8 @@ pub const DEFINITIONS: &[(&str, &str, &str)] = &[
     // now advertises, because the down arrow is what "next/cycle" means.
     ("variant.cycle", "ctrl+t,<leader>down", "Cycle reasoning effort"),
     ("variant.list", "none", "List model variants"),
+    ("speed.cycle", "none", "Cycle model speeds"),
+    ("speed.list", "none", "List model speeds"),
     ("session.page.up", "pageup,ctrl+alt+b,kppageup", "Scroll messages up by one page"),
     ("session.page.down", "pagedown,ctrl+alt+f,kppagedown", "Scroll messages down by one page"),
     ("session.line.up", "ctrl+alt+y", "Scroll messages up by one line"),

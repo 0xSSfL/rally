@@ -23,6 +23,7 @@ pub mod local_models;
 pub mod media;
 pub mod session_list;
 pub mod sidebar_todo;
+pub mod speed;
 pub mod panel;
 pub mod plugins;
 pub mod program_status;
@@ -812,7 +813,18 @@ impl App {
         self.models.variant(&format!("{}/{}", m.provider_id, m.id)).filter(|v| v != "default")
     }
 
+    /// Pick a model: a model runs at the speed last used with it, as in upstream `speed.remembered`.
     pub fn set_model(&mut self, m: ModelRef, recent: bool) {
+        // Recent/favorites always name the base model, never one of its speeds.
+        if recent {
+            self.models.add_recent(&m.provider_id, &m.id);
+        }
+        let m = self.apply_remembered_speed(m);
+        self.set_model_inner(m, false);
+    }
+
+    /// Set the selection without re-applying a remembered speed (used when choosing the speed itself).
+    pub(super) fn set_model_inner(&mut self, m: ModelRef, recent: bool) {
         if recent {
             self.models.add_recent(&m.provider_id, &m.id);
         }

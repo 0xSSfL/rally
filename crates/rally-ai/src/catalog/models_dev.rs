@@ -6,6 +6,7 @@
 use super::config::{ConfigReasoning, ConfigReasoningBudget};
 use super::models_dev_v1::{is_v1, to_v2};
 use super::native::{native, NativeContext};
+use super::speed::{self, SPEED_SETTINGS_KEY};
 use super::types::{
     aisdk, headers_from_value, package_name, supports_text, Activation, Capabilities, Cost, CostCache, CostTier,
     HeaderMap, Limit, ModelInfo, ModelStatus, ModelTime, ProviderInfo, Variant, CATALOG_PACKAGES,
@@ -362,6 +363,9 @@ struct SourceModel {
     tools: bool,
     reasoning: ConfigReasoning,
     temperature: Option<bool>,
+    /// `capabilities.service_tier`: the ways the provider can serve this model, slowest first as
+    /// listed here (the catalog order is normalized when the speeds are built).
+    service_tier: Vec<String>,
     limit: Option<SourceLimit>,
     cost: Option<SourceCost>,
     /// Ordered: the first API is the model's default.
@@ -399,6 +403,10 @@ fn d_model(value: &Value) -> Decoded<SourceModel> {
         tools: d_bool(tools.get("supported"), "[\"capabilities\"][\"tools\"][\"supported\"]")?,
         reasoning: d_reasoning(capabilities.get("reasoning"), "[\"capabilities\"][\"reasoning\"]")?,
         temperature: d_opt_bool(capabilities.get("temperature"), "[\"capabilities\"][\"temperature\"]")?,
+        service_tier: match capabilities.get("service_tier") {
+            Some(v) => d_strings(Some(v), "[\"capabilities\"][\"service_tier\"]")?,
+            None => vec![],
+        },
         limit,
         cost: d_cost(o.get("cost"), &field("cost"))?,
         api: d_record(o.get("api"), &field("api"))?.clone(),
@@ -729,6 +737,22 @@ fn js_round(x: f64) -> f64 {
     (x + 0.5).floor()
 }
 
+/// Relative price of a service tier from its own multiplier in the models.dev cost (a plain number or
+/// `{text: {input: {price: …}}}`), falling back to 1 when the catalog has no multiplier for the tier.
+fn tier_factor(model: &SourceModel, tier: &str) -> f64 {
+    let Some(cost) = &model.cost else { return 1.0 };
+    cost.multipliers
+        .iter()
+        .find(|(when, _)| {
+            when.len() == 1
+                && when.get("service_tier").and_then(Value::as_object).is_some_and(|condition| {
+                    condition.get("equals").and_then(Value::as_str).is_some_and(|equals| equals == tier)
+                })
+        })
+        .map(|(_, factor)| factor_at(factor, &["text", "input", "price"]))
+        .unwrap_or(1.0)
+}
+
 /// `modeCost`: a mode without its own cost takes the base prices scaled by its service tier's multiplier
 /// (the mode name by default). The base context tiers are kept unscaled.
 fn mode_cost(model: &SourceModel, base: &[Cost], name: &str, mode: &SourceMode) -> Vec<Cost> {
@@ -788,6 +812,8 @@ struct ProviderDefaults<'a> {
 struct ModelInput {
     name: Option<String>,
     cost: Option<Vec<Cost>>,
+    /// Provider settings merged into the entry (a speed carries its `serviceTier` and its marker).
+    settings: Option<Object>,
     headers: Option<HeaderMap>,
     body: Option<Object>,
     variants: Option<Vec<Variant>>,
@@ -803,6 +829,9 @@ fn model_info(provider_id: &str, provider: &ProviderDefaults<'_>, id: String, mo
     }
     if COMPATIBLE.contains(&route.package.as_str()) {
         settings.insert("provider".into(), json!(provider_id));
+    }
+    if let Some(extra) = input.settings {
+        settings.extend(extra);
     }
     let limit = model.limit.as_ref();
     ModelInfo {
@@ -917,6 +946,65 @@ pub fn normalize(input: &Object) -> Vec<Snapshot> {
             let variants = variant::resolve(&probe, &variant::supports(&model.reasoning));
             base.variants = variants.clone();
             models.push(base);
+            // Each service tier is a model of its own, marked as a speed of this one. Only the request
+            // code of a provider package knows where a tier goes in the request; `serviceTier` is the
+            // shared setting every native protocol already translates. Tiers already listed as modes
+            // keep their own entry instead, so the picker never shows the same speed twice.
+            let mut ids: std::collections::HashSet<String> =
+                sources.iter().map(|(m, _)| m.id.clone()).collect();
+            ids.extend(model.modes.iter().flatten().map(|(k, _)| format!("{}-{k}", model.id)));
+            let mut tiers = model.service_tier.clone();
+            tiers.sort_by_key(|tier| speed::tier_rank(tier));
+            tiers.dedup();
+            for tier in &tiers {
+                let id = speed::speed_id(tier, &tiers);
+                let speed_id = format!("{}-{id}", model.id);
+                if !ids.insert(speed_id.clone()) {
+                    continue;
+                }
+                let mut chars = id.chars();
+                let capitalized = match chars.next() {
+                    Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                };
+                let prices = mode_cost(
+                    model,
+                    &base_cost,
+                    tier,
+                    &SourceMode { service_tier: Some(tier.clone()), ..Default::default() },
+                );
+                let price = match (base_cost.first(), prices.first()) {
+                    (Some(base), Some(scaled)) if base.input > 0.0 && scaled.input != base.input => {
+                        scaled.input / base.input
+                    }
+                    _ => tier_factor(model, tier),
+                };
+                let mut settings = Object::new();
+                settings.insert("serviceTier".into(), json!(tier));
+                settings.insert(
+                    SPEED_SETTINGS_KEY.into(),
+                    speed::marker(&speed::Speed {
+                        base: model.id.clone(),
+                        id: id.clone(),
+                        faster: speed::is_faster(tier),
+                        price,
+                    }),
+                );
+                models.push(model_info(
+                    &provider_id,
+                    &defaults,
+                    speed_id,
+                    model,
+                    route,
+                    ModelInput {
+                        name: Some(format!("{} {capitalized}", model.name)),
+                        cost: Some(prices),
+                        settings: Some(settings),
+                        variants: Some(variants.clone()),
+                        ..Default::default()
+                    },
+                ));
+            }
             for (mode, options) in model.modes.iter().flatten().filter_map(|(k, v)| d_mode(v).map(|m| (k, m))) {
                 let mut chars = mode.chars();
                 let capitalized = match chars.next() {
@@ -932,6 +1020,7 @@ pub fn normalize(input: &Object) -> Vec<Snapshot> {
                     ModelInput {
                         name: Some(format!("{} {capitalized}", model.name)),
                         cost: Some(mode_cost(model, &base_cost, mode, &options)),
+                        settings: None,
                         headers: options.headers.clone(),
                         body: options.body.clone(),
                         variants: Some(variants.clone()),
