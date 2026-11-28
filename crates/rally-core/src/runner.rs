@@ -812,6 +812,18 @@ impl Engine {
             )),
             subagents: Some(subagents),
             websearch_disabled: loaded.websearch_disabled,
+            // A lead is a root session (no `parentID`) or a session whose metadata marks it as the
+            // root of its own task. There is no `task_root` flag in the schema today; the metadata
+            // key is the convention Phase D's task worktree will write (`.rally/team.md` owner).
+            session_is_task_root: loaded.sel.session.parent_id.is_none()
+                || loaded
+                    .sel
+                    .session
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("taskOwner").or_else(|| m.get("taskRoot")).or_else(|| m.get("agentTask")))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
         }
     }
 
