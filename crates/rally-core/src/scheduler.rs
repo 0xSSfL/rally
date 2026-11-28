@@ -1,0 +1,1112 @@
+//! Per-credential scheduling: a slot pool that keeps each key inside its concurrency allowance, and
+//! a quota-aware sticky chooser that spreads a chat across keys.
+//!
+//! Two independent mechanisms, designed to compose:
+//!
+//! * [`SlotPool`] — at most [`DEFAULT_SLOTS`] requests in flight **per credential** (per integration
+//!   and label). A provider that allows five concurrent requests per key answers the sixth with a
+//!   `429`; the pool turns that into a queue instead of an error. A permit is held for exactly the
+//!   life of one HTTP request and released by its guard on success, error and cancellation alike, so
+//!   a dropped future cannot permanently shrink a key.
+//! * [`Schedule`] — the turn-start choice of *which* key serves. Sticky: the session's current key
+//!   keeps the turn while it has quota headroom and a free slot (prompt caching and per-chat
+//!   continuity). Otherwise the key with the most remaining quota that has a free slot.
+//!
+//! Quota comes from [`CredentialQuotaSource`], cached in [`QuotaCache`] with a TTL and refreshed in
+//! the background — never on the request path. A failed read leaves the key's quota *unknown*, which
+//! [`ScheduleEntry::exhausted`] treats as "not exhausted": the slot pool and the health registry then
+//! decide, and the turn is never failed over a quota probe.
+//!
+//! Nothing here reads or writes another tool's storage: the credential rows come from rally's own
+//! database, through the caller.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+use rally_ai::credentials::{Credential, CredentialValue};
+
+use crate::health;
+use crate::usage_limits::{Http, ReqwestHttp, Response};
+
+/// Concurrent in-flight requests a single credential may have. The provider's documented limit for
+/// the free tier is five; the sixth request gets `429 session_limit_reached`.
+pub const DEFAULT_SLOTS: usize = 5;
+
+/// Default lifetime of a quota reading, in milliseconds.
+pub const DEFAULT_QUOTA_TTL_MS: f64 = 60_000.0;
+
+/// A failed read is retried sooner than a good one, so a transient 503 does not leave a key's quota
+/// unknown for a whole TTL.
+pub const QUOTA_TTL_AFTER_FAILURE_MS: f64 = 15_000.0;
+
+/// How many quota probes may run at once. Probes are free but not free of sockets; a process with
+/// dozens of keys should not open dozens of connections at the start of a turn.
+const PROBE_CONCURRENCY: usize = 4;
+
+/// A key is "out of headroom" when less than this share of its allowance is left…
+pub const LOW_WATER_RATIO: f64 = 0.02;
+/// …or less than this many tokens, whichever is larger. Both are deliberately generous: a request can
+/// cost tens of thousands of tokens, and starting one that cannot finish is worse than moving a turn.
+pub const LOW_WATER_MIN: f64 = 1_000_000.0;
+
+/// The `User-Agent` the provider's edge accepts. Its default Python agent is answered with a
+/// Cloudflare 403; a plain `curl` one is not.
+pub const QUOTA_USER_AGENT: &str = "curl/8.5.0";
+
+/// Identity of one credential's slot pool: an integration and a label. Labels are unique per
+/// integration, not globally, so both halves are needed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SlotKey {
+    pub integration_id: String,
+    pub label: String,
+}
+
+impl SlotKey {
+    pub fn new(integration_id: impl Into<String>, label: impl Into<String>) -> SlotKey {
+        SlotKey { integration_id: integration_id.into(), label: label.into() }
+    }
+
+    pub fn display(&self) -> String {
+        format!("{}/{}", self.integration_id, self.label)
+    }
+}
+
+/// One held slot. Dropping it returns the permit to the pool; there is no other way to release one,
+/// which is what makes a leaked permit impossible.
+pub struct SlotPermit {
+    _permit: OwnedSemaphorePermit,
+}
+
+/// The per-credential concurrency limiter.
+///
+/// A semaphore is created lazily per [`SlotKey`] and kept for the life of the pool: a key's slot count
+/// is a property of the provider's account, not of a turn, and re-creating it per turn would hand out
+/// a fresh five every time.
+pub struct SlotPool {
+    limit: usize,
+    slots: Mutex<HashMap<SlotKey, Arc<Semaphore>>>,
+}
+
+impl SlotPool {
+    pub fn new(limit: usize) -> Arc<SlotPool> {
+        Arc::new(SlotPool { limit: limit.max(1), slots: Mutex::new(HashMap::new()) })
+    }
+
+    /// The default pool: [`DEFAULT_SLOTS`] per credential.
+    ///
+    /// A pool is owned by one [`crate::app::App`], and an `App` is one per process (the server, the
+    /// TUI host, a one-shot CLI). That makes the limit process-wide in the sense that matters: every
+    /// session and every request in the process draws from the same five permits. It is *not* a
+    /// `static`, so two `App`s in one process (only tests do that) cannot starve each other.
+    pub fn shared() -> Arc<SlotPool> {
+        SlotPool::new(DEFAULT_SLOTS)
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn semaphore(&self, key: &SlotKey) -> Arc<Semaphore> {
+        let mut slots = self.slots.lock();
+        slots.entry(key.clone()).or_insert_with(|| Arc::new(Semaphore::new(self.limit))).clone()
+    }
+
+    /// Whether a request could start on this credential right now, without waiting. Used by the
+    /// chooser to prefer a key that is free; a `false` here is not a refusal, only a hint.
+    pub fn has_free(&self, key: &SlotKey) -> bool {
+        match self.slots.lock().get(key) {
+            Some(semaphore) => semaphore.available_permits() > 0,
+            None => true,
+        }
+    }
+
+    /// Requests currently holding a permit for this credential.
+    pub fn in_flight(&self, key: &SlotKey) -> usize {
+        match self.slots.lock().get(key) {
+            Some(semaphore) => self.limit.saturating_sub(semaphore.available_permits()),
+            None => 0,
+        }
+    }
+
+    /// Take a slot, waiting when the credential is full. `None` means the wait was cancelled, never
+    /// that the credential is unusable: a caller that cannot get a permit queues, it does not fail.
+    ///
+    /// Cancellation-safe in both directions: dropping this future before it resolves leaves the
+    /// semaphore untouched (tokio's `acquire_owned` is documented cancel-safe), and the returned
+    /// guard releases its permit on drop.
+    pub async fn acquire(&self, key: &SlotKey, cancel: &CancellationToken) -> Option<SlotPermit> {
+        let semaphore = self.semaphore(key);
+        tokio::select! {
+            // A cancelled turn must not wait for a slot it is never going to use.
+            biased;
+            _ = cancel.cancelled() => None,
+            permit = semaphore.acquire_owned() => permit.ok().map(|permit| SlotPermit { _permit: permit }),
+        }
+    }
+
+    /// Acquire without a cancellation token, for callers that have none (tests, embedders).
+    pub async fn acquire_blocking(&self, key: &SlotKey) -> SlotPermit {
+        let semaphore = self.semaphore(key);
+        // `acquire_owned` only fails when the semaphore is closed, and nothing closes these.
+        let permit = semaphore.acquire_owned().await.expect("the slot semaphore is never closed");
+        SlotPermit { _permit: permit }
+    }
+}
+
+/// One slot to hold for the duration of a provider request: the pool it belongs to and the
+/// credential it is charged to. Carried by [`crate::step::Input`].
+#[derive(Clone)]
+pub struct SlotRequest {
+    pool: Arc<SlotPool>,
+    key: SlotKey,
+}
+
+impl SlotRequest {
+    pub fn new(pool: Arc<SlotPool>, key: SlotKey) -> SlotRequest {
+        SlotRequest { pool, key }
+    }
+
+    pub fn key(&self) -> &SlotKey {
+        &self.key
+    }
+
+    /// Wait for the credential's slot, or `None` when `cancel` fired first.
+    pub async fn acquire(&self, cancel: CancellationToken) -> Option<SlotPermit> {
+        self.pool.acquire(&self.key, &cancel).await
+    }
+}
+
+/// What a credential reports about its own allowance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CredentialQuota {
+    /// `x-quota-remaining`.
+    pub remaining: f64,
+    /// `x-quota-limit`.
+    pub limit: Option<f64>,
+    /// `x-quota-reset`, epoch ms.
+    pub resets_at: Option<f64>,
+    /// Where the reading came from (`models-endpoint` for [`ModelsEndpointQuota`]).
+    pub source: String,
+}
+
+impl CredentialQuota {
+    /// Tokens below which the key is considered spent. Relative to the allowance when it is known, so
+    /// a small daily budget is not held to the same absolute floor as a large one.
+    pub fn low_water(&self) -> f64 {
+        match self.limit {
+            Some(limit) if limit.is_finite() && limit > 0.0 => (limit * LOW_WATER_RATIO).max(LOW_WATER_MIN),
+            _ => LOW_WATER_MIN,
+        }
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.remaining.is_finite() && self.remaining <= self.low_water()
+    }
+}
+
+/// One credential as a quota source sees it: which key to probe, and where.
+#[derive(Debug, Clone)]
+pub struct QuotaProbe {
+    pub integration_id: String,
+    pub label: String,
+    pub base_url: String,
+    pub api_key: String,
+}
+
+/// A provider that can report one credential's remaining allowance.
+///
+/// This is a sibling of [`crate::provider_usage::QuotaSource`] rather than a widening of it, on
+/// purpose. `QuotaSource` answers "what is this *provider* down to", for the `/usage` screen, and its
+/// one implementation resolves the provider's *active* credential itself. The scheduler needs the
+/// opposite axis: every credential of the integration, addressed by label, with the base URL and key
+/// handed in — it is planning across 35 keys at once, and it must be able to probe a key that is not
+/// the selected one. Folding both into one trait would force every `/usage` source to grow a
+/// per-label method it cannot answer.
+#[async_trait]
+pub trait CredentialQuotaSource: Send + Sync {
+    /// The remaining allowance of one credential, or `None` when it cannot be read. Implementations
+    /// swallow their own errors: a failed probe is "unknown", never a failed turn.
+    async fn probe(&self, probe: &QuotaProbe) -> Option<CredentialQuota>;
+}
+
+/// The free way to read a key's allowance: `GET {baseURL}/models`, which costs no tokens and
+/// returns the same `x-quota-*` headers as a completion.
+pub struct ModelsEndpointQuota {
+    http: Arc<dyn Http>,
+}
+
+impl Default for ModelsEndpointQuota {
+    fn default() -> Self {
+        ModelsEndpointQuota { http: Arc::new(ReqwestHttp::default()) }
+    }
+}
+
+impl ModelsEndpointQuota {
+    pub fn new(http: Arc<dyn Http>) -> Self {
+        ModelsEndpointQuota { http }
+    }
+}
+
+#[async_trait]
+impl CredentialQuotaSource for ModelsEndpointQuota {
+    async fn probe(&self, probe: &QuotaProbe) -> Option<CredentialQuota> {
+        let url = format!("{}/models", probe.base_url.trim_end_matches('/'));
+        let headers = vec![
+            ("authorization".to_string(), format!("Bearer {}", probe.api_key)),
+            ("user-agent".to_string(), QUOTA_USER_AGENT.to_string()),
+            ("accept".to_string(), "application/json".to_string()),
+        ];
+        let response = self.http.get(&url, &headers).await.ok()?;
+        quota_from_response(&response)
+    }
+}
+
+/// Read `x-quota-*` out of a response. Split out so the parsing is testable without a transport.
+pub fn quota_from_response(response: &Response) -> Option<CredentialQuota> {
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+    let limit = response.header("x-quota-limit").and_then(number);
+    let used = response.header("x-quota-used").and_then(number);
+    let remaining = response.header("x-quota-remaining").and_then(number).or_else(|| {
+        let (limit, used) = (limit?, used?);
+        Some((limit - used).max(0.0))
+    })?;
+    Some(CredentialQuota {
+        remaining,
+        limit,
+        resets_at: response.header("x-quota-reset").and_then(reset_instant),
+        source: "models-endpoint".into(),
+    })
+}
+
+fn number(raw: &str) -> Option<f64> {
+    raw.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// `x-quota-reset` as epoch ms. Providers disagree on the shape, so both an epoch (seconds or
+/// milliseconds) and an RFC 3339 timestamp are accepted; anything else is simply unknown.
+fn reset_instant(raw: &str) -> Option<f64> {
+    let raw = raw.trim();
+    if let Ok(seconds) = raw.parse::<f64>() {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return None;
+        }
+        // Below 1e12 a value cannot be milliseconds (that would be 1970), so it is seconds.
+        return Some(if seconds < 1e12 { seconds * 1000.0 } else { seconds });
+    }
+    chrono::DateTime::parse_from_rfc3339(raw).ok().map(|at| at.timestamp_millis() as f64)
+}
+
+/// One cached reading.
+#[derive(Debug, Clone)]
+struct Reading {
+    /// `None` when the last probe failed: the key's quota is unknown, not zero.
+    quota: Option<CredentialQuota>,
+    read_at: f64,
+}
+
+/// Quota readings, one per credential, with the TTL that keeps the probe off the request path.
+///
+/// Held behind an `Arc` so a background probe can record its own result: the task owns a clone, not a
+/// borrow of the [`Scheduler`], and therefore cannot outlive the data it writes to.
+pub struct QuotaCache {
+    ttl_ms: Mutex<f64>,
+    readings: Mutex<HashMap<SlotKey, Reading>>,
+    /// Probes in flight, so a turn with 35 keys starts each probe once.
+    refreshing: Mutex<HashSet<SlotKey>>,
+    probes: Arc<Semaphore>,
+}
+
+impl Default for QuotaCache {
+    fn default() -> Self {
+        QuotaCache {
+            ttl_ms: Mutex::new(DEFAULT_QUOTA_TTL_MS),
+            readings: Mutex::new(HashMap::new()),
+            refreshing: Mutex::new(HashSet::new()),
+            probes: Arc::new(Semaphore::new(PROBE_CONCURRENCY)),
+        }
+    }
+}
+
+impl QuotaCache {
+    pub fn shared() -> Arc<QuotaCache> {
+        Arc::new(QuotaCache::default())
+    }
+    pub fn set_ttl_ms(&self, ttl_ms: f64) {
+        if ttl_ms.is_finite() && ttl_ms >= 0.0 {
+            *self.ttl_ms.lock() = ttl_ms;
+        }
+    }
+
+    pub fn ttl_ms(&self) -> f64 {
+        *self.ttl_ms.lock()
+    }
+
+    /// The last reading, whatever its age.
+    pub fn peek(&self, key: &SlotKey) -> Option<CredentialQuota> {
+        self.readings.lock().get(key).and_then(|r| r.quota.clone())
+    }
+
+    /// Remaining tokens, when a reading is fresh enough to act on.
+    pub fn remaining(&self, key: &SlotKey, now_ms: f64) -> Option<f64> {
+        self.fresh(key, now_ms).and_then(|q| Some(q.remaining))
+    }
+
+    /// The fresh reading, if there is one.
+    pub fn fresh(&self, key: &SlotKey, now_ms: f64) -> Option<CredentialQuota> {
+        let readings = self.readings.lock();
+        let reading = readings.get(key)?;
+        let ttl = *self.ttl_ms.lock();
+        let window = if reading.quota.is_some() { ttl } else { ttl.min(QUOTA_TTL_AFTER_FAILURE_MS) };
+        (now_ms - reading.read_at <= window).then(|| reading.quota.clone()).flatten()
+    }
+
+    /// Whether a probe should be started for this key.
+    pub fn needs_refresh(&self, key: &SlotKey, now_ms: f64) -> bool {
+        let readings = self.readings.lock();
+        let Some(reading) = readings.get(key) else { return true };
+        let ttl = *self.ttl_ms.lock();
+        let window = if reading.quota.is_some() { ttl } else { ttl.min(QUOTA_TTL_AFTER_FAILURE_MS) };
+        now_ms - reading.read_at > window
+    }
+
+    /// Record a probe result. A failure records "unknown" with its own timestamp, so it is retried
+    /// sooner than a success but not on every turn.
+    pub fn record(&self, key: SlotKey, quota: Option<CredentialQuota>, now_ms: f64) {
+        self.readings.lock().insert(key, Reading { quota, read_at: now_ms });
+    }
+
+    /// Take the "a probe is running for this key" flag, or `false` when one already is.
+    fn begin(&self, key: &SlotKey) -> bool {
+        self.refreshing.lock().insert(key.clone())
+    }
+
+    fn end(&self, key: &SlotKey) {
+        self.refreshing.lock().remove(key);
+    }
+
+    /// Start a probe in the background. Returns whether one was started. Never blocks and never
+    /// surfaces a failure: the reading simply stays unknown.
+    ///
+    /// Outside a tokio runtime (a unit test, a sync caller) nothing is spawned — the caller keeps the
+    /// quota it has and the turn proceeds on health and slots alone.
+    pub fn refresh_in_background(
+        self: &Arc<QuotaCache>,
+        source: Arc<dyn CredentialQuotaSource>,
+        probe: QuotaProbe,
+        now_ms: f64,
+    ) -> bool {
+        let key = SlotKey::new(probe.integration_id.clone(), probe.label.clone());
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return false };
+        // Bounded fan-out: a probe that cannot start now is retried on the next turn.
+        let Ok(permit) = self.probes.clone().try_acquire_owned() else { return false };
+        if !self.begin(&key) {
+            return false;
+        }
+        let cache = self.clone();
+        handle.spawn(async move {
+            let _permit = permit;
+            let quota = source.probe(&probe).await;
+            cache.record(key.clone(), quota, now_ms);
+            cache.end(&key);
+        });
+        true
+    }
+}
+
+/// One credential's state for the turn-start decision.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleEntry {
+    pub label: String,
+    /// The health registry has no live cooldown for this label on this model.
+    pub available: bool,
+    /// The slot pool has a free permit right now.
+    pub has_slot: bool,
+    /// `x-quota-remaining`, when it was read recently enough to trust.
+    pub remaining: Option<f64>,
+    /// `x-quota-limit`, for the low-water mark.
+    pub limit: Option<f64>,
+}
+
+impl ScheduleEntry {
+    pub fn new(label: impl Into<String>) -> ScheduleEntry {
+        ScheduleEntry { label: label.into(), available: true, has_slot: true, remaining: None, limit: None }
+    }
+
+    pub fn with_quota(mut self, remaining: f64, limit: Option<f64>) -> ScheduleEntry {
+        self.remaining = Some(remaining);
+        self.limit = limit;
+        self
+    }
+
+    pub fn with_slot(mut self, has_slot: bool) -> ScheduleEntry {
+        self.has_slot = has_slot;
+        self
+    }
+
+    pub fn with_available(mut self, available: bool) -> ScheduleEntry {
+        self.available = available;
+        self
+    }
+
+    /// Below the low-water mark, so the key should not start a new turn. An unknown quota is *not*
+    /// exhausted: a probe that failed must never cost a turn its key.
+    pub fn exhausted(&self) -> bool {
+        let Some(remaining) = self.remaining else { return false };
+        if !remaining.is_finite() {
+            return false;
+        }
+        let low = match self.limit {
+            Some(limit) if limit.is_finite() && limit > 0.0 => (limit * LOW_WATER_RATIO).max(LOW_WATER_MIN),
+            _ => LOW_WATER_MIN,
+        };
+        remaining <= low
+    }
+
+    fn usable(&self) -> bool {
+        self.available && self.has_slot && !self.exhausted()
+    }
+
+    /// `(known, remaining)` — a key with a known quota outranks one whose quota could not be read.
+    fn rank(&self) -> (bool, f64) {
+        (self.remaining.is_some(), self.remaining.unwrap_or(0.0))
+    }
+}
+
+/// Why the current credential was left behind, for the transcript notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountReason {
+    /// The current key still has headroom and a free slot: the turn stays on it.
+    Sticky,
+    Quota,
+    NoSlot,
+    Cooldown,
+    Spread,
+}
+
+impl AccountReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AccountReason::Sticky => "sticky",
+            AccountReason::Quota => "quota",
+            AccountReason::NoSlot => "no_slot",
+            AccountReason::Cooldown => "cooldown",
+            AccountReason::Spread => "spread",
+        }
+    }
+
+    /// The sentence the notice appends after the target.
+    pub fn because(&self) -> &'static str {
+        match self {
+            AccountReason::Sticky => "it still has quota headroom and a free slot",
+            AccountReason::Quota => "the current key has no quota headroom left for today",
+            AccountReason::NoSlot => "the current key already has its concurrent requests in flight",
+            AccountReason::Cooldown => "the current key is cooling down after a failure",
+            AccountReason::Spread => "it has the most remaining quota of the keys that are free",
+        }
+    }
+}
+
+/// The chosen credential and why.
+#[derive(Debug, Clone)]
+pub struct Choice<'a> {
+    pub entry: &'a ScheduleEntry,
+    /// The current credential was kept.
+    pub sticky: bool,
+    pub why: AccountReason,
+}
+
+/// Every credential of one integration, in priority order, as the turn-start decision sees them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Schedule {
+    pub entries: Vec<ScheduleEntry>,
+}
+
+impl Schedule {
+    pub fn new(entries: Vec<ScheduleEntry>) -> Schedule {
+        Schedule { entries }
+    }
+
+    pub fn get(&self, label: &str) -> Option<&ScheduleEntry> {
+        self.entries.iter().find(|entry| entry.label == label)
+    }
+
+    /// Which credential should serve. `None` when nothing is known (a keyless provider), or when the
+    /// current credential is the only one that can run — the caller keeps it and the slot pool makes
+    /// the request wait.
+    pub fn choose(&self, current: Option<&str>) -> Option<Choice<'_>> {
+        // No account at all: there is nothing to schedule and nothing to change.
+        let current = current?;
+        if let Some(entry) = self.get(current) {
+            if entry.usable() {
+                return Some(Choice { entry, sticky: true, why: AccountReason::Sticky });
+            }
+            let why = if !entry.available {
+                AccountReason::Cooldown
+            } else if !entry.has_slot {
+                AccountReason::NoSlot
+            } else {
+                AccountReason::Quota
+            };
+            return self.best(Some(current)).map(|entry| Choice { entry, sticky: false, why });
+        }
+        // The session's label is not one of this integration's credentials any more (removed, or the
+        // provider changed): the best free key is a better answer than an unknown one.
+        self.best(Some(current)).map(|entry| Choice { entry, sticky: false, why: AccountReason::Spread })
+    }
+
+    /// The usable entry with the most remaining quota, ties broken by priority order.
+    fn best(&self, skip: Option<&str>) -> Option<&ScheduleEntry> {
+        let mut best: Option<&ScheduleEntry> = None;
+        for entry in self.entries.iter().filter(|entry| entry.usable() && Some(entry.label.as_str()) != skip) {
+            let better = match best {
+                None => true,
+                Some(current) => {
+                    let (known, remaining) = entry.rank();
+                    let (best_known, best_remaining) = current.rank();
+                    known > best_known || (known == best_known && remaining > best_remaining)
+                }
+            };
+            if better {
+                best = Some(entry);
+            }
+        }
+        best
+    }
+}
+
+/// Everything one turn-start decision needs from the world.
+pub struct PlanRequest<'a> {
+    pub integration_id: &'a str,
+    /// The provider the model is served by (health keys use it, the integration does not).
+    pub provider_id: &'a str,
+    pub model_id: &'a str,
+    /// The provider's `settings.baseURL`, when it declares one.
+    pub base_url: Option<&'a str>,
+    /// Every stored credential, so a probe can be handed the key it is charged to.
+    pub credentials: &'a [Credential],
+    pub health: &'a health::Health,
+    /// The integration's labels, in priority order (selected first).
+    pub labels: Vec<String>,
+}
+
+/// The scheduler: the slot pool, the quota cache and the chooser.
+///
+/// One per [`crate::app::App`], which is one per process (server, TUI host, one-shot CLI), so the
+/// pool is process-wide in the sense that matters: every session and every request in the process
+/// shares it.
+pub struct Scheduler {
+    pool: Arc<SlotPool>,
+    cache: Arc<QuotaCache>,
+    source: Mutex<Arc<dyn CredentialQuotaSource>>,
+}
+
+impl Scheduler {
+    pub fn new() -> Arc<Scheduler> {
+        Scheduler::with_pool(SlotPool::shared())
+    }
+
+    /// A scheduler over a specific pool (tests: a smaller limit).
+    pub fn with_pool(pool: Arc<SlotPool>) -> Arc<Scheduler> {
+        Arc::new(Scheduler { pool, cache: QuotaCache::shared(), source: Mutex::new(Arc::new(ModelsEndpointQuota::default())) })
+    }
+
+    /// A scheduler with an injected quota source (tests: no network).
+    pub fn with_source(pool: Arc<SlotPool>, source: Arc<dyn CredentialQuotaSource>) -> Arc<Scheduler> {
+        Arc::new(Scheduler { pool, cache: QuotaCache::shared(), source: Mutex::new(source) })
+    }
+
+    pub fn pool(&self) -> Arc<SlotPool> {
+        self.pool.clone()
+    }
+
+    pub fn cache(&self) -> &Arc<QuotaCache> {
+        &self.cache
+    }
+
+    /// Replace the quota source (tests, embedders).
+    pub fn set_source(&self, source: Arc<dyn CredentialQuotaSource>) {
+        *self.source.lock() = source;
+    }
+
+    pub fn set_ttl_ms(&self, ttl_ms: f64) {
+        self.cache.set_ttl_ms(ttl_ms);
+    }
+
+    /// Build the turn-start view of one integration: per-label health, free slots and quota, with a
+    /// background probe for anything stale.
+    pub fn plan(&self, request: PlanRequest<'_>, now_ms: f64) -> Schedule {
+        let mut entries = Vec::with_capacity(request.labels.len());
+        let source = self.source.lock().clone();
+        for label in &request.labels {
+            let key = SlotKey::new(request.integration_id, label.clone());
+            let entry = ScheduleEntry {
+                label: label.clone(),
+                available: request.health.available(
+                    &health::Key::new(request.provider_id, Some(label.clone()), request.model_id),
+                    now_ms,
+                ),
+                has_slot: self.pool.has_free(&key),
+                remaining: self.cache.remaining(&key, now_ms),
+                limit: self.cache.fresh(&key, now_ms).and_then(|quota| quota.limit),
+            };
+            if self.cache.needs_refresh(&key, now_ms) {
+                if let (Some(base_url), Some(api_key)) = (request.base_url, api_key(request.credentials, request.integration_id, label)) {
+                    self.cache.refresh_in_background(
+                        source.clone(),
+                        QuotaProbe {
+                            integration_id: request.integration_id.to_string(),
+                            label: label.clone(),
+                            base_url: base_url.to_string(),
+                            api_key: api_key.to_string(),
+                        },
+                        now_ms,
+                    );
+                }
+            }
+            entries.push(entry);
+        }
+        Schedule::new(entries)
+    }
+}
+
+/// The stored API key of one label, when the credential is a plain key (an OAuth or external
+/// credential has no key to send to a models endpoint).
+fn api_key<'a>(credentials: &'a [Credential], integration_id: &str, label: &str) -> Option<&'a str> {
+    credentials
+        .iter()
+        .find(|credential| credential.integration_id == integration_id && credential.label == label)
+        .and_then(|credential| match &credential.value {
+            CredentialValue::Key { key, .. } => Some(key.as_str()),
+            _ => None,
+        })
+}
+
+/// Emit the transcript notice that makes an account move visible. Silent for a sticky choice: a turn
+/// that stays where it is must not narrate anything.
+pub fn notice(
+    bus: &crate::bus::Bus,
+    session_id: &str,
+    from: Option<&str>,
+    to: &str,
+    why: AccountReason,
+) -> anyhow::Result<()> {
+    if why == AccountReason::Sticky {
+        return Ok(());
+    }
+    let from = from.unwrap_or("the selected key");
+    let mut metadata = rally_schema::types::Metadata::new();
+    metadata.insert(
+        "accountScheduler".into(),
+        serde_json::json!({ "from": from, "to": to, "reason": why.as_str() }),
+    );
+    bus.commit_one(rally_schema::event::SessionEvent::Synthetic {
+        session_id: session_id.into(),
+        text: format!("Account scheduler moved from {from} to {to} because {}.", why.because()),
+        description: Some("account scheduler".into()),
+        metadata: Some(metadata),
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use serde_json::json;
+
+    fn key(label: &str) -> SlotKey {
+        SlotKey::new("hms3", label)
+    }
+
+    fn response(status: u16, headers: &[(&str, &str)]) -> Response {
+        Response {
+            status,
+            body: String::new(),
+            headers: headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), (*v).to_string())).collect(),
+        }
+    }
+
+    // ---- slot pool -----------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn five_permits_are_handed_out_and_the_sixth_waits() {
+        let pool = SlotPool::new(DEFAULT_SLOTS);
+        let k = key("Key 01");
+        let mut held = Vec::new();
+        for _ in 0..DEFAULT_SLOTS {
+            held.push(pool.acquire_blocking(&k).await);
+        }
+        assert_eq!(pool.in_flight(&k), DEFAULT_SLOTS);
+        assert!(!pool.has_free(&k), "a full key advertises no free slot");
+
+        // The sixth caller queues instead of failing: it is still pending after a moment.
+        let waiting = pool.acquire_blocking(&k);
+        let pending = tokio::time::timeout(std::time::Duration::from_millis(50), waiting).await;
+        assert!(pending.is_err(), "the sixth request waits for a slot");
+
+        // Releasing one lets it through.
+        let released = held.pop().expect("one permit to release");
+        drop(released);
+        let sixth = tokio::time::timeout(std::time::Duration::from_millis(500), pool.acquire_blocking(&k))
+            .await
+            .expect("the queued request is served as soon as a slot frees");
+        assert_eq!(pool.in_flight(&k), DEFAULT_SLOTS);
+        drop(sixth);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_wait_releases_nothing_and_a_dropped_permit_releases_its_slot() {
+        let pool = SlotPool::new(1);
+        let cancel = CancellationToken::new();
+        let k = key("Key 02");
+        let permit = pool.acquire(&k, &cancel).await.expect("first slot");
+        assert_eq!(pool.in_flight(&k), 1);
+
+        // A waiter that is cancelled before it resolves must not consume a permit…
+        let waiter = pool.acquire(&k, &cancel);
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(20), waiter).await;
+        assert!(cancelled.is_err(), "the waiter is queued");
+        cancel.cancel();
+        let outcome = tokio::time::timeout(std::time::Duration::from_millis(200), pool.acquire(&k, &cancel)).await;
+        assert!(matches!(outcome, Ok(None)), "a cancelled wait returns no permit");
+        assert_eq!(pool.in_flight(&k), 1, "the cancelled wait leaked nothing");
+
+        // …and dropping the held permit gives the slot back.
+        drop(permit);
+        assert_eq!(pool.in_flight(&key("Key 02")), 0);
+        assert!(pool.has_free(&key("Key 02")));
+    }
+
+    #[tokio::test]
+    async fn the_pool_is_per_integration_and_per_label() {
+        let pool = SlotPool::new(1);
+        let _a = pool.acquire_blocking(&SlotKey::new("hms3", "Key 01")).await;
+        // Another label of the same integration, and the same label on another integration, are free.
+        assert!(pool.has_free(&SlotKey::new("hms3", "Key 02")));
+        assert!(pool.has_free(&SlotKey::new("numes", "Key 01")));
+        assert!(!pool.has_free(&SlotKey::new("hms3", "Key 01")));
+    }
+
+    // ---- quota ---------------------------------------------------------------------------------
+
+    #[test]
+    fn quota_headers_are_read_from_the_models_response() {
+        let quota = quota_from_response(&response(
+            200,
+            &[
+                ("x-quota-limit", "500000000"),
+                ("x-quota-used", "480000000"),
+                ("x-quota-remaining", "20000000"),
+                ("x-quota-reset", "1793491200"),
+            ],
+        ))
+        .expect("the headers are the whole point");
+        assert_eq!(quota.remaining, 20_000_000.0);
+        assert_eq!(quota.limit, Some(500_000_000.0));
+        assert_eq!(quota.resets_at, Some(1_793_491_200_000.0), "epoch seconds become milliseconds");
+        assert!(!quota.exhausted());
+
+        // Remaining can be derived when only the limit and the usage are sent.
+        let derived = quota_from_response(&response(200, &[("x-quota-limit", "100"), ("x-quota-used", "90")])).unwrap();
+        assert_eq!(derived.remaining, 10.0);
+        assert_eq!(derived.resets_at, None);
+
+        // A failure is "unknown", not zero: the turn must not be failed over a probe.
+        assert!(quota_from_response(&response(503, &[("x-quota-remaining", "0")])).is_none());
+        assert!(quota_from_response(&response(200, &[])).is_none());
+        // A hostile value is ignored rather than poisoning a comparison.
+        assert!(quota_from_response(&response(200, &[("x-quota-remaining", "NaN")])).is_none());
+    }
+
+    #[test]
+    fn a_reset_header_in_rfc3339_is_understood_too() {
+        let at = reset_instant("2026-11-28T00:00:00Z").expect("an ISO timestamp");
+        assert_eq!(at, 1_795_824_000_000.0);
+        assert_eq!(reset_instant("not a date"), None);
+        assert_eq!(reset_instant("0"), None);
+    }
+
+    #[test]
+    fn exhaustion_is_relative_to_the_allowance_with_an_absolute_floor() {
+        let big = CredentialQuota { remaining: 4_000_000.0, limit: Some(500_000_000.0), resets_at: None, source: "t".into() };
+        assert!(big.exhausted(), "4M of 500M is below 2% (10M)");
+        assert_eq!(big.low_water(), 10_000_000.0);
+
+        let small = CredentialQuota { remaining: 4_000_000.0, limit: Some(10_000_000.0), resets_at: None, source: "t".into() };
+        assert!(!small.exhausted(), "2% of 10M is 200k, so the 1M floor applies");
+        assert_eq!(small.low_water(), 1_000_000.0);
+
+        let unknown_limit = CredentialQuota { remaining: 500_000.0, limit: None, resets_at: None, source: "t".into() };
+        assert!(unknown_limit.exhausted());
+    }
+
+    #[test]
+    fn the_cache_holds_a_reading_for_its_ttl_and_retries_a_failure_sooner() {
+        let cache = QuotaCache::default();
+        let key = key("Key 03");
+        let now = 1_000_000.0;
+        assert!(cache.needs_refresh(&key, now), "nothing read yet");
+        assert_eq!(cache.remaining(&key, now), None);
+
+        let quota = CredentialQuota { remaining: 7.0, limit: Some(10.0), resets_at: None, source: "t".into() };
+        cache.record(key.clone(), Some(quota.clone()), now);
+        assert_eq!(cache.remaining(&key, now + 59_000.0), Some(7.0));
+        assert!(!cache.needs_refresh(&key, now + 59_000.0));
+        assert_eq!(cache.remaining(&key, now + 61_000.0), None, "stale readings are not acted on");
+        assert!(cache.needs_refresh(&key, now + 61_000.0));
+
+        // A failed probe records "unknown", retried after the short window rather than the full TTL.
+        let failed_at = now + 120_000.0;
+        cache.record(key.clone(), None, failed_at);
+        assert!(!cache.needs_refresh(&key, failed_at + 5_000.0));
+        assert!(cache.needs_refresh(&key, failed_at + 20_000.0));
+        assert_eq!(cache.remaining(&key, failed_at + 5_000.0), None, "a failure is unknown, never zero");
+    }
+
+    // ---- choosing ------------------------------------------------------------------------------
+
+    fn schedule(entries: Vec<ScheduleEntry>) -> Schedule {
+        Schedule::new(entries)
+    }
+
+    #[test]
+    fn a_healthy_current_key_with_headroom_and_a_slot_is_kept() {
+        let plan = schedule(vec![
+            ScheduleEntry::new("Key 15").with_quota(400_000_000.0, Some(500_000_000.0)),
+            ScheduleEntry::new("Key 01").with_quota(490_000_000.0, Some(500_000_000.0)),
+        ]);
+        let choice = plan.choose(Some("Key 15")).expect("a choice");
+        assert!(choice.sticky, "stickiness keeps prompt caching and per-chat continuity");
+        assert_eq!(choice.entry.label, "Key 15");
+    }
+
+    #[test]
+    fn an_exhausted_current_key_moves_to_the_key_with_the_most_remaining() {
+        let plan = schedule(vec![
+            ScheduleEntry::new("Key 15").with_quota(2_000_000.0, Some(500_000_000.0)),
+            ScheduleEntry::new("Key 01").with_quota(300_000_000.0, Some(500_000_000.0)),
+            ScheduleEntry::new("Key 02").with_quota(450_000_000.0, Some(500_000_000.0)),
+        ]);
+        let choice = plan.choose(Some("Key 15")).expect("a choice");
+        assert!(!choice.sticky);
+        assert_eq!(choice.why, AccountReason::Quota);
+        assert_eq!(choice.entry.label, "Key 02", "the most remaining quota wins");
+    }
+
+    #[test]
+    fn a_current_key_with_no_free_slot_moves_and_a_cooling_key_moves() {
+        let plan = schedule(vec![
+            ScheduleEntry::new("Key 15").with_quota(400_000_000.0, None).with_slot(false),
+            ScheduleEntry::new("Key 01").with_quota(100_000_000.0, None),
+        ]);
+        let choice = plan.choose(Some("Key 15")).unwrap();
+        assert_eq!((choice.entry.label.as_str(), choice.why), ("Key 01", AccountReason::NoSlot));
+
+        let plan = schedule(vec![
+            ScheduleEntry::new("Key 15").with_quota(400_000_000.0, None).with_available(false),
+            ScheduleEntry::new("Key 01"),
+        ]);
+        let choice = plan.choose(Some("Key 15")).unwrap();
+        assert_eq!((choice.entry.label.as_str(), choice.why), ("Key 01", AccountReason::Cooldown));
+    }
+
+    #[test]
+    fn an_unknown_quota_is_not_exhausted_and_ranks_below_a_known_one() {
+        let plan = schedule(vec![
+            ScheduleEntry::new("Key 15").with_quota(3_000_000.0, Some(500_000_000.0)),
+            ScheduleEntry::new("Key 01"),
+        ]);
+        // Key 01's quota could not be read: it is a candidate, not a dead key.
+        let choice = plan.choose(Some("Key 15")).unwrap();
+        assert_eq!(choice.entry.label, "Key 01");
+        assert!(!choice.entry.exhausted());
+
+        // But a key with a known allowance outranks an unknown one.
+        let plan = schedule(vec![ScheduleEntry::new("Key 01"), ScheduleEntry::new("Key 02").with_quota(50_000_000.0, None)]);
+        assert_eq!(plan.choose(Some("nobody")).unwrap().entry.label, "Key 02");
+    }
+
+    #[test]
+    fn when_nothing_is_usable_the_current_key_is_kept_so_the_request_queues() {
+        let plan = schedule(vec![
+            ScheduleEntry::new("Key 15").with_slot(false).with_quota(400_000_000.0, None),
+            ScheduleEntry::new("Key 01").with_slot(false),
+        ]);
+        assert!(plan.choose(Some("Key 15")).is_none(), "no free slot anywhere: wait for one");
+
+        let exhausted = schedule(vec![
+            ScheduleEntry::new("Key 15").with_quota(0.0, Some(500_000_000.0)),
+            ScheduleEntry::new("Key 01").with_quota(1.0, Some(500_000_000.0)),
+        ]);
+        assert!(exhausted.choose(Some("Key 15")).is_none(), "every key is spent: keep the turn where it is");
+
+        // A keyless provider has no labels at all.
+        assert!(schedule(vec![]).choose(None).is_none());
+    }
+
+    // ---- planning ------------------------------------------------------------------------------
+
+    struct CountingSource {
+        calls: AtomicUsize,
+        quota: Option<CredentialQuota>,
+    }
+
+    #[async_trait]
+    impl CredentialQuotaSource for CountingSource {
+        async fn probe(&self, _probe: &QuotaProbe) -> Option<CredentialQuota> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.quota.clone()
+        }
+    }
+
+    fn credential(integration: &str, label: &str) -> Credential {
+        Credential {
+            id: format!("{integration}-{label}"),
+            integration_id: integration.into(),
+            label: label.into(),
+            value: CredentialValue::key("sk-test"),
+            active: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn planning_marks_health_slots_and_quota_and_probes_in_the_background() {
+        let scheduler = Scheduler::with_pool(SlotPool::new(5));
+        let source = Arc::new(CountingSource {
+            calls: AtomicUsize::new(0),
+            quota: Some(CredentialQuota { remaining: 12.0, limit: Some(100.0), resets_at: None, source: "test".into() }),
+        });
+        scheduler.set_source(source.clone());
+
+        let credentials = [credential("hms3", "Key 01"), credential("hms3", "Key 02")];
+        let mut health = health::Health::default();
+        health.record_failure(health::Key::new("hms3", Some("Key 02".into()), "m1"), health::State::RateLimited, "provider.rate-limit", 9_000.0, 1_000.0);
+
+        // Key 01 is busy, so only Key 02 could take a new request — and it is cooling down.
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            held.push(scheduler.pool().acquire_blocking(&SlotKey::new("hms3", "Key 01")).await);
+        }
+        let plan = scheduler.plan(
+            PlanRequest {
+                integration_id: "hms3",
+                provider_id: "hms3",
+                model_id: "m1",
+                base_url: Some("https://example.test/v1"),
+                credentials: &credentials,
+                health: &health,
+                labels: vec!["Key 01".into(), "Key 02".into()],
+            },
+            5_000.0,
+        );
+        assert_eq!(plan.entries.len(), 2);
+        assert!(!plan.entries[0].has_slot, "Key 01 is at its limit");
+        assert!(plan.entries[1].available == false, "Key 02 is cooling down");
+        assert_eq!(plan.entries[0].remaining, None, "nothing has been read yet");
+
+        // The probe runs in the background; give it a moment, then the reading is there. Both keys
+        // were stale, so both were probed — once each, not once per label per call.
+        for _ in 0..100 {
+            if plan_fresh(&scheduler, "Key 01") && plan_fresh(&scheduler, "Key 02") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(plan_fresh(&scheduler, "Key 01"), "the background probe recorded a reading");
+        assert!(plan_fresh(&scheduler, "Key 02"), "the cooling key's quota is read too");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 2, "each key is probed once per turn");
+
+        // A second plan inside the TTL reuses the reading instead of probing again.
+        let plan = scheduler.plan(
+            PlanRequest {
+                integration_id: "hms3",
+                provider_id: "hms3",
+                model_id: "m1",
+                base_url: Some("https://example.test/v1"),
+                credentials: &credentials,
+                health: &health,
+                labels: vec!["Key 01".into()],
+            },
+            5_000.0,
+        );
+        assert_eq!(plan.entries[0].remaining, Some(12.0));
+        assert_eq!(source.calls.load(Ordering::SeqCst), 2, "a fresh reading is not re-probed");
+        drop(held);
+    }
+
+    fn plan_fresh(scheduler: &Scheduler, label: &str) -> bool {
+        scheduler.cache().remaining(&SlotKey::new("hms3", label), 5_000.0).is_some()
+    }
+
+    #[tokio::test]
+    async fn a_provider_without_a_base_url_or_a_key_is_never_probed() {
+        let scheduler = Scheduler::with_pool(SlotPool::new(5));
+        let source = Arc::new(CountingSource { calls: AtomicUsize::new(0), quota: None });
+        scheduler.set_source(source.clone());
+        // An OAuth credential has no key to send to a models endpoint.
+        let oauth = Credential {
+            id: "x".into(),
+            integration_id: "hms3".into(),
+            label: "Key 01".into(),
+            value: CredentialValue::Oauth { method_id: "m".into(), refresh: String::new(), access: "a".into(), expires: 0, metadata: None },
+            active: None,
+        };
+        let health = health::Health::default();
+        scheduler.plan(
+            PlanRequest {
+                integration_id: "hms3",
+                provider_id: "hms3",
+                model_id: "m1",
+                base_url: Some("https://example.test/v1"),
+                credentials: &[oauth],
+                health: &health,
+                labels: vec!["Key 01".into()],
+            },
+            5_000.0,
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_models_endpoint_probe_sends_the_key_and_the_accepted_user_agent() {
+        // The transport is injectable, so this test needs no network: it asserts on the request the
+        // probe would send and on the headers it reads back.
+        struct Fixed;
+        #[async_trait]
+        impl Http for Fixed {
+            async fn get(&self, url: &str, headers: &[(String, String)]) -> Result<Response, String> {
+                assert_eq!(url, "https://example.test/v1/models");
+                assert!(headers.iter().any(|(k, v)| k == "authorization" && v == "Bearer sk-test"));
+                assert!(headers.iter().any(|(k, v)| k == "user-agent" && v == QUOTA_USER_AGENT), "the edge 403s the default agent");
+                Ok(Response {
+                    status: 200,
+                    body: json!({"data": []}).to_string(),
+                    headers: vec![
+                        ("x-quota-limit".into(), "500000000".into()),
+                        ("x-quota-remaining".into(), "123".into()),
+                    ],
+                })
+            }
+        }
+        let source = ModelsEndpointQuota::new(Arc::new(Fixed));
+        let quota = futures::executor::block_on(source.probe(&QuotaProbe {
+            integration_id: "hms3".into(),
+            label: "Key 01".into(),
+            base_url: "https://example.test/v1/".into(),
+            api_key: "sk-test".into(),
+        }))
+        .expect("a quota");
+        assert_eq!(quota.remaining, 123.0);
+    }
+}

@@ -253,6 +253,7 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
             model: loaded.resolved.model_ref(),
             provider_metadata_key: "mock".into(),
             account: None,
+            slots: None,
             cost: vec![],
             request,
             tool_choice_none: false,

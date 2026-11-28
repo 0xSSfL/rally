@@ -59,6 +59,7 @@ pub mod restart;
 pub mod retry;
 pub mod router;
 pub mod runner;
+pub mod scheduler;
 pub mod automation;
 pub mod services;
 pub mod session;
