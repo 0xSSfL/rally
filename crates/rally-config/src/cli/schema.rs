@@ -236,6 +236,10 @@ pub static INFO: LazyLock<Spec> = LazyLock::new(|| {
                 // validates it and reports the typo as a transcript warning instead.
                 ("policy", Spec::Str),
                 ("rotate_accounts", Spec::Bool),
+                // Spread a chat across an integration's credentials by remaining quota and free
+                // slots, and keep each key inside its concurrent-request allowance. Its own switch,
+                // independent of `enabled`: it is a pre-emptive mechanism, not a failover.
+                ("account_scheduler", Spec::Bool),
                 // Cooldowns are milliseconds; `0` is valid and means "no cooldown".
                 ("cooldown_ms", Spec::Finite(Some(0.0), None)),
                 ("max_cooldown_ms", Spec::Finite(Some(0.0), None)),

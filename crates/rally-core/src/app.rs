@@ -43,6 +43,9 @@ pub struct App {
     pub project_activity: crate::project::Activity,
     /// MCP connections shared across this process's Locations (`McpPool`, servers with `pool: true`).
     pub mcp_pool: rally_mcp::McpPool,
+    /// Per-credential slots and quota readings (`router.account_scheduler`). One per process, so the
+    /// five-slot limit holds across every session and every request, not per turn.
+    pub scheduler: Arc<crate::scheduler::Scheduler>,
 }
 
 /// Moves a session to an absolute directory; the error is the move's failure message.
@@ -168,6 +171,7 @@ impl App {
             session_mover: OnceLock::new(),
             project_activity: Default::default(),
             mcp_pool: rally_mcp::McpPool::new(),
+            scheduler: crate::scheduler::Scheduler::new(),
         })
     }
 

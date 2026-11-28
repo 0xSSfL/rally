@@ -350,6 +350,7 @@ fn router_failover_keys_survive_decoding_and_updates() {
     "on": ["rate_limit", "quota", "auth", "overloaded"],
     "policy": "same_model_first",
     "rotate_accounts": true,
+    "account_scheduler": true,
     "cooldown_ms": 60000,
     "max_cooldown_ms": 900000
   }
@@ -363,6 +364,7 @@ fn router_failover_keys_survive_decoding_and_updates() {
         "on": ["rate_limit", "quota", "auth", "overloaded"],
         "policy": "same_model_first",
         "rotate_accounts": true,
+        "account_scheduler": true,
         "cooldown_ms": 60000,
         "max_cooldown_ms": 900000,
     });
@@ -375,6 +377,7 @@ fn router_failover_keys_survive_decoding_and_updates() {
         "on",
         "policy",
         "rotate_accounts",
+        "account_scheduler",
         "cooldown_ms",
         "max_cooldown_ms",
     ]);
@@ -387,6 +390,7 @@ fn router_failover_keys_survive_decoding_and_updates() {
     assert_eq!(written["router"]["policy"], json!("free_first"));
     // The untouched failover keys are still there after the edit.
     assert_eq!(written["router"]["rotate_accounts"], json!(true));
+    assert_eq!(written["router"]["account_scheduler"], json!(true));
     assert_eq!(written["router"]["cooldown_ms"], json!(60000));
     assert_eq!(written["router"]["max_cooldown_ms"], json!(900000));
     assert_eq!(written["router"]["chain"], json!(["100milionseek/*/deepseek-v4.1-flash-free", "opencode/*"]));

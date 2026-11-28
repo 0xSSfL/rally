@@ -266,6 +266,10 @@ pub struct Config {
     pub policy: Policy,
     /// Emit the current model on the provider's other credential labels even with no chain.
     pub rotate_accounts: bool,
+    /// Spread a chat across an integration's credentials by quota and free slots, and keep each key
+    /// inside its concurrent-request allowance. Independent of `enabled`: it is its own switch, and
+    /// it works whether or not the reactive failover router is armed.
+    pub account_scheduler: bool,
     /// Base cooldown for a failed candidate, doubled per consecutive failure.
     pub cooldown_ms: f64,
     /// Upper bound for that exponential backoff.
@@ -288,6 +292,7 @@ impl Default for Config {
             on: DEFAULT_ON.to_vec(),
             policy: Policy::default(),
             rotate_accounts: false,
+            account_scheduler: false,
             cooldown_ms: DEFAULT_COOLDOWN_MS,
             max_cooldown_ms: DEFAULT_MAX_COOLDOWN_MS,
             policy_error: None,
@@ -329,9 +334,10 @@ impl Config {
         };
         let (policy, policy_error) = decode_policy(object.get("policy"));
         let rotate_accounts = object.get("rotate_accounts").and_then(Value::as_bool).unwrap_or(false);
+        let account_scheduler = object.get("account_scheduler").and_then(Value::as_bool).unwrap_or(false);
         let cooldown_ms = milliseconds(object.get("cooldown_ms")).unwrap_or(DEFAULT_COOLDOWN_MS);
         let max_cooldown_ms = milliseconds(object.get("max_cooldown_ms")).unwrap_or(DEFAULT_MAX_COOLDOWN_MS);
-        Config { enabled, chain, on, policy, rotate_accounts, cooldown_ms, max_cooldown_ms, policy_error }
+        Config { enabled, chain, on, policy, rotate_accounts, account_scheduler, cooldown_ms, max_cooldown_ms, policy_error }
     }
 
     /// Load `router` from the global `cli.json` (and `OPENCODE_CLI_CONFIG_CONTENT`).
@@ -454,6 +460,14 @@ impl Router {
         self.current_account.as_deref()
     }
 
+    /// Whether the quota-aware account scheduler is armed (`router.account_scheduler`).
+    ///
+    /// Deliberately not part of [`Config::is_active`]: the scheduler is a pre-emptive mechanism that
+    /// works without the reactive failover router, and turning failover off must not disable it.
+    pub fn account_scheduler(&self) -> bool {
+        self.config.account_scheduler
+    }
+
     /// Record the turn's starting model. No-op once a switch has happened or when disabled.
     pub fn set_model(&mut self, model: ModelRef) {
         if self.config.is_active() && self.model.is_none() {
@@ -562,6 +576,40 @@ impl Router {
         self.model.clone().unwrap_or_else(|| ModelRef { provider_id: String::new(), id: String::new(), variant: None })
     }
 
+    /// Turn start, account dimension: which credential of the current model's integration should
+    /// serve. `None` means "keep the current key" — no schedule, no alternative, or nothing free.
+    ///
+    /// Separate from [`Router::preflight`] on purpose: preflight answers "should the *model* change"
+    /// and is gated on `router.enabled`, while this answers "which *key*" and is gated on
+    /// `router.account_scheduler`. A user who turns failover off still gets the key scheduler.
+    ///
+    /// The model is never changed here: only the credential label, and only within the integration
+    /// the current model already belongs to. That keeps prompt caching warm on a move (the same
+    /// model, the same provider) and keeps this mechanism orthogonal to model failover.
+    #[must_use]
+    pub fn schedule_account(&mut self, current: &ModelRef, arena: &Arena<'_>) -> Option<Target> {
+        if !self.config.account_scheduler {
+            return None;
+        }
+        let schedule = arena.schedule?;
+        let current_account = arena
+            .current_account
+            .map(str::to_string)
+            .or_else(|| arena.selected_label(&current.provider_id));
+        let choice = schedule.choose(current_account.as_deref())?;
+        if choice.sticky {
+            // Remember which key is serving, so a failure is charged to the same registry entry.
+            self.current_account = Some(choice.entry.label.clone());
+            return None;
+        }
+        self.current_account = Some(choice.entry.label.clone());
+        Some(Target {
+            provider_id: current.provider_id.clone(),
+            credential_label: Some(choice.entry.label.clone()),
+            model_id: current.id.clone(),
+        })
+    }
+
     /// The original error, annotated when the whole candidate list was tried.
     #[must_use]
     pub fn exhausted(&self, error: &SessionError, reason: Reason) -> SessionError {
@@ -589,6 +637,10 @@ pub struct Arena<'a> {
     pub now_ms: f64,
     /// The account label the current model is running as, when known.
     pub current_account: Option<&'a str>,
+    /// The quota-aware account schedule for the current model's integration, when the
+    /// [`crate::scheduler`] is armed and the caller built one. `None` keeps every decision on health
+    /// alone, which is the behaviour before the scheduler existed.
+    pub schedule: Option<&'a crate::scheduler::Schedule>,
 }
 
 /// True when every cost entry's input price is zero — exactly `registry.rs`' `is_free`.
@@ -1043,7 +1095,7 @@ mod tests {
         let catalog = models(&[("a", &["m1"])]);
         let accounts: [Credential; 0] = [];
         let health = health::Health::default();
-        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
 
         // An active config with no chain and no rotation: exactly the default.
         let config = Config::from_value(None);
@@ -1055,7 +1107,7 @@ mod tests {
 
         // Every candidate already tried: also nothing new to try.
         let catalog = models(&[("a", &["m1"]), ("b", &["m2"])]);
-        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
         let mut router = Router::new(Config::from_value(None));
         router.set_model(ref_of("a", "m1"));
         assert_eq!(router.on_failure_with(Reason::RateLimit, &arena), Switch::To(Target::parse("b/m2").unwrap()));
@@ -1075,7 +1127,7 @@ mod tests {
         let accounts: [Credential; 0] = [];
         let mut health = health::Health::default();
         cooling(&mut health, health::Key::new("a", None, "m1"), 120_000.0);
-        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
 
         let mut router = Router::new(Config::from_value(None));
         assert!(router.is_active(), "the default is active; that is exactly why this must not switch");
@@ -1297,7 +1349,7 @@ mod tests {
         let catalog = models(&[("p", &["m1"])]);
         let accounts = [credential("p", "second", false), credential("p", "personal", true)];
         let health = health::Health::default();
-        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
         let config = config(true, &["p/*/*"], &["rate_limit"]);
 
         let ranked = arena.rank(&ref_of("other", "m0"), &config);
@@ -1311,7 +1363,7 @@ mod tests {
         let catalog = catalog(&[("a", vec![("m1", 10.0, 10.0)]), ("b", vec![("m2", 0.0, 0.0)])]);
         let accounts: [Credential; 0] = [];
         let health = health::Health::default();
-        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
 
         let mut config = config(true, &["a/m1"], &["rate_limit"]);
         config.policy = Policy::Cheapest;
@@ -1325,7 +1377,7 @@ mod tests {
         let catalog = models(&[("a", &["m1"]), ("b", &["m9"]), ("c", &["m1"])]);
         let accounts: [Credential; 0] = [];
         let health = health::Health::default();
-        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
 
         let config = config(true, &[], &["rate_limit"]);
         let ranked = arena.rank(&ref_of("a", "m1"), &config);
@@ -1338,7 +1390,7 @@ mod tests {
         let catalog = catalog(&[("a", vec![("m1", 5.0, 5.0)]), ("b", vec![("m2", 0.0, 0.0)]), ("c", vec![("m3", 1.0, 1.0)])]);
         let accounts: [Credential; 0] = [];
         let health = health::Health::default();
-        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
 
         let mut config = config(true, &[], &["rate_limit"]);
         config.policy = Policy::FreeFirst;
@@ -1358,7 +1410,7 @@ mod tests {
         ]);
         let accounts: [Credential; 0] = [];
         let health = health::Health::default();
-        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
 
         let mut config = config(true, &[], &["rate_limit"]);
         config.policy = Policy::Cheapest;
@@ -1376,7 +1428,7 @@ mod tests {
             credential("other", "one", true),
         ];
         let health = health::Health::default();
-        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: Some("one") };
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: Some("one"), schedule: None };
 
         let mut config = config(true, &[], &["rate_limit"]);
         config.rotate_accounts = true;
@@ -1399,7 +1451,7 @@ mod tests {
         let accounts: [Credential; 0] = [];
         let mut health = health::Health::default();
         cooling(&mut health, health::Key::new("b", None, "m2"), 300_000.0);
-        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
 
         let config = config(true, &[], &["rate_limit"]);
         let ranked = arena.rank(&ref_of("user", "m0"), &config);
@@ -1413,7 +1465,7 @@ mod tests {
         let accounts: [Credential; 0] = [];
         let mut health = health::Health::default();
         cooling(&mut health, health::Key::new("a", None, "m1"), 120_000.0);
-        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
 
         let mut router = Router::new(config(true, &["b/m2"], &["rate_limit"]));
         let switched = router.preflight(&ref_of("a", "m1"), &arena).expect("a cooling model must move");
@@ -1439,6 +1491,7 @@ mod tests {
             health: &health,
             now_ms: NOW,
             current_account: Some("personal"),
+            schedule: None,
         };
 
         let mut router = Router::new(config(true, &["a/*/m1"], &["rate_limit"]));
@@ -1472,7 +1525,7 @@ mod tests {
             NOW - 1_000.0,
             NOW - 60_000.0,
         );
-        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
 
         let mut router = Router::new(config(true, &["b/m2"], &["rate_limit"]));
         assert_eq!(router.preflight(&ref_of("a", "m1"), &arena), None);
@@ -1484,7 +1537,7 @@ mod tests {
         let catalog = models(&[("a", &["m1"]), ("b", &["m2"]), ("c", &["m3"])]);
         let accounts: [Credential; 0] = [];
         let health = health::Health::default();
-        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None };
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
 
         let mut router = Router::new(config(true, &["b/m2", "c/m3"], &["rate_limit", "auth"]));
         router.set_model(ref_of("a", "m1"));
@@ -1597,6 +1650,148 @@ mod tests {
         }
         assert!(Policy::from_str("CHEAPEST").is_err());
         assert!(Policy::from_str("same-modelfirst").is_err());
+    }
+
+    #[test]
+    fn the_account_scheduler_is_off_by_default_and_its_own_switch() {
+        let defaults = Config::from_value(Some(&serde_json::json!({"enabled": true})));
+        assert!(!defaults.account_scheduler, "an existing user sees no change");
+        assert!(!Config::default().account_scheduler);
+
+        let on = Config::from_value(Some(&serde_json::json!({"enabled": true, "account_scheduler": true})));
+        assert!(on.account_scheduler);
+
+        // Turning failover off must not turn the scheduler off: it is a pre-emptive mechanism, and
+        // `enabled: false` is the failover opt-out. `is_active` must not gate it.
+        let both = Config::from_value(Some(&serde_json::json!({"enabled": false, "account_scheduler": true})));
+        assert!(!both.is_active(), "the reactive router is disarmed");
+        assert!(both.account_scheduler, "the scheduler is still armed");
+        let router = Router::new(both);
+        assert!(router.account_scheduler());
+    }
+
+    fn plan(entries: Vec<crate::scheduler::ScheduleEntry>) -> crate::scheduler::Schedule {
+        crate::scheduler::Schedule::new(entries)
+    }
+
+    #[test]
+    fn schedule_account_keeps_the_current_key_while_it_has_room() {
+        let catalog = models(&[("p", &["m1"])]);
+        let accounts = [credential("p", "one", true), credential("p", "two", false)];
+        let health = health::Health::default();
+        let schedule = plan(vec![
+            crate::scheduler::ScheduleEntry::new("one").with_quota(400_000_000.0, Some(500_000_000.0)),
+            crate::scheduler::ScheduleEntry::new("two").with_quota(490_000_000.0, Some(500_000_000.0)),
+        ]);
+        let arena = Arena {
+            catalog: &catalog,
+            accounts: &accounts,
+            health: &health,
+            now_ms: NOW,
+            current_account: Some("one"),
+            schedule: Some(&schedule),
+        };
+
+        let mut config = config(false, &[], &["rate_limit"]);
+        config.account_scheduler = true;
+        let mut router = Router::new(config);
+        // Sticky: no target, the model and the label stay put.
+        assert!(router.schedule_account(&ref_of("p", "m1"), &arena).is_none());
+        assert_eq!(router.current_account(), Some("one"), "the serving key is remembered");
+    }
+
+    #[test]
+    fn schedule_account_moves_to_the_freest_key_and_never_changes_the_model() {
+        let catalog = models(&[("p", &["m1"])]);
+        let accounts = [credential("p", "one", true), credential("p", "two", false), credential("p", "three", false)];
+        let health = health::Health::default();
+        let schedule = plan(vec![
+            crate::scheduler::ScheduleEntry::new("one").with_quota(1_000.0, Some(500_000_000.0)),
+            crate::scheduler::ScheduleEntry::new("two").with_quota(300_000_000.0, Some(500_000_000.0)),
+            crate::scheduler::ScheduleEntry::new("three").with_quota(450_000_000.0, Some(500_000_000.0)),
+        ]);
+        let arena = Arena {
+            catalog: &catalog,
+            accounts: &accounts,
+            health: &health,
+            now_ms: NOW,
+            current_account: Some("one"),
+            schedule: Some(&schedule),
+        };
+
+        let mut config = config(false, &[], &["rate_limit"]);
+        config.account_scheduler = true;
+        let mut router = Router::new(config);
+        let target = router.schedule_account(&ref_of("p", "m1"), &arena).expect("the spent key must move");
+        assert_eq!(target.credential_label.as_deref(), Some("three"), "the most remaining quota of the free keys");
+        assert_eq!((target.provider_id.as_str(), target.model_id.as_str()), ("p", "m1"), "same model, same provider");
+        assert_eq!(router.current_account(), Some("three"));
+        assert!(router.model().is_none(), "the account scheduler never sets a model override");
+    }
+
+    #[test]
+    fn schedule_account_does_nothing_when_disarmed_or_unscheduled() {
+        let catalog = models(&[("p", &["m1"])]);
+        let accounts = [credential("p", "one", true), credential("p", "two", false)];
+        let health = health::Health::default();
+        let schedule = plan(vec![
+            crate::scheduler::ScheduleEntry::new("one").with_quota(0.0, Some(500_000_000.0)),
+            crate::scheduler::ScheduleEntry::new("two").with_quota(400_000_000.0, None),
+        ]);
+
+        // Disarmed: even a plan that says "move" is ignored.
+        let arena = Arena {
+            catalog: &catalog,
+            accounts: &accounts,
+            health: &health,
+            now_ms: NOW,
+            current_account: Some("one"),
+            schedule: Some(&schedule),
+        };
+        let mut router = Router::new(config(true, &[], &["rate_limit"]));
+        assert!(router.schedule_account(&ref_of("p", "m1"), &arena).is_none());
+        assert_eq!(router.current_account(), None, "a disarmed scheduler remembers nothing");
+
+        // Armed but with no schedule (a keyless provider, or an unbuilt plan): unchanged.
+        let arena = Arena {
+            catalog: &catalog,
+            accounts: &accounts,
+            health: &health,
+            now_ms: NOW,
+            current_account: Some("one"),
+            schedule: None,
+        };
+        let mut config = config(true, &[], &["rate_limit"]);
+        config.account_scheduler = true;
+        let mut router = Router::new(config);
+        assert!(router.schedule_account(&ref_of("p", "m1"), &arena).is_none());
+    }
+
+    #[test]
+    fn schedule_account_without_a_known_current_key_picks_the_best_one() {
+        // The session never chose a key (a fresh session on a provider whose selected label was
+        // removed): the best free key is a better answer than an unknown one.
+        let catalog = models(&[("p", &["m1"])]);
+        let accounts = [credential("p", "one", true), credential("p", "two", false)];
+        let health = health::Health::default();
+        let schedule = plan(vec![
+            crate::scheduler::ScheduleEntry::new("one").with_quota(100_000_000.0, None),
+            crate::scheduler::ScheduleEntry::new("two").with_quota(200_000_000.0, None),
+        ]);
+        let arena = Arena {
+            catalog: &catalog,
+            accounts: &accounts,
+            health: &health,
+            now_ms: NOW,
+            current_account: None,
+            schedule: Some(&schedule),
+        };
+        let mut config = config(true, &[], &["rate_limit"]);
+        config.account_scheduler = true;
+        let mut router = Router::new(config);
+        // `selected_label` names `one` (the active credential), which has headroom: it is kept.
+        assert!(router.schedule_account(&ref_of("p", "m1"), &arena).is_none());
+        assert_eq!(router.current_account(), Some("one"));
     }
 }
 

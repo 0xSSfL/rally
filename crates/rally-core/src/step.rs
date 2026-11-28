@@ -82,6 +82,9 @@ pub struct Input<'a> {
     pub provider_metadata_key: String,
     /// The credential label about to serve this attempt, when known (stamped on the assistant message).
     pub account: Option<String>,
+    /// The per-credential slot to hold while this attempt's request is in flight. `None` (the default
+    /// for every caller that does not arm the account scheduler) leaves the request unlimited.
+    pub slots: Option<crate::scheduler::SlotRequest>,
     pub cost: Vec<Cost>,
     pub request: LLMRequest,
     pub tool_choice_none: bool,
@@ -221,6 +224,18 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     crate::yields::reached(&input.session_id);
     let stream_result: Result<(), AIError> = async {
         let options = rally_ai::StreamOptions { http: input.http_hook.clone(), web_socket: input.web_socket.clone() };
+        // The credential's slot is taken here and released by its guard when this block ends — on
+        // success, on error, and on cancellation (a dropped future drops the guard). Holding it around
+        // the whole stream, not the whole step, is what keeps it "one in-flight request" rather than
+        // "one request plus everything the model's tools then do".
+        let _slot = match &input.slots {
+            Some(slots) => match slots.acquire(stream_cancel.clone()).await {
+                Some(permit) => Some(permit),
+                // Cancelled while queued: the step is over, and the caller reads this as an interruption.
+                None => return Err(AIError::unknown_provider("Request cancelled while waiting for a credential slot")),
+            },
+            None => None,
+        };
         let mut stream = input.client.stream_opts(input.request.clone(), stream_cancel.clone(), options).await?;
         loop {
             // Events of a read that already arrived are handled without yielding; only a wait for more provider

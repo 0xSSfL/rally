@@ -136,6 +136,32 @@ resets, and the switch is announced in the transcript as a synthetic event. It d
 poll providers for remaining quota: most expose no such endpoint, and the only real
 source today is OpenCode Console via `usage_limits.rs`.
 
+### Per-credential scheduler (slots + quota)
+
+`crates/rally-core/src/scheduler.rs`, opt-in through `router.account_scheduler` in
+`cli.json` — **independent of `router.enabled`**, because it is pre-emptive rather
+than reactive. Two mechanisms:
+
+- **Slot pool.** At most `DEFAULT_SLOTS` (5) requests in flight per credential,
+  keyed by `(integration_id, label)`. A sixth request waits instead of being sent and
+  getting a `429`. The permit is taken inside `step::attempt` around the HTTP stream
+  and released by its guard on success, error and cancellation, so it counts
+  in-flight *requests*, not steps. The pool lives on `App` (one per process), not a
+  `static`.
+- **Quota-aware sticky chooser.** The session keeps its key while it has headroom and
+  a free slot; otherwise the turn moves to the key with the most remaining quota. It
+  never changes the model, only the label, so prompt caching survives the move.
+  Quota comes from `GET {baseURL}/models` (zero tokens, `User-Agent: curl/8.5.0`,
+  `x-quota-*` headers), cached 60s (15s after a failure) and refreshed in the
+  background — never on the request path. A failed read is "unknown", which is not
+  "exhausted": it must never cost a turn its key.
+
+When the reactive router has nothing to offer, a failed step is handed to the
+scheduler, which moves to another key of the same integration — that is the whole
+recovery when failover is off. Known gap: credential selection is the store's
+`active` row, not per session (`session_v2` has no credential column), so two
+sessions on one integration share a choice. See `docs/phases/67-*.md`.
+
 ### Usage
 
 `crates/rally-core/src/provider_usage.rs` is the single aggregation — provider → model →
