@@ -253,6 +253,13 @@ orchestrator's job. Steps 1–3 here are that verification, run on finished work
    passes review/CI, confirm it landed, then
    `git worktree remove wt/<feature-name>`.
 
+**Installed binary — always after merge.** The binary the human actually runs
+is `~/.local/bin/rally` (the background service is started from there). Once a
+PR has landed, pull `main`, run `cargo build --release -p rally` **from the main
+checkout**, and copy `./target/release/rally` to `~/.local/bin/rally`. Do not
+set `CARGO_TARGET_DIR`; do not leave a stale binary at that path. A worktree
+build is only for validation, never the installed one.
+
 **If the human finds a problem**, the work goes back to the owning subagent in
 the same worktree — not a new branch, not a fresh session. The sequence
 restarts at step 1, and no PR exists until it passes.
