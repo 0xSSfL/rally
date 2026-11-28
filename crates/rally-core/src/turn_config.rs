@@ -25,6 +25,9 @@ use serde_json::Value;
 use rally_ai::credentials::CredentialValue;
 use rally_config::decode::Decode;
 use rally_config::schema::{JsonRecord, Provider};
+// Re-exported so a crate that carries a model over the wire does not have to depend on
+// `rally-schema` just to name the type it already receives from this module.
+pub use rally_schema::types::ModelRef;
 
 /// How long a supplied credential waits for the turn that asked for it. The driving machine sends
 /// the config immediately before the prompt, so this only has to cover the relay round trip and a
@@ -37,6 +40,10 @@ pub struct Override {
     /// Full provider definitions, for providers this machine may not have. Used as a turn-local
     /// catalog overlay — never merged into this machine's config and never into the shared catalog.
     pub providers: IndexMap<String, Provider>,
+    /// The model the driver picked. It outranks this machine's session row for this turn only: a
+    /// remote chat's model choice is not persisted here (Phase 54), so the row holds whatever this
+    /// machine last ran rather than what the caller asked for.
+    pub model: Option<ModelRef>,
     pub expires: Instant,
 }
 
@@ -58,6 +65,7 @@ struct Turn {
     looked: bool,
     credentials: IndexMap<String, CredentialValue>,
     providers: IndexMap<String, Provider>,
+    model: Option<ModelRef>,
 }
 
 impl Turn {
@@ -69,6 +77,7 @@ impl Turn {
         if let Some(offer) = take(session) {
             self.credentials = offer.credentials;
             self.providers = offer.providers;
+            self.model = offer.model;
         }
         self.looked = true;
     }
@@ -80,6 +89,7 @@ pub fn install(
     session: &str,
     credentials: IndexMap<String, CredentialValue>,
     providers: IndexMap<String, Provider>,
+    model: Option<ModelRef>,
     ttl: Duration,
 ) {
     let mut pending = PENDING.lock();
@@ -91,7 +101,7 @@ pub fn install(
     // wire: a caller asking for `u64::MAX` seconds must not be able to abort whatever is answering
     // the request. Falling back to the default keeps the offer usable rather than dropping it.
     let expires = now.checked_add(ttl).unwrap_or_else(|| now + DEFAULT_TTL);
-    pending.insert(session.to_string(), Override { credentials, providers, expires });
+    pending.insert(session.to_string(), Override { credentials, providers, model, expires });
 }
 
 /// Take the override for `session`, if one is present and unexpired.
@@ -129,6 +139,7 @@ pub fn begin_turn(session: &str) -> TurnGuard {
         looked: false,
         credentials: IndexMap::new(),
         providers: IndexMap::new(),
+        model: None,
     });
     turn.open += 1;
     TurnGuard { session: session.to_string() }
@@ -156,6 +167,22 @@ pub fn turn_providers(session: &str) -> Option<IndexMap<String, Provider>> {
     let turn = turns.get_mut(session)?;
     turn.look(session);
     (!turn.providers.is_empty()).then(|| turn.providers.clone())
+}
+
+/// The model `session`'s current turn must run, if its driver picked one.
+///
+/// This is the other half of Phase 54: that phase stopped a remote choice from being persisted on
+/// the server's session row, and this carries the choice for the one turn it was made for. `None`
+/// means this machine's own row and configured default decide, which is every locally started turn.
+///
+/// It outranks the session row rather than being filtered by it, so a model this machine cannot
+/// resolve fails as `Unavailable` instead of quietly running some other model the caller never
+/// picked — the silent substitution is the exact bug this exists to remove.
+pub fn turn_model(session: &str) -> Option<ModelRef> {
+    let mut turns = TURNS.lock();
+    let turn = turns.get_mut(session)?;
+    turn.look(session);
+    turn.model.clone()
 }
 
 /// Ends a turn's hold on its offer (see [`begin_turn`]).
@@ -328,7 +355,7 @@ mod tests {
     #[test]
     fn an_installed_override_is_taken_once() {
         let session = "ses_turn_config_once";
-        install(session, credential("sk-once"), no_providers(), DEFAULT_TTL);
+        install(session, credential("sk-once"), no_providers(), None, DEFAULT_TTL);
 
         let taken = take(session).expect("the offer is there");
         assert!(matches!(taken.credentials.get("hms1"), Some(CredentialValue::Key { key, .. }) if key == "sk-once"));
@@ -340,7 +367,7 @@ mod tests {
     fn an_expired_override_is_not_taken() {
         let session = "ses_turn_config_expired";
         // `Duration::ZERO` expires the offer the instant it is installed, without moving the clock.
-        install(session, credential("sk-expired"), no_providers(), Duration::ZERO);
+        install(session, credential("sk-expired"), no_providers(), None, Duration::ZERO);
 
         assert!(take(session).is_none(), "a stale credential must never be used");
         assert!(!pending(session), "and it is dropped, not left to expire again");
@@ -352,7 +379,7 @@ mod tests {
         // `Duration::MAX` is a legal `Duration` but `Instant::now() + Duration::MAX` is not: the add
         // panics, and this runs inside the responder that answers a peer. The offer must survive the
         // bad number as a normal default-length one.
-        install(session, credential("sk-overflow"), no_providers(), Duration::MAX);
+        install(session, credential("sk-overflow"), no_providers(), None, Duration::MAX);
 
         assert!(pending(session), "an unusable ttl must not silently discard the credential");
         assert!(take(session).is_some());
@@ -361,7 +388,7 @@ mod tests {
     #[test]
     fn forget_clears_a_live_override() {
         let session = "ses_turn_config_forget";
-        install(session, credential("sk-forget"), no_providers(), DEFAULT_TTL);
+        install(session, credential("sk-forget"), no_providers(), None, DEFAULT_TTL);
         assert!(pending(session));
 
         forget(session);
@@ -372,7 +399,7 @@ mod tests {
     #[test]
     fn every_resolution_of_one_turn_uses_the_supplied_credential() {
         let session = "ses_turn_config_turn";
-        install(session, credential("sk-turn"), no_providers(), DEFAULT_TTL);
+        install(session, credential("sk-turn"), no_providers(), None, DEFAULT_TTL);
 
         {
             let _turn = begin_turn(session);
@@ -390,7 +417,7 @@ mod tests {
     #[test]
     fn a_turn_that_never_resolves_leaves_the_offer_for_the_real_prompt() {
         let session = "ses_turn_config_control";
-        install(session, credential("sk-control"), no_providers(), DEFAULT_TTL);
+        install(session, credential("sk-control"), no_providers(), None, DEFAULT_TTL);
 
         // A control-only drain (a session removal, a move) runs no model; it must not eat the offer
         // the prompt behind it is waiting to use.
@@ -407,7 +434,7 @@ mod tests {
         let _turn = begin_turn(session);
         assert!(turn_credentials(session).is_none(), "this turn started with nothing");
 
-        install(session, credential("sk-late"), no_providers(), DEFAULT_TTL);
+        install(session, credential("sk-late"), no_providers(), None, DEFAULT_TTL);
         assert!(
             turn_credentials(session).is_none(),
             "a turn that already looked does not take an offer that arrived after it started"
@@ -418,11 +445,65 @@ mod tests {
     #[test]
     fn without_a_turn_nothing_is_consumed() {
         let session = "ses_turn_config_no_turn";
-        install(session, credential("sk-idle"), no_providers(), DEFAULT_TTL);
+        install(session, credential("sk-idle"), no_providers(), None, DEFAULT_TTL);
         // Resolution outside a turn (`session.generated` text, a title for an idle chat) must not
         // spend the credential the next prompt needs.
         assert!(turn_credentials(session).is_none());
         assert!(pending(session));
+    }
+
+    // ---- the driver's model choice -------------------------------------------------------------
+
+    fn picked(provider: &str, id: &str) -> ModelRef {
+        ModelRef { id: id.into(), provider_id: provider.into(), variant: None }
+    }
+
+    #[test]
+    fn the_drivers_model_choice_reaches_the_turn_that_asked_for_it() {
+        let session = "ses_turn_config_model";
+        install(session, no_credentials(), no_providers(), Some(picked("cantrust", "deepseek")), DEFAULT_TTL);
+
+        {
+            let _turn = begin_turn(session);
+            assert_eq!(turn_model(session), Some(picked("cantrust", "deepseek")));
+            // A turn resolves more than once (a router switch, a compaction), and every one of them
+            // has to see the same pick — so the first lookup does not spend it.
+            assert_eq!(turn_model(session), Some(picked("cantrust", "deepseek")));
+        }
+
+        assert!(!pending(session), "the turn took the offer");
+        assert_eq!(turn_model(session), None, "and the next turn runs on this machine's own model");
+    }
+
+    #[test]
+    fn a_model_alone_is_a_real_offer() {
+        let session = "ses_turn_config_model_only";
+        // No credential and no definition: a provider this machine already holds still needs the
+        // caller's pick, because Phase 54 keeps that pick on the caller's side.
+        install(session, no_credentials(), no_providers(), Some(picked("mock", "m1")), DEFAULT_TTL);
+
+        assert!(pending(session), "a model with nothing beside it is not an empty offer");
+        let _turn = begin_turn(session);
+        assert_eq!(turn_model(session), Some(picked("mock", "m1")));
+    }
+
+    #[test]
+    fn a_local_turn_has_no_model_choice_of_its_own() {
+        let session = "ses_turn_config_model_local";
+        // Nothing was sent: the session row and the configured default decide, as always.
+        let _turn = begin_turn(session);
+        assert_eq!(turn_model(session), None);
+    }
+
+    #[test]
+    fn a_model_arriving_mid_turn_belongs_to_the_next_one() {
+        let session = "ses_turn_config_model_late";
+        let _turn = begin_turn(session);
+        assert_eq!(turn_model(session), None, "this turn started with nothing");
+
+        install(session, no_credentials(), no_providers(), Some(picked("cantrust", "deepseek")), DEFAULT_TTL);
+        assert_eq!(turn_model(session), None, "a turn that already looked does not take a later offer");
+        assert!(pending(session), "it stays for the prompt that follows");
     }
 
     // ---- carried provider definitions ---------------------------------------------------------
@@ -445,7 +526,7 @@ mod tests {
     #[test]
     fn a_carried_definition_is_held_for_the_turn_and_dropped_after_it() {
         let session = "ses_turn_config_provider_turn";
-        install(session, no_credentials(), with_provider("cantrust"), DEFAULT_TTL);
+        install(session, no_credentials(), with_provider("cantrust"), None, DEFAULT_TTL);
 
         {
             let _turn = begin_turn(session);
@@ -465,7 +546,7 @@ mod tests {
     #[test]
     fn the_credential_and_the_definition_of_one_offer_are_taken_together() {
         let session = "ses_turn_config_both_halves";
-        install(session, credential("sk-both"), with_provider("cantrust"), DEFAULT_TTL);
+        install(session, credential("sk-both"), with_provider("cantrust"), None, DEFAULT_TTL);
 
         let _turn = begin_turn(session);
         // Whichever half the turn asks for first takes the whole offer, so the other half is not

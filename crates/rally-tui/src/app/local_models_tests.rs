@@ -375,8 +375,8 @@ async fn selecting_a_pc_only_model_offers_its_credential_on_the_turn() {
 
     let offers: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = offers.clone();
-    a.opts.turn = Some(TurnHook::new(move |m: &RemoteMachine, session: &str, provider: &str| {
-        let record = (m.id.clone(), session.to_string(), provider.to_string());
+    a.opts.turn = Some(TurnHook::new(move |m: &RemoteMachine, session: &str, model: &ModelRef| {
+        let record = (m.id.clone(), session.to_string(), format!("{}/{}", model.provider_id, model.id));
         let sink = sink.clone();
         Box::pin(async move {
             sink.lock().unwrap().push(record);
@@ -395,8 +395,8 @@ async fn selecting_a_pc_only_model_offers_its_credential_on_the_turn() {
 
     assert_eq!(
         offers.lock().unwrap().as_slice(),
-        &[("dev_b".to_string(), "ses_test".to_string(), "cantrust".to_string())],
-        "the offer names the machine, the session and the picked model's provider"
+        &[("dev_b".to_string(), "ses_test".to_string(), "cantrust/deepseek".to_string())],
+        "the offer names the machine, the session and the picked model itself"
     );
     assert!(log.calls().iter().any(|c| c.ends_with("/prompt")), "and the prompt goes out");
 }
@@ -430,8 +430,8 @@ async fn selecting_an_env_only_model_offers_its_own_provider() {
 
     let offers: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = offers.clone();
-    a.opts.turn = Some(TurnHook::new(move |m: &RemoteMachine, session: &str, provider: &str| {
-        let record = (m.id.clone(), session.to_string(), provider.to_string());
+    a.opts.turn = Some(TurnHook::new(move |m: &RemoteMachine, session: &str, model: &ModelRef| {
+        let record = (m.id.clone(), session.to_string(), format!("{}/{}", model.provider_id, model.id));
         let sink = sink.clone();
         Box::pin(async move {
             sink.lock().unwrap().push(record);
@@ -449,7 +449,7 @@ async fn selecting_an_env_only_model_offers_its_own_provider() {
 
     assert_eq!(
         offers.lock().unwrap().as_slice(),
-        &[("dev_b".to_string(), "ses_test".to_string(), "opencode".to_string())],
-        "an env-only model keeps offering its own provider"
+        &[("dev_b".to_string(), "ses_test".to_string(), "opencode/pickle".to_string())],
+        "an env-only model keeps offering itself"
     );
 }

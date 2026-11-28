@@ -13,7 +13,22 @@
   sessions with their last outcome; with one it shows the last steps (finish reason, tool errors, step errors),
   compactions and the `RUN ENDED` row, newest first. Needs `sqlite3`.
 - `vt_render.py <capture> <cols> <rows>`: replays a `script -qfec ...` capture and prints the final screen.
-- `tui_capture.py --bin target/debug/rally --work DIR --script turns.json --ready "Mock One" --key 1.5:hi --key 2:<CR>
+- `send-turn.py --session ses_… --target <device> [--model provider/id] [--key provider=sk-…]`: sends a real
+  sealed `chat.turn` over the live relay, the way the TUI's turn hook does. `chat.turn` has no CLI, so this is
+  the only way to exercise the wire path (crypto, relay, responder) without a terminal. Prints the peer's
+  decrypted reply. Used by `plan/control-plane/live-test-phase-67.md`.
+- `mock_recorder.py <script.json> <log.jsonl> [port]`: `parity/mock.py` wrapped to append one JSON line per
+  request with its model id and `Authorization` header, so a test can prove *which* model and *whose* key
+  actually arrived rather than what the caller meant to send.
+- `connect-reregister.py [--config …] [--relay …]`: re-registers this machine's existing relay device and
+  refreshes the token in `connect.json` in place. The relay keeps tokens **in memory**, so restarting
+  `rally relay` invalidates every saved token and nothing re-registers on the resulting 401 — the symptom is a
+  silent `no devices on this account yet`. The device id and keypair are unchanged, so other machines' trust
+  lists stay valid.
+- `build-for-scraping.sh [output]`: builds the release binary against a peer's glibc by compiling inside an
+  `ubuntu:24.04` container (this host's toolchain links against 2.43; a peer on 24.04 has 2.39 and no Rust
+  toolchain, zig or cargo-zigbuild). Writes `target/for-scraping/rally` and prints the artifact's highest
+  `GLIBC_` symbol. The host `./target` is never touched.- `tui_capture.py --bin target/debug/rally --work DIR --script turns.json --ready "Mock One" --key 1.5:hi --key 2:<CR>
   --snap 5 --snap 12 [--mini] [--config '{"animations": false}']`: runs the TUI isolated (`DIR/project`, `DIR/state`,
   `--standalone`, mock provider from the turn script) in its own pty and prints the screen at each `--snap` time. With
   `--ready`, times count from when that text first appears, so a slow startup does not eat the keystrokes. Prefer it to

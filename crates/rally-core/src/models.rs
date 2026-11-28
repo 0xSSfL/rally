@@ -1018,10 +1018,19 @@ impl Models {
         // is missing (a stale config, a provider's model that went away) falls back instead of failing the step.
         let configured = config_model
             .filter(|c| catalog.model(&c.provider_id, &c.id).is_some_and(|m| m.enabled && m.has_package()));
-        let pick = session_model.or(configured).cloned().or_else(|| {
+        // A carried model is the caller's pick for this turn and outranks the session row: Phase 54
+        // keeps a remote chat's choice on the caller's side, so the row here holds whatever this
+        // machine last ran, not what the caller asked for. Deliberately not filtered through
+        // `configured` above — a carried model this machine cannot resolve must fail as
+        // `Unavailable` rather than quietly running some other model the caller never picked.
+        let carried_model = crate::turn_config::turn_model(session_id);
+        let pick = carried_model.as_ref().or(session_model).or(configured).cloned().or_else(|| {
             catalog.select(None).map(|m| ModelRef { id: m.id.clone(), provider_id: m.provider_id.clone(), variant: None })
         });
         let Some(r) = pick else { return Err(ModelError::NotSelected(session_id.into()).into()) };
+        // The catalog this call was given already has the driver's definitions overlaid when it
+        // carried any (`catalog_for_session`), so this check covers a carried model too: one this
+        // machine still cannot resolve is `Unavailable`, which is the refusal the caller is owed.
         if catalog.model(&r.provider_id, &r.id).is_none() {
             return Err(ModelError::Unavailable(r.provider_id.clone(), r.id.clone()).into());
         }

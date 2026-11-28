@@ -98,6 +98,7 @@ fn offer(session: &str, providers: Vec<Provider>, id: &str) {
         session,
         indexmap::IndexMap::new(),
         map,
+        None,
         rally_core::turn_config::DEFAULT_TTL,
     );
 }
@@ -226,7 +227,7 @@ async fn a_carried_credential_and_definition_are_applied_together() {
     credentials.insert("mock".to_string(), CredentialValue::Key { key: "sk-from-driver".into(), metadata: None });
     let mut providers = indexmap::IndexMap::new();
     providers.insert("mock".to_string(), carried("mock", "https://driver.example.com/v1"));
-    rally_core::turn_config::install(session, credentials, providers, rally_core::turn_config::DEFAULT_TTL);
+    rally_core::turn_config::install(session, credentials, providers, None, rally_core::turn_config::DEFAULT_TTL);
 
     let (endpoint_url, header) = {
         let _turn = rally_core::turn_config::begin_turn(session);

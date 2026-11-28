@@ -413,6 +413,13 @@ defines and the peer does not, its whole definition — base URL, package, model
 turn and is used for that turn only, on top of the peer's own catalog. It is never written to the peer's
 config and never reaches the peer's other chats.
 
+The model you picked travels as well, and always — even when the provider needs no key or definition,
+because the peer may already hold it. A remote chat's model choice is kept on your machine rather than in the
+peer's session row, so that row holds whatever that machine last ran; the offer is what makes it run your pick
+instead. If the peer cannot resolve the model you picked, the turn is refused as *Model unavailable* rather
+than quietly running the model it does have — a substitution would look like it worked and be the wrong answer
+to the wrong question.
+
 Three definitions are deliberately **not** carried, and the command says why rather than failing quietly:
 
 - one that authenticates with `env` — its key is what travels, not the definition;
