@@ -274,19 +274,20 @@ fn usage_dashboard_range_metric_and_day_toggles_work() {
 fn the_leader_u_keystroke_opens_the_usage_dashboard() {
     let (mut a, _) = console_app(true);
     assert!(a.dialogs.is_empty());
-    a.on_key(Stroke::ctrl("x"));
+    a.on_key(a.keybinds.leader.clone());
     a.on_key(Stroke::key("u"));
     assert_eq!(a.dialogs.last().map(|d| d.purpose.as_str()), Some(super::usage::PURPOSE));
     let lines = render(&mut a, 120, 40);
     assert!(contains(&lines, "Breakdown"), "{}", lines.join("\n"));
     // The binding is a real keybind, so the footer/command palette can advertise it.
-    assert_eq!(a.keybinds.shortcut("usage.show"), "ctrl+x u");
+    let usage_key = format!("{} u", a.keybinds.leader_text);
+    assert_eq!(a.keybinds.shortcut("usage.show"), usage_key);
 }
 
 #[test]
 fn the_usage_dashboard_cycles_the_provider_and_account_filters() {
     let (mut a, _) = console_app(true);
-    a.on_key(Stroke::ctrl("x"));
+    a.on_key(a.keybinds.leader.clone());
     a.on_key(Stroke::key("u"));
     let lines = render(&mut a, 120, 40);
     let joined = lines.join("\n");

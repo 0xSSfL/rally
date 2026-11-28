@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 /// The local machine's header. Every other machine is named by its relay device name.
 pub const LOCAL_MACHINE: &str = "this machine";
-/// Dialog purpose of the centered environment picker (`ctrl+x e`).
+/// Dialog purpose of the centered environment picker (`ctrl+space e`).
 pub const ENV_PICKER_PURPOSE: &str = "env";
 /// How often the fleet is polled while the rail is on screen. The relay round trip per machine is
 /// the cost; a finished turn on another machine is worth knowing about within a few seconds, and
@@ -274,7 +274,7 @@ impl FleetChat {
     /// Everything else is history: finished, answered, read. The rail is a board of what needs you
     /// or is working, not an archive, so those rows are not drawn — an open tab does not keep a
     /// finished chat on it, because that turns the rail into a tab list that never self-cleans.
-    /// Everything parked stays reachable through `ctrl+x l`. One definition, shared by the rail,
+    /// Everything parked stays reachable through `ctrl+space l`. One definition, shared by the rail,
     /// the picker's active count and the tests.
     pub fn is_active(&self) -> bool {
         self.status.busy || self.status.attention.is_some() || self.status.unread.is_some()
@@ -332,7 +332,7 @@ pub enum FleetRow {
 
 /// What an empty `agents` section says: the rail is not broken, it is quiet, and where the rest of
 /// the chats are. Drawn muted, never selectable.
-pub const FLEET_EMPTY_HINT: &str = "nothing running · ctrl+x l for all chats";
+pub const FLEET_EMPTY_HINT: &str = "nothing running · ctrl+space l for all chats";
 
 /// The wire shape of a `chat.fleet` answer (`docs/FLEET.md`, "Wire contract"). Unknown fields are
 /// ignored and `pending` defaults to empty, so a newer peer stays readable.
@@ -491,7 +491,7 @@ pub fn remote_alerts(old: &[MachineGroup], new: &[MachineGroup]) -> Vec<RemoteAl
 /// first, then an **agents** heading and every machine's active chats beneath it. The environment
 /// section is what tells you *where* you are and what else you could switch to; the agent section
 /// is what you open. No `+ New session` slot — new sessions come from the `session.new` command
-/// (the command palette / `ctrl+x n`).
+/// (the command palette / `ctrl+space n`).
 ///
 /// Only chats [`FleetChat::is_active`] accepts are in `groups` by the time this is called
 /// (`App::fleet_groups` filters), so a machine with nothing running, waiting or unread gets no
@@ -580,7 +580,7 @@ pub fn selectable_rows(rows: &[FleetRow]) -> Vec<usize> {
         .collect()
 }
 
-/// Indices of the chat rows only — the sessions `ctrl+x l` style navigation and `sync_fleet_selection`
+/// Indices of the chat rows only — the sessions `ctrl+space l` style navigation and `sync_fleet_selection`
 /// care about.
 pub fn chat_rows(rows: &[FleetRow]) -> Vec<usize> {
     rows.iter().enumerate().filter(|(_, r)| matches!(r, FleetRow::Chat(..))).map(|(i, _)| i).collect()
@@ -701,7 +701,7 @@ impl App {
 
     /// The rail's groups: the connected environment first, then every machine in the fleet
     /// snapshot with its chats. Seeing the other machines' agents while working locally is the
-    /// whole point of the rail; `ctrl+x e` opens the picker as the switching surface.
+    /// whole point of the rail; `ctrl+space e` opens the picker as the switching surface.
     ///
     /// This is the *live board*, so only active chats survive ([`FleetChat::is_active`]): a chat
     /// that finished and was read, or never ran, is history and does not belong on the rail. An
@@ -1029,7 +1029,7 @@ impl App {
         self.open_rail_chat(&groups, g, c)
     }
 
-    /// Open the centered environment picker (`ctrl+x e`). Every machine in the fleet snapshot is
+    /// Open the centered environment picker (`ctrl+space e`). Every machine in the fleet snapshot is
     /// one row — the environment we are connected to first, then the remote machines — with its
     /// status, its real chat count and how many of those are active. The rail already shows those
     /// machines and their active chats; this picker is the switching surface, though `enter` on a
@@ -1185,7 +1185,7 @@ impl App {
     /// Drop every piece of state that belongs to the server we just left. User preferences
     /// (models, pins, prompt history, keybinds, config) are local and survive the move; anything
     /// keyed by a session id from that server does not. In particular a stale tab id must not stay
-    /// open and let `ctrl+x l` route to a session that only exists on the old machine.
+    /// open and let `ctrl+space l` route to a session that only exists on the old machine.
     pub(super) fn clear_switched_state(&mut self) {
         let dir = self.store.directory.clone();
         self.store = crate::store::Store::new(&dir);
@@ -1234,7 +1234,7 @@ impl App {
     }
 
     /// Completion of the post-switch session fetch: put the new server's sessions in the store so
-    /// the rail's first group and `ctrl+x l` show that machine's chats. Kept separate from the
+    /// the rail's first group and `ctrl+space l` show that machine's chats. Kept separate from the
     /// async call so the repopulation is exercised directly by tests without a runtime.
     pub(super) fn adopt_switched_sessions(&mut self, sessions: Vec<SessionInfo>) {
         for s in sessions {
@@ -1339,7 +1339,7 @@ impl App {
                 self.fleet_refresh();
 
                 // The launch directory is this machine's, but every later request — a new chat,
-                // `ctrl+x l`, the catalogs — would carry it to the peer. Move to a directory the
+                // `ctrl+space l`, the catalogs — would carry it to the peer. Move to a directory the
                 // target reported instead: the chat being entered, else its newest chat. A machine
                 // with no chats is asked for its own default location.
                 if !self.is_local_machine(machine) {

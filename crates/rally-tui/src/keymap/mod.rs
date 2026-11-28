@@ -412,14 +412,18 @@ impl Keybinds {
             }
             map.insert(id.to_string(), seqs);
         }
+        // The built-in default comes from `defs.rs`, the same table every other binding uses, so
+        // the leader cannot drift from the documented map. `ctrl+space` reaches a focused terminal
+        // as NUL (the pane owns every key) and is tmux's own prefix — both accepted trade-offs.
+        let default_leader = defs::DEFINITIONS.iter().find(|(id, _, _)| *id == "leader").map(|(_, d, _)| *d).unwrap_or("ctrl+space");
         let leader_text = match over.get("leader") {
-            Some(v) => binding_strings(v).into_iter().next().unwrap_or_else(|| "ctrl+x".into()),
-            None => "ctrl+x".into(),
+            Some(v) => binding_strings(v).into_iter().next().unwrap_or_else(|| default_leader.to_string()),
+            None => default_leader.to_string(),
         };
         let leader = parse_sequence(&leader_text)
             .ok()
             .and_then(|s| s.into_iter().next())
-            .unwrap_or_else(|| Stroke::ctrl("x"));
+            .unwrap_or_else(|| Stroke::ctrl("space"));
         Keybinds { map, leader, leader_text, leader_timeout_ms: leader_timeout }
     }
 
@@ -531,6 +535,11 @@ mod tests {
     fn parse_basic() {
         let s = parse_sequence("ctrl+x").unwrap();
         assert_eq!(s, vec![Stroke::ctrl("x")]);
+        // The built-in leader: crossterm reports ctrl+space as a `Char(' ')` with CONTROL, and the
+        // binding parser must produce exactly that stroke (not a plain space, not ctrl+x).
+        let ev = stroke_from_event(&KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL)).unwrap();
+        assert_eq!(ev, Stroke::ctrl("space"));
+        assert_eq!(parse_bindings("ctrl+space").unwrap(), vec![vec![Stroke::ctrl("space")]]);
         let s = parse_sequence("<leader>n").unwrap();
         assert!(s[0].leader);
         assert_eq!(s[1].name, "n");
@@ -561,11 +570,13 @@ mod tests {
     #[test]
     fn format() {
         let kb = Keybinds::new(None, 2000, true);
-        assert_eq!(kb.shortcut("session.new"), "ctrl+x n");
+        assert_eq!(kb.leader_text, "ctrl+space");
+        assert_eq!(kb.leader, Stroke::ctrl("space"));
+        assert_eq!(kb.shortcut("session.new"), "ctrl+space n");
         assert_eq!(kb.shortcut("app.exit"), "ctrl+c");
         assert_eq!(kb.shortcut_all("session.tab.next"), "");
         assert_eq!(kb.shortcut_all("fleet.next"), "ctrl+tab");
-        assert_eq!(kb.shortcut("prompt.queue"), "ctrl+x enter");
+        assert_eq!(kb.shortcut("prompt.queue"), "ctrl+space enter");
         assert_eq!(kb.shortcut("session.page.up"), "pgup");
         assert_eq!(kb.shortcut("agent.cycle"), "shift+tab");
         assert_eq!(kb.shortcut("command.palette.show"), "ctrl+p");
@@ -587,17 +598,29 @@ mod tests {
     #[test]
     fn matching() {
         let kb = Keybinds::new(None, 2000, true);
-        let leader = Stroke::ctrl("x");
+        let leader = kb.leader.clone();
         assert_eq!(kb.match_command("session.new", &[leader.clone()]), Match::Prefix);
         assert_eq!(kb.match_command("session.new", &[leader, Stroke::key("n")]), Match::Full);
         let ev = stroke_from_event(&KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT)).unwrap();
         assert_eq!(kb.match_command("diff.help", &[ev]), Match::Full);
         let ev = stroke_from_event(&KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT)).unwrap();
         assert_eq!(kb.match_command("diff.last", &[ev]), Match::Full);
+        // The nine leader+digit bindings are gone: quick-switch ids stay defined but unbound, and
+        // tab-select keeps only its plain ctrl+digit binding. `ctrl+tab` still walks the rail.
+        let l = kb.leader.clone();
+        for n in 1..=9 {
+            let d = n.to_string();
+            assert_eq!(kb.match_command(&format!("session.quick_switch.{n}"), &[l.clone(), Stroke::key(&d)]), Match::None);
+            assert_eq!(kb.match_command(&format!("session.tab.select.{n}"), &[l.clone(), Stroke::key(&d)]), Match::None);
+            assert_eq!(kb.match_command(&format!("session.tab.select.{n}"), &[Stroke::ctrl(&d)]), Match::Full);
+        }
+        assert_eq!(kb.match_command("session.tab.select.10", &[l, Stroke::key("0")]), Match::None);
+        assert_eq!(kb.shortcut("session.tab.select.10"), "ctrl+0");
         // 245 upstream definitions plus the four the fleet rail adds (`fleet.focus`, `fleet.refresh`,
         // `fleet.next`, `fleet.previous`), `session.import` (rally's import picker), `provider.add`
         // (a custom provider in one key) and `copy.mode` (keyboard copy mode). The nine
-        // `fleet.jump.N` (`alt+1…9`) are gone: `ctrl+tab` cycles the rail instead.
+        // `fleet.jump.N` (`alt+1…9`) are gone: `ctrl+tab` cycles the rail instead. Removing the
+        // leader+digit sequences did not remove ids, so the count is unchanged.
         assert_eq!(defs::DEFINITIONS.len(), 252);
     }
 }

@@ -476,9 +476,10 @@ mod tests {
         let mut a = app();
         let _ = session(&mut a);
         let _ = render_buf(&mut a, 80, 24);
-        a.on_key(Stroke::ctrl("x"));
+        let leader = a.keybinds.leader.clone();
+        a.on_key(leader);
         a.on_key(Stroke::key("/"));
-        assert!(a.copy_mode.is_some(), "ctrl+x / did not enter copy mode");
+        assert!(a.copy_mode.is_some(), "leader / did not enter copy mode");
         let (hint, visual) = a.copy_mode_hint().expect("hint");
         assert!(hint.contains("COPY"), "{hint}");
         assert!(!visual);

@@ -252,15 +252,17 @@ fn provider_add_goes_straight_to_the_form() {
     assert_eq!(prompt_title(&a).as_deref(), Some("Provider ID"));
 }
 
-/// The real path a user takes: `<leader>a` (ctrl+x, a) on the keyboard, no palette, no list.
+/// The real path a user takes: `<leader>a` on the keyboard, no palette, no list.
 #[test]
 fn the_leader_a_keystroke_reaches_the_form() {
     let mut a = app();
     session(&mut a);
     a.store.location_mut("/work/proj").integrations = Some(catalog());
-    assert_eq!(a.keybinds.shortcut("provider.add"), "ctrl+x a");
-    assert_eq!(a.keybinds.shortcut("provider.connect"), "ctrl+x c");
-    a.on_key(Stroke::ctrl("x"));
+    let add = format!("{} a", a.keybinds.leader_text);
+    let connect = format!("{} c", a.keybinds.leader_text);
+    assert_eq!(a.keybinds.shortcut("provider.add"), add);
+    assert_eq!(a.keybinds.shortcut("provider.connect"), connect);
+    a.on_key(a.keybinds.leader.clone());
     a.on_key(Stroke::key("a"));
     assert_eq!(a.integration_top_step(), Some("form"));
     assert_eq!(prompt_title(&a).as_deref(), Some("Provider ID"));
@@ -272,7 +274,7 @@ fn the_leader_c_keystroke_opens_the_list() {
     let mut a = app();
     session(&mut a);
     a.store.location_mut("/work/proj").integrations = Some(catalog());
-    a.on_key(Stroke::ctrl("x"));
+    a.on_key(a.keybinds.leader.clone());
     a.on_key(Stroke::key("c"));
     assert_eq!(a.integration_top_step(), Some("list"));
     assert!(render(&mut a, 100, 30).join("\n").contains("Add a custom provider…"));

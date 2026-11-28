@@ -55,7 +55,8 @@ fn diff_opens_docked_beside_the_transcript_and_toggles_closed() {
     // The footer: a ▀ row on the base background, the hints, then a blank row.
     let n = lines.len();
     assert!(lines[n - 3][lines[n - 3].char_indices().nth(70).unwrap().0..].starts_with("▀▀▀"), "{joined}");
-    assert_eq!(col(&lines[n - 2], "ctrl+x ← focus prompt"), 72, "{joined}");
+    let focus_key = format!("{} ← focus prompt", a.keybinds.leader_text);
+    assert_eq!(col(&lines[n - 2], &focus_key), 72, "{joined}");
     assert!(lines[n - 2].ends_with("? see all"), "{joined}");
     assert_eq!(crate::util::locale::width(&lines[n - 2]), 139);
     // Unified: the pane is narrower than the split threshold.
@@ -78,7 +79,7 @@ fn focus_moves_between_prompt_and_panel() {
     a.on_key(Stroke::key("x"));
     assert!(a.editor.is_empty());
     // <leader>left focuses the prompt and dims the panel footer.
-    a.on_key(Stroke::ctrl("x"));
+    a.on_key(a.keybinds.leader.clone());
     a.on_key(Stroke::key("left"));
     assert!(!a.right_focus);
     a.on_key(Stroke::key("x"));
@@ -86,10 +87,11 @@ fn focus_moves_between_prompt_and_panel() {
     let buf = super::tests::render_buf(&mut a, 140, 40);
     let y = 38;
     let footer: String = (70..140).map(|x| buf[(x, y)].symbol().to_string()).collect();
-    assert!(footer.contains("ctrl+x ← focus prompt"), "{footer}");
+    let focus_key = format!("{} ← focus prompt", a.keybinds.leader_text);
+    assert!(footer.contains(&focus_key), "{footer}");
     assert!(buf[(72, y)].modifier.contains(ratatui::style::Modifier::DIM));
     // While the panel has focus the prompt hints read as disabled.
-    a.on_key(Stroke::ctrl("x"));
+    a.on_key(a.keybinds.leader.clone());
     a.on_key(Stroke::key("right"));
     assert!(a.right_focus);
     let lines = render(&mut a, 140, 40);

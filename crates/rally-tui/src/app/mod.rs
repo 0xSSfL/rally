@@ -279,6 +279,10 @@ pub struct App {
     pub ever_connected: bool,
     pub pending_keys: Vec<Stroke>,
     pub pending_deadline: Option<Instant>,
+    /// The pending leader was typed into a focused terminal. `terminal_key` seeded `pending_keys`
+    /// (and still forwarded the leader byte to the PTY); only a narrow allowlist of followers may
+    /// fire an app command, every other one goes back to the shell. See `terminal_key`.
+    pub terminal_leader_pending: bool,
     pub hits: Vec<(Rect, Click)>,
     pub dialog_hits: Vec<(Rect, crate::ui::dialog::DialogHit)>,
     pub size: (u16, u16),
@@ -476,6 +480,7 @@ impl App {
             ever_connected: false,
             pending_keys: Vec::new(),
             pending_deadline: None,
+            terminal_leader_pending: false,
             hits: Vec::new(),
             dialog_hits: Vec::new(),
             size: (80, 24),
@@ -1555,6 +1560,7 @@ impl App {
         {
             self.pending_keys.clear();
             self.pending_deadline = None;
+            self.terminal_leader_pending = false;
             self.dirty = true;
         }
         if let Some(at) = self.interrupt_at
@@ -1638,6 +1644,8 @@ mod data_tests;
 mod location_tests;
 #[cfg(test)]
 mod session_list_tests;
+#[cfg(test)]
+mod no_session_tests;
 #[cfg(test)]
 mod todo_tests;
 #[cfg(test)]

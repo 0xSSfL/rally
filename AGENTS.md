@@ -69,6 +69,32 @@ work, decides the plan, and dispatches subagents. It does not implement.
 - Reading code to write a brief is allowed — that is orchestration. Changing
   files, building, and running a task's implementation is not.
 
+## Rule: verify the TUI in a tmux session
+
+Unit tests prove the code; a real PTY proves the interface. For any change to
+keys, panes, sessions or terminal handling, launch the built binary in a
+detached tmux session in a scratch project directory, drive it with
+`tmux send-keys`, and capture the pane before and after:
+
+```
+tmux new-session -d -s rally-probe -x 180 -y 48 \
+  "cd /var/tmp/rally-probe && /path/to/rally --standalone"
+tmux send-keys -t rally-probe C-x t      # adjust to the configured leader
+tmux capture-pane -p -t rally-probe
+tmux kill-session -t rally-probe
+```
+
+Keep the scratch directory outside `$HOME` so config discovery cannot pick up
+real config from an ancestor. Clean up both the tmux session and any test
+session it created in the database. A key press alone is not evidence: assert
+on the rendered screen, on where typed text lands, or on a file a command in
+the terminal pane created.
+
+tmux rewrites or swallows some keystrokes — `ctrl+tab` arrives as a plain Tab,
+and a tmux prefix bound to `C-Space` swallows `ctrl+space`. For those, the
+`on_key` regression tests in `rally-tui` are authoritative; if the live
+behaviour needs checking, drive a real terminal outside tmux instead.
+
 ## Setup / how to continue
 
 ```
