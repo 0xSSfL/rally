@@ -59,11 +59,21 @@ fn sharing() -> SignIn {
 
 /// The OpenAI, ChatGPT and context caps plugins in upstream order around a catalog setup.
 fn build(sign_in: SignIn, setup: Box<dyn CatalogPlugin + '_>, caps: bool, after: Vec<Box<dyn CatalogPlugin + '_>>) -> Catalog {
+    build_with(sign_in, setup, caps, after, None)
+}
+
+fn build_with(
+    sign_in: SignIn,
+    setup: Box<dyn CatalogPlugin + '_>,
+    caps: bool,
+    after: Vec<Box<dyn CatalogPlugin + '_>>,
+    codex_models: Option<std::sync::Arc<rally_ai::catalog::codex_models::CodexCatalog>>,
+) -> Catalog {
     let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![
         setup,
         Box::new(ChatGpt { sign_in: sign_in.clone(), sections: vec![] }),
         Box::new(ResponsesWebSockets),
-        Box::new(OpenAi { sign_in: sign_in.clone(), sections: vec![] }),
+        Box::new(OpenAi { sign_in: sign_in.clone(), sections: vec![], models: codex_models }),
     ];
     if caps {
         plugins.push(Box::new(OpenAiContextCaps { sign_in: sign_in.clone() }));
@@ -77,7 +87,9 @@ fn build(sign_in: SignIn, setup: Box<dyn CatalogPlugin + '_>, caps: bool, after:
     Catalog::build(&mut plugins, &access)
 }
 
-/// The catalog of the codex filter tests (`provider-openai.test.ts`).
+/// The catalog of the codex filter tests (`provider-openai.test.ts`): the models.dev snapshot's
+/// OpenAI models plus the mode expansions (`-fast`, `-flex`, `-pro`, `-ultrafast`) and the versions
+/// the live `/models` answer no longer lists.
 fn codex_setup<'a>() -> Box<dyn CatalogPlugin + 'a> {
     providers(|e| {
         e.update("openai", |p| p.package = "@opencode/ai/providers/openai".into());
@@ -94,6 +106,10 @@ fn codex_setup<'a>() -> Box<dyn CatalogPlugin + 'a> {
             m.body = Some(obj(json!({"reasoning": {"mode": "pro"}})));
         });
         e.update_model("openai", "gpt-5.6", |_| {});
+        e.update_model("openai", "gpt-5.6-fast", |_| {});
+        e.update_model("openai", "gpt-5.6-pro", |_| {});
+        e.update_model("openai", "gpt-5.6-cyber", |_| {});
+        e.update_model("openai", "gpt-6-cyber", |_| {});
         e.update_model("openai", "gpt-4.1", |_| {});
         for id in ["gpt-6-astra", "gpt-5.10"] {
             e.update_model("openai", id, |m| m.limit = FULL);
@@ -101,11 +117,58 @@ fn codex_setup<'a>() -> Box<dyn CatalogPlugin + 'a> {
         for id in ["gpt-5", "gpt-5.04-astra", "gpt-4.99"] {
             e.update_model("openai", id, |_| {});
         }
+        // The ten visible slugs of the bundled catalog and the `-fast` tiers they advertise.
+        for id in [
+            "gpt-6.2-sol",
+            "gpt-6.2-sol-fast",
+            "gpt-6.2-astra",
+            "gpt-6.2-astra-fast",
+            "gpt-6.1-sol",
+            "gpt-6.1-sol-fast",
+            "gpt-6.1-terra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6-astra-fast",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+        ] {
+            e.update_model("openai", id, |m| m.limit = FULL);
+        }
+        // Mode expansions models.dev emits that the catalog must not serve.
+        for id in [
+            "gpt-6.2-sol-flex",
+            "gpt-6.2-sol-pro",
+            "gpt-6.2-sol-ultrafast",
+            "gpt-6.1-sol-healthcare",
+            "gpt-6-astra-healthcare-fast",
+        ] {
+            e.update_model("openai", id, |m| m.limit = FULL);
+        }
     })
 }
 
+/// The OpenAI chat models the catalog offers under the bundled Codex catalog.
+fn expected_codex_models() -> Vec<&'static str> {
+    vec![
+        "gpt-6.2-sol",
+        "gpt-6.2-sol-fast",
+        "gpt-6.2-astra",
+        "gpt-6.2-astra-fast",
+        "gpt-6.1-sol",
+        "gpt-6.1-sol-fast",
+        "gpt-6.1-terra",
+        "gpt-6-sol",
+        "gpt-6-astra",
+        "gpt-6-astra-fast",
+        "gpt-6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+    ]
+}
+
 #[test]
-fn filters_the_openai_catalog_to_codex_eligible_models_under_a_chatgpt_connection() {
+fn filters_the_openai_catalog_to_the_codex_model_list_under_a_chatgpt_connection() {
     let catalog = build(codex(), codex_setup(), false, vec![]);
     let provider = catalog.provider("openai").unwrap();
     assert_eq!(provider.package, "@opencode/ai/providers/openai");
@@ -123,23 +186,74 @@ fn filters_the_openai_catalog_to_codex_eligible_models_under_a_chatgpt_connectio
     assert_eq!(eligible.headers.as_ref().unwrap()["originator"], "opencode");
     assert_eq!(eligible.headers.as_ref().unwrap()["chatgpt-account-id"], "acct_123");
     assert!(eligible.cost.is_empty());
-    assert_eq!(eligible.limit, FULL);
     assert!(eligible.enabled);
-    for id in ["gpt-6-astra", "gpt-5.10"] {
-        assert!(catalog.model("openai", id).unwrap().enabled, "{id}");
-    }
+
+    // The window is the catalog entry's own: 272k for gpt-5.6-sol, output as models.dev has it
+    // (`ModelInfo::usable_context_window`).
+    assert_eq!(eligible.limit.context, 272_000);
+    assert_eq!(eligible.limit.input, Some(258_400));
+    assert_eq!(eligible.limit.output, 128_000);
+
+    // A 500k model, keeping models.dev's output.
+    let sol = catalog.model("openai", "gpt-6.2-sol").unwrap();
+    assert!(sol.enabled);
+    assert!(sol.cost.is_empty());
+    assert_eq!(sol.name, "GPT-6.2-Sol");
+    assert_eq!(sol.limit.context, 500_000);
+    assert_eq!(sol.limit.input, Some(475_000));
+    assert_eq!(sol.limit.output, 128_000);
+
+    let mut enabled: Vec<&str> =
+        catalog.available_models().into_iter().filter(|m| m.provider_id == "openai").map(|m| m.id.as_str()).collect();
+    enabled.sort();
+    let mut expected = expected_codex_models();
+    expected.sort();
+    assert_eq!(enabled, expected);
+
     for id in [
         "gpt-5.5",
-        "gpt-5.3-codex-spark",
         "gpt-5.5-pro",
-        "gpt-5.4-pro",
         "gpt-5.4",
+        "gpt-5.4-pro",
         "gpt-5.6",
+        "gpt-5.6-fast",
+        "gpt-5.6-pro",
+        "gpt-5.6-cyber",
+        "gpt-6-cyber",
         "gpt-4.1",
-        "gpt-5",
-        "gpt-5.04-astra",
-        "gpt-4.99",
+        "gpt-5.3-codex-spark",
+        "gpt-6.2-sol-flex",
+        "gpt-6.2-sol-pro",
+        "gpt-6.2-sol-ultrafast",
+        "gpt-6.1-sol-healthcare",
+        "gpt-6-astra-healthcare-fast",
     ] {
+        assert!(!catalog.model("openai", id).unwrap().enabled, "{id}");
+    }
+
+    // A hidden model is not offered, even when models.dev knows it.
+    assert!(catalog.model("openai", "gpt-reserve").is_none());
+
+    // `gpt-5.10` used to pass the version heuristic; it is not in the catalog.
+    assert!(!catalog.model("openai", "gpt-5.10").unwrap().enabled);
+}
+
+#[test]
+fn a_fetched_codex_catalog_replaces_the_bundled_one() {
+    let body = json!({"models": [
+        {"slug": "gpt-9-x", "display_name": "GPT-9 X", "visibility": "list", "priority": 1, "context_window": 1_000_000},
+        {"slug": "gpt-9-hidden", "display_name": "GPT-9 Hidden", "visibility": "hide", "priority": 2, "context_window": 1_000_000},
+    ]});
+    let fetched = std::sync::Arc::new(rally_ai::catalog::codex_models::CodexCatalog::decode(&body).unwrap());
+    let catalog = build_with(codex(), codex_setup(), false, vec![], Some(fetched));
+    let model = catalog.model("openai", "gpt-9-x").unwrap();
+    assert!(model.enabled);
+    assert_eq!(model.name, "GPT-9 X");
+    assert_eq!(model.limit.context, 1_000_000);
+    assert_eq!(model.limit.input, Some(950_000));
+    assert!(catalog.model("openai", "gpt-9-hidden").is_none());
+    // Every bundled-only slug is now disabled: the fetched list is the allow-list.
+    for id in expected_codex_models().into_iter().filter(|id| !id.ends_with("-fast")) {
         assert!(!catalog.model("openai", id).unwrap().enabled, "{id}");
     }
 }
@@ -268,7 +382,7 @@ fn a_configured_base_url_keeps_requests_uncompressed() {
         let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![
             sharing_setup(),
             Box::new(ChatGpt { sign_in: sign_in.clone(), sections: sections.clone() }),
-            Box::new(OpenAi { sign_in: sign_in.clone(), sections: sections.clone() }),
+            Box::new(OpenAi { sign_in: sign_in.clone(), sections: sections.clone(), models: None }),
         ];
         let access = Access::new().integration("openai", vec![CONNECTION.into()]);
         let catalog = Catalog::build(&mut plugins, &access);
@@ -298,7 +412,7 @@ fn caps_setup<'a>() -> Box<dyn CatalogPlugin + 'a> {
 }
 
 #[test]
-fn caps_openai_models_under_every_chatgpt_method() {
+fn caps_openai_models_under_token_sharing_only() {
     let legacy = Limit { context: 400_000, input: Some(272_000), output: 128_000 };
     let current = Limit { context: 628_000, input: Some(500_000), output: 128_000 };
     for method in ["chatgpt-browser", "chatgpt-headless", "chatgpt-token-sharing"] {
@@ -311,9 +425,18 @@ fn caps_openai_models_under_every_chatgpt_method() {
         };
         let sign_in = SignIn::from_connection(Some(CONNECTION), Some(&credential));
         assert!(sign_in.chatgpt(), "{method}");
+        let codex = matches!(sign_in, SignIn::Codex { .. });
         let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![caps_setup(), Box::new(OpenAiContextCaps { sign_in })];
         let catalog = Catalog::build(&mut plugins, &Access::new());
         let limit = |id: &str| catalog.model("openai", id).unwrap().limit;
+        if codex {
+            // The Codex window comes from the `/models` catalog, so the plan cap leaves it alone.
+            for id in ["gpt-5.5", "gpt-5.6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-sol-fast", "gpt-7"] {
+                assert_eq!(limit(id), FULL, "{method}/{id}");
+            }
+            assert_eq!(limit("gpt-6.2-mini"), Limit { context: 400_000, input: Some(272_000), output: 128_000 }, "{method}");
+            continue;
+        }
         assert_eq!(limit("gpt-5.5"), legacy, "{method}");
         assert_eq!(limit("gpt-5.6-sol"), legacy, "{method}");
         assert_eq!(limit("gpt-6-luna"), legacy, "{method}");

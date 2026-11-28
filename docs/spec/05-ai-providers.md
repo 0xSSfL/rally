@@ -1618,7 +1618,7 @@ transforms: integrations (auth methods), providers (`Provider.Info` + model maps
 
 | Plugin | Behavior |
 |---|---|
-| openai | OAuth methods `chatgpt-browser` (label `"Codex browser (legacy)"`) and `chatgpt-headless` (`"Codex device code (legacy)"`) (6.4.2). Sets provider `settings.transport` default `"websocket"`. With a Codex OAuth credential: `baseURL = "https://chatgpt.com/backend-api/codex"`, headers `originator: opencode`, `x-codex-beta-features: remote_compaction_v2`, `chatgpt-account-id: <accountID>`; models allowed only if API id ∈ {`gpt-5.5`, `gpt-5.3-codex-spark`} or (not in {`gpt-5.5-pro`, `gpt-5.6`} and version > 5.4); `reasoning.mode == "pro"` body models disabled; cost zeroed; limits `{context:400000, input:272000}`; request hook rewrites `https://api.openai.com` base URLs to Codex, sets `originator` and `session-id` (session affinity id); `maxTokens` removed from context/compaction requests (`packages/core/src/plugin/provider/openai.ts:232-330`) |
+| openai | OAuth methods `chatgpt-browser` (label `"Codex browser (legacy)"`) and `chatgpt-headless` (`"Codex device code (legacy)"`) (6.4.2). Sets provider `settings.transport` default `"websocket"`. With a Codex OAuth credential: `baseURL = "https://chatgpt.com/backend-api/codex"`, headers `originator: opencode`, `x-codex-beta-features: remote_compaction_v2`, `chatgpt-account-id: <accountID>`; models come from the account's `/models` answer (6.4.2): visible slugs in `priority` order, `<slug>-<mode>` only when the entry advertises that speed tier, with the bundled catalog as fallback; `reasoning.mode == "pro"` body models disabled; image models limited to `gpt-image-2`; cost zeroed; window from the entry (`context_window`, input = `context * effective_context_window_percent / 100`); request hook rewrites `https://api.openai.com` base URLs to Codex, sets `originator` and `session-id` (session affinity id); `maxTokens` removed from context/compaction requests (`packages/core/src/plugin/provider/openai.ts` `openAIPlugin`) |
 | chatgpt | OAuth method `chatgpt-token-sharing` ("Sign in with ChatGPT", 6.4.1). With it: provider settings `{baseURL: "https://api.openai.com/v1", transport:"http", compaction:{type:"summary"}}`; only models in a fixed allow-list (`gpt-5.5`, `gpt-5.5-fast`, `gpt-5.6-luna(-fast)`, `gpt-5.6-sol(-fast)`, `gpt-5.6-terra(-fast)`, `gpt-6-astra(-fast)`, `gpt-6-luna(-fast)`, `gpt-6-sol(-fast)`, `gpt-6.1-sol(-fast)`); `supportsEffortUpdates:false`; cost zeroed; headers `session-id`, `thread-id`, `x-client-request-id`; retry hook disables retries when the error body contains any of `subscription_sharing_usage_limit_exceeded, subscription_sharing_user_not_eligible, subscription_sharing_unsupported_capability, subscription_sharing_route_not_supported, subscription_sharing_invalid_user, chatpass_v2_scope_not_authorized, chatpass_v2_invalid_authorization_context` |
 | github-copilot | removes the key method; OAuth device method (6.4.3); live model list from `<base>/models` (5 s timeout) with headers `Authorization: Bearer <github token>`, `User-Agent`, `X-GitHub-Api-Version: 2026-08-01`; models built by `CopilotModels.derive` (`packages/core/src/github-copilot/models.ts`): endpoint from `supported_endpoints` (`/v1/messages` → native anthropic package with `baseURL <base>/v1`; else `aisdk:@ai-sdk/github-copilot` with `settings.endpoint` `responses`/`chat`), costs from `billing.token_prices` × `10000/batch_size`, limits from capabilities, variants from `reasoning_effort` / `adaptive_thinking` / `max_thinking_budget`; base URL `https://api.githubcopilot.com` or `https://copilot-api.<enterprise domain>` or user `endpoints.api`. Request headers: `X-Interaction-Type` (`conversation-agent`, `conversation-subagent` for child sessions, `conversation-background` for title, `conversation-compaction`), `X-Interaction-Id`, `x-initiator: agent` for non-agent interactions; every HTTP request: `Authorization: Bearer <token>` (removing `x-api-key`), `User-Agent`, `Openai-Intent: conversation-edits`, `X-GitHub-Api-Version: 2026-08-01`, `x-initiator: agent` if the last message is not a user message (else `user` unless already set), `Copilot-Vision-Request: true` when images present, `anthropic-beta: interleaved-thinking-2025-05-14` on messages requests. Language selection without endpoint metadata: Responses for `gpt-N` (N≥5, not `gpt-5-mini*`), `grok-*`, `mai-code-*`, else chat. Title hook uses `gpt-4o-mini` via a direct non-streaming `/chat/completions` call (`X-Interaction-Type: agent-session-name-generation`). `gpt-5-chat-latest` disabled |
 | opencode (Console) | OAuth device method + `{type:"key", label:"API key (service account)"}` (6.4.4); fetches `GET <server>/api/v2/config` (Bearer + `x-org-id`) every minute → `{providers: <config providers>, websearch?, mcp?, experimental.policies?}` merged into the catalog (credentials stripped from settings) under integration `opencode`; without any key (`OPENCODE_API_KEY`, connection, or setting) the `opencode` provider is enabled with `apiKey: "public"` and paid models (any cost input > 0) disabled; 401/403 responses re-check config and are replaced by `{"error":{"type":"authentication_error","message":"<status message>."}}` |
@@ -1751,7 +1751,7 @@ State = base64url(32 random bytes). All token requests send `User-Agent: opencod
 * Client id `app_EMoamEEZ73f0CkXaXp7hrann`, issuer `https://auth.openai.com`.
 * Browser (`chatgpt-browser`): loopback `localhost:1455` (fallback `1457`; on EADDRINUSE first `GET http://localhost:1455/cancel`
   (2 s), retry bind 10× every 200 ms; error message mentions both ports). Authorize
-  `https://auth.openai.com/oauth/authorize?response_type=code&client_id=...&redirect_uri=http://localhost:<port>/auth/callback&scope=openid profile email offline_access&code_challenge=...&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state=...&originator=opencode`.
+  `https://auth.openai.com/oauth/authorize?response_type=code&client_id=...&redirect_uri=http://localhost:<port>/auth/callback&scope=openid profile email offline_access api.connectors.read api.connectors.invoke&code_challenge=...&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state=...&originator=opencode`.
   Token POST `https://auth.openai.com/oauth/token` form `grant_type=authorization_code, code, redirect_uri, client_id, code_verifier`.
 * Device (`chatgpt-headless`): POST `https://auth.openai.com/api/accounts/deviceauth/usercode` JSON `{client_id}` →
   `{device_auth_id, user_code, interval}`; user URL `https://auth.openai.com/codex/device`, instructions
@@ -1761,6 +1761,51 @@ State = base64url(32 random bytes). All token requests send `User-Agent: opencod
 * Account id: JWT claims (id_token then access_token) `chatgpt_account_id` ?? `["https://api.openai.com/auth"].chatgpt_account_id`
   ?? `organizations[0].id` → `metadata.accountID` → header `chatgpt-account-id`.
 * Refresh: `grant_type=refresh_token, refresh_token, client_id` (metadata preserved when not re-derived).
+
+##### Model discovery (`models_endpoint.rs`)
+
+Codex does not derive the ChatGPT model list from version strings: it asks OpenAI once and treats the answer as the
+allow-list. This matters because `https://api.openai.com/v1/models` cannot be used — with a ChatGPT token it answers
+`403 Missing scopes: api.model.read`.
+
+* Request: `GET https://chatgpt.com/backend-api/codex/models?client_version=<major.minor.patch>`
+  (`CHATGPT_CODEX_BASE_URL` + `models`). Headers: `Authorization: Bearer <oauth access token>`,
+  `chatgpt-account-id: <chatgpt_account_id claim>` and `originator`. The `client_version` query parameter is
+  **required** — without it the endpoint answers `400 missing query.client_version`. Codex sends its own
+  `CARGO_PKG_VERSION`; the server filters each model by `minimal_client_version`. Measured gating: `0.62.0` → 0
+  models, `0.144.0` → 5, `0.166.0` → 12 (and higher versions stay at 12). A model added above the client's version
+  is invisible until the client version passes it.
+* 5 s timeout, `ETag` honoured, 300 s cache TTL. Any failure keeps the last good snapshot or falls back to Codex's
+  bundled `models-manager/models.json`.
+* Response: `{"models": [ModelInfo]}`, roughly 850 KB and mostly `model_messages` / `base_instructions` prose.
+  The fields the picker uses:
+
+  | field | meaning |
+  |---|---|
+  | `slug` | API model id, unique and non-empty |
+  | `display_name` | picker label |
+  | `visibility` | `"list"` → offered; `"hide"` → internal only (`gpt-reserve`, `codex-auto-review`) |
+  | `supported_in_api` | filter for API-key mode (ChatGPT mode shows everything) |
+  | `priority` | picker order, ascending |
+  | `context_window` | real context window |
+  | `effective_context_window_percent` | usable input fraction, default `95` (`context * percent / 100`) |
+  | `supported_reasoning_levels` | the efforts that exist (`low` … `ultra`) |
+  | `service_tiers` / `additional_speed_tiers` | `priority` tier / `fast` speed tier |
+  | `minimal_client_version` | server-side gate on `client_version` |
+
+* Codex sorts by `priority`, keeps `visibility == "list"` and marks the first visible model as the default
+  (`ModelPreset::mark_default_by_picker_visibility`). There is no version arithmetic on model ids. The live answer
+  today has 12 models, 10 visible: `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`,
+  `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`.
+* `/models` does not list image models: `gpt-image-2` stays a hardcoded id Codex generates and edits with on the
+  Codex login.
+* The port ships a bundled copy of that capture at `assets/codex/models.json`, used until the runtime fetch returns
+  a fresh list or when it fails. The port sends its own version as `client_version` (the same rule as upstream),
+  so a model gated above it is not offered until the port's version advances. Under a Codex sign-in a model is
+  enabled iff its id is a visible slug, or `<slug>-<mode>` where `<slug>` is visible and `<mode>` is in that entry's
+  `additional_speed_tiers` (so `-fast` survives, `-flex`/`-pro`/`-ultrafast` do not). `OpenAIContextCaps` therefore
+  leaves a Codex sign-in alone: the catalog supplies the window. ChatGPT token sharing (6.4.1) is unchanged and
+  keeps its own hardcoded `FALLBACK_MODELS`, since it is a different product that this endpoint does not describe.
 
 #### 6.4.3 GitHub Copilot device flow (`packages/core/src/plugin/provider/github-copilot.ts:17-157`)
 

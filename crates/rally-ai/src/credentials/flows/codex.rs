@@ -48,7 +48,7 @@ pub fn authorize_url(issuer: &str, redirect: &str, pkce: &Pkce, state: &str) -> 
             ("response_type", "code"),
             ("client_id", CLIENT_ID),
             ("redirect_uri", redirect),
-            ("scope", "openid profile email offline_access"),
+            ("scope", "openid profile email offline_access api.connectors.read api.connectors.invoke"),
             ("code_challenge", pkce.challenge.as_str()),
             ("code_challenge_method", "S256"),
             ("id_token_add_organizations", "true"),

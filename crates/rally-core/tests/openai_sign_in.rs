@@ -118,15 +118,23 @@ async fn codex_sign_in_routes_to_codex_with_its_headers_and_eligible_models() {
     assert_eq!(headers["x-codex-beta-features"], "remote_compaction_v2");
     let enabled: Vec<&str> = catalog.available_models().into_iter().filter(|m| m.provider_id == "openai").map(|m| m.id.as_str()).collect();
     assert!(enabled.contains(&"gpt-6.1-sol") && enabled.contains(&"gpt-5.6-sol"));
-    for id in ["gpt-5.5", "gpt-5.6", "gpt-5.4", "gpt-4.1", "gpt-5.5-pro", "gpt-5.3-codex-spark"] {
+    // `-fast` is a speed tier the entry advertises; `-pro`/`-flex`/`-ultrafast` are not.
+    assert!(enabled.contains(&"gpt-6.1-sol-fast"), "{enabled:?}");
+    for id in ["gpt-5.5", "gpt-5.6", "gpt-5.4", "gpt-4.1", "gpt-5.5-pro", "gpt-5.3-codex-spark", "gpt-6.1-sol-pro", "gpt-6.1-sol-ultrafast"] {
         assert!(!enabled.contains(&id), "{id}");
     }
-    // Costs are zeroed and the plan's input caps apply.
+    // A visible slug the models.dev snapshot does not have is added from the catalog.
+    let newest = catalog.model("openai", "gpt-6.2-sol").expect("added from the Codex catalog");
+    assert!(newest.enabled);
+    assert_eq!(newest.name, "GPT-6.2-Sol");
+    // Costs are zeroed and the window is the catalog entry's own
+    // (`context * effective_context_window_percent / 100`), not the plan heuristic.
     let sol = catalog.model("openai", "gpt-6.1-sol").unwrap();
     assert!(sol.cost.is_empty());
-    assert_eq!((sol.limit.input, sol.limit.context), (Some(500_000), 628_000));
+    assert_eq!((sol.limit.input, sol.limit.context), (Some(475_000), 500_000));
     let older = catalog.model("openai", "gpt-5.6-sol").unwrap();
-    assert_eq!((older.limit.input, older.limit.context), (Some(272_000), 400_000));
+    assert_eq!((older.limit.input, older.limit.context), (Some(258_400), 272_000));
+    assert_eq!((newest.limit.input, newest.limit.context), (Some(475_000), 500_000));
 
     let req = request(&env, &config, "openai", "gpt-6.1-sol", Kind::Primary).await;
     assert_eq!(req.model.route.endpoint.base_url.as_deref(), Some(CODEX_BASE_URL));
