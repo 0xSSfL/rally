@@ -413,6 +413,7 @@ pub struct ArtifactNotFoundErrorEncoded {
 pub enum AutomationAction {
     Prompt(AutomationActionPrompt),
     Code(AutomationActionCode),
+    Shell(AutomationActionShell),
 }
 
 impl From<AutomationActionPrompt> for AutomationAction {
@@ -424,6 +425,12 @@ impl From<AutomationActionPrompt> for AutomationAction {
 impl From<AutomationActionCode> for AutomationAction {
     fn from(value: AutomationActionCode) -> Self {
         Self::Code(value)
+    }
+}
+
+impl From<AutomationActionShell> for AutomationAction {
+    fn from(value: AutomationActionShell) -> Self {
+        Self::Shell(value)
     }
 }
 
@@ -444,12 +451,20 @@ pub struct AutomationActionPrompt {
     pub to: AutomationTarget,
 }
 
+/// Component schema `Automation.Action.Shell`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AutomationActionShell {
+    pub r#type: LitShell,
+    pub command: String,
+}
+
 /// Component schema `Automation.ActionInput`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AutomationActionInput {
     PromptActionInput(AutomationPromptActionInput),
     CodeActionInput(AutomationCodeActionInput),
+    ShellActionInput(AutomationShellActionInput),
 }
 
 impl From<AutomationPromptActionInput> for AutomationActionInput {
@@ -461,6 +476,12 @@ impl From<AutomationPromptActionInput> for AutomationActionInput {
 impl From<AutomationCodeActionInput> for AutomationActionInput {
     fn from(value: AutomationCodeActionInput) -> Self {
         Self::CodeActionInput(value)
+    }
+}
+
+impl From<AutomationShellActionInput> for AutomationActionInput {
+    fn from(value: AutomationShellActionInput) -> Self {
+        Self::ShellActionInput(value)
     }
 }
 
@@ -576,6 +597,14 @@ pub struct AutomationPromptActionInput {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<AutomationTarget>,
+}
+
+/// Component schema `Automation.ShellActionInput`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AutomationShellActionInput {
+    pub r#type: LitShell,
+    /// The fixed shell command to run on each trigger without a model.
+    pub command: String,
 }
 
 /// Component schema `Automation.Status`.

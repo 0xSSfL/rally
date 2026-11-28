@@ -1,13 +1,16 @@
 //! Remote skill sources (`core/skill/discovery.ts`): `GET {url}/index.json` → `{skills:[{name, version?, files[]}]}`,
 //! files downloaded to `{cache}/skills/{hash(base)}/{name}/`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use indexmap::IndexMap;
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::Digest;
 use tokio::sync::OnceCell;
 
 const SKILL_CONCURRENCY: usize = 4;
@@ -288,9 +291,224 @@ pub async fn pull_cached(cache: &Path, url: &str) -> Vec<PathBuf> {
     cell.get_or_init(|| pull(cache, url)).await.clone()
 }
 
+// ---------- MCP skills (upstream #66201, #66210, #66220, #66731) ----------
+
+/// Frontmatter of a skill listed by an MCP server through the `io.modelcontextprotocol/skills` extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSkillFrontmatter {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSkillResource {
+    pub uri: String,
+    pub size: u64,
+    pub digest: String,
+}
+
+/// A server either lists its files (with sizes and digests to check on read) or serves them dynamically,
+/// in which case there is nothing safe to register.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpResources {
+    Listed(Vec<McpSkillResource>),
+    Dynamic,
+}
+
+impl Serialize for McpResources {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Listed(items) => items.serialize(serializer),
+            Self::Dynamic => serializer.serialize_str("dynamic"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for McpResources {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if value.as_str() == Some("dynamic") {
+            return Ok(Self::Dynamic);
+        }
+        let items: Vec<McpSkillResource> = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(Self::Listed(items))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSkillEntry {
+    pub uri: String,
+    pub frontmatter: McpSkillFrontmatter,
+    pub resources: McpResources,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpSkillRejection {
+    Dynamic,
+    NoManifest,
+}
+
+/// A listed skill that can be registered: its files are known by relative path and digest before any of
+/// them is read, and `version` changes whenever any listed file does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSkill {
+    pub server: String,
+    pub entry: McpSkillEntry,
+    pub name: String,
+    pub description: String,
+    /// Digest of `SKILL.md`, used to check the body when it is loaded.
+    pub manifest: String,
+    /// Other files by safe path relative to the skill folder, with their digests.
+    pub files: BTreeMap<String, String>,
+    pub version: String,
+}
+
+/// `McpSkillPlugin.parseEntry`: reject dynamic skills and skills without a listed `SKILL.md`, and
+/// leave out files outside the skill's folder or with unsafe paths.
+pub fn parse_mcp_skill(server: &str, entry: McpSkillEntry) -> Result<McpSkill, McpSkillRejection> {
+    let listed = match &entry.resources {
+        McpResources::Dynamic => return Err(McpSkillRejection::Dynamic),
+        McpResources::Listed(listed) => listed,
+    };
+    let root = match entry.uri.rsplit_once('/') {
+        Some((parent, _)) => format!("{parent}/"),
+        None => String::new(),
+    };
+    let mut manifest = None;
+    let mut files = BTreeMap::new();
+    for resource in listed {
+        let Some(relative) = resource.uri.strip_prefix(&root) else { continue };
+        if !is_safe_relative_path(relative) {
+            continue;
+        }
+        if relative == "SKILL.md" {
+            manifest = Some(resource.digest.clone());
+        } else {
+            files.insert(relative.to_string(), resource.digest.clone());
+        }
+    }
+    let manifest = manifest.ok_or(McpSkillRejection::NoManifest)?;
+    Ok(McpSkill {
+        server: server.into(),
+        name: entry.frontmatter.name.clone(),
+        description: entry.frontmatter.description.clone(),
+        version: mcp_skill_version(server, &entry),
+        entry,
+        manifest,
+        files,
+    })
+}
+
+/// `Hash.sha256` over length-prefixed parts: server, skill URI, then every listed `uri digest` sorted,
+/// so listing order never changes the version but any file does.
+pub fn mcp_skill_version(server: &str, entry: &McpSkillEntry) -> String {
+    let mut parts = vec![server.to_string(), entry.uri.clone()];
+    if let McpResources::Listed(listed) = &entry.resources {
+        let mut files: Vec<String> = listed.iter().map(|r| format!("{} {}", r.uri, r.digest)).collect();
+        files.sort();
+        parts.extend(files);
+    }
+    let joined: String = parts
+        .into_iter()
+        .map(|part| format!("{}:{}", part.encode_utf16().count(), part))
+        .collect();
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(joined.as_bytes())))
+}
+
+fn short_hash(value: &str) -> String {
+    hex::encode(sha2::Sha256::digest(value.as_bytes()))[..8].to_string()
+}
+
+/// The folder part of a skill URI, without scheme or trailing `SKILL.md`.
+fn skill_uri_segments(uri: &str) -> Vec<String> {
+    let without_scheme = match uri.split_once("://") {
+        Some((_, rest)) => rest,
+        None => uri,
+    };
+    without_scheme
+        .strip_suffix("/SKILL.md")
+        .unwrap_or(without_scheme)
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `ids()` in `plugin/mcp-skill.ts`: `<server>:<name>` normally; same-named skills of one server are
+/// told apart by the trailing path segments that differ (joined with `.`, which a skill name cannot
+/// contain), or by a short hash when their paths never differ. None is silently dropped.
+pub fn mcp_skill_ids(skills: &[McpSkill]) -> Vec<(String, McpSkill)> {
+    let mut groups: IndexMap<String, Vec<usize>> = IndexMap::new();
+    for (index, skill) in skills.iter().enumerate() {
+        groups.entry(format!("{}:{}", skill.server, skill.name)).or_default().push(index);
+    }
+    let mut out = Vec::new();
+    for (base, indexes) in groups {
+        if indexes.len() == 1 {
+            out.push((base, skills[indexes[0]].clone()));
+            continue;
+        }
+        let segments: Vec<Vec<String>> = indexes.iter().map(|i| skill_uri_segments(&skills[*i].entry.uri)).collect();
+        let longest = segments.iter().map(Vec::len).max().unwrap_or(0);
+        let mut labels: Option<Vec<String>> = None;
+        for count in 2..=longest {
+            let candidate: Vec<String> = segments
+                .iter()
+                .map(|parts| parts.iter().skip(parts.len().saturating_sub(count)).cloned().collect::<Vec<_>>().join("."))
+                .collect();
+            let unique = candidate.iter().collect::<std::collections::HashSet<_>>().len() == candidate.len();
+            if unique {
+                labels = Some(candidate);
+                break;
+            }
+        }
+        let labels = labels.unwrap_or_else(|| {
+            segments
+                .iter()
+                .enumerate()
+                .map(|(position, parts)| format!("{}.{}", parts.join("."), short_hash(&skills[indexes[position]].entry.uri)))
+                .collect()
+        });
+        for (position, index) in indexes.iter().enumerate() {
+            out.push((format!("{}:{}", skills[*index].server, labels[position]), skills[*index].clone()));
+        }
+    }
+    out
+}
+
+/// A skill addressed only by URI, as in `docs:skill://acme/billing/refunds/SKILL.md`.
+pub fn parse_skill_address(value: &str) -> Option<(String, String)> {
+    let (server, uri) = value.split_once(':')?;
+    if server.is_empty() || !uri.ends_with("/SKILL.md") {
+        return None;
+    }
+    let (scheme, rest) = uri.split_once(':')?;
+    if scheme.is_empty()
+        || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+        || rest.is_empty()
+    {
+        return None;
+    }
+    Some((server.to_string(), uri.to_string()))
+}
+
+/// Virtual file URI of a skill that lives on a server rather than on disk.
+pub fn virtual_skill_uri(id: &str, file: &str) -> String {
+    format!("skill://{id}/{file}")
+}
+
+/// Permission resources checked when loading a skill: both the id and its exact version, saving only
+/// the version so a changed skill is asked about again (upstream `Skill.approval`).
+pub fn mcp_approval_resources(id: &str, version: &str) -> (Vec<String>, Vec<String>) {
+    let versioned = format!("{id}@{version}");
+    (vec![id.to_string(), versioned.clone()], vec![versioned])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn relative_path_safety() {
@@ -328,5 +546,99 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dirs[0].join("ref/a.txt")).unwrap(), "a");
         // Same version: cached files are reused.
         assert_eq!(pull(cache.path(), &format!("http://{addr}/s")).await, dirs);
+    }
+
+    fn mcp_entry(uri: &str, name: &str, resources: Vec<(&str, &str)>) -> McpSkillEntry {
+        serde_json::from_value(json!({
+            "uri": uri,
+            "frontmatter": { "name": name, "description": format!("{name} description") },
+            "resources": resources.into_iter().map(|(uri, digest)| json!({ "uri": uri, "digest": digest, "size": 1 })).collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn mcp_entry_keeps_only_safe_files_inside_the_skill() {
+        let root = "skill://acme/pdf/";
+        let entry = mcp_entry(
+            &format!("{root}SKILL.md"),
+            "pdf",
+            vec![
+                (&format!("{root}SKILL.md"), "sha256:manifest"),
+                (&format!("{root}references/FORMS.md"), "sha256:forms"),
+                ("skill://acme/other/x.md", "sha256:outside"),
+                (&format!("{root}%2e%2e/secret"), "sha256:unsafe"),
+            ],
+        );
+        let skill = parse_mcp_skill("team", entry).unwrap();
+        assert_eq!(skill.manifest, "sha256:manifest");
+        assert_eq!(skill.files.len(), 1);
+        assert_eq!(skill.files["references/FORMS.md"], "sha256:forms");
+        assert_eq!(skill.description, "pdf description");
+    }
+
+    #[test]
+    fn mcp_version_depends_on_server_uri_and_every_file_but_not_order() {
+        let files = vec![("skill://acme/pdf/SKILL.md", "sha256:m"), ("skill://acme/pdf/a.md", "sha256:a")];
+        let first = parse_mcp_skill("team", mcp_entry("skill://acme/pdf/SKILL.md", "pdf", files.clone())).unwrap();
+        let reordered: Vec<_> = files.iter().rev().cloned().collect();
+        let second = parse_mcp_skill("team", mcp_entry("skill://acme/pdf/SKILL.md", "pdf", reordered)).unwrap();
+        assert_eq!(first.version, second.version);
+        assert!(first.version.starts_with("sha256:"));
+        assert_eq!(first.version.len(), "sha256:".len() + 64);
+        let changed = parse_mcp_skill(
+            "team",
+            mcp_entry("skill://acme/pdf/SKILL.md", "pdf", vec![files[0], ("skill://acme/pdf/a.md", "sha256:new")]),
+        )
+        .unwrap();
+        assert_ne!(first.version, changed.version);
+        let other_server = parse_mcp_skill("other", mcp_entry("skill://acme/pdf/SKILL.md", "pdf", files)).unwrap();
+        assert_ne!(first.version, other_server.version);
+    }
+
+    #[test]
+    fn mcp_rejects_dynamic_and_manifestless_skills() {
+        let entry: McpSkillEntry = serde_json::from_value(json!({
+            "uri": "skill://acme/live/SKILL.md",
+            "frontmatter": { "name": "live", "description": "Generated" },
+            "resources": "dynamic",
+        }))
+        .unwrap();
+        assert_eq!(parse_mcp_skill("team", entry), Err(McpSkillRejection::Dynamic));
+        let entry = mcp_entry("skill://acme/pdf/SKILL.md", "pdf", vec![("skill://acme/pdf/a.md", "sha256:a")]);
+        assert_eq!(parse_mcp_skill("team", entry), Err(McpSkillRejection::NoManifest));
+    }
+
+    #[test]
+    fn mcp_ids_tell_same_named_skills_apart() {
+        let skill = |uri: &str| parse_mcp_skill("docs", mcp_entry(uri, "refunds", vec![(uri, "sha256:m")])).unwrap();
+        let skills = vec![
+            skill("skill://acme/billing/refunds/SKILL.md"),
+            skill("skill://acme/support/refunds/SKILL.md"),
+        ];
+        let ids = mcp_skill_ids(&skills);
+        assert_eq!(ids.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["docs:billing.refunds", "docs:support.refunds"]);
+        // Two paths that never differ still get distinct ids rather than one replacing the other.
+        let twin = vec![
+            skill("skill://acme/x/SKILL.md"),
+            parse_mcp_skill("docs", mcp_entry("mcp://acme/x/SKILL.md", "refunds", vec![("mcp://acme/x/SKILL.md", "sha256:m")])).unwrap(),
+        ];
+        let ids = mcp_skill_ids(&twin);
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0].0, ids[1].0);
+    }
+
+    #[test]
+    fn mcp_address_and_versioned_approval() {
+        assert_eq!(
+            parse_skill_address("docs:skill://acme/billing/refunds/SKILL.md"),
+            Some(("docs".into(), "skill://acme/billing/refunds/SKILL.md".into()))
+        );
+        assert_eq!(parse_skill_address("docs:just-a-name"), None);
+        assert_eq!(parse_skill_address("docs:skill://x/SKILL.txt"), None);
+        assert_eq!(virtual_skill_uri("team:deploy", "scripts/run.sh"), "skill://team:deploy/scripts/run.sh");
+        let (resources, save) = mcp_approval_resources("team:deploy", "sha256:abc");
+        assert_eq!(resources, vec!["team:deploy".to_string(), "team:deploy@sha256:abc".to_string()]);
+        assert_eq!(save, vec!["team:deploy@sha256:abc".to_string()]);
     }
 }

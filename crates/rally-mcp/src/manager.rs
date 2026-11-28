@@ -89,6 +89,13 @@ impl SubscriptionStatus {
     }
 }
 
+/// One skill entry listed by a connected server, with the name of that server (experimental MCP Skills).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListedSkill {
+    pub server: String,
+    pub skill: crate::skill::Skill,
+}
+
 /// An event type of a server, followed onto the bus as `experimental.mcp.event` (`Mcp.Subscription`).
 /// Experimental: MCP Events is a draft extension.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,6 +377,9 @@ impl LinkEvents for EntryEvents {
         let server = || self.name.clone();
         manager.publish(McpEvent::ToolsChanged { server: server() });
         manager.publish(McpEvent::ResourcesChanged { server: server() });
+        if crate::skill::enabled() {
+            manager.publish(McpEvent::SkillsChanged { server: server() });
+        }
         manager.publish(McpEvent::PromptsChanged { server: server() });
         manager.publish(McpEvent::StatusChanged { server: server() });
     }
@@ -398,10 +408,14 @@ impl LinkEvents for EntryEvents {
         let Some(manager) = self.manager.upgrade().map(|inner| McpManager { inner }) else { return };
         let server = self.name.clone();
         manager.publish(match kind {
-            Kind::Tools => McpEvent::ToolsChanged { server },
-            Kind::Resources => McpEvent::ResourcesChanged { server },
-            Kind::Prompts => McpEvent::PromptsChanged { server },
+            Kind::Tools => McpEvent::ToolsChanged { server: server.clone() },
+            Kind::Resources => McpEvent::ResourcesChanged { server: server.clone() },
+            Kind::Prompts => McpEvent::PromptsChanged { server: server.clone() },
         });
+        // MCP Skills announces a changed list as a resource-list change upstream.
+        if matches!(kind, Kind::Resources) && crate::skill::enabled() {
+            manager.publish(McpEvent::SkillsChanged { server });
+        }
     }
 }
 
@@ -1050,6 +1064,52 @@ impl McpManager {
             }
         });
         merge_catalogs(futures::future::join_all(futures).await)
+    }
+
+    // ---- MCP Skills (experimental) ------------------------------------------------------------
+
+    /// Experimental MCP Skills: every skill listed by connected servers. A server that cannot list
+    /// skills is skipped; no file is read here.
+    pub async fn skills(&self) -> Vec<ListedSkill> {
+        let entries: Vec<(String, Arc<Entry>)> =
+            self.inner.entries.lock().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut out = Vec::new();
+        for (server, entry) in entries {
+            let Some(connection) = entry.connection() else { continue };
+            let listed = entry
+                .conn()
+                .recovering(connection, |c, _| async move { c.skills().await })
+                .await;
+            match listed {
+                Ok(skills) => out.extend(skills.into_iter().map(|skill| ListedSkill { server: server.clone(), skill })),
+                Err(error) => tracing::debug!(%server, %error, "skipping MCP skills of a server"),
+            }
+        }
+        out
+    }
+
+    /// `skills/get`: confirm one skill by its `SKILL.md` URI without reading any of its files.
+    pub async fn get_skill(&self, server: &str, uri: &str) -> Result<crate::skill::Skill, ManagerError> {
+        let entry = self.require(server)?;
+        entry.await_startup().await;
+        let connection = entry.connection().ok_or_else(|| ManagerError::Other(format!("MCP server \"{server}\" has no connection")))?;
+        entry
+            .conn()
+            .recovering(connection, |c, _| async move { c.get_skill(uri).await })
+            .await
+            .map_err(|e| ManagerError::Other(e.to_string()))
+    }
+
+    /// One verified skill file of a server, loaded on demand.
+    pub async fn read_skill_file(&self, server: &str, uri: &str) -> Result<String, ManagerError> {
+        let entry = self.require(server)?;
+        entry.await_startup().await;
+        let connection = entry.connection().ok_or_else(|| ManagerError::Other(format!("MCP server \"{server}\" has no connection")))?;
+        entry
+            .conn()
+            .recovering(connection, |c, _| async move { c.read_skill_file(uri).await })
+            .await
+            .map_err(|e| ManagerError::Other(e.to_string()))
     }
 
     /// Catalog of one server (errors propagate).

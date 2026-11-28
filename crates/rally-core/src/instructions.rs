@@ -368,6 +368,98 @@ pub fn skill_source(mut skills: Vec<SkillSummary>) -> Source {
     }
 }
 
+// ---------- agent instructions ----------
+
+/// The stored value of `core/agent`: both texts travel with the value so the unselected text can still
+/// be sent after an agent is edited or removed (`instructions/agent.ts`, upstream #63669).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AgentInstructionValue {
+    pub id: String,
+    pub active: String,
+    pub inactive: String,
+    pub changed: String,
+}
+
+fn agent_text(text: &str) -> String {
+    crate::prompt::system_update(text)
+}
+
+/// `AgentInstructions.selected`: a plain string is introduced under the agent's name, because models
+/// only reliably drop instructions on leaving when they were introduced under that name.
+pub fn agent_instruction_value(agent: &crate::agent::Agent) -> Option<AgentInstructionValue> {
+    let instructions = agent.instructions.as_ref()?;
+    let id = agent.id.clone();
+    Some(match instructions {
+        crate::agent::AgentInstructions::Selected { selected, unselected } => AgentInstructionValue {
+            id,
+            active: selected.clone(),
+            inactive: unselected.clone(),
+            changed: selected.clone(),
+        },
+        crate::agent::AgentInstructions::Text(text) => AgentInstructionValue {
+            id: id.clone(),
+            active: format!(
+                "You are the {} agent. Follow these instructions while you are the {} agent:\n\n{}",
+                agent.name, agent.name, text
+            ),
+            changed: format!(
+                "Your instructions as the {} agent changed. These replace the previous ones:\n\n{}",
+                agent.name, text
+            ),
+            inactive: format!(
+                "You are no longer the {} agent. Stop following the instructions you were given as the {} agent. Keep following anything the user asked for.",
+                agent.name, agent.name
+            ),
+        },
+    })
+}
+
+/// `AgentInstructions.make`: one source for whichever agent is selected. The baseline carries the
+/// active text without replacing `system`; a switch emits the old inactive text followed by the new
+/// active one in a single update.
+pub fn agent_source(agent: &crate::agent::Agent) -> Source {
+    let decode = |v: &Value| serde_json::from_value::<AgentInstructionValue>(v.clone()).ok();
+    let read = match agent_instruction_value(agent) {
+        Some(value) => Read::Value(serde_json::to_value(value).unwrap()),
+        None => Read::Removed,
+    };
+    Source {
+        key: "core/agent".into(),
+        read,
+        initial: Box::new(move |v| decode(v).map(|s| agent_text(&s.active))),
+        changed: Box::new(move |p, c| {
+            let previous = decode(p)?;
+            let current = decode(c)?;
+            if previous.id != current.id {
+                Some(format!("{}\n\n{}", agent_text(&previous.inactive), agent_text(&current.active)))
+            } else if previous.active == current.active {
+                None
+            } else {
+                Some(agent_text(&current.changed))
+            }
+        }),
+        removed: Box::new(move |p| decode(p).map(|s| agent_text(&s.inactive))),
+    }
+}
+
+/// The instructions shown when a session starts in an agent (baseline text).
+pub fn agent_initial_text(agent: &crate::agent::Agent) -> Option<String> {
+    agent_instruction_value(agent).map(|s| agent_text(&s.active))
+}
+
+/// Text to append once when a session selects a different agent (or starts in one). Both texts are
+/// included when switching directly between two agents that have instructions.
+pub fn agent_switch_text(previous: Option<&crate::agent::Agent>, current: Option<&crate::agent::Agent>) -> Option<String> {
+    let leaving = previous.and_then(agent_instruction_value).map(|s| s.inactive);
+    let entering = current.and_then(agent_instruction_value).map(|s| s.active);
+    match (leaving, entering) {
+        (None, None) => None,
+        (Some(text), None) => Some(agent_text(&text)),
+        (None, Some(text)) => Some(agent_text(&text)),
+        (Some(leaving), Some(entering)) => Some(format!("{}\n\n{}", agent_text(&leaving), agent_text(&entering))),
+    }
+}
+
 fn js_stringify_pretty(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -468,6 +560,105 @@ mod tests {
         let hidden = tools[0].prefixed_name();
         assert!(mcp_summaries(instructions, &tools, &[deny("execute"), deny(&hidden)]).is_empty());
     }
+    // upstream #63669 / #65034: instructions are harness updates, never a system replacement.
+    #[test]
+    fn agent_instructions_are_introduced_and_withdrawn_as_tagged_updates() {
+        use crate::agent::{Agent, AgentInstructions};
+        let mut agent = Agent::default_for("build");
+        agent.name = "Build".into();
+        agent.instructions = Some(AgentInstructions::Text("Be kind.".into()));
+        let source = agent_source(&agent);
+        let Read::Value(value) = &source.read else { panic!("expected instructions") };
+        let initial = (source.initial)(value).unwrap();
+        assert_eq!(initial, crate::prompt::system_update(
+            "You are the Build agent. Follow these instructions while you are the Build agent:\n\nBe kind."
+        ));
+        let inactive = (source.removed)(value).unwrap();
+        assert!(inactive.contains("You are no longer the Build agent"));
+        assert!(inactive.starts_with("<system-update>\n"));
+    }
+
+    #[test]
+    fn agent_switch_replaces_both_texts_and_ignores_unselected_edits() {
+        use crate::agent::{Agent, AgentInstructions};
+        let selected = |id: &str, name: &str, text: &str| {
+            Agent {
+                id: id.into(),
+                name: name.into(),
+                instructions: Some(AgentInstructions::Selected { selected: text.into(), unselected: format!("Left {name}") }),
+                ..Agent::default_for(id)
+            }
+        };
+        let plan = selected("plan", "Plan", "Plan rules");
+        let other = selected("review", "Review", "Review rules");
+        let source = agent_source(&plan);
+        let before = serde_json::to_value(agent_instruction_value(&plan).unwrap()).unwrap();
+        let after = serde_json::to_value(agent_instruction_value(&other).unwrap()).unwrap();
+        let text = (source.changed)(&before, &after).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "{}\n\n{}",
+                crate::prompt::system_update("Left Plan"),
+                crate::prompt::system_update("Review rules")
+            )
+        );
+        // Editing only the unselected text while the agent stays selected is not an update.
+        let mut edited = agent_instruction_value(&plan).unwrap();
+        edited.inactive = "You have left Plan mode".into();
+        assert_eq!((source.changed)(&before, &serde_json::to_value(edited).unwrap()), None);
+        // Editing the selected text sends the replacement once (`active` holds it for the baseline and
+        // `changed` is the text rendered when it is edited mid-session).
+        let mut edited = agent_instruction_value(&plan).unwrap();
+        edited.active = "New plan rules".into();
+        edited.changed = "New plan rules".into();
+        assert_eq!(
+            (source.changed)(&before, &serde_json::to_value(&edited).unwrap()),
+            Some(crate::prompt::system_update("New plan rules"))
+        );
+    }
+
+    #[test]
+    fn switch_text_is_sent_once_and_only_for_agents_with_instructions() {
+        use crate::agent::{Agent, AgentInstructions};
+        let with = |id: &str| Agent {
+            instructions: Some(AgentInstructions::Selected { selected: format!("{id} rules"), unselected: format!("Left {id}") }),
+            ..Agent::default_for(id)
+        };
+        let without = Agent::default_for("build");
+        assert_eq!(agent_switch_text(None, Some(&without)), None);
+        assert_eq!(agent_switch_text(Some(&without), None), None);
+        let a = with("alpha");
+        let b = with("beta");
+        assert_eq!(
+            agent_switch_text(Some(&a), Some(&b)),
+            Some(format!(
+                "{}\n\n{}",
+                crate::prompt::system_update("Left alpha"),
+                crate::prompt::system_update("beta rules")
+            ))
+        );
+        assert_eq!(agent_switch_text(Some(&a), Some(&without)), Some(crate::prompt::system_update("Left alpha")));
+    }
+
+    #[test]
+    fn a_server_that_offers_skills_drops_its_generic_instructions() {
+        let tool = |server: &str| rally_mcp::types::Tool {
+            server: server.into(),
+            name: "lookup".into(),
+            description: None,
+            input_schema: None,
+            output_schema: None,
+            codemode: None,
+            raw: Map::new(),
+        };
+        let tools = vec![tool("alpha"), tool("beta")];
+        let instructions = vec![("alpha".to_string(), "Alpha".to_string()), ("beta".to_string(), "Beta".to_string())];
+        let summaries = mcp_summaries_with_servers(instructions.clone(), &tools, &[], &["alpha".into()]);
+        assert_eq!(summaries.iter().map(|s| s.server.as_str()).collect::<Vec<_>>(), ["beta"]);
+        assert_eq!(mcp_summaries(instructions, &tools, &[]).len(), 2);
+    }
+
     #[test]
     fn date_format() {
         use chrono::TimeZone;
@@ -484,10 +675,22 @@ pub fn mcp_summaries(
     tools: &[rally_mcp::types::Tool],
     permissions: &[rally_schema::PermissionRule],
 ) -> Vec<rally_mcp::naming::InstructionSummary> {
+    mcp_summaries_with_servers(instructions, tools, permissions, &[])
+}
+
+/// `mcp_summaries` with #66201's rule: a server that offers skills says what it needs to in them, so
+/// its generic instructions are not included as well.
+pub fn mcp_summaries_with_servers(
+    instructions: Vec<(String, String)>,
+    tools: &[rally_mcp::types::Tool],
+    permissions: &[rally_schema::PermissionRule],
+    servers_with_skills: &[String],
+) -> Vec<rally_mcp::naming::InstructionSummary> {
     use crate::permission::evaluate;
     let can_execute = evaluate("execute", "*", permissions).effect != rally_schema::Effect::Deny;
     instructions
         .into_iter()
+        .filter(|(server, _)| !servers_with_skills.iter().any(|name| name == server))
         .filter_map(|(server, text)| {
             let owned: Vec<_> = tools.iter().filter(|t| t.server == server).collect();
             let codemode = can_execute && owned.first().is_none_or(|t| t.codemode != Some(false));

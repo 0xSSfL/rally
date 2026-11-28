@@ -1,11 +1,16 @@
 //! Skills (`core/skill.ts`, `core/plugin/skill.ts`, `core/config/plugin/skill.ts`, compatibility roots).
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use base64::Engine;
 use indexmap::IndexMap;
+use parking_lot::Mutex;
 use rally_config::sources::{Skill, SkillSource};
 
 use crate::location::Location;
+use crate::skill_discovery::{McpSkill, mcp_skill_ids};
 
 const OPENCODE_CONTENT: &str = include_str!("../../../assets/skill/opencode.md");
 const REPORT_CONTENT: &str = include_str!("../../../assets/skill/report.md");
@@ -151,6 +156,8 @@ pub async fn with_sources(skills: Vec<Skill>, location: &Location, global: &rall
         let dirs = match source {
             SkillSource::Directory { path } => vec![path],
             SkillSource::Url { url } => crate::skill_discovery::pull_cached(&global.cache, &url).await,
+            // MCP skills are registered from connected servers, not from a directory on disk.
+            SkillSource::Mcp { .. } => Vec::new(),
         };
         for path in dirs {
             let Ok(dir) = rally_util::fs::canonicalize(&path) else { continue };
@@ -162,8 +169,234 @@ pub async fn with_sources(skills: Vec<Skill>, location: &Location, global: &rall
     out.into_values().collect()
 }
 
+/// MCP skills registered for the session, with the metadata needed to approve them and load their
+/// files by URI. Their content is not read until a skill or one of its files is used.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct McpSkillSet {
+    pub skills: Vec<Skill>,
+    pub origins: IndexMap<String, McpSkill>,
+}
+
+/// Build the skill entries a connected set of MCP servers lists. Same-named skills of one server get
+/// distinct ids from their paths, so neither is silently dropped.
+pub fn mcp_skills(entries: Vec<McpSkill>) -> McpSkillSet {
+    let mut out = McpSkillSet::default();
+    for (id, skill) in mcp_skill_ids(&entries) {
+        out.skills.push(Skill {
+            id: id.clone(),
+            // Upstream names an MCP skill after its registered id.
+            name: id.clone(),
+            description: Some(skill.description.clone()),
+            autoinvoke: None,
+            path: PathBuf::from(mcp_skill_path(&id, &skill)),
+            content: String::new(),
+            // Names are known up front; contents are loaded on demand by the skill tool.
+            files: skill.files.keys().map(|file| (file.clone(), String::new())).collect(),
+        });
+        out.origins.insert(id, skill);
+    }
+    out
+}
+
+/// Bridge from the entries a connected MCP server lists to rally's skill shape. Dynamic skills and
+/// entries without a listed `SKILL.md` are rejected before anything is read.
+pub fn listed_mcp_skills(listed: Vec<rally_mcp::manager::ListedSkill>) -> McpSkillSet {
+    let entries = listed
+        .into_iter()
+        .filter_map(|item| {
+            let value = serde_json::to_value(&item.skill).ok()?;
+            let entry: crate::skill_discovery::McpSkillEntry = serde_json::from_value(value).ok()?;
+            crate::skill_discovery::parse_mcp_skill(&item.server, entry).ok()
+        })
+        .collect();
+    mcp_skills(entries)
+}
+
+/// Skills confirmed through `skills/get` are not in the location's listed set, but a later `read` of
+/// one of their files still needs their metadata. Keep them by id for this process.
+static RESOLVED: LazyLock<Mutex<HashMap<String, rally_tools::host::SkillInfo>>> = LazyLock::new(Default::default);
+
+pub fn remember_resolved(skill: rally_tools::host::SkillInfo) {
+    RESOLVED.lock().insert(skill.id.clone(), skill);
+}
+
+pub fn resolved(id: &str) -> Option<rally_tools::host::SkillInfo> {
+    RESOLVED.lock().get(id).cloned()
+}
+
+/// The view of a skill a tool receives through `ToolHost`.
+pub fn to_host_info(skill: &Skill) -> rally_tools::host::SkillInfo {
+    rally_tools::host::SkillInfo {
+        id: skill.id.clone(),
+        name: skill.name.clone(),
+        description: skill.description.clone(),
+        path: skill.path.clone(),
+        content: skill.content.clone(),
+        files: skill.files.clone(),
+    }
+}
+
+/// Metadata carried in an MCP skill's virtual path, decoded by the host when a file is read.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct McpSkillMeta {
+    pub server: String,
+    pub version: String,
+    pub uri: String,
+    pub files: Vec<String>,
+}
+
+pub fn mcp_meta_of_path(path: &Path) -> Option<McpSkillMeta> {
+    let text = path.to_string_lossy();
+    let (_, encoded) = text.split_once('#')?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The virtual path of a registered MCP skill carries the metadata a tool needs to approve and load
+/// it later: the server, exact version and the URI of its manifest. It remains a `skill://` URI, so
+/// tools keep treating the skill as in-memory.
+pub fn mcp_skill_path(id: &str, origin: &McpSkill) -> String {
+    let meta = serde_json::json!({
+        "server": origin.server,
+        "version": origin.version,
+        "uri": origin.entry.uri,
+        "files": origin.files.keys().collect::<Vec<_>>(),
+    });
+    let bytes = serde_json::to_vec(&meta).unwrap_or_default();
+    format!("skill://{id}/SKILL.md#{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// Add MCP skills alongside the directory/HTTP ones. `add` replaces by id in place, so an MCP skill
+/// with the same id as a local skill wins without disturbing the other entries.
+pub fn with_mcp(mut skills: Vec<Skill>, mcp: &McpSkillSet) -> Vec<Skill> {
+    for skill in &mcp.skills {
+        add(&mut skills, skill.clone());
+    }
+    skills
+}
+
+/// The body a model sees for an MCP skill: say where it came from, since it is not on this machine.
+pub fn mcp_instructions(mcp: &McpSkillSet, id: &str, content: &str) -> String {
+    match mcp.origins.get(id) {
+        Some(skill) => format!("This skill comes from MCP server \"{}\", not from this machine.\n\n{}", skill.server, content),
+        None => content.to_string(),
+    }
+}
+
 /// Under emulation on Windows ARM64, `os.arch()` reads x64 but `PROCESSOR_IDENTIFIER` still names the
 /// ARM host.
 fn emulated_on_arm64() -> bool {
     cfg!(windows) && arch() == "x64" && std::env::var("PROCESSOR_IDENTIFIER").is_ok_and(|p| p.starts_with("ARM"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skill_discovery::parse_mcp_skill;
+    use serde_json::json;
+
+    fn mcp(server: &str, uri: &str, name: &str) -> McpSkill {
+        parse_mcp_skill(
+            server,
+            serde_json::from_value(json!({
+                "uri": uri,
+                "frontmatter": { "name": name, "description": format!("{name} from {server}") },
+                "resources": [{ "uri": uri, "digest": "sha256:m", "size": 1 }],
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn mcp_skills_are_virtual_and_keep_server_versions() {
+        let set = mcp_skills(vec![mcp("docs", "skill://acme/deploy/SKILL.md", "deploy")]);
+        let skill = &set.skills[0];
+        assert_eq!(skill.id, "docs:deploy");
+        assert_eq!(skill.name, "docs:deploy");
+        assert!(skill.path.to_string_lossy().starts_with("skill://docs:deploy/SKILL.md#"));
+        assert_eq!(skill.description.as_deref(), Some("deploy from docs"));
+        assert!(skill.content.is_empty(), "MCP content is loaded on demand");
+        let version = &set.origins["docs:deploy"].version;
+        assert!(version.starts_with("sha256:") && version.len() == 71);
+        assert_eq!(
+            mcp_instructions(&set, "docs:deploy", "Body"),
+            "This skill comes from MCP server \"docs\", not from this machine.\n\nBody"
+        );
+    }
+
+    #[test]
+    fn mcp_skills_do_not_displace_one_another_or_local_skills() {
+        let local = Skill {
+            id: "deploy".into(),
+            name: "Deploy".into(),
+            description: None,
+            autoinvoke: None,
+            path: PathBuf::from("/skills/deploy/SKILL.md"),
+            content: "local".into(),
+            files: Vec::new(),
+        };
+        let set = mcp_skills(vec![
+            mcp("docs", "skill://acme/billing/refunds/SKILL.md", "refunds"),
+            mcp("docs", "skill://acme/support/refunds/SKILL.md", "refunds"),
+        ]);
+        assert_eq!(set.skills.len(), 2);
+        let merged = with_mcp(vec![local], &set);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["deploy", "docs:billing.refunds", "docs:support.refunds"]);
+        assert_eq!(merged[0].content, "local");
+    }
+
+    #[test]
+    fn mcp_skills_resolved_registry_keeps_confirmed_skills() {
+        let info = crate::skills::to_host_info(&mcp_skills(vec![mcp("docs", "skill://acme/deploy/SKILL.md", "deploy")]).skills[0]);
+        remember_resolved(info.clone());
+        assert_eq!(resolved(&info.id), Some(info));
+    }
+
+    #[test]
+    fn mcp_skills_path_meta_round_trip() {
+        let set = mcp_skills(vec![mcp("docs", "skill://acme/deploy/SKILL.md", "deploy")]);
+        let path = PathBuf::from(mcp_skill_path("docs:deploy", &set.origins["docs:deploy"]));
+        let meta = mcp_meta_of_path(&path).unwrap();
+        assert_eq!(meta.server, "docs");
+        assert_eq!(meta.uri, "skill://acme/deploy/SKILL.md");
+        assert!(meta.version.starts_with("sha256:"));
+        assert!(meta.files.is_empty());
+        assert_eq!(mcp_meta_of_path(Path::new("/local/SKILL.md")), None);
+    }
+
+    #[test]
+    fn listed_protocol_entries_bridge_to_skill_entries() {
+        let listed = vec![rally_mcp::manager::ListedSkill {
+            server: "docs".into(),
+            skill: serde_json::from_value(json!({
+                "uri": "skill://acme/deploy/SKILL.md",
+                "frontmatter": { "name": "deploy", "description": "Deploy" },
+                "resources": [{ "uri": "skill://acme/deploy/SKILL.md", "digest": "sha256:m", "size": 1 }],
+            }))
+            .unwrap(),
+        }];
+        let set = listed_mcp_skills(listed);
+        assert_eq!(set.skills.len(), 1);
+        assert_eq!(set.skills[0].id, "docs:deploy");
+        assert_eq!(set.origins["docs:deploy"].manifest, "sha256:m");
+    }
+
+    #[test]
+    fn add_replaces_a_skill_by_id_in_place() {
+        let mut skills = vec![Skill {
+            id: "x".into(),
+            name: "One".into(),
+            description: None,
+            autoinvoke: None,
+            path: PathBuf::from("one.md"),
+            content: "one".into(),
+            files: Vec::new(),
+        }];
+        let base = skills[0].clone();
+        add(&mut skills, Skill { name: "Two".into(), content: "two".into(), ..base });
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "Two");
+    }
 }

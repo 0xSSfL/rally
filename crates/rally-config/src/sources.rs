@@ -408,12 +408,15 @@ pub fn scan_skills(directory: &Path) -> Vec<Skill> {
     out.into_values().collect()
 }
 
-/// A skill source (`Skill.DirectorySource | Skill.UrlSource`).
+/// A skill source (`Skill.DirectorySource | Skill.UrlSource | Skill.McpSource`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum SkillSource {
     Directory { path: PathBuf },
     Url { url: String },
+    /// A skill served by a connected MCP server. `version` changes whenever any of its files does,
+    /// so a permission granted to this version does not carry over to the next one.
+    Mcp { server: String, uri: String, version: String },
 }
 
 /// Skill sources: `<dir>/skill`, `<dir>/skills` per Directory, then configured items

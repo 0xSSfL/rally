@@ -3,8 +3,9 @@
 //!
 //! An automation belongs to a project. On a timer (`at` once, `every` interval or `cron`, each in a zone) it either
 //! sends a prompt (`{type: "prompt"}`) to an existing session or to a new child of its creating session with a
-//! subagent on every run, or runs a Code Mode program with no model (`{type: "code"}`, see [`code`]) that keeps JSON
-//! state between runs and can hand off one prompt. `expires` stops it for good. Rows live in the `automation` table;
+//! subagent on every run, runs a Code Mode program with no model (`{type: "code"}`, see [`code`]) that keeps JSON
+//! state between runs and can hand off one prompt, or runs a fixed shell command with no model (`{type: "shell"}`,
+//! see [`shell`]) whose command is approved once at creation. `expires` stops it for good. Rows live in the `automation` table;
 //! [`Automations::run`] runs due rows. Every server process runs the loop, and a lease on KV `automation:leader`
 //! (TTL 60 s, heartbeat 20 s while ticking, released when nothing is active) elects one leader per database, so an
 //! automation runs once across processes sharing a data directory.
@@ -16,6 +17,7 @@
 
 pub mod code;
 pub mod event;
+pub mod shell;
 pub mod time;
 pub mod tools;
 
@@ -238,6 +240,7 @@ pub fn encode_action(action: &Value) -> Value {
             out
         }
         "code" => pick(action, &["type", "code", "args"]),
+        "shell" => pick(action, &["type", "command"]),
         _ => action.clone(),
     }
 }
@@ -693,6 +696,20 @@ impl Automations {
         }
     }
 
+    /// Records the result of a shell run already counted as `run`, without clobbering a pause, a removal, or a newer
+    /// run that another process started meanwhile.
+    fn settle_run(&self, id: &str, run: i64, values: &[(&str, Sql)]) {
+        let assignments: Vec<String> = values.iter().map(|(k, _)| format!("\"{k}\" = ?")).collect();
+        // A launch may have marked a one-shot automation `done`; only a pause or a newer run wins over its result.
+        let sql = format!("UPDATE automation SET {} WHERE id = ? AND run_count = ? AND status != 'paused'", assignments.join(", "));
+        let mut params: Vec<Sql> = values.iter().map(|(_, v)| v.clone()).collect();
+        params.push(Sql::Text(id.to_string()));
+        params.push(Sql::Integer(run));
+        if let Err(e) = self.db.with(|c| c.execute(&sql, rusqlite::params_from_iter(params))) {
+            tracing::error!(automation = %id, error = %e, "automation update failed");
+        }
+    }
+
     /// `pauseWith(row, now, reason)`
     fn pause_with(&self, row: &Row, now: i64, reason: &str) {
         self.settle(
@@ -947,7 +964,7 @@ impl Automations {
     }
 
     /// `runAction(row, now, event?)`: an invalid target or policy pauses the automation with the reason.
-    async fn run_action(&self, row: &Row, now: i64, event: Option<&event::Message>) -> Result<(), AutomationError> {
+    async fn run_action(self: &Arc<Self>, row: &Row, now: i64, event: Option<&event::Message>) -> Result<(), AutomationError> {
         match self.run_action_inner(row, now, event).await {
             Err(AutomationError::Invalid(reason)) => {
                 self.pause_with(row, now, &reason);
@@ -957,8 +974,58 @@ impl Automations {
         }
     }
 
-    async fn run_action_inner(&self, row: &Row, now: i64, event: Option<&event::Message>) -> Result<(), AutomationError> {
+    /// A shell action has no model and no tool calls: its fixed command is authorized once at creation, and a failed
+    /// run (including a missing service or a timeout) is recorded without pausing the automation.
+    async fn run_shell(self: &Arc<Self>, row: &Row, now: i64, event: Option<&event::Message>) -> Result<(), AutomationError> {
+        let Some(owner) = row.session_id.as_deref().and_then(|id| self.existing(id)) else {
+            self.pause_with(row, now, "The session that authorized this command no longer exists");
+            return Ok(());
+        };
+        let missing_directory = || self.pause_with(row, now, &format!("Directory no longer exists: {}", row.directory));
+        if !std::path::Path::new(&row.directory).is_dir() {
+            missing_directory();
+            return Ok(());
+        }
+        let run = row.run_count + 1;
+        let (launched, admitted) = tokio::sync::oneshot::channel();
+        let me = self.clone();
+        let row = row.clone();
+        let event = event.cloned();
+        tokio::spawn(async move {
+            // Advance on launch, so the next timer slot or event can start before this command exits.
+            let mut values: Values<'static> = vec![
+                ("run_count", Sql::Integer(run)),
+                ("last_run_at", Sql::Integer(now)),
+                ("retry_at", Sql::Null),
+            ];
+            values.extend(Self::advance(&row, now, false, event.as_ref()));
+            values.push(("time_updated", Sql::Integer(now)));
+            me.settle(&row, &values, true);
+            let _ = launched.send(());
+            let (output, failed) = match shell::run(&me, &owner, &row.action, &row.directory).await {
+                Ok(outcome) => (outcome.output, outcome.exit != Some(0)),
+                Err(error) => (error.message(), true),
+            };
+            // A late completion must not replace a newer run's result or a pause that landed meanwhile.
+            me.settle_run(
+                &row.id,
+                run,
+                &[
+                    ("last_outcome", text(if failed { "failed" } else { "fired" })),
+                    ("last_output", Sql::Text(code::bounded_output(&output))),
+                    ("time_updated", Sql::Integer(me.clock.now())),
+                ],
+            );
+        });
+        let _ = admitted.await;
+        Ok(())
+    }
+
+    async fn run_action_inner(self: &Arc<Self>, row: &Row, now: i64, event: Option<&event::Message>) -> Result<(), AutomationError> {
         let action = &row.action;
+        if kind(action) == "shell" {
+            return self.run_shell(row, now, event).await;
+        }
         let due = row.next_due_at.unwrap_or(now);
         let late = now - due >= LATE_AFTER;
 
@@ -1008,7 +1075,20 @@ impl Automations {
         };
         let outcome = code::run(self, &owner, action, input, &row.directory).await?;
         let (state, done, send, output) = match outcome {
-            code::Outcome::Failed { error, output, invalid } => {
+            code::Outcome::Failed { error, output, invalid, unavailable } => {
+                if unavailable {
+                    // Nobody can bring the tool back by approving something: skip this slot without counting a run
+                    // or pausing the automation (#66422).
+                    let mut values: Values<'static> = vec![
+                        ("last_outcome", text("skipped")),
+                        ("last_output", Sql::Text(code::bounded_output(&format!("skipped: {error}")))),
+                        ("retry_at", Sql::Null),
+                    ];
+                    values.extend(Self::advance(row, self.clock.now(), false, event));
+                    values.push(("time_updated", Sql::Integer(now)));
+                    self.settle(row, &values, false);
+                    return Ok(());
+                }
                 self.code_failed(row, now, &error, output.as_deref(), invalid);
                 return Ok(());
             }
@@ -1043,9 +1123,9 @@ impl Automations {
         Ok(())
     }
 
-    /// `runDue(row, now)`: runs one due automation, after the checks both kinds of action share: leadership,
+    /// `runDue(row, now)`: runs one due automation, after the checks all actions share: leadership,
     /// expiry and the flag.
-    async fn run_due(&self, row: &Row, now: i64) -> Result<(), AutomationError> {
+    async fn run_due(self: &Arc<Self>, row: &Row, now: i64) -> Result<(), AutomationError> {
         let Some(due) = row.next_due_at else { return Ok(()) };
         // Claimed for each run, not once per tick: the lease may have passed to another process since the tick began.
         if !self.claim_leader(now) {
@@ -1098,7 +1178,7 @@ impl Automations {
     }
 
     /// `tickAt(from)`: runs every automation due at `from`, at most once each.
-    pub async fn tick_at(&self, from: i64) {
+    pub async fn tick_at(self: &Arc<Self>, from: i64) {
         use futures::StreamExt;
         let due = self.due_ids(from);
         let concurrency = if due.len() > 1 { TICK_CONCURRENCY } else { 1 };
@@ -1141,7 +1221,7 @@ impl Automations {
     }
 
     /// `tick`: runs every automation that is due now.
-    pub async fn tick(&self) {
+    pub async fn tick(self: &Arc<Self>) {
         self.tick_at(self.clock.now()).await
     }
 
@@ -1369,7 +1449,8 @@ impl Automations {
         }
     }
 
-    /// `resolveAction`: resolves a prompt's target and checks a code action, both in the automation's directory.
+    /// `resolveAction`: resolves a prompt target, authorizes a shell command or checks a code action, all in the
+    /// automation's directory.
     async fn resolve_action(
         &self,
         input: &CreateInput,
@@ -1400,6 +1481,15 @@ impl Automations {
                 self.subagent(owner, subagent, invocation).await?;
             }
             return Ok(json!({ "type": "prompt", "prompt": action.get("prompt").cloned().unwrap_or(json!("")), "to": to }));
+        }
+        if kind(action) == "shell" {
+            let Some(owner) = owner else { return Err(AutomationError::Invalid("A shell action needs a session".into())) };
+            let command = action.get("command").and_then(Value::as_str).unwrap_or_default();
+            if js_trim(command).is_empty() {
+                return Err(AutomationError::Invalid("A shell action needs a non-empty command".into()));
+            }
+            shell::authorize(self, owner, &input.name, trigger, action, invocation, directory).await?;
+            return Ok(json!({ "type": "shell", "command": command }));
         }
         // Tool permissions are asked in, and checked against, the creating session.
         let Some(owner) = owner else { return Err(AutomationError::Invalid("A code action needs a session".into())) };
@@ -1820,5 +1910,28 @@ pub fn settings_of(entries: &[rally_config::Entry]) -> Settings {
         enabled: rally_config::flag::enabled(entries, "automations"),
         events: rally_config::flag::enabled(entries, "mcp_events"),
         timezone: rally_config::fold::latest(entries, |i| i.timezone.as_ref()).cloned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The `Automation.Action` tagged union is encoded in schema key order, shell included.
+    #[test]
+    fn action_wire_encoding_keeps_schema_key_order() {
+        let shell = json!({"command": "echo hi", "extra": true, "type": "shell"});
+        assert_eq!(encode_action(&shell), json!({"type": "shell", "command": "echo hi"}));
+        assert_eq!(
+            encode_action(&json!({"code": "return", "type": "code", "args": 1, "extra": 2})),
+            json!({"type": "code", "code": "return", "args": 1})
+        );
+        let input = CreateInput::from_value(&json!({
+            "name": "check", "trigger": {"type": "every", "every": "1 hour"}, "action": shell,
+        }));
+        assert_eq!(kind(&input.action), "shell");
+        assert_eq!(input.action["command"], json!("echo hi"));
+        assert_eq!(encode_trigger(&input.trigger), json!({"type": "every", "every": "1 hour"}));
     }
 }

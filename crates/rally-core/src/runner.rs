@@ -79,6 +79,8 @@ pub struct Selected {
     pub sources: Arc<Vec<Source>>,
     pub skills: Vec<rally_config::sources::Skill>,
     pub mcp: Arc<rally_mcp::manager::McpManager>,
+    /// Metadata of MCP skills in `skills`, for approval and on-demand loading.
+    pub mcp_skills: Arc<crate::skills::McpSkillSet>,
 }
 
 #[derive(Clone)]
@@ -147,6 +149,22 @@ impl Engine {
         let driver: Arc<dyn Driver> = Arc::new(ExecutionDriver { engine: self.clone(), report: Default::default() });
         if self.app.coordinator.set(crate::coordinator::Coordinator::new(driver)).is_ok() {
             crate::plan::spawn(self.app.clone());
+            // A connected server's MCP Skills list changed: let the skill list refresh (the next `select`
+            // re-reads it) and tell subscribers to refetch.
+            let mut skill_events = self.app.bus.subscribe();
+            let skill_bus = self.app.bus.clone();
+            tokio::spawn(async move {
+                loop {
+                    match skill_events.recv().await {
+                        Ok(event) if event.kind == "mcp.skills.changed" => {
+                            skill_bus.publish("skill.updated", serde_json::json!({}), None);
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
             self.goal_spawn();
             // The warming plugin pings through this engine and learns of request ends and deletions from the bus.
             self.app.plugins.warming.set_generator(Arc::new(crate::warming::EngineGenerator(Arc::downgrade(self))));
@@ -590,15 +608,42 @@ impl Engine {
         let registry = self.post_registry(&location.key, self.app.plugins.tools(&location.key, registry).await);
         let snapshot = registry.snapshot(&permissions);
         let skills = self.app.plugins.skills(&location, &self.app.global, &self.app.version).await;
+        // Skills listed by connected MCP servers join the directory/HTTP ones. The flag gates the whole feature,
+        // including the handshake capability (set in `crate::mcp::manager`).
+        let mcp_skills = if rally_config::flag::enabled(&location.entries, "mcp_skills") {
+            crate::skills::listed_mcp_skills(mcp.skills().await)
+        } else {
+            crate::skills::McpSkillSet::default()
+        };
+        let servers_with_skills: Vec<String> = {
+            use std::collections::HashSet;
+            mcp_skills.origins.values().map(|s| s.server.clone()).collect::<HashSet<_>>().into_iter().collect()
+        };
+        let skills = crate::skills::with_mcp(skills, &mcp_skills);
         let mut sources = self.sources(&session, &location, &permissions, &skills)?;
-        // MCP guidance comes first ("most to least shared").
-        let summaries = instructions::mcp_summaries(mcp.instructions(), &mcp.tools(), &permissions);
+        // The selected agent's instructions change whenever the user switches agents, so this source comes last
+        // and every other source keeps its cached hash.
+        sources.push(instructions::agent_source(&agent));
+        // MCP guidance comes first ("most to least shared"). A server that offers skills says what it needs in them.
+        let summaries =
+            instructions::mcp_summaries_with_servers(mcp.instructions(), &mcp.tools(), &permissions, &servers_with_skills);
         sources.insert(0, instructions::mcp_source(summaries));
         let references = self.app.plugins.references(&location, &self.app.global).await;
         sources.insert(1, crate::reference::source(&references));
         // CodeMode catalog is the most shared source.
         sources.insert(0, crate::codemode::instruction_source(&snapshot));
-        Ok(Selected { session, location, agents, agent, permissions, snapshot, sources: Arc::new(sources), skills, mcp })
+        Ok(Selected {
+            session,
+            location,
+            agents,
+            agent,
+            permissions,
+            snapshot,
+            sources: Arc::new(sources),
+            skills,
+            mcp,
+            mcp_skills: Arc::new(mcp_skills),
+        })
     }
 
     /// The tools the `post` built-in plugins register after the configured plugins' transforms: the

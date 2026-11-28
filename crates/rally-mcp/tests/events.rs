@@ -112,6 +112,8 @@ async fn declares_the_extension_and_lists_every_page_of_event_types() {
     let server = modern::serve_http(Options { events: true, ..Default::default() }).await;
     let (_location, events) = events_of(&server).await;
     let capabilities = server.fake.state.lock().capabilities.clone().unwrap();
+    // MCP Skills is opt-in, so it does not appear here; when enabled it is declared in this same object
+    // as `io.modelcontextprotocol/skills` (see `extension_capabilities` tests in `protocol.rs`).
     assert_eq!(capabilities["extensions"], json!({"io.modelcontextprotocol/events": {}}));
     assert_eq!(
         events.list().await.unwrap(),

@@ -89,6 +89,9 @@ pub async fn manager(
     pool: &rally_mcp::McpPool,
     sink: rally_mcp::manager::EventSink,
 ) -> Arc<McpManager> {
+    // Declare the MCP Skills extension at handshake time only where the flag is on. Connections are built
+    // lazily by this manager, so setting it before `set_servers` covers them all.
+    rally_mcp::skill::set_enabled(rally_config::flag::enabled(&location.entries, "mcp_skills"));
     let manager = Arc::new(McpManager::new(ManagerOptions {
         pool: Some(pool.clone()),
         // `Flag.enabled("mcp_events")`, read when the Location's MCP service is built.

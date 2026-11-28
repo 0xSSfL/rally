@@ -16324,6 +16324,9 @@
           },
           {
             "$ref": "#/components/schemas/Automation.Action.Code"
+          },
+          {
+            "$ref": "#/components/schemas/Automation.Action.Shell"
           }
         ]
       },
@@ -16359,6 +16362,20 @@
         "required": ["type", "prompt", "to"],
         "additionalProperties": false
       },
+      "Automation.Action.Shell": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["shell"]
+          },
+          "command": {
+            "type": "string"
+          }
+        },
+        "required": ["type", "command"],
+        "additionalProperties": false
+      },
       "Automation.ActionInput": {
         "anyOf": [
           {
@@ -16366,9 +16383,12 @@
           },
           {
             "$ref": "#/components/schemas/Automation.CodeActionInput"
+          },
+          {
+            "$ref": "#/components/schemas/Automation.ShellActionInput"
           }
         ],
-        "description": "What it does: { type: \"prompt\", prompt, to? } sends a prompt; { type: \"code\", code, args? } runs Code Mode with no model."
+        "description": "What it does: { type: \"prompt\", prompt, to? } sends a prompt; { type: \"code\", code, args? } runs Code Mode with no model; { type: \"shell\", command } runs a fixed shell command with no model."
       },
       "Automation.CodeActionInput": {
         "type": "object",
@@ -16512,6 +16532,22 @@
           }
         },
         "required": ["type", "prompt"],
+        "additionalProperties": false
+      },
+      "Automation.ShellActionInput": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["shell"]
+          },
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The fixed shell command to run on each trigger without a model."
+          }
+        },
+        "required": ["type", "command"],
         "additionalProperties": false
       },
       "Automation.Status": {

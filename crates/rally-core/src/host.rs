@@ -148,6 +148,44 @@ impl ToolHost for CoreHost {
         Ok(self.skills.as_ref().clone())
     }
 
+    async fn resolve_skill(&self, id: &str) -> Result<Option<SkillInfo>, String> {
+        let Some((server, uri)) = crate::skill_discovery::parse_skill_address(id) else { return Ok(None) };
+        let mcp = self.mcp.as_ref().ok_or_else(|| unsupported("MCP"))?;
+        // `skills/get` confirms an unlisted skill without reading any of its files.
+        let entry = mcp.get_skill(&server, &uri).await.map_err(|e| e.to_string())?;
+        let value = serde_json::to_value(&entry).map_err(|e| e.to_string())?;
+        let parsed: crate::skill_discovery::McpSkillEntry = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        let skill = crate::skill_discovery::parse_mcp_skill(&server, parsed)
+            .map_err(|reason| format!("MCP skill {uri} was rejected: {reason:?}"))?;
+        let info = crate::skills::mcp_skills(vec![skill]).skills.first().map(crate::skills::to_host_info);
+        if let Some(info) = &info {
+            crate::skills::remember_resolved(info.clone());
+        }
+        Ok(info)
+    }
+
+    async fn read_skill_file(&self, id: &str, file: &str) -> Result<Option<Vec<u8>>, String> {
+        let Some(skill) = crate::skills::resolved(id)
+            .or_else(|| self.skills.iter().find(|s| s.id == id).cloned())
+        else {
+            return Ok(None);
+        };
+        let Some(meta) = crate::skills::mcp_meta_of_path(&skill.path) else { return Ok(None) };
+        if file != "SKILL.md" && !meta.files.iter().any(|name| name == file) {
+            return Ok(None);
+        }
+        let root = match meta.uri.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/"),
+            None => String::new(),
+        };
+        let mcp = self.mcp.as_ref().ok_or_else(|| unsupported("MCP"))?;
+        let text = mcp
+            .read_skill_file(&meta.server, &format!("{root}{file}"))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Some(text.into_bytes()))
+    }
+
     async fn mcp_servers(&self) -> Result<Vec<String>, String> {
         Ok(self.mcp.as_ref().map(|m| m.servers().into_iter().map(|s| s.name).collect()).unwrap_or_default())
     }

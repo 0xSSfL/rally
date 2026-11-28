@@ -374,6 +374,17 @@ pub trait ToolHost: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Confirm a skill named only by `<server>:<skill://…/SKILL.md>` through the server that serves it
+    /// (`skills/get`, without reading any file). `None`: the id is not such an address.
+    async fn resolve_skill(&self, _id: &str) -> Result<Option<SkillInfo>, String> {
+        Ok(None)
+    }
+
+    /// One file of an MCP skill, by path relative to the skill's root. `None`: not an MCP skill file.
+    async fn read_skill_file(&self, _id: &str, _file: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+
     // ---------------------------------------------------------------- sessions / agents / models
     async fn session_get(&self, _session_id: &str) -> Result<SessionSummary, String> {
         Err(unsupported("sessions"))

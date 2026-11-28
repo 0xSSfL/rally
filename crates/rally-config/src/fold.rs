@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::schema::{
-    Agent, AgentMode, Capabilities, Compatibility, Cost, CostCache, Experimental, FormatterEntry, Info,
+    Agent, AgentInstructions, AgentMode, Capabilities, Compatibility, Cost, CostCache, Experimental, FormatterEntry, Info,
     McpServer, McpTimeout, ModelSelection, Provider, ProviderModel, Reference, Ruleset, ToolOutput, Variant, Warming,
     WebSearch,
 };
@@ -359,6 +359,8 @@ pub struct AgentState {
     pub headers: IndexMap<String, String>,
     pub body: IndexMap<String, Value>,
     pub system: Option<String>,
+    /// Added to the prompt while this agent is selected (string or `{selected, unselected}`).
+    pub instructions: Option<AgentInstructions>,
     pub description: Option<String>,
     pub mode: Option<AgentMode>,
     pub hidden: Option<bool>,
@@ -380,6 +382,9 @@ impl AgentState {
         }
         if item.system.is_some() {
             self.system = item.system.clone();
+        }
+        if item.instructions.is_some() {
+            self.instructions = item.instructions.clone();
         }
         if item.description.is_some() {
             self.description = item.description.clone();
@@ -756,4 +761,29 @@ pub fn skills(entries: &[Entry]) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::Decode;
+    use serde_json::json;
+
+    #[test]
+    fn agent_fold_carries_instructions() {
+        let info = Info::decode(&json!({
+            "agents": {
+                "custom": {"instructions": {"selected": "S", "unselected": "U"}},
+                "plain": {"instructions": "Be kind."}
+            }
+        }))
+        .unwrap();
+        let entries = vec![Entry::Document { path: None, info, integration: None, wellknown: None }];
+        let folded = agents(&entries, std::path::Path::new("/"), IndexMap::new());
+        assert_eq!(
+            folded.agents["custom"].instructions,
+            Some(AgentInstructions::Selected { selected: "S".into(), unselected: "U".into() })
+        );
+        assert_eq!(folded.agents["plain"].instructions, Some(AgentInstructions::Text("Be kind.".into())));
+    }
 }

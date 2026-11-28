@@ -41,6 +41,29 @@ fn mode_of(m: Option<&rally_config::schema::AgentMode>) -> Option<Mode> {
     serde_json::from_value(v).ok()
 }
 
+type ConfigInstructions = rally_config::schema::AgentInstructions;
+
+/// The two crates use the same shape for `Agent.Info.instructions` (string or selected/unselected text).
+fn instructions_of(value: Option<&ConfigInstructions>) -> Option<crate::agent::AgentInstructions> {
+    match value? {
+        ConfigInstructions::Text(text) => Some(crate::agent::AgentInstructions::Text(text.clone())),
+        ConfigInstructions::Selected { selected, unselected } => Some(crate::agent::AgentInstructions::Selected {
+            selected: selected.clone(),
+            unselected: unselected.clone(),
+        }),
+    }
+}
+
+fn to_config_instructions(value: Option<&crate::agent::AgentInstructions>) -> Option<ConfigInstructions> {
+    match value? {
+        crate::agent::AgentInstructions::Text(text) => Some(ConfigInstructions::Text(text.clone())),
+        crate::agent::AgentInstructions::Selected { selected, unselected } => Some(ConfigInstructions::Selected {
+            selected: selected.clone(),
+            unselected: unselected.clone(),
+        }),
+    }
+}
+
 fn to_state(a: &Agent) -> AgentState {
     AgentState {
         model: a.model.as_ref().map(|m| rally_config::schema::ModelSelection {
@@ -51,6 +74,7 @@ fn to_state(a: &Agent) -> AgentState {
         headers: a.request.headers.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect(),
         body: a.request.body.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         system: a.system.clone(),
+        instructions: to_config_instructions(a.instructions.as_ref()),
         description: a.description.clone(),
         mode: serde_json::to_value(a.mode).ok().and_then(|v| v.as_str().and_then(rally_config::schema::AgentMode::parse)),
         hidden: Some(a.hidden),
@@ -158,6 +182,7 @@ impl Location {
                         body: state.body.into_iter().collect(),
                     },
                     system: state.system,
+                    instructions: instructions_of(state.instructions.as_ref()).or_else(|| base.instructions.clone()),
                     description: state.description,
                     mode: mode_of(state.mode.as_ref()).unwrap_or(base.mode),
                     hidden: state.hidden.unwrap_or(base.hidden),
@@ -294,5 +319,30 @@ mod tests {
         assert_eq!(count("build", "edit"), 1);
         assert_eq!(count("custom", "edit"), 1);
         assert_eq!(count("custom", "read"), 1);
+    }
+
+    #[test]
+    fn configured_agent_instructions_reach_core_agents() {
+        let info = rally_config::schema::Info::from_value(&json!({
+            "agents": {
+                "custom": {"instructions": {"selected": "Custom rules", "unselected": "Left custom"}}
+            }
+        }))
+        .unwrap();
+        let location = Location {
+            key: "/p".into(),
+            directory: "/p".into(),
+            project: Resolved { id: "global".into(), previous: None, directory: "/p".into(), canonical: "/p".into(), vcs: None },
+            entries: vec![Entry::Document { integration: None, path: None, info, wellknown: None }],
+            sources: Default::default(),
+            remote_instructions: Default::default(),
+            closed: Default::default(),
+        };
+        let agents = location.agents(Path::new("/home/u"));
+        let instructions = agents.items["custom"].instructions.as_ref().unwrap();
+        assert_eq!(instructions.active(), "Custom rules");
+        assert_eq!(instructions.inactive(), "Left custom");
+        // The built-in plan agent's instructions survive the config fold too.
+        assert!(agents.items["plan"].instructions.is_some());
     }
 }
