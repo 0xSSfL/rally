@@ -1000,6 +1000,8 @@ impl App {
                             for id in missing {
                                 app.fetch_session(&id);
                             }
+                            // Running/finished churn can put a chat on or off the rail.
+                            app.sync_fleet_selection_unfocused();
                             app.dirty = true;
                         }
                     });
@@ -1052,6 +1054,8 @@ impl App {
                 if app.session_id().is_some() {
                     app.epilogue_update();
                 }
+                // `SessionSync` refreshes a row's time and status, which can reorder or drop it.
+                app.sync_fleet_selection_unfocused();
                 app.dirty = true;
             }
         });
@@ -1101,6 +1105,8 @@ impl App {
                 && !app.store.deleted_since(&sid, started)
             {
                 app.store.apply_pending(&sid, items);
+                // A new approval/question puts a chat on the rail; follow it only when unfocused.
+                app.sync_fleet_selection_unfocused();
                 app.dirty = true;
             }
         });
@@ -1326,6 +1332,10 @@ impl App {
         let current_deleted = ev.kind == "session.deleted" && ev.session_id() == self.session_id();
         let deleted_title = if current_deleted { self.session().and_then(|s| s.title.clone()) } else { None };
         let fx = self.store.apply(&ev);
+        // SSE events create, rename and finish sessions — every one of which can reorder the
+        // rail's rows under the cursor. Re-anchor it to the open chat while the rail is unfocused;
+        // a focused rail keeps the cursor the user is moving with the arrow keys.
+        self.sync_fleet_selection_unfocused();
         self.run_effects(fx);
         self.turn_event(&ev);
         self.dirty = true;
@@ -1489,6 +1499,8 @@ impl App {
                             app.store.remember(s);
                         }
                     }
+                    // The session list is the rail's source: new rows can sort above the open chat.
+                    app.sync_fleet_selection_unfocused();
                     app.dirty = true;
                 }
             },

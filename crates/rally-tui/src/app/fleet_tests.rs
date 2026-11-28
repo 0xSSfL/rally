@@ -115,6 +115,59 @@ fn select_chat(a: &mut App, id: &str) {
     a.fleet.selected = pos;
 }
 
+/// Put a local chat on the rail: `busy` chats stay there even while open, unread ones leave as
+/// soon as they are read. Kept explicit so a test never depends on the fixture's implicit status.
+fn make_local(a: &mut App, id: &str, title: &str, updated: i64, busy: bool) {
+    a.store.remember(SessionInfo {
+        id: id.into(),
+        title: Some(title.into()),
+        time: SessionTime {
+            updated,
+            busy: busy.then_some(updated),
+            idle: Some(updated - 1),
+            viewed: Some(0),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    if busy {
+        a.store.active.insert(id.into(), true);
+    }
+}
+
+/// The chat the rail's *cursor* currently names, by position in `selectable_rows`. This is the
+/// stale value the bug left pointing at the wrong chat after a reorder.
+fn cursor_chat(a: &App) -> Option<String> {
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    let selectable = selectable_rows(&rows);
+    let row = *selectable.get(a.fleet.selected)?;
+    match rows[row] {
+        FleetRow::Chat(g, c) => Some(groups[g].chats[c].id.clone()),
+        _ => None,
+    }
+}
+
+/// Whether the rail row drawing `title` is painted bold — the white highlighted row for a chat.
+/// The plain-text `render` helper discards styles, so read the cell's modifier from the buffer.
+fn rail_bold(a: &mut App, title: &str) -> bool {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
+    let w = a.rail_width() as usize;
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| a.draw(f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    for y in 0..30u16 {
+        let line: String = (0..w).map(|x| buf[(x as u16, y)].symbol().to_string()).collect();
+        if let Some(byte) = line.find(title) {
+            let col = line[..byte].chars().count() as u16;
+            return buf[(col, y)].modifier.contains(Modifier::BOLD);
+        }
+    }
+    panic!("no rail row draws {title:?}:\n{}", rail_lines(a).join("\n"));
+}
+
 /// Point the rail's cursor at an environment row by machine name.
 fn select_env(a: &mut App, name: &str) {
     let groups = a.fleet_groups();
@@ -862,6 +915,104 @@ fn sync_fleet_selection_clamps_when_the_chat_it_was_on_disappears() {
     let selectable = selectable_rows(&rows);
     assert!(a.fleet.selected < selectable.len(), "the cursor stays on a real row: {} of {}", a.fleet.selected, selectable.len());
     assert_eq!(a.fleet.selected, selectable.len() - 1, "clamped to the last row");
+}
+
+#[test]
+fn an_unfocused_rail_highlights_the_open_session_after_a_refresh_reorders_chats() {
+    // The bug: `selected` is a position, but the main pane renders `Route::Session`. When a poll
+    // sorts another chat above the open one, the old cursor position names that other chat while
+    // the transcript still shows the original one.
+    let mut a = seeded();
+    make_local(&mut a, "ses_test", "Review subagent plan", 20, true);
+    a.tabs = vec!["ses_test".into()];
+    a.route = Route::Session("ses_test".into());
+    a.sync_fleet_selection();
+    assert_eq!(a.fleet_highlighted_chat().as_deref(), Some("ses_test"));
+
+    // A fleet/session refresh introduces a newer, unread chat that sorts above the open one.
+    make_local(&mut a, "ses_new", "DWM Troubleshooting", 50, false);
+    let groups = a.fleet_groups();
+    assert_eq!(groups[0].chats[0].id, "ses_new", "the refresh sorted it above the open chat");
+    assert_eq!(cursor_chat(&a).as_deref(), Some("ses_new"), "the stale positional cursor now names it");
+    assert_eq!(a.fleet_highlighted_chat().as_deref(), Some("ses_test"), "the highlight follows the transcript");
+    assert!(rail_bold(&mut a, "Review subagent plan"), "the open chat is the white row");
+    assert!(!rail_bold(&mut a, "DWM Troubleshooting"), "the newer chat is not");
+
+    // Enough further chats to force scrolling: the *highlighted* row, not the stale cursor, is what
+    // the draw pass keeps in view, and its mouse hit names the same selectable position.
+    for i in 0..40 {
+        make_local(&mut a, &format!("ses_other_{i}"), &format!("Busy chatter {i}"), 100 + i, false);
+    }
+    let lines = rail_lines(&mut a);
+    let y = lines.iter().position(|l| l.contains("Review subagent plan")).expect("the open chat is still drawn") as u16;
+    assert!((1..30).contains(&y), "scrolling kept the highlighted row in view: {y}");
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    let selectable = selectable_rows(&rows);
+    let pos = a.fleet_highlight_pos(&groups, &rows, &selectable).expect("a highlighted row");
+    assert!(a.fleet_hits.iter().any(|(r, n)| r.y == y && *n == pos), "the highlighted row's hit names its position: {:?}", a.fleet_hits);
+
+    // The unfocused refresh path re-anchors the cursor to the session actually shown.
+    a.sync_fleet_selection_unfocused();
+    assert_eq!(cursor_chat(&a).as_deref(), Some("ses_test"));
+}
+
+#[test]
+fn the_busy_dot_stays_with_its_chat_without_moving_the_highlight() {
+    let mut a = seeded();
+    make_local(&mut a, "ses_test", "Review subagent plan", 20, true);
+    a.tabs = vec!["ses_test".into()];
+    a.route = Route::Session("ses_test".into());
+    a.sync_fleet_selection();
+    // Another chat, newer and unread, sorts above the open busy one.
+    make_local(&mut a, "ses_new", "DWM Troubleshooting", 50, false);
+
+    assert_eq!(a.fleet_groups()[0].chats[0].id, "ses_new");
+    assert!(a.fleet_groups()[0].chats[1].status.busy, "the open chat carries the busy dot");
+    assert_eq!(a.fleet_highlighted_chat().as_deref(), Some("ses_test"), "the dot does not own the highlight");
+    assert!(rail_bold(&mut a, "Review subagent plan"));
+    assert!(!rail_bold(&mut a, "DWM Troubleshooting"));
+
+    // The dot is computed from each chat's own status, independently of which row is selected:
+    // the spinner stays on the busy chat, the unread one keeps its own marker.
+    let lines = rail_lines(&mut a);
+    let busy = lines.iter().find(|l| l.contains("Review subagent plan")).expect("the busy row");
+    assert!(busy.contains('⠋'), "the spinner stays on the busy chat: {busy}");
+    let unread = lines.iter().find(|l| l.contains("DWM Troubleshooting")).expect("the unread row");
+    assert!(!unread.contains('⠋'), "the unread chat does not borrow the spinner: {unread}");
+    assert!(unread.contains('•'), "it keeps its unread dot: {unread}");
+}
+
+#[test]
+fn a_focused_rail_keeps_arrow_navigation_and_the_numbered_jump_on_the_cursor() {
+    let mut a = seeded();
+    make_local(&mut a, "ses_test", "Review subagent plan", 20, true);
+    make_local(&mut a, "ses_new", "DWM Troubleshooting", 50, true);
+    a.tabs = vec!["ses_test".into(), "ses_new".into()];
+    a.route = Route::Session("ses_test".into());
+    a.sync_fleet_selection();
+    assert_eq!(a.fleet_highlighted_chat().as_deref(), Some("ses_test"));
+
+    a.fleet.focus = true;
+    let before = a.fleet.selected;
+    // The rail owns the keyboard: an arrow moves the cursor and the highlight with it, even though
+    // the main pane still shows the chat we started on.
+    a.on_key(Stroke::key("up"));
+    assert_ne!(a.fleet.selected, before, "the arrow moved the cursor");
+    assert_eq!(a.fleet_highlighted_chat().as_deref(), Some("ses_new"), "the highlight follows the cursor");
+    assert!(rail_bold(&mut a, "DWM Troubleshooting"));
+    assert!(!rail_bold(&mut a, "Review subagent plan"));
+    a.fleet_move(1);
+    assert_eq!(a.fleet.selected, before);
+    assert_eq!(a.fleet_highlighted_chat().as_deref(), Some("ses_test"));
+
+    // A refresh must not steal a focused cursor.
+    a.sync_fleet_selection_unfocused();
+    assert_eq!(a.fleet.selected, before, "focused navigation is left alone");
+
+    // The numbered jump still opens the Nth drawn chat, and that chat becomes the highlight.
+    assert!(a.run_command("fleet.jump.1", None));
+    assert_eq!(a.fleet_highlighted_chat().as_deref(), Some("ses_new"));
 }
 
 #[test]
