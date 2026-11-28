@@ -997,3 +997,87 @@ fn bundled_snapshot_normalizes() {
     let decoded: Vec<rally_ai::catalog::ModelInfo> = serde_json::from_str(&encoded).unwrap();
     assert_eq!(&decoded, &anthropic.models);
 }
+
+// ---- service tiers as speeds (upstream #65749, #65983/#65984) ------------------------------------
+
+fn tier_model(tiers: Value, extra: Value) -> Value {
+    let mut capabilities = json!({"tools": {"supported": true}, "reasoning": {"supported": false}, "temperature": true});
+    if !tiers.is_null() {
+        capabilities["service_tier"] = tiers;
+    }
+    let mut model = source_model(
+        "acme-1",
+        json!({"capabilities": capabilities, "name": "Acme One", "cost": {
+            "text": {"input": {"price": 2}, "output": {"price": 10}},
+            "multipliers": [
+                {"when": {"service_tier": {"equals": "flex"}}, "factor": 0.5},
+                {"when": {"service_tier": {"equals": "priority"}}, "factor": {"text": {"input": {"price": 3}, "output": 2}}}
+            ]
+        }}),
+    );
+    for (k, v) in extra.as_object().unwrap() {
+        model[k] = v.clone();
+    }
+    model
+}
+
+#[test]
+fn service_tiers_become_remembered_speeds_of_the_base_model() {
+    let data = json!({"acme": {"id": "acme", "name": "Acme", "env": ["ACME_API_KEY"], "models": {
+        "acme-1": tier_model(json!(["fast", "flex", "priority"]), json!({}))
+    }}});
+    let result = normalize(&decode_catalog(&data.to_string()).unwrap());
+    let models = &result[0].models;
+    assert_eq!(
+        models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["acme-1", "acme-1-flex", "acme-1-priority", "acme-1-fast"]
+    );
+    for entry in &models[1..] {
+        let marker = rally_ai::catalog::speed::read(entry.settings.as_ref()).expect("speed marker");
+        assert_eq!(marker.base, "acme-1");
+        assert_eq!(entry.model_id, "acme-1", "a speed sends the base model id to the provider");
+        let mut chars = marker.id.chars();
+        let capitalized = chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default();
+        assert_eq!(entry.name, format!("Acme One {capitalized}"));
+    }
+    let flex = &models[1];
+    assert_eq!(flex.settings.as_ref().unwrap().get("serviceTier"), Some(&json!("flex")));
+    assert_eq!(rally_ai::catalog::speed::read(flex.settings.as_ref()).unwrap().price, 0.5);
+    assert!(!rally_ai::catalog::speed::read(flex.settings.as_ref()).unwrap().faster);
+    assert_eq!(flex.cost[0].input, 1.0, "the tier's own rate is used");
+    let priority = &models[2];
+    assert_eq!(priority.settings.as_ref().unwrap().get("serviceTier"), Some(&json!("priority")));
+    assert_eq!(rally_ai::catalog::speed::read(priority.settings.as_ref()).unwrap().id, "priority");
+    assert_eq!(rally_ai::catalog::speed::read(priority.settings.as_ref()).unwrap().price, 3.0);
+    assert!(rally_ai::catalog::speed::read(priority.settings.as_ref()).unwrap().faster);
+    assert_eq!(priority.cost[0].input, 6.0);
+    assert_eq!(priority.cost[0].output, 20.0);
+    let fast = &models[3];
+    assert_eq!(fast.settings.as_ref().unwrap().get("serviceTier"), Some(&json!("fast")));
+    assert_eq!(rally_ai::catalog::speed::read(fast.settings.as_ref()).unwrap().price, 1.0);
+    // A speed keeps the base model's variants, so reasoning effort survives a speed change.
+    assert_eq!(models[0].variants, flex.variants);
+}
+
+#[test]
+fn models_without_service_tiers_have_no_speed_entries() {
+    let data = json!({"acme": {"id": "acme", "name": "Acme", "env": ["ACME_API_KEY"], "models": {
+        "acme-1": tier_model(Value::Null, json!({}))
+    }}});
+    let result = normalize(&decode_catalog(&data.to_string()).unwrap());
+    assert_eq!(result[0].models.len(), 1);
+    assert!(rally_ai::catalog::speed::read(result[0].models[0].settings.as_ref()).is_none());
+}
+
+#[test]
+fn a_tier_already_listed_as_a_mode_keeps_its_mode_entry() {
+    let modes = json!({"fast": {"service_tier": "priority", "body": {"service_tier": "priority"}}});
+    let data = json!({"acme": {"id": "acme", "name": "Acme", "env": ["ACME_API_KEY"], "models": {
+        "acme-1": tier_model(json!(["priority"]), json!({"experimental": {"modes": modes}}))
+    }}});
+    let result = normalize(&decode_catalog(&data.to_string()).unwrap());
+    let ids = result[0].models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>();
+    assert_eq!(ids, ["acme-1", "acme-1-fast"]);
+    // The mode entry is the old shape: it carries the body, not the speed marker.
+    assert!(rally_ai::catalog::speed::read(result[0].models[1].settings.as_ref()).is_none());
+}

@@ -248,13 +248,15 @@ pub struct ModelKey {
     pub model_id: String,
 }
 
-/// `model.json` (`src/model-preference.ts`): recent (≤10 MRU), favorite, variant; unknown keys kept.
+/// `model.json` (`src/model-preference.ts`): recent (≤10 MRU), favorite, variant, speed; unknown keys kept.
 #[derive(Clone, Debug, Default)]
 pub struct ModelPrefs {
     pub path: Option<PathBuf>,
     pub recent: Vec<ModelKey>,
     pub favorite: Vec<ModelKey>,
     pub variant: Map<String, Value>,
+    /// Remembered speed per `providerID/modelID`, as in upstream's `model.json` `speed` map.
+    pub speed: Map<String, Value>,
 }
 
 fn models_of(v: Option<&Value>) -> Vec<ModelKey> {
@@ -279,7 +281,12 @@ impl ModelPrefs {
             .and_then(|x| x.as_object())
             .map(|o| o.iter().filter(|(k, v)| !k.is_empty() && v.as_str().is_some_and(|s| !s.is_empty())).map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
-        ModelPrefs { recent: models_of(v.get("recent")), favorite: models_of(v.get("favorite")), variant, path: Some(path) }
+        let speed = v
+            .get("speed")
+            .and_then(|x| x.as_object())
+            .map(|o| o.iter().filter(|(k, v)| !k.is_empty() && v.as_str().is_some_and(|s| !s.is_empty())).map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        ModelPrefs { recent: models_of(v.get("recent")), favorite: models_of(v.get("favorite")), variant, speed, path: Some(path) }
     }
 
     fn update(&self, patch: Value) {
@@ -336,6 +343,23 @@ impl ModelPrefs {
 
     pub fn variant(&self, key: &str) -> Option<String> {
         self.variant.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+    }
+
+    /// Remember the speed chosen for a model; `None` restores its standard speed.
+    pub fn set_speed(&mut self, key: &str, speed: Option<&str>) {
+        match speed {
+            Some(v) => {
+                self.speed.insert(key.into(), Value::String(v.into()));
+            }
+            None => {
+                self.speed.remove(key);
+            }
+        }
+        self.update(json!({ "speed": self.speed }));
+    }
+
+    pub fn speed(&self, key: &str) -> Option<String> {
+        self.speed.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
     }
 }
 

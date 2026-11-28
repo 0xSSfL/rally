@@ -441,3 +441,17 @@ fn resolves_snapshot_models_with_variants() {
     assert!(catalog.is_available("openai"));
     assert!(catalog.provider_models("openai").iter().all(|m| m.package.as_deref().is_some()));
 }
+
+/// A speed entry sends its tier to the provider but never leaks the rally-only marker (#65749).
+#[test]
+fn speed_settings_send_the_service_tier_and_strip_the_marker() {
+    let loader = Arc::new(FakeLoader::default());
+    let settings = json!({
+        "serviceTier": "priority",
+        "rallySpeed": {"base": "gpt", "id": "fast", "faster": true, "price": 2.0}
+    });
+    from_catalog_model(&model("@opencode/ai/providers/openai", settings), None, &options(&loader)).unwrap();
+    let (_, _, sent) = loader.last();
+    assert_eq!(sent.get("serviceTier"), Some(&json!("priority")));
+    assert!(!sent.contains_key("rallySpeed"));
+}

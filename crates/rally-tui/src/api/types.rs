@@ -570,7 +570,32 @@ fn yes() -> bool {
     true
 }
 
+/// A service tier offered as a speed of the model, read from the model's free-form `settings`.
+/// The wire shape is set by rally-ai's `catalog/speed.rs`; no schema change is needed because
+/// `Model.Settings` allows additional properties.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Speed {
+    /// Base model id (the model this is a speed of).
+    pub base: String,
+    /// Short name, e.g. `flex` or `fast`.
+    pub id: String,
+    pub faster: bool,
+    /// Relative price against the base model (1 = same price).
+    pub price: f64,
+}
+
 impl ModelInfo {
+    /// The speed marker of this entry, if it is one of another model's speeds.
+    pub fn speed(&self) -> Option<Speed> {
+        let marker = self.extra.get("settings")?.get("rallySpeed")?.as_object()?;
+        Some(Speed {
+            base: marker.get("base")?.as_str()?.to_string(),
+            id: marker.get("id")?.as_str()?.to_string(),
+            faster: marker.get("faster")?.as_bool().unwrap_or(false),
+            price: marker.get("price").and_then(Value::as_f64).unwrap_or(1.0),
+        })
+    }
+
     pub fn free(&self) -> bool {
         !self.cost.is_empty() && self.cost.iter().all(|c| c.input == 0.0)
     }

@@ -166,6 +166,8 @@ pub static DEFINITIONS: &[Definition] = &[
     Definition { name: "agent.cycle.reverse", default: DefaultBinding::Str("none"), description: "Previous agent" },
     Definition { name: "variant.cycle", default: DefaultBinding::Str("ctrl+t"), description: "Cycle model variants" },
     Definition { name: "variant.list", default: DefaultBinding::Str("none"), description: "List model variants" },
+    Definition { name: "speed.cycle", default: DefaultBinding::Str("none"), description: "Cycle model speeds" },
+    Definition { name: "speed.list", default: DefaultBinding::Str("none"), description: "List model speeds" },
     Definition { name: "session.page.up", default: DefaultBinding::Str("pageup,ctrl+alt+b,kppageup"), description: "Scroll messages up by one page" },
     Definition { name: "session.page.down", default: DefaultBinding::Str("pagedown,ctrl+alt+f,kppagedown"), description: "Scroll messages down by one page" },
     Definition { name: "session.line.up", default: DefaultBinding::Str("ctrl+alt+y"), description: "Scroll messages up by one line" },
@@ -437,7 +439,7 @@ mod tests {
 
     #[test]
     fn table_shape() {
-        assert_eq!(DEFINITIONS.len(), 244);
+        assert_eq!(DEFINITIONS.len(), 246);
         assert_eq!(DEFINITIONS[0].name, "leader");
         assert_eq!(default_value("leader"), Some(json!("ctrl+x")));
         assert_eq!(default_value("input.undo"), Some(json!("ctrl+-,super+z")));
