@@ -40,6 +40,9 @@ pub async fn all_devices(config: &ConnectConfig) -> anyhow::Result<Vec<Device>> 
     }
     let mut out: Vec<Device> = by_id.into_values().collect();
     out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    // Piggyback on the fetch that already happened: the fleet rail and `machine.list` share this
+    // snapshot instead of each asking the relay again.
+    crate::fleet::record(&out);
     Ok(out)
 }
 

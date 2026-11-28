@@ -103,6 +103,7 @@ impl rally_connect::chat::Fleet for LivePermissions {
 /// and answers `rally connect chat` requests against our own sessions. With no `connect.json` it
 /// returns `None` and `rally serve` continues unchanged.
 fn spawn_connect(rt: &crate::runtime::Runtime, global: &Global) {
+    install_fleet_reader(rt, global);
     let share_root = rally_connect::presence::default_share_root(&global.data);
     // Spelled out: the trait object is the type `spawn` wants, so the coercion is explicit here
     // rather than inferred through the `Option`.
@@ -118,6 +119,31 @@ fn spawn_connect(rt: &crate::runtime::Runtime, global: &Global) {
     if rally_connect::presence::spawn(&global.config, &share_root, rt.app.db.clone(), Some(fleet), http, turn).is_none() {
         tracing::debug!("Connect is not configured; no heartbeat");
     }
+}
+
+/// Give `machine.list` a read-only view of the same device list the fleet rail shows. The reader
+/// only projects public fields (`id`, `name`, presence, advertised agents): relay keys, account
+/// tokens and turn offers never cross into a tool result.
+fn install_fleet_reader(rt: &crate::runtime::Runtime, global: &Global) {
+    let config_dir = global.config.clone();
+    let reader: rally_core::app::FleetDevices = std::sync::Arc::new(move || {
+        let config_dir = config_dir.clone();
+        Box::pin(async move {
+            let now = rally_connect::now_ms();
+            rally_connect::fleet::snapshot(&config_dir)
+                .await
+                .into_iter()
+                .map(|d| rally_tools::host::FleetDevice {
+                    id: d.id,
+                    name: d.name,
+                    online: d.last_seen > 0 && now.saturating_sub(d.last_seen) < rally_connect::ONLINE_WINDOW_MS,
+                    last_seen: d.last_seen,
+                    agents: d.harnesses,
+                })
+                .collect()
+        })
+    });
+    let _ = rt.app.fleet_devices.set(reader);
 }
 
 /// This machine's `fleet` block: whether a device driving one of its chats may supply that

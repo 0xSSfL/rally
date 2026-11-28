@@ -452,6 +452,15 @@ impl ToolHost for CoreHost {
         Ok(catalog.available_providers().into_iter().map(|p| ProviderSummary { id: p.id.clone(), name: p.name.clone() }).collect())
     }
 
+    async fn fleet_devices(&self) -> Result<Vec<FleetDevice>, String> {
+        // The binary that links `rally-connect` installs a reader over the snapshot its own fleet
+        // fetch already keeps. An unset hook is an empty fleet.
+        match self.app.fleet_devices.get() {
+            Some(read) => Ok(read().await),
+            None => Ok(Vec::new()),
+        }
+    }
+
     async fn agent_resolve(&self, name: &str) -> Result<Option<AgentSummary>, String> {
         let agents = self.app.agents.read();
         Ok(agents.items.get(name).map(|a| AgentSummary {

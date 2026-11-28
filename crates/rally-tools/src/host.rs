@@ -170,6 +170,22 @@ pub struct ProviderSummary {
     pub name: String,
 }
 
+/// One device from Rally Connect's fleet snapshot, as exposed to agents.
+///
+/// This is deliberately a *public* projection: the relay's device record also carries an X25519
+/// public key and account material, none of which may ever reach a model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetDevice {
+    pub id: String,
+    pub name: String,
+    /// Whether the relay saw the device recently (`ONLINE_WINDOW_MS`).
+    pub online: bool,
+    /// Epoch millis the relay last saw the device; `0` when never seen.
+    pub last_seen: u64,
+    /// Agent CLIs the device advertises to the relay.
+    pub agents: Vec<String>,
+}
+
 /// Job recovery descriptor (`Job.Recovery`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
@@ -440,6 +456,12 @@ pub trait ToolHost: Send + Sync {
 
     async fn providers_list(&self) -> Result<Vec<ProviderSummary>, String> {
         Err(unsupported("providers"))
+    }
+
+    /// The last Connect fleet snapshot this process fetched. The tool is read-only: the host owns
+    /// the fetch and the cache; a host without Connect support reports the capability unavailable.
+    async fn fleet_devices(&self) -> Result<Vec<FleetDevice>, String> {
+        Err(unsupported("fleet devices"))
     }
 
     /// `Generate.image` at the session's location: a `Generate.ImageRequest` JSON body in, the

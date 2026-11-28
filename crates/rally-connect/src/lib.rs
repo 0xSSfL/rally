@@ -21,6 +21,7 @@ pub mod client;
 pub mod config;
 pub mod crypto;
 pub mod environment;
+pub mod fleet;
 pub mod http;
 pub mod identity;
 pub mod machines;
