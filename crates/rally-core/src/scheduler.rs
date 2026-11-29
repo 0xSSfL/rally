@@ -526,11 +526,24 @@ pub struct Choice<'a> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Schedule {
     pub entries: Vec<ScheduleEntry>,
+    /// Label to prefer when entries tie on quota. Set by the turn-start rotation so a fleet of
+    /// chats walks the whole credential pool instead of converging on the first usable key.
+    pub prefer: Option<String>,
 }
 
 impl Schedule {
     pub fn new(entries: Vec<ScheduleEntry>) -> Schedule {
-        Schedule { entries }
+        Schedule { entries, prefer: None }
+    }
+
+    pub fn with_prefer(mut self, label: Option<String>) -> Schedule {
+        self.prefer = label;
+        self
+    }
+
+    /// Labels in priority order, used to advance the round-robin cursor.
+    pub fn labels(&self) -> Vec<String> {
+        self.entries.iter().map(|entry| entry.label.clone()).collect()
     }
 
     pub fn get(&self, label: &str) -> Option<&ScheduleEntry> {
@@ -539,10 +552,28 @@ impl Schedule {
 
     /// Which credential should serve. `None` when nothing is known (a keyless provider), or when the
     /// current credential is the only one that can run — the caller keeps it and the slot pool makes
-    /// the request wait.
+    /// the request wait. A turn-start `prefer` deliberately unsticks a healthy current key so the
+    /// fleet walks the whole credential pool.
     pub fn choose(&self, current: Option<&str>) -> Option<Choice<'_>> {
-        // No account at all: there is nothing to schedule and nothing to change.
         let current = current?;
+        // A turn-start rotation names the key to prefer. When it differs from the one serving,
+        // move there if it is usable: this is the spread that stops a fleet of chats from
+        // converging on one key. If the cursor landed on the current key, staying is the correct
+        // (and cheapest) outcome for this turn.
+        if let Some(prefer) = self.prefer.as_deref() {
+            if let Some(entry) = self.get(prefer) {
+                if entry.usable() {
+                    let sticky = prefer == current;
+                    return Some(Choice {
+                        entry,
+                        sticky,
+                        why: if sticky { AccountReason::Sticky } else { AccountReason::Spread },
+                    });
+                }
+            }
+        }
+        // No preference, or the preferred key cannot run: keep the current key while it has
+        // headroom and a free slot (prompt caching and per-chat continuity).
         if let Some(entry) = self.get(current) {
             if entry.usable() {
                 return Some(Choice { entry, sticky: true, why: AccountReason::Sticky });
@@ -561,7 +592,8 @@ impl Schedule {
         self.best(Some(current)).map(|entry| Choice { entry, sticky: false, why: AccountReason::Spread })
     }
 
-    /// The usable entry with the most remaining quota, ties broken by priority order.
+    /// The usable entry with the most remaining quota, ties broken by the rotated preference
+    /// (when set) and then by priority order.
     fn best(&self, skip: Option<&str>) -> Option<&ScheduleEntry> {
         let mut best: Option<&ScheduleEntry> = None;
         for entry in self.entries.iter().filter(|entry| entry.usable() && Some(entry.label.as_str()) != skip) {
@@ -570,7 +602,14 @@ impl Schedule {
                 Some(current) => {
                     let (known, remaining) = entry.rank();
                     let (best_known, best_remaining) = current.rank();
-                    known > best_known || (known == best_known && remaining > best_remaining)
+                    if known != best_known || remaining != best_remaining {
+                        known > best_known || remaining > best_remaining
+                    } else {
+                        // Equal rank: the rotated preference wins. Without one, keep the first
+                        // usable entry (the old behaviour, still exercised by unit tests).
+                        self.prefer.as_deref() == Some(entry.label.as_str())
+                            && self.prefer.as_deref() != Some(current.label.as_str())
+                    }
                 }
             };
             if better {
@@ -605,6 +644,11 @@ pub struct Scheduler {
     pool: Arc<SlotPool>,
     cache: Arc<QuotaCache>,
     source: Mutex<Arc<dyn CredentialQuotaSource>>,
+    /// Per-integration round-robin cursor, shared by every session in the process. On providers
+    /// where each key reports the same quota, `Schedule::best` always picks the first usable
+    /// label — which is `accounts_of`' active key — so a fleet of chats converges on one key.
+    /// Advancing a cursor on each turn start spreads those ties across the whole credential pool.
+    rotation: Mutex<HashMap<String, u64>>,
 }
 
 impl Scheduler {
@@ -614,12 +658,17 @@ impl Scheduler {
 
     /// A scheduler over a specific pool (tests: a smaller limit).
     pub fn with_pool(pool: Arc<SlotPool>) -> Arc<Scheduler> {
-        Arc::new(Scheduler { pool, cache: QuotaCache::shared(), source: Mutex::new(Arc::new(ModelsEndpointQuota::default())) })
+        Arc::new(Scheduler {
+            pool,
+            cache: QuotaCache::shared(),
+            source: Mutex::new(Arc::new(ModelsEndpointQuota::default())),
+            rotation: Mutex::new(HashMap::new()),
+        })
     }
 
     /// A scheduler with an injected quota source (tests: no network).
     pub fn with_source(pool: Arc<SlotPool>, source: Arc<dyn CredentialQuotaSource>) -> Arc<Scheduler> {
-        Arc::new(Scheduler { pool, cache: QuotaCache::shared(), source: Mutex::new(source) })
+        Arc::new(Scheduler { pool, cache: QuotaCache::shared(), source: Mutex::new(source), rotation: Mutex::new(HashMap::new()) })
     }
 
     pub fn pool(&self) -> Arc<SlotPool> {
@@ -673,6 +722,25 @@ impl Scheduler {
             entries.push(entry);
         }
         Schedule::new(entries)
+    }
+
+    /// Advance this integration's round-robin cursor and return the next label to prefer when
+    /// [`Schedule::best`] ties on quota. Called once per turn start, not per probe: a fleet of
+    /// chats and subagents then walks the whole credential pool instead of hammering one key.
+    pub fn next_rotation(&self, integration_id: &str, labels: &[String]) -> Option<String> {
+        if labels.is_empty() {
+            return None;
+        }
+        // Sort so the cycle is stable even as `accounts_of` reorders labels when a different
+        // credential becomes active. Without it, a moving list plus a moving cursor can skip
+        // keys; with it, one advance always lands on the next label in a fixed order.
+        let mut labels: Vec<&String> = labels.iter().collect();
+        labels.sort();
+        let mut rotation = self.rotation.lock();
+        let cursor = rotation.entry(integration_id.to_string()).or_insert(0);
+        let start = (*cursor as usize) % labels.len();
+        *cursor = cursor.wrapping_add(1);
+        Some(labels[start].clone())
     }
 }
 
@@ -877,6 +945,27 @@ mod tests {
 
     fn schedule(entries: Vec<ScheduleEntry>) -> Schedule {
         Schedule::new(entries)
+    }
+
+    #[test]
+    fn a_rotated_preference_breaks_quota_ties_in_turn() {
+        let labels: Vec<String> = (1..=5).map(|n| format!("Key {n:02}")).collect();
+        let scheduler = Scheduler::with_pool(SlotPool::new(5));
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let prefer = scheduler.next_rotation("100milionseek", &labels).unwrap();
+            let plan = schedule(
+                labels
+                    .iter()
+                    .map(|label| ScheduleEntry::new(label.clone()).with_quota(20_000_000.0, Some(500_000_000.0)))
+                    .collect(),
+            )
+            .with_prefer(Some(prefer.clone()));
+            let choice = plan.choose(Some("Key 06")).expect("a choice");
+            assert!(!choice.sticky, "a rotated turn start is never sticky");
+            seen.push(choice.entry.label.clone());
+        }
+        assert_eq!(seen, labels, "each turn starts on a different key when quota ties");
     }
 
     #[test]

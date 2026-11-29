@@ -1338,6 +1338,12 @@ impl Engine {
         let Some(schedule) = self.account_schedule(router, &catalog, &accounts, &health, current, now) else {
             return Ok(false);
         };
+        // Quota ties are the norm on providers where every free key reports the same allowance.
+        // Rotate the preferred label per turn so consecutive chats and subagents walk the whole
+        // credential pool instead of converging on the active/first key.
+        let integration = catalog.integration_id(&current.provider_id);
+        let prefer = self.app.scheduler.next_rotation(&integration, &schedule.labels());
+        let schedule = schedule.with_prefer(prefer);
         let current_account = router.current_account().map(str::to_string);
         let arena = router::Arena {
             catalog: &catalog,
@@ -1483,6 +1489,9 @@ impl Engine {
         let Some(schedule) = self.account_schedule(router, &catalog, &accounts, &health, &model, now) else {
             return Ok(router::SwitchPlan::NotHandled);
         };
+        let integration = catalog.integration_id(&model.provider_id);
+        let prefer = self.app.scheduler.next_rotation(&integration, &schedule.labels());
+        let schedule = schedule.with_prefer(prefer);
         let current_account = router.current_account().map(str::to_string);
         let arena = router::Arena {
             catalog: &catalog,
