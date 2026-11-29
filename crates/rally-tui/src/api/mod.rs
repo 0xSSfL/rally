@@ -213,6 +213,16 @@ impl Client {
         Ok(body.records)
     }
 
+    /// Read-only factory floor of the *server's* machine (`GET /api/rally/factory/snapshot`): task worktrees and
+    /// live path claims, and nothing else. A peer running an older rally answers `404` (no route) or `501` (no
+    /// factory reader registered): both arrive as a typed [`ApiError`] with `status` 404/501 and
+    /// `tag = "ServiceUnavailable"`, and the *app* layer should treat them as an empty floor (with an "upgrade
+    /// peer" notice) rather than a fatal error. The client deliberately does not swallow them so a caller can tell
+    /// "older peer" from a genuine DB failure.
+    pub async fn factory_snapshot(&self) -> anyhow::Result<FactorySnapshot> {
+        self.json(self.request(Method::GET, "/api/rally/factory/snapshot")).await
+    }
+
     pub async fn location_reload(&self) -> anyhow::Result<()> {
         self.empty(self.request(Method::POST, "/api/location/reload")).await
     }

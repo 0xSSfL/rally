@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
+use rally_server::rally_api::{FactoryClaimRow, FactorySnapshot, FactoryTaskRow};
 use rally_server::{ImportSource, ImportSummary, RallyApi, RallyApiRef, ServerOptions, UsageCacheRow, UsageRecordRow, UsageTokensRow};
 use serde_json::json;
 
@@ -74,6 +75,29 @@ impl RallyApi for Fake {
             credential_label: None,
         }])
     }
+
+    async fn factory_snapshot(&self) -> Result<FactorySnapshot, String> {
+        self.asked.lock().push("factory:snapshot".into());
+        Ok(FactorySnapshot {
+            tasks: vec![FactoryTaskRow {
+                key: "subagent-task:ses_root:feature".into(),
+                root: "ses_root".into(),
+                slug: "feature".into(),
+                directory: "/w/feature".into(),
+                branch: "feat/feature".into(),
+                created: 1_790_000_000_000,
+                created_by: "ses_root".into(),
+            }],
+            claims: vec![FactoryClaimRow {
+                key: "subagent-claim:ses_root:/w/feature/src/lib.rs".into(),
+                root: "ses_root".into(),
+                path: "/w/feature/src/lib.rs".into(),
+                owner: "build".into(),
+                session_id: "ses_child".into(),
+                expires: 1_790_000_600_000,
+            }],
+        })
+    }
 }
 
 /// A harness whose server registered `fake`.
@@ -103,13 +127,25 @@ async fn unregistered_import_endpoints_answer_501_not_404() {
     let r = h.get("/api/rally/usage/records?to=1").await;
     assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(r.json()["_tag"], "ServiceUnavailable");
+    // And so is the factory snapshot.
+    let r = h.get("/api/rally/factory/snapshot").await;
+    assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(r.header("content-type"), Some("application/json"));
+    let v = r.json();
+    assert_eq!(v["_tag"], "ServiceUnavailable");
+    assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()), "{v}");
 }
 
 #[tokio::test]
 async fn import_endpoints_require_auth() {
     // `build_router` wraps the whole router, extras included, in the gate middleware: no credentials, no answer.
     let h = harness(Some(PASSWORD));
-    for (method, path) in [("GET", "/api/rally/import/sources"), ("POST", "/api/rally/import"), ("GET", "/api/rally/usage/records?to=1")] {
+    for (method, path) in [
+        ("GET", "/api/rally/import/sources"),
+        ("POST", "/api/rally/import"),
+        ("GET", "/api/rally/usage/records?to=1"),
+        ("GET", "/api/rally/factory/snapshot"),
+    ] {
         let r = h.send(Request::builder().method(method).uri(path).body(Body::empty()).unwrap()).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{method} {path}");
     }
@@ -222,4 +258,37 @@ async fn the_extras_do_not_disturb_the_spec_routes() {
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     let r = h.req("POST", "/api/rally/usage/records?to=1", None).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = h.req("POST", "/api/rally/factory/snapshot", None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_registered_factory_snapshot_answers_the_camel_case_wire_shape() {
+    // The Factory tab decodes `tasks[].createdBy` and `claims[].sessionID`; a rename on either side must fail here
+    // first, and nothing outside the two prefixes may appear.
+    let fake = Arc::new(Fake { asked: parking_lot::Mutex::new(Vec::new()) });
+    let h = harness_with(fake.clone());
+
+    let r = h.get("/api/rally/factory/snapshot").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.header("content-type"), Some("application/json"));
+    let v = r.json();
+    assert_eq!(
+        v,
+        json!({
+            "tasks": [{
+                "key": "subagent-task:ses_root:feature", "root": "ses_root", "slug": "feature",
+                "directory": "/w/feature", "branch": "feat/feature",
+                "created": 1_790_000_000_000i64, "createdBy": "ses_root"
+            }],
+            "claims": [{
+                "key": "subagent-claim:ses_root:/w/feature/src/lib.rs", "root": "ses_root",
+                "path": "/w/feature/src/lib.rs", "owner": "build", "sessionID": "ses_child",
+                "expires": 1_790_000_600_000u64
+            }]
+        })
+    );
+    // Exactly the two envelope keys, nothing else smuggled in beside them.
+    assert_eq!(v.as_object().unwrap().len(), 2);
+    assert_eq!(fake.asked.lock().as_slice(), ["factory:snapshot"]);
 }

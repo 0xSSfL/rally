@@ -12,6 +12,7 @@ pub mod locations;
 pub mod notify;
 pub mod persistent;
 pub mod plugins;
+pub mod rally_factory;
 pub mod rally_import;
 pub mod rally_usage;
 pub mod sessions;

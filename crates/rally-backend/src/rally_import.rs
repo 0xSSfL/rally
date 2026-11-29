@@ -43,6 +43,12 @@ impl rally_server::RallyApi for Engine {
     async fn usage_records(&self, from: Option<i64>, to: i64) -> Result<Vec<rally_server::UsageRecordRow>, String> {
         crate::rally_usage::records(self, from, to).await
     }
+
+    /// The read-only factory floor of this machine's database: task worktrees and live path claims
+    /// (see [`crate::rally_factory`]).
+    async fn factory_snapshot(&self) -> Result<rally_server::rally_api::FactorySnapshot, String> {
+        crate::rally_factory::read(self).await
+    }
 }
 
 /// This process's rally database: the same file the server reads and writes.
