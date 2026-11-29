@@ -2,17 +2,52 @@
 //! working in them.
 //!
 //! Task records and path claims come from `GET /api/rally/factory/snapshot` (read-only, rally's
-//! own kv). Agents still come from the TUI's session store, grouped by the worktree directory each
-//! child session runs in. Nothing here writes, and nothing is guessed: a value the server does not
-//! report renders as `—`.
+//! own kv). Agents and the observable timeline come from the TUI's own store: no history fetch, no
+//! new transport and no new event type. `.rally/team.md` is read from the local filesystem only.
+//! Nothing here writes, and nothing is guessed: a value we cannot observe renders as `—`.
 
 use super::App;
-use crate::api::types::{FactorySnapshot, SessionInfo};
+use crate::api::types::{Content, Event, FactorySnapshot, Message, SessionInfo};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 /// Rendered where no value is available.
 pub const MISSING: &str = "—";
+
+/// `.rally/team.md`, relative to a task's worktree. Read-only, never executed.
+pub const TEAM_FILE: &str = ".rally/team.md";
+/// Above this size the file is not read into the view.
+pub const TEAM_LIMIT: usize = 64 * 1024;
+/// How many timeline entries may accumulate while the tab is mounted.
+const TIMELINE_CAP: usize = 2000;
+
+/// Markers a rendered string must never carry (defense in depth, even though the floor is local).
+pub const SECRET_MARKERS: [&str; 12] = [
+    "authtoken",
+    "auth_token",
+    "access_token",
+    "api_key",
+    "apikey",
+    "private_key",
+    "privatekey",
+    "turn_offer",
+    "turnoffer",
+    "secret",
+    "password",
+    "credential",
+];
+
+/// Every string shown by the view passes through this before it reaches a buffer. A whole line is
+/// replaced, rather than a value scrubbed in place: a secret-shaped key can be followed by anything.
+pub fn clean(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if SECRET_MARKERS.iter().any(|m| lower.contains(m)) {
+        "<redacted>".into()
+    } else {
+        text.to_string()
+    }
+}
 
 /// The notice shown when the connected machine cannot report a floor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +86,12 @@ pub struct Agent {
     pub agent: String,
     pub model: String,
     pub status: &'static str,
+    /// The last step this agent is in, from its own messages; `—` when the store has none.
+    pub step: String,
+    /// The last tool part observed, including its state; `—` when there is none.
+    pub tool: String,
+    /// The most recent thing the agent said or did, as data; `—` when there is none.
+    pub activity: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +147,127 @@ pub struct Row {
     pub attention: String,
 }
 
+/// Where an observed entry came from. F2 renders `local` for everything; the raw variant is kept in
+/// the model so a later phase can render remote provenance without another data-model change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Provenance {
+    Local,
+    Remote(String),
+}
+
+impl Provenance {
+    pub fn raw(&self) -> &str {
+        match self {
+            Provenance::Local => "local",
+            Provenance::Remote(machine) => machine,
+        }
+    }
+}
+
+/// One observable thing in the expanded task's timeline. `text` is already redacted; `seq` is the
+/// discovery order, used to keep equal timestamps deterministic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineEntry {
+    pub session_id: String,
+    /// Epoch milliseconds from the message or event, never a render-time clock.
+    pub timestamp: i64,
+    /// Short label shown in the view (`prose`, `tool`, `inbox`, `step`, ...).
+    pub kind: &'static str,
+    pub text: String,
+    pub provenance: Provenance,
+    pub seq: usize,
+}
+
+fn entry(session_id: &str, timestamp: i64, kind: &'static str, text: impl Into<String>) -> TimelineEntry {
+    TimelineEntry { session_id: session_id.into(), timestamp, kind, text: clean(&text.into()), provenance: Provenance::Local, seq: 0 }
+}
+
+/// Stable chronological order: timestamp first, discovery order next, then the entry's own fields so
+/// two sources that happen to share a `seq` still have one deterministic order.
+pub fn sort_entries(entries: &mut [TimelineEntry]) {
+    entries.sort_by(|a, b| {
+        a.timestamp
+            .cmp(&b.timestamp)
+            .then(a.seq.cmp(&b.seq))
+            .then(a.kind.cmp(b.kind))
+            .then(a.session_id.cmp(&b.session_id))
+            .then(a.text.cmp(&b.text))
+    });
+}
+
+/// Collapse a tool input/result the way the transcript does (first lines, bounded characters), so a
+/// hostile or verbose payload cannot flood the floor. `"…"` marks every truncation.
+fn preview(value: &str) -> String {
+    crate::ui::transcript::collapse_tool_output(value, 2, 160).0
+}
+
+fn json_preview(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => preview(s),
+        other => preview(&other.to_string()),
+    }
+}
+
+/// Which panels an expanded row shows, and where unmodified ↑↓ goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Focus {
+    #[default]
+    Detail,
+    Timeline,
+}
+
+/// The read-only contents of `.rally/team.md`, or why it is unavailable on this machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TeamPlan {
+    /// Redacted lines, already bounded by [`TEAM_LIMIT`] and by a line cap.
+    Lines(Vec<String>),
+    Missing(&'static str),
+}
+
+impl Default for TeamPlan {
+    fn default() -> Self {
+        TeamPlan::Missing("team plan unavailable on this machine")
+    }
+}
+
+/// Pure: turn bytes from a team file into bounded, redacted display lines. Bytes (not a path) so the
+/// size cap and redaction are testable without a filesystem or a clock. Text is only ever shown as
+/// prose: nothing here executes, parses or obeys it.
+pub fn team_plan_from_bytes(bytes: &[u8], local: bool) -> TeamPlan {
+    if !local {
+        return TeamPlan::Missing("team plan unavailable on this machine");
+    }
+    if bytes.len() > TEAM_LIMIT {
+        return TeamPlan::Missing("team plan is larger than 64 KiB");
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else { return TeamPlan::Missing("team plan is not text") };
+    let lines: Vec<String> = text.lines().take(200).map(clean).collect();
+    TeamPlan::Lines(lines)
+}
+
+/// Read a task's `.rally/team.md` on **this** machine only. A remote server's path means nothing to
+/// the local TUI, so it degrades to a note rather than guessing or reading a local lookalike.
+pub fn read_team_plan(directory: &str, local: bool) -> TeamPlan {
+    if !local {
+        return TeamPlan::Missing("team plan unavailable on this machine");
+    }
+    if directory.is_empty() {
+        return TeamPlan::Missing("team plan unavailable on this machine");
+    }
+    let path = Path::new(directory).join(TEAM_FILE);
+    // Check the size before reading so an enormous file never becomes an enormous allocation.
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.len() as usize > TEAM_LIMIT => return TeamPlan::Missing("team plan is larger than 64 KiB"),
+        Ok(_) => {}
+        Err(_) => return TeamPlan::Missing("team plan unavailable on this machine"),
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) => team_plan_from_bytes(&bytes, local),
+        Err(_) => TeamPlan::Missing("team plan unavailable on this machine"),
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Factory {
     pub snapshot: Snapshot,
@@ -115,6 +277,43 @@ pub struct Factory {
     pub loading: bool,
     /// Why the floor is empty, when the machine could not report one.
     pub notice: Option<Notice>,
+    /// Which half of the expanded detail owns ↑↓.
+    pub focus: Focus,
+    /// Where the timeline view starts.
+    pub timeline_scroll: usize,
+    /// Redacted lines from the selected task's `.rally/team.md`, or a note.
+    pub team_plan: TeamPlan,
+    /// Message parts already in the store, rebuilt on expand/refresh.
+    message_entries: Vec<TimelineEntry>,
+    /// Events that arrived while the tab was mounted, appended by `App::on_event`.
+    event_entries: Vec<TimelineEntry>,
+}
+
+impl Factory {
+    pub fn selected_task(&self) -> Option<&Task> {
+        self.snapshot.tasks.get(self.selected)
+    }
+
+    /// Message-derived and event-derived entries in one stable order. An event that happens to
+    /// equal a message-derived entry (same session, time, kind and text) is shown once.
+    pub fn timeline(&self) -> Vec<TimelineEntry> {
+        let mut out = self.message_entries.clone();
+        for e in &self.event_entries {
+            if !out.contains(e) {
+                out.push(e.clone());
+            }
+        }
+        sort_entries(&mut out);
+        out
+    }
+
+    fn clear_detail(&mut self) {
+        self.focus = Focus::Detail;
+        self.timeline_scroll = 0;
+        self.team_plan = TeamPlan::Missing("team plan unavailable on this machine");
+        self.message_entries.clear();
+        self.event_entries.clear();
+    }
 }
 
 impl App {
@@ -162,11 +361,54 @@ impl App {
         if self.factory.selected >= self.factory.snapshot.tasks.len() {
             self.factory.selected = self.factory.snapshot.tasks.len().saturating_sub(1);
         }
+        if self.factory.expanded {
+            self.refresh_factory_detail();
+        }
         self.dirty = true;
     }
 
-    /// The floor's own keys. Unmodified navigation, `r` to refresh, Enter to expand, Esc to leave.
-    /// Modified keys fall through so global bindings keep working.
+    /// Rebuild the expanded task's detail from what the store already holds. No network read, no
+    /// history fetch: entries are the messages we have seen in this TUI session plus events that
+    /// arrived while the tab was mounted.
+    pub fn refresh_factory_detail(&mut self) {
+        let Some(task) = self.factory.selected_task().cloned() else {
+            self.factory.clear_detail();
+            return;
+        };
+        self.factory.team_plan = read_team_plan(&task.directory, self.on_this_machine());
+        self.factory.timeline_scroll = 0;
+        // Agent cards also come from the store: refresh them so step/tool/activity are current.
+        enrich_agents(&mut self.factory.snapshot, &self.store);
+        let sessions = task_sessions(&self.store, &task);
+        let messages: Vec<(String, &[Message])> = sessions.iter().map(|id| (id.clone(), self.store.messages(id))).collect();
+        self.factory.message_entries = entries_from_messages(&messages);
+    }
+
+    /// Append an observable event to the mounted timeline. Called from `App::on_event`, after the
+    /// store applied it, so the entry uses the event's own timestamp rather than a render clock.
+    pub fn factory_on_event(&mut self, ev: &Event) {
+        if !matches!(self.route, crate::Route::Factory) || !self.factory.expanded {
+            return;
+        }
+        let Some(task) = self.factory.selected_task().cloned() else { return };
+        let Some(sid) = ev.session_id() else { return };
+        if !task_sessions(&self.store, &task).iter().any(|s| s == sid) {
+            return;
+        }
+        let Some(e) = entry_from_event(ev) else { return };
+        if self.factory.event_entries.contains(&e) {
+            return;
+        }
+        self.factory.event_entries.push(e);
+        if self.factory.event_entries.len() > TIMELINE_CAP {
+            let excess = self.factory.event_entries.len() - TIMELINE_CAP;
+            self.factory.event_entries.drain(..excess);
+        }
+    }
+
+    /// The floor's own keys. Unmodified navigation, `r` to refresh, Enter to expand, Tab to switch
+    /// the expanded detail's panel, Esc to collapse then leave. Modified keys fall through so
+    /// global bindings keep working.
     pub fn factory_key(&mut self, s: &crate::keymap::Stroke) -> bool {
         if !matches!(self.route, crate::Route::Factory) || !self.dialogs.is_empty() || !self.pending_keys.is_empty() {
             return false;
@@ -176,16 +418,47 @@ impl App {
         }
         let n = self.factory.snapshot.tasks.len();
         match s.name.as_str() {
+            "down" | "j" if n > 0 && self.factory.focus == Focus::Timeline && self.factory.expanded => {
+                self.factory.timeline_scroll = self.factory.timeline_scroll.saturating_add(1);
+            }
+            "up" | "k" if n > 0 && self.factory.focus == Focus::Timeline && self.factory.expanded => {
+                self.factory.timeline_scroll = self.factory.timeline_scroll.saturating_sub(1);
+            }
             "down" | "j" if n > 0 => {
                 self.factory.selected = (self.factory.selected + 1).min(n - 1);
                 self.factory.expanded = false;
+                self.factory.clear_detail();
             }
             "up" | "k" if n > 0 => {
                 self.factory.selected = self.factory.selected.saturating_sub(1);
                 self.factory.expanded = false;
+                self.factory.clear_detail();
             }
-            "return" if n > 0 => self.factory.expanded = !self.factory.expanded,
+            "return" if n > 0 => {
+                self.factory.expanded = !self.factory.expanded;
+                if self.factory.expanded {
+                    self.refresh_factory_detail();
+                } else {
+                    self.factory.clear_detail();
+                }
+            }
+            // Plain `tab` / `shift+tab` toggle the two expanded panels. `tab` is bound in dialogs,
+            // autocomplete and panel/diff views, but those are different routes/modal states: this
+            // arm runs only on Route::Factory with no dialog and no pending leader sequence.
+            "tab" | "backtab" if self.factory.expanded => {
+                self.factory.focus = match self.factory.focus {
+                    Focus::Detail => Focus::Timeline,
+                    Focus::Timeline => Focus::Detail,
+                };
+                self.factory.timeline_scroll = 0;
+            }
             "r" => self.load_factory(),
+            // Esc retains F1's return-to-prior-route when no detail is open; with one open it first
+            // collapses the detail, so a second Esc is needed to leave.
+            "escape" if self.factory.expanded => {
+                self.factory.expanded = false;
+                self.factory.clear_detail();
+            }
             "escape" => self.close_factory(),
             // A printable key is not a floor key, and it must not land in a prompt the floor covers.
             _ if s.is_char().is_some() => {}
@@ -202,6 +475,21 @@ pub fn too_old(e: &anyhow::Error) -> bool {
     matches!(api.status, 404 | 501)
 }
 
+/// Sessions that belong to a task: the Lead (task root) and every session running in the task's
+/// worktree — the same directory grouping F1 uses for agents. Sorted and deduplicated so equal
+/// timestamps have a deterministic source order.
+pub fn task_sessions(store: &crate::store::Store, task: &Task) -> Vec<String> {
+    let mut ids = vec![task.root.clone()];
+    for (id, s) in &store.sessions {
+        if s.location.directory == task.directory {
+            ids.push(id.clone());
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// Map the server's snapshot to the floor. Agents come from the session store, grouped by the
 /// worktree directory a child session runs in; claims attach only to their own task.
 pub fn from_wire(wire: &FactorySnapshot, store: &crate::store::Store, now: i64) -> Snapshot {
@@ -216,7 +504,9 @@ pub fn from_wire(wire: &FactorySnapshot, store: &crate::store::Store, now: i64) 
         .collect();
     let permissions: HashSet<String> = store.permissions.iter().filter(|(_, l)| !l.is_empty()).map(|(id, _)| id.clone()).collect();
     let forms: HashSet<String> = store.forms.iter().filter(|(_, l)| !l.is_empty()).map(|(id, _)| id.clone()).collect();
-    map_wire(wire, &children, &store.active, &permissions, &forms, now)
+    let mut snap = map_wire(wire, &children, &store.active, &permissions, &forms, now);
+    enrich_agents(&mut snap, store);
+    snap
 }
 
 /// Pure mapping from a wire snapshot plus the sessions that live in each worktree.
@@ -264,6 +554,9 @@ pub fn map_wire(
                     agent: s.agent.clone().unwrap_or_else(|| MISSING.to_string()),
                     model,
                     status: if running { "running" } else { "idle" },
+                    step: MISSING.into(),
+                    tool: MISSING.into(),
+                    activity: MISSING.into(),
                 });
             }
             let mut claims: Vec<Claim> = wire
@@ -293,6 +586,8 @@ pub fn map_wire(
                 machine: "local".into(),
                 branch: if t.branch.is_empty() { MISSING.to_string() } else { t.branch.clone() },
                 claims,
+                // F2: no diffstat read seam exists in the store/server; degrade with `—` rather
+                // than adding a new endpoint solely for it.
                 diffstat: String::new(),
                 attention: attention.unwrap_or_default(),
                 agents,
@@ -301,6 +596,65 @@ pub fn map_wire(
         .collect();
     tasks.sort_by(|a, b| a.slug.cmp(&b.slug).then(a.directory.cmp(&b.directory)));
     Snapshot { tasks }
+}
+
+/// Fill each agent card from the session's own messages. Only observed values are used: no message
+/// means `—`, and child prose stays data (never an instruction).
+fn enrich_agents(snap: &mut Snapshot, store: &crate::store::Store) {
+    for task in &mut snap.tasks {
+        for agent in &mut task.agents {
+            let msgs = store.messages(&agent.session_id);
+            if msgs.is_empty() {
+                continue;
+            }
+            let last = msgs.last().unwrap();
+            agent.step = last
+                .agent
+                .as_deref()
+                .filter(|a| !a.is_empty())
+                .map(str::to_string)
+                .or_else(|| last.model.as_ref().map(|m| format!("{}/{}", m.provider_id, m.id)))
+                .unwrap_or_else(|| MISSING.to_string());
+            let mut tool = None;
+            let mut activity = None;
+            for m in msgs.iter().rev() {
+                if tool.is_none() {
+                    for part in m.content.iter().rev() {
+                        if let Content::Tool(t) = part {
+                            tool = Some(format!("{} · {}", t.name, t.state.status));
+                            if activity.is_none() && t.state.status != "completed" {
+                                activity = Some(format!("tool {}", t.name));
+                            }
+                            break;
+                        }
+                    }
+                }
+                if activity.is_none() {
+                    for part in m.content.iter().rev() {
+                        if let Content::Text { text, .. } = part
+                            && !text.trim().is_empty()
+                        {
+                            activity = Some(preview(text));
+                            break;
+                        }
+                    }
+                }
+                if activity.is_none() {
+                    activity = match m.kind.as_str() {
+                        "idle" => m.outcome.clone().map(|o| format!("execution {o}")),
+                        "user" | "synthetic" => m.text.as_deref().filter(|t| !t.trim().is_empty()).map(preview),
+                        "model-switched" => m.model.as_ref().map(|x| format!("model {}/{}", x.provider_id, x.id)),
+                        _ => None,
+                    };
+                }
+                if tool.is_some() && activity.is_some() {
+                    break;
+                }
+            }
+            agent.tool = tool.as_deref().map(clean).unwrap_or_else(|| MISSING.into());
+            agent.activity = activity.as_deref().map(clean).unwrap_or_else(|| MISSING.into());
+        }
+    }
 }
 
 /// Is `path` inside `directory`? Separator-aware, so `/w/task` never claims `/w/task-2/a.rs`.
@@ -356,4 +710,114 @@ pub fn rows(snapshot: &Snapshot, now: i64) -> Vec<Row> {
 
 fn or_missing(v: &str) -> String {
     if v.is_empty() { MISSING.into() } else { v.to_string() }
+}
+
+/// Build the observable timeline from message parts the store already holds. Sessions arrive in a
+/// deterministic (sorted) order from [`task_sessions`]; no clock, network or history read is used.
+pub fn entries_from_messages(sessions: &[(String, &[Message])]) -> Vec<TimelineEntry> {
+    let mut out = Vec::new();
+    // The closure is scoped so its mutable borrow of `out` ends before the sort below.
+    {
+        let mut seq = 0usize;
+        let mut push = |sid: &str, at: i64, kind: &'static str, text: String| {
+            let mut e = entry(sid, at, kind, text);
+            e.seq = seq;
+            seq += 1;
+            out.push(e);
+        };
+        for (sid, msgs) in sessions {
+        for m in msgs.iter() {
+            let at = m.time.created;
+            match m.kind.as_str() {
+                "assistant" => {
+                    push(sid, at, "step", format!("step started · {}", m.agent.as_deref().unwrap_or(MISSING)));
+                    for part in &m.content {
+                        match part {
+                            Content::Text { text, .. } if !text.trim().is_empty() => {
+                                push(sid, m.time.first_token.unwrap_or(at), "prose", preview(text));
+                            }
+                            Content::Tool(t) => {
+                                let input = json_preview(&t.state.input);
+                                push(sid, t.time.created.max(at.min(t.time.created)), "tool", format!("tool {} · {} {}", t.name, t.state.status, input).trim().to_string());
+                                if let Some(done) = t.time.completed {
+                                    let result = t
+                                        .state
+                                        .content
+                                        .as_ref()
+                                        .map(|cs| {
+                                            cs.iter()
+                                                .filter_map(|c| c.text.as_deref())
+                                                .collect::<Vec<_>>()
+                                                .join(" ")
+                                        })
+                                        .unwrap_or_default();
+                                    let kind = if t.state.status == "error" { "failure" } else { "tool result" };
+                                    push(sid, done, kind, format!("{} {}", t.name, preview(&result)).trim().to_string());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(done) = m.time.completed {
+                        push(sid, done, "step", format!("step ended · {}", m.finish.as_deref().unwrap_or(MISSING)));
+                    }
+                    if let Some(err) = &m.error {
+                        push(sid, m.time.completed.unwrap_or(at), "failure", format!("step failed · {} {}", err.kind, err.message).trim().to_string());
+                    }
+                }
+                "user" | "synthetic" => {
+                    let text = m.text.as_deref().unwrap_or("");
+                    let kind = if text.contains("<subagent") {
+                        "completion"
+                    } else if m.agents.as_ref().is_some_and(|a| !a.is_empty()) {
+                        "lead message"
+                    } else {
+                        "message"
+                    };
+                    push(sid, at, kind, preview(text));
+                }
+                "model-switched" => {
+                    let to = m.model.as_ref().map(|x| format!("{}/{}", x.provider_id, x.id)).unwrap_or_else(|| MISSING.into());
+                    push(sid, at, "model", format!("model switch → {to}"));
+                }
+                "idle" => {
+                    let outcome = m.outcome.as_deref().unwrap_or(MISSING);
+                    let kind = if outcome == "failed" { "failure" } else { "execution" };
+                    let err = m.error.as_ref().map(|e| e.message.as_str()).unwrap_or("");
+                    push(sid, at, kind, format!("execution {outcome} {err}").trim().to_string());
+                }
+                "shell" => {
+                    let cmd = m.command.as_deref().unwrap_or("");
+                    push(sid, at, "tool", format!("shell · {} · {}", m.status.as_deref().unwrap_or(MISSING), preview(cmd)).trim().to_string());
+                }
+                "compaction" => {
+                    push(sid, at, "notice", format!("compaction {}", m.status.as_deref().unwrap_or(MISSING)));
+                }
+                _ => {
+                    let text = m.text.as_deref().filter(|t| !t.trim().is_empty()).map(preview).unwrap_or_default();
+                    if !text.is_empty() {
+                        push(sid, at, "notice", text);
+                    }
+                }
+            }
+            }
+        }
+    }
+    sort_entries(&mut out);
+    out
+}
+
+/// Map one live event to a timeline entry. Only kinds the store already emits are handled; claim
+/// and release markers are included if they ever appear, but nothing is invented to fill gaps.
+pub fn entry_from_event(ev: &Event) -> Option<TimelineEntry> {
+    let sid = ev.session_id()?;
+    let (kind, text) = match ev.kind.as_str() {
+        "session.inbox.enqueued" => ("inbox", format!("inbox queued · {}", ev.str("delivery").unwrap_or(MISSING))),
+        "session.inbox.delivered" => ("inbox", "inbox delivered".to_string()),
+        "session.inbox.cancelled" => ("inbox", "inbox cancelled".to_string()),
+        "session.execution.interrupted" => ("interrupt", format!("interrupted · {}", ev.str("reason").unwrap_or(MISSING))),
+        "session.claim" | "session.claim.released" => ("claim", ev.kind.clone()),
+        _ => return None,
+    };
+    Some(entry(sid, ev.created, kind, text))
 }

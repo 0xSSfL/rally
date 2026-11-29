@@ -1371,6 +1371,8 @@ impl App {
         let current_deleted = ev.kind == "session.deleted" && ev.session_id() == self.session_id();
         let deleted_title = if current_deleted { self.session().and_then(|s| s.title.clone()) } else { None };
         let fx = self.store.apply(&ev);
+        // The factory timeline is live from tab open: append what we observe while it is mounted.
+        self.factory_on_event(&ev);
         // SSE events create, rename and finish sessions — every one of which can reorder the
         // rail's rows under the cursor. Re-anchor it to the open chat while the rail is unfocused;
         // a focused rail keeps the cursor the user is moving with the arrow keys.
