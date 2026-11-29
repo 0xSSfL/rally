@@ -1287,3 +1287,86 @@ fn v2_2_config_keys() {
         r#"{"local":{"type":"local","command":["x"],"disabled":true,"codemode":false,"timeout":{"startup":10,"catalog":10,"execution":10}},"remote":{"type":"remote","url":"https://x","codemode":true}}"#
     );
 }
+
+// --- Phase D claim config -------------------------------------------------------------------------
+
+/// Both claim keys round-trip through v1→v2 normalization and `Info` decoding, including explicit
+/// `false` and `0`, a large TTL, and neighbouring booleans in the same experimental object.
+#[test]
+fn subagent_claim_settings_round_trip() {
+    for (enforce, ttl) in [(true, 0u64), (false, 123_456_789u64)] {
+        let (encoded, d) = normalized(json!({ "experimental": {
+            "subagent_depth": 2,
+            "subagent_claim_enforce": enforce,
+            "subagent_claim_ttl_ms": ttl,
+        }}));
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(
+            encoded["experimental"],
+            json!({
+                "subagent_depth": 2,
+                "subagent_claim_enforce": enforce,
+                "subagent_claim_ttl_ms": ttl,
+            })
+        );
+        let info = Info::decode(&encoded).unwrap();
+        let experimental = info.experimental.unwrap();
+        assert_eq!(experimental.subagent_claim_enforce, Some(enforce));
+        assert_eq!(experimental.subagent_claim_ttl_ms, Some(ttl));
+    }
+}
+
+/// Malformed values are skipped individually, with an `invalid` diagnostic at each key's own path.
+#[test]
+fn subagent_claim_settings_diagnose_malformed_values() {
+    let (encoded, d) = normalized(json!({ "experimental": {
+        "subagent_claim_enforce": "yes",
+        "subagent_claim_ttl_ms": -1,
+        "subagent_depth": 2,
+    }}));
+    assert_eq!(encoded["experimental"], json!({ "subagent_depth": 2 }));
+    assert_eq!(
+        paths(&d, DiagnosticKind::Invalid),
+        pv(&[
+            &["experimental", "subagent_claim_enforce"],
+            &["experimental", "subagent_claim_ttl_ms"],
+        ])
+    );
+    let (encoded, d) = normalized(json!({ "experimental": { "subagent_claim_ttl_ms": 1.5 } }));
+    assert!(encoded.get("experimental").is_none());
+    assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["experimental", "subagent_claim_ttl_ms"]]));
+}
+
+/// The folded value is chosen per field, so a later document that sets only `subagent_depth` does
+/// not hide an enforcement flag or TTL set by an earlier, lower-priority document.
+#[test]
+fn subagent_claim_settings_fold_per_field() {
+    let low = Info::decode(&normalized(json!({ "experimental": {
+        "subagent_claim_enforce": true,
+        "subagent_claim_ttl_ms": 42,
+    }})).0).unwrap();
+    let high = Info::decode(&normalized(json!({ "experimental": { "subagent_depth": 3 } })).0).unwrap();
+    let entries = vec![
+        crate::schema::Entry::document(None, low.clone()),
+        crate::schema::Entry::document(None, high.clone()),
+    ];
+    assert!(crate::fold::subagent_claim_enforce(&entries));
+    assert_eq!(crate::fold::subagent_claim_ttl_ms(&entries), Some(42));
+
+    // A later explicit value wins independently for each field.
+    let override_doc = Info::decode(&normalized(json!({ "experimental": {
+        "subagent_claim_enforce": false,
+    }})).0).unwrap();
+    let entries = vec![
+        crate::schema::Entry::document(None, low.clone()),
+        crate::schema::Entry::document(None, high.clone()),
+        crate::schema::Entry::document(None, override_doc),
+    ];
+    assert!(!crate::fold::subagent_claim_enforce(&entries));
+    assert_eq!(crate::fold::subagent_claim_ttl_ms(&entries), Some(42));
+
+    // No document sets either field: the host default is false and the tool default is None.
+    let entries = vec![crate::schema::Entry::document(None, high)];
+    assert!(!crate::fold::subagent_claim_enforce(&entries));
+    assert_eq!(crate::fold::subagent_claim_ttl_ms(&entries), None);
+}

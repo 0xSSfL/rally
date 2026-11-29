@@ -532,7 +532,7 @@ impl ToolHost for CoreHost {
     }
 
     async fn claim_check(&self, session_id: &str, path: &std::path::Path) -> Result<(), String> {
-        if !claim_enforce(&self.app, session_id) {
+        if !self.claim_enforce() {
             return Ok(());
         }
         let Some(root) = self.root_session(session_id).await else { return Ok(()) };
@@ -715,21 +715,15 @@ impl CoreHost {
     }
 }
 
-/// Read `experimental.subagent_claim_enforce` from the session location's own configuration files.
-/// The config schema declares it; this direct read is used because the normalization step is not
-/// part of this phase's owned files. Later documents win, rally's own names last.
-fn claim_enforce(app: &crate::app::App, session_id: &str) -> bool {
-    let Some(session) = app.db.session_get(session_id).ok().flatten() else { return false };
-    let directory = std::path::Path::new(&session.location.directory);
-    let mut value = false;
-    for name in ["opencode.json", "opencode.jsonc", "rally.json", "rally.jsonc"] {
-        let Ok(text) = std::fs::read_to_string(directory.join(name)) else { continue };
-        let Ok(json) = rally_util::jsonc::parse(&text) else { continue };
-        if let Some(flag) = json.get("experimental").and_then(|e| e.get("subagent_claim_enforce")).and_then(Value::as_bool) {
-            value = flag;
-        }
+/// `experimental.subagent_claim_enforce` from the normalized, folded config of this host's location.
+/// Falls back to `false` when the location's config is unavailable — enforcement is opt-in and a
+/// missing location must not turn a write into a hard failure.
+impl CoreHost {
+    fn claim_enforce(&self) -> bool {
+        let Some(key) = self.location.as_deref() else { return false };
+        let Some(entries) = self.app.plugins.entries(key) else { return false };
+        rally_config::fold::subagent_claim_enforce(&entries)
     }
-    value
 }
 
 /// A catalog model as the `opencode_models` tool lists it.
