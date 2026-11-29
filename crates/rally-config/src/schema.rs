@@ -1857,6 +1857,17 @@ pub struct Experimental {
     /// Maximum number of live subagents across one caller's whole tree. Defaults to 8.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_max_active: Option<u64>,
+    /// Reject `write` / `edit` / `patch` on a path another subagent has claimed. Off by default:
+    /// a claim is a published intention, not a lock, and a hard failure mid-rewrite is worse than a
+    /// readable warning unless the user opts in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_claim_enforce: Option<bool>,
+    /// Default TTL in milliseconds for a subagent path claim. Defaults to 600000 (10 minutes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_claim_ttl_ms: Option<u64>,
+    /// Parent directory for task worktrees (phase D). Takes precedence over `worktree.directory`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_parent: Option<String>,
     /// How long a location can go without session activity before its services are unloaded
     /// (accepted; rally never unloads idle locations).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1906,6 +1917,9 @@ impl Decode for Experimental {
             image_generate: opt(o, "image_generate")?,
             subagent_depth: opt_with(o, "subagent_depth", non_negative_int)?,
             subagent_max_active: opt_with(o, "subagent_max_active", non_negative_int)?,
+            subagent_claim_enforce: opt(o, "subagent_claim_enforce")?,
+            subagent_claim_ttl_ms: opt_with(o, "subagent_claim_ttl_ms", non_negative_int)?,
+            worktree_parent: opt(o, "worktree_parent")?,
             location_idle_timeout: opt(o, "location_idle_timeout")?,
             policies: opt(o, "policies")?,
         })

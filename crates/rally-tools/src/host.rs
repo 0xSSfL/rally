@@ -411,6 +411,19 @@ pub trait ToolHost: Send + Sync {
         Err(unsupported("sessions"))
     }
 
+    /// Create a child in `directory` when supplied (phase D's task worktree). The default ignores
+    /// it and calls [`ToolHost::session_create`], so hosts without location overrides keep working.
+    async fn session_create_in(
+        &self,
+        parent_id: &str,
+        title: &str,
+        agent: &str,
+        model: Option<ModelRef>,
+        _directory: Option<String>,
+    ) -> Result<SessionSummary, String> {
+        self.session_create(parent_id, title, agent, model).await
+    }
+
     async fn session_switch_agent(&self, _session_id: &str, _agent: &str) -> Result<(), String> {
         Err(unsupported("sessions"))
     }
@@ -428,6 +441,14 @@ pub trait ToolHost: Send + Sync {
     /// forked subagent. The in-flight turn is never included (a child is spawned during a parent turn).
     async fn session_transcript(&self, _session_id: &str) -> Result<String, String> {
         Err(unsupported("transcripts"))
+    }
+
+    /// Whether `session_id` may mutate `path`. Phase D's claim guard: the default allows everything
+    /// so enforcement stays off for hosts that do not track claims. `CoreHost` implements the real
+    /// check and returns `FILE_CLAIMED_BY: <name> (expires <…>)` for a live claim held by another
+    /// subagent.
+    async fn claim_check(&self, _session_id: &str, _path: &std::path::Path) -> Result<(), String> {
+        Ok(())
     }
 
     async fn session_interrupt(&self, _session_id: &str) -> Result<(), String> {
@@ -556,7 +577,65 @@ pub trait ToolHost: Send + Sync {
         Ok(())
     }
 
+    // ---------------------------------------------------------------- subagent team state (kv)
+    /// Read a `(root session, task)` worktree record. Phase D keys it as
+    /// `subagent-task:<rootSessionID>:<task>`; the default reports no record, so a host without kv
+    /// simply creates a worktree on every spawn (but never silently shares the Lead's directory).
+    async fn task_worktree_get(&self, _root_session_id: &str, _task: &str) -> Result<Option<Value>, String> {
+        Ok(None)
+    }
+
+    /// Store a `(root session, task)` worktree record. The first claimant wins because the tool
+    /// holds a per-key mutex; the host's kv `set` is the durable write.
+    async fn task_worktree_set(&self, _root_session_id: &str, _task: &str, _record: Value) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// All live claim records under `subagent-claim:<rootSessionID>:`.
+    async fn claim_scan(&self, _root_session_id: &str) -> Result<Vec<(String, Value)>, String> {
+        Ok(Vec::new())
+    }
+
+    async fn claim_get(&self, _root_session_id: &str, _path: &str) -> Result<Option<Value>, String> {
+        Ok(None)
+    }
+
+    async fn claim_set(&self, _root_session_id: &str, _path: &str, _record: Value) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn claim_remove(&self, _root_session_id: &str, _path: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     // ---------------------------------------------------------------- worktrees
+    /// The parent directory a task worktree is created under:
+    /// `experimental.worktree_parent` (or `worktree.directory`), as an absolute path. The default
+    /// defers to the host's own default parent.
+    async fn worktree_parent(&self, _project_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Create a worktree from an explicit source directory on a named branch, and register it so
+    /// `worktree_list` / `worktree_remove` see it. Phase D's task worktrees need both, which the
+    /// generic `worktree_create(project_id, name)` cannot express (it picks a slug branch and the
+    /// project's canonical checkout itself).
+    ///
+    /// Returns `{directory, branch}`. The default reports the capability unavailable: a host that
+    /// cannot isolate must make `subagent` fail with a typed error, not silently share the Lead's
+    /// directory ([`ToolHost::session_create_in`] covers hosts that can place sessions but cannot
+    /// create worktrees).
+    async fn worktree_create_from(
+        &self,
+        _project_id: &str,
+        _from: &str,
+        _branch: &str,
+        _name: &str,
+        _parent: Option<&str>,
+    ) -> Result<Value, String> {
+        Err(unsupported("task worktrees"))
+    }
+
     async fn worktree_create(&self, _project_id: &str, _name: &str) -> Result<Value, String> {
         Err(unsupported("worktrees"))
     }

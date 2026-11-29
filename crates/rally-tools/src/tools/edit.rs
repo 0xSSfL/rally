@@ -479,7 +479,8 @@ impl Tool for EditTool {
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let input: Input = decode(input)?;
         let lock = file_access::resolve_path(&ctx.directory, &input.path, &ctx.global.home);
-        let _guard = file_mutation::with_lock(&[lock]).await;
+        let _guard = file_mutation::with_lock(&[lock.clone()]).await;
+        ctx.host.claim_check(&ctx.session_id, &lock).await.map_err(ToolError::new)?;
         let (files, replacements) = self.run(&input, &ctx).await?;
         let files_json: Vec<Value> = files.iter().map(FileDiff::to_json).collect();
         let text = format!(

@@ -287,6 +287,58 @@ impl ToolHost for CoreHost {
         })
     }
 
+    async fn session_create_in(
+        &self,
+        parent_id: &str,
+        title: &str,
+        agent: &str,
+        model: Option<ModelRef>,
+        directory: Option<String>,
+    ) -> Result<SessionSummary, String> {
+        let id = if let Some(directory) = directory {
+            // `Sessions::create` inherits the parent's location whenever a parent_id is given, so
+            // an explicit location has to be committed directly. This mirrors `Sessions::create`
+            // with a `LocationRef`: resolve the project, then commit `session.created` outside any
+            // location (the Lead's location is not the new child's).
+            let parent = self.app.sessions.get(parent_id).map_err(|e| e.to_string())?;
+            let project = crate::project::resolve_and_persist(&self.app.bus, std::path::Path::new(&directory))
+                .await
+                .map_err(|e| e.to_string())?;
+            let location = rally_schema::types::LocationRef { directory, workspace_id: None };
+            let subpath = crate::session::relative(&project.directory, std::path::Path::new(&location.directory));
+            let id = rally_schema::id::session();
+            let event = rally_schema::event::SessionEvent::Created {
+                session_id: id.clone(),
+                project_id: project.id.clone(),
+                location: location.clone(),
+                subpath: Some(subpath),
+                parent_id: Some(parent_id.into()),
+                slug: rally_storage::session::slug(),
+                title: Some(title.into()),
+                agent: Some(agent.into()),
+                model,
+                metadata: parent.metadata.clone(),
+                permissions: parent.permissions.clone(),
+                version: self.app.version.clone(),
+            };
+            crate::bus::without_location(|| self.app.bus.commit_one(event)).map_err(|e| e.to_string())?;
+            id
+        } else {
+            self.session_create(parent_id, title, agent, model).await?.id
+        };
+        // Read the session back rather than rebuilding the summary from the inputs: the projector
+        // canonicalizes the directory and may fill in a model from the session's configuration.
+        let s = self.app.db.session_get(&id).map_err(|e| e.to_string())?.ok_or_else(|| "child not created".to_string())?;
+        Ok(SessionSummary {
+            id: s.id,
+            parent_id: s.parent_id,
+            agent: s.agent,
+            model: s.model,
+            name: s.metadata.as_ref().and_then(|m| m.get("agentName")).and_then(|v| v.as_str()).map(str::to_string),
+            directory: s.location.directory,
+        })
+    }
+
     async fn session_switch_agent(&self, session_id: &str, agent: &str) -> Result<(), String> {
         self.app.sessions.switch_agent(session_id, agent).map_err(|e| e.to_string())
     }
@@ -454,6 +506,75 @@ impl ToolHost for CoreHost {
         }
     }
 
+    // Phase D state lives in rally's own kv store; no other tool's data is read or written.
+    async fn task_worktree_get(&self, root: &str, task: &str) -> Result<Option<Value>, String> {
+        self.app.db.kv_get(&task_key(root, task)).map_err(|e| e.to_string())
+    }
+
+    async fn task_worktree_set(&self, root: &str, task: &str, record: Value) -> Result<(), String> {
+        self.app.db.kv_set(&task_key(root, task), &record).map_err(|e| e.to_string())
+    }
+
+    async fn claim_scan(&self, root: &str) -> Result<Vec<(String, Value)>, String> {
+        self.app.db.kv_scan(&format!("subagent-claim:{root}:"), None, Some(1000)).map(|(entries, _)| entries).map_err(|e| e.to_string())
+    }
+
+    async fn claim_get(&self, root: &str, path: &str) -> Result<Option<Value>, String> {
+        self.app.db.kv_get(&claim_key(root, path)).map_err(|e| e.to_string())
+    }
+
+    async fn claim_set(&self, root: &str, path: &str, record: Value) -> Result<(), String> {
+        self.app.db.kv_set(&claim_key(root, path), &record).map_err(|e| e.to_string())
+    }
+
+    async fn claim_remove(&self, root: &str, path: &str) -> Result<(), String> {
+        self.app.db.kv_remove(&claim_key(root, path)).map_err(|e| e.to_string())
+    }
+
+    async fn claim_check(&self, session_id: &str, path: &std::path::Path) -> Result<(), String> {
+        if !claim_enforce(&self.app, session_id) {
+            return Ok(());
+        }
+        let Some(root) = self.root_session(session_id).await else { return Ok(()) };
+        let key = path.to_string_lossy();
+        let Some(record) = self.app.db.kv_get(&claim_key(&root, &key)).map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+        let expires = record.get("expires").and_then(Value::as_u64).unwrap_or(0);
+        if expires <= rally_schema::id::now_ms() {
+            return Ok(());
+        }
+        let owner = record.get("owner").and_then(Value::as_str).unwrap_or("unknown");
+        let holder = record.get("sessionID").and_then(Value::as_str).unwrap_or("");
+        if holder == session_id {
+            return Ok(());
+        }
+        let expires_text = rally_tools::tools::subagent_control::claimed_by_message(owner, expires);
+        Err(expires_text)
+    }
+
+    async fn worktree_parent(&self, _project_id: &str) -> Option<String> {
+        let session = self.location.as_deref()?;
+        let entries = self.app.plugins.entries(session)?;
+        rally_config::fold::worktree_directory(&entries, &self.app.global.home, std::path::Path::new(session))
+            .map(|p| p.display().to_string())
+            .or_else(|| {
+                // `experimental.worktree_parent` when present overrides `worktree.directory`.
+                rally_config::fold::experimental(&entries)
+                    .and_then(|e| e.worktree_parent.clone())
+            })
+    }
+
+    async fn worktree_create_from(&self, project_id: &str, from: &str, branch: &str, name: &str, parent: Option<&str>) -> Result<Value, String> {
+        let strategies = crate::worktree::strategies(&self.app.plugins, &self.app.bus, project_id).await;
+        let dir = crate::worktree::create(
+            &self.app.bus, &self.app.global, project_id, Some(from), Some(branch), None, Some(name), parent, &strategies,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({"directory": dir.display().to_string(), "branch": branch}))
+    }
+
     async fn worktree_create(&self, project_id: &str, name: &str) -> Result<Value, String> {
         let strategies = crate::worktree::strategies(&self.app.plugins, &self.app.bus, project_id).await;
         let dir = crate::worktree::create(&self.app.bus, &self.app.global, project_id, None, None, None, Some(name), None, &strategies)
@@ -516,6 +637,99 @@ impl ToolHost for CoreHost {
             model: a.model.clone(),
         }))
     }
+}
+
+/// The absolute paths `session_id` currently holds live claims on, read from rally's own kv.
+pub(crate) fn claims_for_host(app: &crate::app::App, root: &str, session_id: &str) -> Vec<String> {
+    let now = rally_schema::id::now_ms();
+    let mut out = Vec::new();
+    let Ok((records, _)) = app.db.kv_scan(&format!("subagent-claim:{root}:"), None, Some(1000)) else { return out };
+    for (key, value) in records {
+        let path = key.rsplit_once(':').map(|(_, p)| p).unwrap_or(&key).to_string();
+        let Some(claim) = serde_json::from_value::<rally_tools::tools::subagent_control::Claim>(value).ok() else { continue };
+        if claim.session_id == session_id && claim.expires > now {
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Phase D completion extras, read from the child's own kv records and worktree. Returns
+/// `Task branch: …`, `Claimed paths: …` and `Diffstat: …` lines ready for `<subagent>`.
+pub(crate) async fn task_notice_extras(app: &crate::app::App, child_session_id: &str) -> String {
+    let Some(session) = app.db.session_get(child_session_id).ok().flatten() else { return String::new() };
+    let root = {
+        let mut current = child_session_id.to_string();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if !seen.insert(current.clone()) { break None; }
+            match app.db.session_get(&current).ok().flatten() {
+                Some(s) => match s.parent_id {
+                    Some(parent) => current = parent,
+                    None => break Some(current),
+                },
+                None => break None,
+            }
+        }
+    };
+    let Some(root) = root else { return String::new() };
+    // Find the task record whose directory is this child's location. Only task children have one.
+    let branch = app
+        .db
+        .kv_scan(&format!("subagent-task:{root}:"), None, Some(1000))
+        .ok()
+        .and_then(|(records, _)| {
+            records.into_iter().find_map(|(_, value)| {
+                let matches = value.get("directory").and_then(Value::as_str) == Some(session.location.directory.as_str());
+                matches.then(|| value.get("branch").and_then(Value::as_str).unwrap_or_default().to_string())
+            })
+        });
+    let claims = claims_for_host(app, &root, child_session_id);
+    let diffstat = crate::job::task_diffstat(app, child_session_id).await;
+    crate::job::task_extras(branch.as_deref(), &claims, &diffstat)
+}
+
+fn task_key(root: &str, task: &str) -> String {
+    format!("subagent-task:{root}:{task}")
+}
+
+fn claim_key(root: &str, path: &str) -> String {
+    format!("subagent-claim:{root}:{path}")
+}
+
+/// The ancestor at depth 0: claims and task worktrees are keyed by the root, not the caller, so
+/// every agent in one tree sees the same records.
+impl CoreHost {
+    pub(crate) async fn root_session(&self, session_id: &str) -> Option<String> {
+        let mut current = session_id.to_string();
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert(current.clone()) {
+            let session = self.app.db.session_get(&current).ok().flatten()?;
+            match session.parent_id {
+                Some(parent) => current = parent,
+                None => return Some(current),
+            }
+        }
+        None
+    }
+}
+
+/// Read `experimental.subagent_claim_enforce` from the session location's own configuration files.
+/// The config schema declares it; this direct read is used because the normalization step is not
+/// part of this phase's owned files. Later documents win, rally's own names last.
+fn claim_enforce(app: &crate::app::App, session_id: &str) -> bool {
+    let Some(session) = app.db.session_get(session_id).ok().flatten() else { return false };
+    let directory = std::path::Path::new(&session.location.directory);
+    let mut value = false;
+    for name in ["opencode.json", "opencode.jsonc", "rally.json", "rally.jsonc"] {
+        let Ok(text) = std::fs::read_to_string(directory.join(name)) else { continue };
+        let Ok(json) = rally_util::jsonc::parse(&text) else { continue };
+        if let Some(flag) = json.get("experimental").and_then(|e| e.get("subagent_claim_enforce")).and_then(Value::as_bool) {
+            value = flag;
+        }
+    }
+    value
 }
 
 /// A catalog model as the `opencode_models` tool lists it.

@@ -753,9 +753,6 @@ fn clean(value: &str) -> String {
 /// `SubagentCompletion.formatBody`: the report body, then the background work still running for the child or its
 /// descendants (`SessionBackground.outstanding` items), each from another session marked with it.
 pub fn format_body(body: &str, child_session_id: &str, background: &[Value]) -> String {
-    if background.is_empty() {
-        return body.to_string();
-    }
     let field = |item: &Value, key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
     let lines: Vec<String> = background
         .iter()
@@ -774,7 +771,54 @@ pub fn format_body(body: &str, child_session_id: &str, background: &[Value]) -> 
             }
         })
         .collect();
+    if lines.is_empty() {
+        return body.to_string();
+    }
     format!("{body}{STILL_RUNNING}{}", lines.join("\n"))
+}
+
+/// Phase D: the task worktree branch, a diffstat, and the paths this child claimed. The Lead merges
+/// one branch when the last child of the task settles; rally never merges automatically.
+pub fn task_extras(branch: Option<&str>, claims: &[String], diffstat: &str) -> String {
+    let mut lines = Vec::new();
+    if let Some(branch) = branch {
+        lines.push(format!("Task branch: `{branch}`"));
+    }
+    if !claims.is_empty() {
+        lines.push(format!("Claimed paths: {}", claims.join(", ")));
+    }
+    if !diffstat.is_empty() {
+        lines.push(format!("Diffstat: {diffstat}"));
+    }
+    lines.join("\n")
+}
+
+/// A terse `git diff --stat`-style summary from `vcs::diff`, e.g. `2 files, +12 -3`.
+/// Uses the session's location directly, so a task worktree reports its own changes.
+pub async fn task_diffstat(app: &crate::app::App, session_id: &str) -> String {
+    let Ok(session) = app.sessions.get(session_id) else { return String::new() };
+    let directory = std::path::PathBuf::from(&session.location.directory);
+    let project = crate::project::resolve(&directory).await;
+    let Some(crate::project::Vcs::Git { store }) = &project.vcs else { return String::new() };
+    let scope = crate::vcs::Scope {
+        directory: directory.clone(),
+        worktree: project.directory.clone(),
+        canonical: project.canonical.clone(),
+        store: Some(store.clone()),
+    };
+    let provider = crate::vcs::Git;
+    use crate::vcs::Provider as _;
+    let files = match provider.diff(&scope, rally_git::vcs::Mode::Working, None, None, 1).await {
+        Ok(files) => files,
+        Err(_) => return String::new(),
+    };
+    if files.is_empty() {
+        return String::new();
+    }
+    let adds: u64 = files.iter().map(|f| f.additions).sum();
+    let dels: u64 = files.iter().map(|f| f.deletions).sum();
+    let noun = if files.len() == 1 { "file" } else { "files" };
+    format!("{} {}, +{} -{}", files.len(), noun, adds, dels)
 }
 
 /// The `<subagent>` notice `SubagentCompletion.deliver` admits in the parent.
@@ -833,7 +877,26 @@ pub async fn deliver_subagent(
     notification_id: Option<String>,
     recovery: &JobRecovery,
 ) -> Result<(), crate::session::SessionError> {
-    let Some(notice) = subagent_notice(status, output, error, notification_id.clone(), recovery) else { return Ok(()) };
+    deliver_subagent_extras(app, status, output, error, notification_id, recovery, "").await
+}
+
+/// Phase D: the same notice, with extra lines (task branch, diffstat, claimed paths) added inside
+/// the `<subagent>` tag. Kept separate so replaying an old recovery row is unchanged.
+pub async fn deliver_subagent_extras(
+    app: &crate::app::App,
+    status: JobStatus,
+    output: Option<String>,
+    error: Option<String>,
+    notification_id: Option<String>,
+    recovery: &JobRecovery,
+    extras: &str,
+) -> Result<(), crate::session::SessionError> {
+    let Some(mut notice) = subagent_notice(status, output, error, notification_id.clone(), recovery) else { return Ok(()) };
+    if !extras.is_empty() {
+        if let Some(body) = notice.text.strip_suffix("\n</subagent>") {
+            notice.text = format!("{body}\n\n{extras}\n</subagent>");
+        }
+    }
     app.sessions.synthetic(&notice.session_id, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None).await?;
     if let Some(n) = &notification_id {
         app.jobs.complete_background(n);

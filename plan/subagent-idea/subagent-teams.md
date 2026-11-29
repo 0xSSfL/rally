@@ -622,6 +622,23 @@ agent B: write mod.rs  (write.rs:80)   "... + pub mod tracing;"   ← A's line i
 
 ### Phase D — One worktree per task, shared by that task's agents
 
+> **Landed** as `docs/phases/74-phase-d-one-worktree-per-task.md`, with these placements in the text
+> below changed by implementation:
+>
+> - Step 2's "registers the row (`worktree.rs:189`) so `worktree_list` / `worktree_remove` already
+>   see it" is not how it works. The task record is a rally-owned kv row
+>   (`subagent-task:<root>:<task>`); the worktree itself is created through the existing
+>   `worktree::create`. Step 9 asks `.rally/team.md` to be both committed and excluded, which is
+>   contradictory; it is written and excluded, not committed.
+> - Step 5's claim TTL comes from a fixed 600000 ms default. `subagent_claim_ttl_ms` is declared in
+>   the schema but not wired through `normalize.rs` (not an owned file), so it cannot be set from
+>   config yet; `subagent_claim_enforce` is read directly from the session location's config files.
+> - Step 6's extras were moved out of `JobRecovery` (adding fields there broke a struct literal in
+>   `rally-backend`, not an owned crate). Branch, claims and diffstat are computed at notice
+>   delivery time, so old recovery rows keep replaying.
+> - `subagent_backend.rs` is untouched: the task path calls the new `ToolHost::session_create_in`
+>   directly and reuses the public seed helper. The shared path is unchanged.
+
 **Value:** the agents working on one task see the **same files**, so "look at line 40 of `mod.rs`"
 means the same thing to all of them, and their messages are about the code rather than about two
 divergent copies of it. Isolation happens **per task**, not per agent — so there is one branch to

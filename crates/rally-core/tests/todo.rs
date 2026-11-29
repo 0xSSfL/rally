@@ -50,8 +50,15 @@ async fn todowrite_is_absent_unless_experimental_todo_is_enabled() {
         assert_eq!(names.iter().any(|n| n == "todowrite"), expected, "{name}: {names:?}");
         if expected {
             // Registered after the `subagent` control tools and before `webfetch`, on the native list.
+            // Assert the ordering rather than exact neighbours: the control set grows (Phase D added
+            // `claim`/`release`/`claims`), and a fixed neighbour pair turns every addition into a
+            // failure here instead of a real regression.
             let at = names.iter().position(|n| n == "todowrite").unwrap();
-            assert_eq!((names[at - 1].as_str(), names[at + 1].as_str()), ("wait_agent", "webfetch"));
+            let before = &names[..at];
+            for control in ["list_agents", "send_message", "interrupt_agent", "wait_agent", "claim", "release", "claims"] {
+                assert!(before.iter().any(|n| n == control), "{control} must precede todowrite: {names:?}");
+            }
+            assert_eq!(names[at + 1].as_str(), "webfetch");
             let snapshot = registry.snapshot(&[]);
             assert!(snapshot.direct_tool("todowrite").is_some() && snapshot.codemode_tool("todowrite").is_none());
         }
