@@ -310,20 +310,39 @@ impl App {
     }
 
     pub(super) fn transcript_env(&self, sid: &str) -> Env<'_> {
+        self.transcript_env_store(&self.store, sid, self.location_dir())
+    }
+
+    /// [`App::transcript_env`] for a store other than the routed one: the read-only remote preview
+    /// renders another machine's chat out of its own scoped [`crate::store::Store`], so every
+    /// store read has to come from that one and not from this app's. `home` is passed rather than
+    /// derived because the preview's session is not `self.session()`.
+    pub(super) fn transcript_env_store<'a>(&'a self, store: &'a crate::store::Store, sid: &str, home: String) -> Env<'a> {
+        let permission_tool = if self.autoaccept {
+            None
+        } else {
+            store.permissions.get(sid).and_then(|l| l.first()).and_then(|p| p.tool_id()).map(|s| s.to_string())
+        };
         Env {
             models: self.models_ref(),
             colors: self.agent_colors(),
             expanded: self.views.get(sid).map(|v| &v.expanded).unwrap_or(&NO_EXPANDED),
-            permission_tool: self.permission_tool(sid),
-            pending_inputs: self.pending_inputs(sid),
-            shells: self.shell_ids(),
-            running: self.running_ids(),
-            session_agent: self.store.session(sid).and_then(|s| s.agent.clone()),
-            home: self.location_dir(),
+            permission_tool,
+            pending_inputs: store.pending.get(sid).map(|p| p.iter().filter(|i| i.kind == "user").map(|i| (i.id.clone(), i.delivery.clone())).collect()).unwrap_or_default(),
+            shells: store.locations.values().flat_map(|l| l.shells.iter().map(|s| s.id.clone())).collect(),
+            running: store.active.iter().filter(|(_, v)| **v).map(|(k, _)| k.clone()).collect(),
+            session_agent: store.session(sid).and_then(|s| s.agent.clone()),
+            home,
         }
     }
 
     pub(super) fn transcript_ctx<'a>(&'a self, env: &'a Env<'a>, messages: &'a [Message], width: usize, index: Option<&'a HashMap<String, usize>>, legacy: Option<bool>) -> RCtx<'a> {
+        self.transcript_ctx_store(env, messages, width, index, legacy, &self.shell_output)
+    }
+
+    /// [`App::transcript_ctx`] for the read-only remote preview. `shell_output` belongs to the
+    /// preview's own store, not this app's, so it is passed in like `env` is.
+    pub(super) fn transcript_ctx_store<'a>(&'a self, env: &'a Env<'a>, messages: &'a [Message], width: usize, index: Option<&'a HashMap<String, usize>>, legacy: Option<bool>, shell_output: &'a HashMap<String, String>) -> RCtx<'a> {
         RCtx {
             theme: self.theme(),
             syntax: &self.syntax,
@@ -343,7 +362,7 @@ impl App {
             animations: self.config.animations(),
             redo_key: self.keybinds.shortcut("session.redo"),
             running_shells: &env.shells,
-            shell_output: &self.shell_output,
+            shell_output,
             running_sessions: &env.running,
             home: Some(env.home.clone()),
             index,

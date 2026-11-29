@@ -1319,12 +1319,21 @@ impl App {
     /// [`App::fleet_jump`] and [`App::fleet_cycle`] so the two cannot disagree about what opening
     /// a chat means, or what a failure says.
     fn open_rail_chat(&mut self, groups: &[MachineGroup], g: usize, c: usize) -> bool {
+        self.open_rail_chat_mode(groups, g, c, false)
+    }
+
+    /// The same open, with `preview` selecting the read-only path. `ctrl+tab` previews a remote
+    /// chat in place; `enter` and `fleet.jump.N` still switch the environment.
+    fn open_rail_chat_mode(&mut self, groups: &[MachineGroup], g: usize, c: usize, preview: bool) -> bool {
         let chat = groups[g].chats[c].clone();
         if chat.machine.is_none() {
             self.navigate(Route::Session(chat.id.clone()));
             return true;
         }
         let machine = groups[g].machine.clone();
+        if preview {
+            return self.open_remote_preview(machine, &chat);
+        }
         if self.opts.switch_env.is_none() {
             self.toast(Toast::new("warning", format!("{} cannot be reached from here", machine.name)));
             return false;
@@ -1382,7 +1391,7 @@ impl App {
             None => 0,
         };
         let (g, c) = chats[next as usize];
-        self.open_rail_chat(&groups, g, c)
+        self.open_rail_chat_mode(&groups, g, c, true)
     }
 
     /// Open the centered environment picker (`ctrl+space e`). Every machine in the fleet snapshot is
