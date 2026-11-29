@@ -396,6 +396,12 @@ impl App {
     }
 
     /// Paint the copy cursor (the selection, when visual, is painted by `draw_selection`).
+    ///
+    /// It is a solid block in `text.base`, the colour the chat box gives its cursor (OSC 12 in
+    /// `draw`), so the two read as the same cursor. Inverting the cell instead (`REVERSED`) let the
+    /// character underneath decide the colour, which is why it looked black on one row and white on
+    /// the next. A `RESERVED` cell inside a visual selection would hide the block, so the cursor sets
+    /// both colours explicitly and reads the same on a plain or a selected row.
     pub fn draw_copy_cursor(&self, buf: &mut Buffer) {
         let Some(cm) = self.copy_mode.as_ref() else { return };
         let (x, y) = cm.cursor;
@@ -403,7 +409,15 @@ impl App {
         if x < a.left() || x >= a.right() || y < a.top() || y >= a.bottom() {
             return;
         }
-        buf[(x, y)].modifier.insert(Modifier::REVERSED);
+        let t = self.theme();
+        let cursor = t.text.base.tui();
+        let page = t.background.base.tui();
+        let cell = &mut buf[(x, y)];
+        // A selection cell is `REVERSED` and an ordinary one is usually `Reset`; either way trading
+        // the colours would put `Reset` on the glyph and the block would vanish. Give the glyph the
+        // page colour and the block the cursor colour instead, so it reads as the cursor in both.
+        cell.fg = page;
+        cell.bg = cursor;
     }
 
     /// The footer's copy-mode line: `COPY v select y copy esc quit`, `-- VISUAL --` while selecting.
@@ -471,6 +485,35 @@ mod tests {
     /// A shifted key as the terminal reports it: `name` lowercased, `shift` set.
     fn shift_key(name: &str) -> Stroke {
         Stroke { name: name.to_string(), shift: true, ..Default::default() }
+    }
+
+    #[test]
+    fn the_copy_cursor_is_a_block_in_the_theme_text_colour() {
+        // The chat box cursor is `text.base` (OSC 12); copy mode draws the same colour itself.
+        let a = with_lines(&["hello", "world"], 10);
+        let mut buf = a.last_frame.clone().unwrap();
+        a.draw_copy_cursor(&mut buf);
+        let (x, y) = a.copy_mode.as_ref().unwrap().cursor;
+        let base = a.theme().text.base.tui();
+        assert_eq!(buf[(x, y)].bg, base, "the cursor block must be filled with text.base");
+        assert_eq!(buf[(x, y)].fg, a.theme().background.base.tui(), "the glyph under it takes the background colour");
+        assert!(!buf[(x, y)].modifier.contains(Modifier::REVERSED), "the cursor is a solid block, not an inverted cell");
+    }
+
+    #[test]
+    fn the_copy_cursor_stays_visible_inside_a_visual_selection() {
+        // A selection cell is `REVERSED`, so a block filled from the cell itself would vanish. The
+        // cursor must still read as the cursor colour over the selection.
+        let mut a = with_lines(&["hello", "world"], 10);
+        press(&mut a, &["v", "k"]);
+        let mut buf = a.last_frame.clone().unwrap();
+        a.draw_selection(&mut buf);
+        a.draw_copy_cursor(&mut buf);
+        let (x, y) = a.copy_mode.as_ref().unwrap().cursor;
+        let cell = &buf[(x, y)];
+        assert_eq!(cell.bg, a.theme().text.base.tui(), "in visual mode the block keeps the cursor colour");
+        assert_eq!(cell.fg, a.theme().background.base.tui(), "and the glyph stays readable on it");
+        assert_ne!(cell.bg, ratatui::style::Color::Reset, "a Reset background would be invisible on the row");
     }
 
     #[test]
