@@ -9,6 +9,8 @@
 //!   skippedMessages, skippedEvents}`
 //! * `GET  /api/rally/usage/records?from=&to=` → `{"records": [{providerID, modelID, sessionID, timeCreated,
 //!   tokens: {input, output, reasoning, cache: {read, write}}, cost, credentialLabel?}]}`
+//! * `GET  /api/rally/factory/snapshot` → `{"tasks": [{key, root, slug, directory, branch, created, createdBy}],
+//!   "claims": [{key, root, path, owner, sessionID, expires}]}`
 //!
 //! These are rally extras, not spec operations: nothing here is generated, and [`crate::router::api_router`] mounts
 //! them beside the OpenAPI routes. A server that has no [`RallyApi`] registered answers `501 ServiceUnavailable`
@@ -96,6 +98,44 @@ pub struct UsageCacheRow {
     pub write: u64,
 }
 
+/// One task worktree record from the factory floor. Only the fields the read-only view needs: no credentials,
+/// config or arbitrary kv rows ever reach this wire type.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryTaskRow {
+    /// `subagent-task:<root>:<slug>`, the kv key this row came from.
+    pub key: String,
+    pub root: String,
+    pub slug: String,
+    pub directory: String,
+    pub branch: String,
+    /// Epoch ms the worktree was registered.
+    pub created: i64,
+    pub created_by: String,
+}
+
+/// One live path claim from the factory floor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryClaimRow {
+    /// `subagent-claim:<root>:<path>`, the kv key this row came from.
+    pub key: String,
+    pub root: String,
+    pub path: String,
+    pub owner: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    /// Epoch ms after which the claim is no longer held.
+    pub expires: u64,
+}
+
+/// `{"tasks": [...], "claims": [...]}` — the read-only floor's entire view of one server.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactorySnapshot {
+    pub tasks: Vec<FactoryTaskRow>,
+    pub claims: Vec<FactoryClaimRow>,
+}
+
 /// The operations, implemented by the binary (`rally-backend`), not by the generated [`crate::Backend`].
 ///
 /// Errors are plain strings: the handler serves them as `500 ImportFailed{message}`, which the TUI shows as the
@@ -111,6 +151,12 @@ pub trait RallyApi: Send + Sync + 'static {
     /// The TUI cannot open the database (it may be talking to another machine), so the range totals it draws must
     /// come from the server: a session's own token total is its whole lifetime, not the selected range.
     async fn usage_records(&self, from: Option<i64>, to: i64) -> Result<Vec<UsageRecordRow>, String>;
+    /// Read-only snapshot of task worktrees and live path claims on this machine. Additive: implementations that do
+    /// not override it are still valid and answer `501` through the route's "unregistered" check only when the
+    /// whole trait is absent; the built-in default returns an empty snapshot for older impls.
+    async fn factory_snapshot(&self) -> Result<FactorySnapshot, String> {
+        Ok(FactorySnapshot::default())
+    }
 }
 
 /// `{"sources": [...]}` — the envelope of `GET /api/rally/import/sources`.
@@ -146,6 +192,10 @@ pub const UNSUPPORTED: &str = "This rally server has no import support registere
 /// Message of a `501` for `/api/rally/usage/records`.
 pub const UNSUPPORTED_USAGE: &str = "This rally server has no usage support registered; recorded usage must be \
                                       read on a server built with rally's usage recorder";
+
+/// Message of a `501` for `/api/rally/factory/snapshot`.
+pub const UNSUPPORTED_FACTORY: &str = "This rally server has no factory support registered; the factory snapshot \
+                                        must be read on a server built with rally's factory reader";
 
 fn unsupported(message: &str) -> ApiError {
     ApiError::Typed {
@@ -212,7 +262,19 @@ async fn records(
     }
 }
 
-/// The three routes, merged into [`crate::router::api_router`] before its `404` fallback is set. Each route keeps an
+/// `GET /api/rally/factory/snapshot` — the read-only factory floor: task worktrees and live path claims.
+///
+/// Only the two `subagent-*` prefixes are read, and only the fields the view renders are sent, so this endpoint can
+/// never leak credentials, config or an arbitrary kv row.
+async fn factory_snapshot(State(app): State<Arc<App>>) -> Response {
+    let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED_FACTORY).into_response() };
+    match rally.factory_snapshot().await {
+        Ok(snapshot) => crate::router::respond::json(StatusCode::OK, &snapshot),
+        Err(e) => failed(e).into_response(),
+    }
+}
+
+/// The four routes, merged into [`crate::router::api_router`] before its `404` fallback is set. Each route keeps an
 /// empty-404 fallback for method mismatches, like the generated ones.
 pub(crate) fn routes() -> Router<Arc<App>> {
     let not_found = crate::router::not_found;
@@ -220,4 +282,5 @@ pub(crate) fn routes() -> Router<Arc<App>> {
         .route("/api/rally/import/sources", get(sources).fallback(not_found))
         .route("/api/rally/import", post(run).fallback(not_found))
         .route("/api/rally/usage/records", get(records).fallback(not_found))
+        .route("/api/rally/factory/snapshot", get(factory_snapshot).fallback(not_found))
 }

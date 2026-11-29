@@ -55,6 +55,74 @@ impl Database {
         let next = if more { entries.last().map(|(k, _)| k.clone()) } else { None };
         Ok((entries, next))
     }
+
+    /// Every entry under `prefix`, walked with bounded pages of `kv_scan` rather than one unbounded query.
+    ///
+    /// `page` is the per-query page size (`kv_scan` clamps it to 1..=1000) and `max` caps the total rows returned, so
+    /// a corrupted or hostile database cannot make a read-only caller allocate without limit. The cursor is the last
+    /// key of each page and `kv_scan` is strictly `key > after`, so the walk always makes progress.
+    pub fn kv_scan_all(&self, prefix: &str, page: usize, max: usize) -> anyhow::Result<Vec<(String, Value)>> {
+        let mut out = Vec::new();
+        let mut after: Option<String> = None;
+        while out.len() < max {
+            let (entries, next) = self.kv_scan(prefix, after.as_deref(), Some(page.min(max - out.len())))?;
+            if entries.is_empty() {
+                break;
+            }
+            for (key, value) in entries {
+                out.push((key, value));
+            }
+            // `next` is the last key of this page; `after` is still the *previous* cursor. If they are equal the
+            // database gave us the same page again and continuing would spin forever.
+            match next {
+                Some(next) if Some(&next) != after.as_ref() => after = Some(next),
+                _ => break,
+            }
+        }
+        out.truncate(max);
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scan_all_filters_by_prefix_and_walks_bounded_pages() {
+        let db = Database::memory().unwrap();
+        for (key, value) in [
+            ("unrelated:row", json!({"secret": "no"})),
+            ("subagent-task:ses_root:alpha", json!({"directory": "/w/alpha"})),
+            ("subagent-task:ses_root:beta", json!({"directory": "/w/beta"})),
+            ("subagent-task:ses_other:gamma", json!({"directory": "/w/gamma"})),
+            ("subagent-claim:ses_root:/w/alpha/src", json!({"owner": "a"})),
+        ] {
+            db.kv_set(key, &value).unwrap();
+        }
+        // Page size 1 forces three cursor round-trips for the two matching task rows.
+        let rows = db.kv_scan_all("subagent-task:ses_root:", 1, 100).unwrap();
+        assert_eq!(
+            rows.into_iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            ["subagent-task:ses_root:alpha", "subagent-task:ses_root:beta"]
+        );
+        let claims = db.kv_scan_all("subagent-claim:ses_root:", 1, 100).unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].0, "subagent-claim:ses_root:/w/alpha/src");
+    }
+
+    #[test]
+    fn scan_all_stops_at_max() {
+        let db = Database::memory().unwrap();
+        for i in 0..8 {
+            db.kv_set(&format!("prefix:{i}"), &json!(i)).unwrap();
+        }
+        let rows = db.kv_scan_all("prefix:", 2, 5).unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].0, "prefix:0");
+        assert_eq!(rows[4].0, "prefix:4");
+    }
 }
 
 /// Increment the last code point below 0x10FFFF.

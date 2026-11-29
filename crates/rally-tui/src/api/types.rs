@@ -831,3 +831,54 @@ pub struct UsageRecords {
     #[serde(default)]
     pub records: Vec<UsageRecord>,
 }
+
+// ---- rally `factory` endpoint (`/api/rally/factory/snapshot`, rally-owned extra) --------------------
+
+/// One task worktree on the connected server (`GET /api/rally/factory/snapshot`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryTask {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub root: String,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub directory: String,
+    #[serde(default)]
+    pub branch: String,
+    /// Epoch ms.
+    #[serde(default)]
+    pub created: i64,
+    #[serde(default)]
+    pub created_by: String,
+}
+
+/// One live path claim on the connected server.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryClaim {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub root: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(rename = "sessionID", default)]
+    pub session_id: String,
+    /// Epoch ms.
+    #[serde(default)]
+    pub expires: u64,
+}
+
+/// `{"tasks": [...], "claims": [...]}` — the whole read-only floor.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct FactorySnapshot {
+    #[serde(default)]
+    pub tasks: Vec<FactoryTask>,
+    #[serde(default)]
+    pub claims: Vec<FactoryClaim>,
+}
