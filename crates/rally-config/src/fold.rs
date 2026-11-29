@@ -113,6 +113,17 @@ pub fn subagent_max_active(entries: &[Entry]) -> Option<u64> {
     experimental(entries).and_then(|e| e.subagent_max_active)
 }
 
+/// `experimental.subagent_claim_enforce`: read per field, so a later document that sets a different
+/// experimental option does not hide an opt-in from an earlier one. `false` when no document sets it.
+pub fn subagent_claim_enforce(entries: &[Entry]) -> bool {
+    latest(entries, |i| i.experimental.as_ref().and_then(|e| e.subagent_claim_enforce.as_ref())).copied().unwrap_or(false)
+}
+
+/// `experimental.subagent_claim_ttl_ms`: read per field like [`subagent_claim_enforce`]. `None` when
+/// no document sets it; the claim tool applies its 600000 ms default.
+pub fn subagent_claim_ttl_ms(entries: &[Entry]) -> Option<u64> {
+    latest(entries, |i| i.experimental.as_ref().and_then(|e| e.subagent_claim_ttl_ms.as_ref())).copied()
+}
 
 /// Compaction settings overlaid field-wise (defaults: auto true, background true, keep 15000, buffer unset).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

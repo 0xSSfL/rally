@@ -737,6 +737,17 @@ fn normalize_experimental(input: &Obj, encoded: &mut Obj, d: &mut Diags) {
                 {
                     result.insert("subagent_max_active".into(), value);
                 }
+                if let Some(v) = e.get("subagent_claim_enforce")
+                    && let Some(value) = decode_encoded::<bool>(v, p(&["experimental", "subagent_claim_enforce"]), d)
+                {
+                    result.insert("subagent_claim_enforce".into(), value);
+                }
+                if let Some(v) = e.get("subagent_claim_ttl_ms")
+                    && let Some(value) =
+                        decode_encoded_with(non_negative_int, v, p(&["experimental", "subagent_claim_ttl_ms"]), d)
+                {
+                    result.insert("subagent_claim_ttl_ms".into(), value);
+                }
                 if let Some(v) = e.get("location_idle_timeout")
                     && let Some(value) =
                         decode_encoded::<IdleTimeout>(v, p(&["experimental", "location_idle_timeout"]), d)
