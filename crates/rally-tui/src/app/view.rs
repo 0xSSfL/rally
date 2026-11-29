@@ -1081,6 +1081,14 @@ impl App {
         if self.connection == ConnStatus::Connected {
             return;
         }
+        // A remote environment reaches us through the relay's chunked SSE bridge. That bridge
+        // resumes a stream from its cursor after a hiccup, so a transient disconnect is invisible
+        // to the chat — and "Restarting service…" would be wrong anyway: the local service is not
+        // what broke. Keep the status line honest; do not cover a remote chat with a modal. Real
+        // restarts of our own server still show it (`on_this_machine`).
+        if !self.on_this_machine() {
+            return;
+        }
         let delay = if self.connection == ConnStatus::Reconnecting && self.ever_connected { 1000 } else { 5000 };
         if self.connection_since.elapsed().as_millis() < delay {
             return;

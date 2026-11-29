@@ -210,6 +210,11 @@ pub struct AcItem {
 /// What OpenTUI sends when the renderer stops: the terminal's default cursor color and style.
 pub const CURSOR_RESET: &str = "\x1b]12;default\x07\x1b]112\x07\x1b[0 q";
 
+/// How long a deliberate switch keeps ownership of connection statuses. A remote reattach over a
+/// relay can start with a missed handshake and a retry (each connect attempt has a 2 s timeout),
+/// but the reconnect modal must not cover the chat being opened while that settles.
+pub(crate) const SWITCH_GRACE: Duration = Duration::from_secs(12);
+
 /// The cursor color (OSC 12) and style (DECSCUSR) the terminal was last given. Like OpenTUI's renderer, each is
 /// sent only when it changes, while a text input shows the cursor; nothing is sent while none does.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -277,6 +282,9 @@ pub struct App {
     pub connection: ConnStatus,
     pub connection_since: Instant,
     pub ever_connected: bool,
+    /// How long a deliberate environment switch owns connection statuses. The reattach can miss
+    /// the SSE handshake and retry; those failures are part of the switch, not a lost connection.
+    pub switching_until: Option<Instant>,
     pub pending_keys: Vec<Stroke>,
     pub pending_deadline: Option<Instant>,
     /// The pending leader was typed into a focused terminal. `terminal_key` seeded `pending_keys`
@@ -478,6 +486,7 @@ impl App {
             connection: ConnStatus::Connecting,
             connection_since: Instant::now(),
             ever_connected: false,
+            switching_until: None,
             pending_keys: Vec::new(),
             pending_deadline: None,
             terminal_leader_pending: false,
@@ -1295,7 +1304,26 @@ impl App {
 
     pub fn on_sse(&mut self, msg: SseMsg) {
         match msg {
-            SseMsg::Status { status, .. } => {
+            SseMsg::Status { status, switch, .. } => {
+                // A deliberate environment switch reattaches the event stream to the endpoint the
+                // user chose — the old socket is left behind, not lost. Keep the current connection
+                // state so the reconnect modal never covers a remote chat that is opening.
+                if switch {
+                    self.switching_until = Some(Instant::now() + SWITCH_GRACE);
+                    return;
+                }
+                // The reattach itself can take a beat over a relay/tunnel, and can even miss the
+                // SSE handshake and retry: those timeouts are reported as ordinary `Reconnecting`
+                // statuses. They belong to the switch we just started, not to a broken connection,
+                // so hold the Connected state until the new environment actually answers. The
+                // deadline bounds it: an environment that never comes up reports after it.
+                if status == ConnStatus::Connected {
+                    self.switching_until = None;
+                } else if self.switching_until.is_some_and(|until| Instant::now() < until) {
+                    return;
+                } else {
+                    self.switching_until = None;
+                }
                 if status != self.connection {
                     self.connection_since = Instant::now();
                 }
