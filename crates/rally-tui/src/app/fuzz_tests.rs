@@ -629,9 +629,9 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
             }
         }
         if r.chance(3) {
-            a.on_sse(crate::api::sse::SseMsg::Status { status: crate::api::sse::ConnStatus::Reconnecting, attempt: 1, error: Some(text(&mut r)) });
+            a.on_sse(crate::api::sse::SseMsg::Status { status: crate::api::sse::ConnStatus::Reconnecting, attempt: 1, error: Some(text(&mut r)), switch: false });
         } else if r.chance(3) {
-            a.on_sse(crate::api::sse::SseMsg::Status { status: crate::api::sse::ConnStatus::Connected, attempt: 0, error: None });
+            a.on_sse(crate::api::sse::SseMsg::Status { status: crate::api::sse::ConnStatus::Connected, attempt: 0, error: None, switch: false });
         }
         if step % 3 == 2 {
             let (w, h) = *r.pick(SIZES);

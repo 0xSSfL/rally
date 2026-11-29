@@ -1216,6 +1216,7 @@ async fn service_restart_toasts_and_moves_client() {
 #[test]
 fn reconnecting_banner_managed_text() {
     let mut a = app();
+    a.opts.local_server = true;
     a.connection = crate::api::sse::ConnStatus::Reconnecting;
     a.ever_connected = true;
     a.connection_since = std::time::Instant::now() - std::time::Duration::from_secs(2);
@@ -1227,6 +1228,66 @@ fn reconnecting_banner_managed_text() {
     let lines = render(&mut a, 100, 30);
     assert!(contains(&lines, "Restarting service…"), "{}", lines.join("\n"));
     assert!(contains(&lines, "Your session will resume automatically."));
+}
+
+/// A deliberate environment switch reattaches the event stream without a failure. The app keeps
+/// `Connected`, so the reconnect modal never covers the remote chat being opened; a real
+/// disconnect still takes the status path and draws the banner.
+#[test]
+fn a_switch_status_does_not_enter_the_reconnecting_state() {
+    let mut a = app();
+    a.ever_connected = true;
+    a.connection = crate::api::sse::ConnStatus::Connected;
+    let stable_since = a.connection_since;
+    a.on_sse(crate::api::sse::SseMsg::Status {
+        status: crate::api::sse::ConnStatus::Connecting,
+        attempt: 0,
+        error: None,
+        switch: true,
+    });
+    assert_eq!(a.connection, crate::api::sse::ConnStatus::Connected, "a switch is not a disconnect");
+    assert_eq!(a.connection_since, stable_since, "the connection clock must not be reset by a switch");
+    let (hooks, _) = managed("http://127.0.0.1:2");
+    a.opts.service = Some(hooks);
+
+    // A remote reattach can miss the SSE handshake and report an ordinary timeout before it
+    // settles. That failure still belongs to the switch, not to a lost connection.
+    for attempt in 1..=4 {
+        a.on_sse(crate::api::sse::SseMsg::Status {
+            status: crate::api::sse::ConnStatus::Reconnecting,
+            attempt,
+            error: Some("Timed out connecting to server".into()),
+            switch: false,
+        });
+    }
+    assert_eq!(a.connection, crate::api::sse::ConnStatus::Connected, "switch retries are not a disconnect");
+    a.connection_since = std::time::Instant::now() - std::time::Duration::from_secs(10);
+    let lines = render(&mut a, 100, 30);
+    assert!(!contains(&lines, "Restarting service…"), "{}", lines.join("\n"));
+
+    // A failure after the grace window is real and still draws the modal on our own server.
+    a.switching_until = None;
+    a.fleet.env = None;
+    a.fleet.env_id = None;
+    a.opts.local_server = true;
+    a.on_sse(crate::api::sse::SseMsg::Status {
+        status: crate::api::sse::ConnStatus::Reconnecting,
+        attempt: 1,
+        error: Some("boom".into()),
+        switch: false,
+    });
+    assert_eq!(a.connection, crate::api::sse::ConnStatus::Reconnecting);
+    a.connection_since = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    let lines = render(&mut a, 100, 30);
+    assert!(contains(&lines, "Restarting service…"), "{}", lines.join("\n"));
+
+    // On a remote environment a relay SSE hiccup resumes from its cursor. It must not cover the
+    // chat with a modal that claims our local service restarted.
+    a.fleet.env = Some("scraping".into());
+    a.fleet.env_id = Some("host-1".into());
+    let lines = render(&mut a, 100, 30);
+    assert!(!contains(&lines, "Restarting service…"), "{}", lines.join("\n"));
+    assert!(!contains(&lines, "Connection lost…"), "{}", lines.join("\n"));
 }
 
 /// OpenTUI's `MacOSScrollAccel`: 1 line for a tick that starts a streak or follows within 6 ms,

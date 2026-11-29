@@ -21,7 +21,13 @@ pub enum ConnStatus {
 
 #[derive(Clone, Debug)]
 pub enum SseMsg {
-    Status { status: ConnStatus, attempt: u32, error: Option<String> },
+    /// Connection state for the app's status line / reconnect overlay.
+    ///
+    /// `switch` marks a deliberate environment move: the stream is being reattached to the
+    /// endpoint the user chose, not because the old server failed. The app keeps its existing
+    /// `Connected` state for such a message, so a switch never flashes "Restarting service…"
+    /// or "Connection lost…" over the chat.
+    Status { status: ConnStatus, attempt: u32, error: Option<String>, switch: bool },
     Event(Box<Event>),
 }
 
@@ -106,7 +112,7 @@ async fn connect(client: &Client, tx: &UnboundedSender<SseMsg>, idle_timeout: Du
     if tx.send(SseMsg::Event(Box::new(first))).is_err() {
         return Outcome::Aborted;
     }
-    let _ = tx.send(SseMsg::Status { status: ConnStatus::Connected, attempt: 0, error: None });
+    let _ = tx.send(SseMsg::Status { status: ConnStatus::Connected, attempt: 0, error: None, switch: false });
     for ev in rest {
         let _ = tx.send(SseMsg::Event(Box::new(ev)));
     }
@@ -192,11 +198,16 @@ pub(crate) async fn run_with_idle(client: Client, tx: UnboundedSender<SseMsg>, r
     // is stale and running it would drag every request, and the terminal websocket, back home — so
     // record the generation here and only call the hook while it still matches.
     let mut hook_generation = client.generation();
+    // Set after a deliberate switch so the status sent at the top of the loop says "the stream is
+    // reattaching because the user moved", not "the connection broke". The app keeps its Connected
+    // state for that message, so opening a remote chat never flashes the reconnect modal.
+    let mut switched = false;
     loop {
         let status = if attempt == 0 { ConnStatus::Connecting } else { ConnStatus::Reconnecting };
-        if tx.send(SseMsg::Status { status, attempt, error: None }).is_err() {
+        if tx.send(SseMsg::Status { status, attempt, error: None, switch: switched }).is_err() {
             return;
         }
+        switched = false;
         match connect(&client, &tx, idle_timeout).await {
             Outcome::Aborted => return,
             // The user switched environments: reconnect to the client's new base at once. No
@@ -206,6 +217,7 @@ pub(crate) async fn run_with_idle(client: Client, tx: UnboundedSender<SseMsg>, r
             Outcome::EndpointChanged => {
                 tracing::info!(url = %client.base(), "event stream follows the new environment");
                 attempt = 0;
+                switched = true;
                 continue;
             }
             Outcome::Ended { error, connected_at } => {
@@ -215,7 +227,7 @@ pub(crate) async fn run_with_idle(client: Client, tx: UnboundedSender<SseMsg>, r
                 attempt += 1;
                 tracing::info!(attempt, error = %error, "event stream disconnected");
                 if tx
-                    .send(SseMsg::Status { status: ConnStatus::Reconnecting, attempt, error: Some(error) })
+                    .send(SseMsg::Status { status: ConnStatus::Reconnecting, attempt, error: Some(error), switch: false })
                     .is_err()
                 {
                     return;
@@ -381,7 +393,8 @@ mod live_tests {
         assert!(at.duration_since(called[0]) < Duration::from_millis(500), "first retry should not wait");
         let mut statuses = Vec::new();
         while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
-            if let SseMsg::Status { status, attempt, error } = m {
+            if let SseMsg::Status { status, attempt, error, switch } = m {
+                assert!(!switch, "a real disconnect is not a switch: {status:?}");
                 statuses.push((status, attempt, error.is_some()));
             }
         }
@@ -520,17 +533,26 @@ mod live_tests {
         assert!(took < Duration::from_secs(2), "re-attached only after {took:?}");
         assert_eq!(client.base(), second);
 
-        // Assert: a deliberate switch is not a failure, so no `Reconnecting` with an error is
-        // reported for it (the status line must not flicker into a broken state).
+        // Assert: a deliberate switch is not a failure. The status the loop sends while it
+        // reattaches is marked `switch`, so the app can keep `Connected` and never flash the
+        // reconnect modal over the chat it is opening. A real `Connecting` must not leak.
         let mut statuses = Vec::new();
         while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-            if let SseMsg::Status { status, attempt, error } = m {
-                statuses.push((status, attempt, error));
+            if let SseMsg::Status { status, attempt, error, switch } = m {
+                statuses.push((status, attempt, error, switch));
             }
         }
+        let switch_at = statuses
+            .iter()
+            .position(|(_, _, _, switch)| *switch)
+            .expect("the switch must be announced as such");
         assert!(
-            !statuses.iter().any(|(status, _, error)| *status == ConnStatus::Reconnecting && error.is_some()),
-            "statuses after a switch: {statuses:?}"
+            !statuses.iter().any(|(status, _, error, _)| *status == ConnStatus::Reconnecting || error.is_some()),
+            "a deliberate switch must not report a failure: {statuses:?}"
+        );
+        assert!(
+            !statuses.iter().skip(switch_at + 1).any(|(status, _, _, switch)| !switch && *status == ConnStatus::Connecting),
+            "the reattach after the switch must stay marked: {statuses:?}"
         );
     }
 
@@ -556,7 +578,8 @@ mod live_tests {
         assert!(second.duration_since(first) >= RECONNECT_DELAY - Duration::from_millis(50));
         let mut statuses = Vec::new();
         while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-            if let SseMsg::Status { status, attempt, error } = m {
+            if let SseMsg::Status { status, attempt, error, switch } = m {
+                assert!(!switch, "a real disconnect is not a switch: {status:?}");
                 statuses.push((status, attempt, error));
             }
         }
