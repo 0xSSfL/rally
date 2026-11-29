@@ -162,43 +162,203 @@ async fn resolve_workspace(host: &dyn ToolHost, ctx: &ToolContext, input: &Input
 }
 
 /// `.rally/team.md` is the team's shared, durable picture: objective, stop condition, subtasks with
-/// owners and declared paths, and merge order. It is written once, on the task branch, with an
-/// append-only section per agent; `.rally/` goes into the worktree's `.git/info/exclude`, never the
-/// repository's `.gitignore`.
+/// owners and declared paths, and merge order. It is written once, on the task branch, committed
+/// there, with an append-only section per agent. It is the only path under `.rally/` that is tracked.
+///
+/// A failure of the commit is a recorded warning, never a spawn failure: a missing team plan must
+/// not block a child.
 async fn write_team_file(directory: &str, _host: &dyn ToolHost, ctx: &ToolContext, input: &Input, task: &str, branch: &str) {
-    let brief = team_brief(task, &input.description, &ctx.agent, branch);
-    // team.md is a file, not an event; the host is taken for symmetry with the other spawn steps.
-    let _ = write_team_files(std::path::Path::new(directory), &brief);
+    // A relative task directory means "inside the child's worktree", the same rule every other tool
+    // applies; an absolute one is already the task worktree.
+    let root = crate::util::resolve(ctx.worktree.as_path(), directory);
+    let brief = team_brief(task, &input.description, &ctx.agent, branch, root.as_path());
+    if let Err(error) = start_team_plan(root.as_path(), task, branch, &brief) {
+        tracing::warn!(%error, root = %root.display(), "the team plan was written but not committed");
+    }
+}
+
+/// The spawn's whole team-plan step: write `.rally/team.md` and commit it on the task branch, only
+/// on first creation. Public so the integration test drives the same sequence the tool does. A
+/// failure at either half is returned for the caller to record — never a spawn error.
+pub fn start_team_plan(root: &std::path::Path, task: &str, branch: &str, brief: &str) -> Result<(), String> {
+    let plan = PlanFile::locate(root, branch)?;
+    plan.write_once(brief).map_err(|e| format!("could not write the team plan: {e}"))?;
+    plan.commit(&format!("rally: start team plan for {task}"))
 }
 
 /// The `.rally/team.md` body: objective, stop condition, branch, merge order and the first agent's
 /// section. Pure so the shape is testable without a filesystem.
-pub fn team_brief(task: &str, objective: &str, agent: &str, branch: &str) -> String {
+///
+/// `root` is the worktree; it names the worktree's own exclude file, so an agent reading the plan
+/// knows where that file is and does not touch it.
+pub fn team_brief(task: &str, objective: &str, agent: &str, branch: &str, root: &std::path::Path) -> String {
+    let exclude = PlanFile::locate(root, branch).map(|p| p.exclude.display().to_string()).unwrap_or_else(|_| "(none)".into());
     format!(
-        "# Team: {task}\n\n- Objective: {objective}\n- Stop condition: `cargo test --workspace`\n- Task branch: `{branch}`\n- Merge order: the Lead merges `{branch}` when every child has settled; do not merge from a child.\n\n## {agent}\n\n- Declared paths: (none declared yet; append your own below)\n\n"
+        "# Team: {task}\n\n- Objective: {objective}\n- Stop condition: `cargo test --workspace`\n- Task branch: `{branch}`\n- Merge order: the Lead merges `{branch}` when every child has settled; do not merge from a child.\n- Worktree exclude: `{exclude}` (never edit it or the repository `.gitignore`)\n\n## {agent}\n\n- Declared paths: (none declared yet; append your own below)\n\n"
     )
 }
 
-/// The filesystem half of [`write_team_file`]: write `.rally/team.md` and add `.rally/` to the
-/// worktree's own `info/exclude`. Never touches the repository's `.gitignore`.
-///
-/// A linked worktree's `.git` is a file pointing at the common dir, so its exclude lives under
-/// `<common>/worktrees/<name>/info/exclude`; when `.git` is a directory (a plain checkout) the
-/// conventional path is used.
-pub fn write_team_files(root: &std::path::Path, brief: &str) -> std::io::Result<()> {
-    let team = root.join(".rally").join("team.md");
-    crate::file_mutation::write_bytes(&team, brief.as_bytes()).map_err(io_error)?;
-    let dot_git = root.join(".git");
-    let git_dir = if dot_git.is_dir() { dot_git } else { common_worktree_git_dir(&dot_git).unwrap_or(dot_git) };
-    let exclude = git_dir.join("info").join("exclude");
-    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if !existing.lines().any(|l| l.trim() == ".rally/") {
-        // Keep the file's existing shape: append a line, never glue it onto a final line that had
-        // no trailing newline.
-        let suffix = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
-        crate::file_mutation::write_bytes(&exclude, format!("{existing}{suffix}.rally/\n").as_bytes()).map_err(io_error)?;
+/// The trailing line of every plan commit, so rally-made commits are recognisable in history.
+const RALLY_TRAILER: &str = "Generated-By: rally";
+
+/// `.rally/team.md` and the worktree's private exclude file. Only `team.md` is ever tracked;
+/// everything else under `.rally/` stays untracked, and the repository's `.gitignore` is never read
+/// or written.
+pub struct PlanFile {
+    /// The worktree root (git runs here).
+    root: std::path::PathBuf,
+    team: std::path::PathBuf,
+    exclude: std::path::PathBuf,
+    /// The task branch the plan commit belongs on.
+    branch: String,
+}
+
+impl PlanFile {
+    /// A linked worktree's `.git` is a file pointing at the admin dir
+    /// (`<common>/worktrees/<name>`), where its private `info/exclude` lives; when `.git` is a
+    /// directory (a plain checkout) the conventional path is used.
+    pub fn locate(root: &std::path::Path, branch: &str) -> Result<Self, String> {
+        let dot_git = root.join(".git");
+        let git_dir = if dot_git.is_dir() {
+            dot_git
+        } else {
+            common_worktree_git_dir(&dot_git).ok_or_else(|| format!("{} is not a git worktree", root.display()))?
+        };
+        Ok(Self {
+            root: root.to_path_buf(),
+            team: root.join(".rally").join("team.md"),
+            exclude: git_dir.join("info").join("exclude"),
+            branch: branch.to_string(),
+        })
     }
-    Ok(())
+
+    /// Drop a `.rally/` line an earlier rally put in this worktree's exclude; every other line is
+    /// kept verbatim, and a file that held nothing else goes back to not existing.
+    ///
+    /// Both spellings are matched: a bare `.rally/` (what rally wrote before) and `/.rally/` (how
+    /// git itself stores a worktree-exclude pattern rooted at the worktree). Missing that line would
+    /// keep the plan untrackable; it could never hide anybody's work.
+    fn drop_exclude_line(&self) {
+        let Ok(existing) = std::fs::read_to_string(&self.exclude) else { return };
+        let ours = |line: &str| matches!(line.trim(), ".rally/" | "/.rally/");
+        if !existing.lines().any(ours) {
+            return;
+        }
+        let kept: String = existing.split_inclusive('\n').filter(|line| !ours(line)).collect();
+        let result = if kept.trim().is_empty() {
+            std::fs::remove_file(&self.exclude).map_err(|e| io_error(crate::file_mutation::FileError::from_io(&e, &self.exclude)))
+        } else {
+            crate::file_mutation::write_bytes(&self.exclude, kept.as_bytes()).map_err(io_error)
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, exclude = %self.exclude.display(), "could not clean the worktree exclude");
+        }
+    }
+
+    /// Write `team.md` unless the worktree already has one; nothing else under `.rally/` is written,
+    /// staged or committed.
+    ///
+    /// The plan is written once, at creation. A later child's spawn must not reset the file to the
+    /// first brief: whatever earlier agents appended is theirs, and they commit it themselves.
+    pub fn write_once(&self, brief: &str) -> std::io::Result<()> {
+        if self.team.exists() {
+            self.drop_exclude_line();
+            return Ok(());
+        }
+        self.write(brief)
+    }
+
+    /// Write `team.md`; nothing else under `.rally/` is written, staged or committed.
+    pub fn write(&self, brief: &str) -> std::io::Result<()> {
+        self.drop_exclude_line();
+        crate::file_mutation::write_bytes(&self.team, brief.as_bytes()).map_err(io_error)
+    }
+
+    /// Commit `.rally/team.md` alone on the task branch. Returns `Err` with the reason instead of
+    /// failing anything: the caller records a warning.
+    ///
+    /// - Only the first creation commits. A `team.md` already in `HEAD` is left alone, so a later
+    ///   child's spawn cannot sweep whatever else it has staged into a plan commit. Later agents
+    ///   append and commit the plan with their own work.
+    /// - `git worktree add --detach` leaves the task worktree on a detached HEAD; the named branch
+    ///   is checked out here, in the same step, before anything else can run in the worktree.
+    /// - The plan is committed through a temporary index (the parent checkout's index plus this one
+    ///   file), so the child's own staged work is neither committed nor disturbed.
+    /// - No git identity configured is the ordinary case on a fresh machine: reported as an error
+    ///   for the caller to log, with the file written and uncommitted.
+    pub fn commit(&self, message: &str) -> Result<(), String> {
+        let relative = ".rally/team.md";
+        let root = self.root.as_path();
+        if git(root, &["cat-file", "-e", &format!("HEAD:{relative}")]).is_ok() {
+            return Ok(());
+        }
+        checkout_branch(root, &self.branch)?;
+        // Seed from the commit, never from a checkout's index: the parent's index may carry the
+        // Lead's staged work, and the child's may carry its own, and neither belongs in this commit.
+        let index = std::env::temp_dir().join(format!("rally-plan-{}-{}.index", std::process::id(), crate::util::now_ms()));
+        let spec = index.as_os_str();
+        let result = (|| {
+            git_env(root, &["read-tree", "HEAD"], Some(spec))?;
+            git_env(root, &["add", "--", relative], Some(spec))?;
+            git_env(root, &["commit", "--quiet", "--no-verify", "-m", message, "-m", RALLY_TRAILER], Some(spec))?;
+            // Teach the child's own index this one path (and only this one), so `git status` there is
+            // clean and its later commit does not report the plan as deleted. Anything else the child
+            // had staged stays exactly as it was.
+            git(root, &["add", "--", relative]).map(|_| ())
+        })();
+        // The index and the `.lock` git may have left beside it (git removes it on success).
+        let _ = std::fs::remove_file(&index);
+        let _ = std::fs::remove_file(index.with_extension("index.lock"));
+        result
+    }
+}
+
+/// Put the worktree on `branch`. The task worktree starts detached, so the branch is created (or
+/// moved) at the commit the worktree holds — the parent's.
+fn checkout_branch(root: &std::path::Path, branch: &str) -> Result<(), String> {
+    if git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().as_deref() == Some(branch) {
+        return Ok(());
+    }
+    // Only move a branch this worktree already has; a new name is created at `HEAD`, and a branch
+    // another checkout holds (the Lead's own, while it is detached) is never reset.
+    let exists = git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
+    if exists {
+        git(root, &["checkout", "--quiet", "--detach"])?;
+        git(root, &["checkout", "--quiet", "-B", branch])
+    } else {
+        let head = git(root, &["rev-parse", "HEAD"])?;
+        git(root, &["checkout", "--quiet", "-b", branch, &head])
+    }
+    .map(|_| ())
+}
+
+/// Run `git` in `root` with an environment cleared of the variables that would point it at another
+/// repository or index (an inherited `GIT_DIR` from a wrapper would make this commit in the wrong
+/// tree), returning trimmed stdout or a readable error.
+fn git(root: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    git_env(root, args, None)
+}
+
+/// [`git`] with `GIT_INDEX_FILE` pointing at `index` (the plan commit's temporary index).
+fn git_env(root: &std::path::Path, args: &[&str], index: Option<&std::ffi::OsStr>) -> Result<String, String> {
+    let mut command = std::process::Command::new("git");
+    command
+        .current_dir(root)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(std::process::Stdio::null());
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    let output = command.output().map_err(|e| format!("git {}: {e}", args.first().copied().unwrap_or_default()))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
+    }
+    Err(format!("git {}: {}", args.first().copied().unwrap_or_default(), String::from_utf8_lossy(&output.stderr).trim()))
 }
 
 /// `FileError` carries the reason as a string; surface it as an `io::Error` so callers have one type.
@@ -220,7 +380,7 @@ fn common_worktree_git_dir(dot_git: &std::path::Path) -> Option<std::path::PathB
 }
 
 /// The line appended to every spawn brief so children know where the shared plan lives.
-pub const TEAM_BRIEF_LINE: &str = "the plan is `.rally/team.md`; append to your section, do not rewrite another agent's.";
+pub const TEAM_BRIEF_LINE: &str = "the plan is `.rally/team.md`, committed on the task branch; append to your section and commit it with your work, do not rewrite another agent's.";
 
 /// The `name` pattern (`^[a-z][a-z0-9_-]{0,31}$`): a lowercase letter, then up to 31 more of
 /// lowercase letters, digits, `_` and `-`. Pure so the rule is testable without a host.
@@ -933,3 +1093,4 @@ mod tests {
         assert_eq!(unique_name("a", &all), None);
     }
 }
+
