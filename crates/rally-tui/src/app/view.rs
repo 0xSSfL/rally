@@ -60,6 +60,9 @@ impl App {
             Route::Home => self.draw_home(buf, main, &t, &mut cursor),
             Route::Session(id) => self.draw_session(buf, main, &t, &id, &mut cursor),
             Route::Plugin(name) => self.draw_plugin(buf, area, &t, &name),
+            Route::Factory => {
+                crate::ui::factory_view::draw(buf, main, &t, &self.factory, self.now(), &self.keybinds.leader_text);
+            }
         }
         self.draw_tab_menu(buf, area, &t);
         // 2.2.7 (#60249): the host terminal draws its cursor above every cell, so a toast covering the prompt's

@@ -11,6 +11,7 @@ pub mod go_upsell;
 pub mod goal;
 pub mod health;
 pub mod event_loop;
+pub mod factory;
 pub mod stats;
 pub mod input;
 pub mod migration;
@@ -143,6 +144,8 @@ pub enum Route {
     Session(String),
     /// Plugin route (`diff`, `stats`).
     Plugin(String),
+    /// Read-only factory floor (Phase F1).
+    Factory,
 }
 
 #[derive(Clone, Debug)]
@@ -450,6 +453,8 @@ pub struct App {
     pub fleet: fleet::Fleet,
     /// This PC's own models when the TUI is on another machine (`picker_models`).
     pub local_models: local_models::LocalCatalog,
+    /// The read-only factory floor's snapshot and cursor.
+    pub factory: factory::Factory,
 }
 
 impl App {
@@ -599,6 +604,7 @@ impl App {
             usage: Default::default(),
             fleet: fleet::Fleet { hook: opts.fleet.clone(), ..Default::default() },
             local_models: local_models::LocalCatalog { hook: opts.local_models.clone(), ..Default::default() },
+            factory: factory::Factory::default(),
             config,
             opts,
         };
@@ -1732,3 +1738,5 @@ mod health_tests;
 mod turn_tests;
 #[cfg(test)]
 mod local_models_tests;
+#[cfg(test)]
+mod factory_tests;
