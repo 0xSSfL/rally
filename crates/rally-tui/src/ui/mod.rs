@@ -2,6 +2,7 @@
 
 pub mod chart;
 pub mod choice;
+pub mod factory_view;
 pub mod dialog;
 pub mod diff;
 pub mod form;

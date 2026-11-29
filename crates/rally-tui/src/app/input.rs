@@ -200,6 +200,26 @@ impl App {
         if self.dialogs.is_empty() && self.terminal_key(&s) {
             return;
         }
+        // `<leader>shift+f` opens the factory floor. There is no defs.rs entry (that table is not
+        // F1's to own): match the parsed leader plus `shift+f` directly, then fall through to the
+        // normal map if the stroke is anything else.
+        if self.dialogs.is_empty()
+            && !matches!(self.route, crate::Route::Factory)
+            && !self.pending_keys.is_empty()
+            && self.pending_keys.len() == 1
+            && self.keybinds.is_leader(&self.pending_keys[0])
+            && s.name == "f"
+            && s.shift
+            && !s.ctrl
+            && !s.meta
+            && !s.super_
+            && !s.hyper
+        {
+            self.pending_keys.clear();
+            self.pending_deadline = None;
+            self.open_factory();
+            return;
+        }
         // Pending sequence handling.
         if !self.pending_keys.is_empty() {
             if s.name == "escape" && !s.ctrl {
@@ -218,6 +238,12 @@ impl App {
         let mut seq = self.pending_keys.clone();
         seq.push(s.clone());
 
+        // The factory floor owns unmodified navigation keys while it is open. This sits before
+        // INPUT/BASE so `j`/`k`/arrows move the selection instead of the prompt history; a leader
+        // sequence (opened here) falls through to the normal keybinding map.
+        if self.pending_keys.is_empty() && self.dialogs.is_empty() && self.factory_key(&s) {
+            return;
+        }
         // Modal dialogs.
         if !self.dialogs.is_empty() && self.pending_keys.is_empty() {
             // `ctrl+r` reloads `/health` from disk. Intercepted here, before the dialog's own key

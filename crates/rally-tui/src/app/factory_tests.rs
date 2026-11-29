@@ -1,0 +1,330 @@
+//! Factory floor tests. Kept here (not in the shared `tests.rs`) per the F1 brief.
+
+use super::factory::{Agent, Claim, MISSING, Notice, Task, from_wire, map_wire, path_inside, rows, too_old};
+use super::tests::{app, render};
+use super::*;
+use crate::api::types::{FactoryClaim, FactorySnapshot, FactoryTask, LocationRef, ModelRef, SessionInfo, SessionTime};
+use crate::keymap::Stroke;
+use std::collections::{HashMap, HashSet};
+
+fn child(id: &str, dir: &str) -> SessionInfo {
+    SessionInfo {
+        id: id.into(),
+        parent_id: Some("root".into()),
+        agent: Some("build".into()),
+        model: Some(ModelRef { provider_id: "anthropic".into(), id: "claude".into(), variant: None }),
+        location: LocationRef { directory: dir.into(), workspace_id: None },
+        time: SessionTime { created: 100, updated: 100, ..Default::default() },
+        ..Default::default()
+    }
+}
+
+fn wire_task(slug: &str, dir: &str) -> FactoryTask {
+    FactoryTask {
+        key: format!("subagent-task:root:{slug}"),
+        root: "root".into(),
+        slug: slug.into(),
+        directory: dir.into(),
+        branch: format!("feat/{slug}"),
+        created: 100,
+        created_by: "root".into(),
+    }
+}
+
+fn wire_claim(root: &str, path: &str, session: &str, expires: u64) -> FactoryClaim {
+    FactoryClaim {
+        key: format!("subagent-claim:{root}:{path}"),
+        root: root.into(),
+        path: path.into(),
+        owner: "build".into(),
+        session_id: session.into(),
+        expires,
+    }
+}
+
+fn app_with_tasks(n: usize) -> App {
+    let mut a = app();
+    a.store.remember(SessionInfo { id: "root".into(), location: LocationRef { directory: "/work/proj".into(), workspace_id: None }, ..Default::default() });
+    for i in 0..n {
+        a.store.remember(child(&format!("child-{i}"), &format!("/work/proj/wt/task-{i}")));
+    }
+    a.clock = Some(10_000);
+    a
+}
+
+/// Install a floor as if the request had returned it, without any network call.
+fn install(a: &mut App, wire: &FactorySnapshot) {
+    a.factory.loading = false;
+    a.factory.notice = None;
+    a.factory.snapshot = from_wire(wire, &a.store, a.now());
+}
+
+#[test]
+fn leader_shift_f_opens_and_escape_returns_to_the_prior_route() {
+    let mut a = app_with_tasks(2);
+    a.route = Route::Session("root".into());
+    let leader = a.keybinds.leader.clone();
+    a.on_key(leader);
+    a.on_key(Stroke { name: "f".into(), shift: true, ..Default::default() });
+    assert_eq!(a.route, Route::Factory);
+    assert!(matches!(a.previous_route, Some(Route::Session(ref id)) if id == "root"));
+    // The request cannot resolve in a headless test; the floor renders its loading state.
+    a.factory.loading = false;
+    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![] });
+    let joined = render(&mut a, 100, 24).join("\n");
+    assert!(joined.contains("FACTORY FLOOR"), "{joined}");
+    assert!(joined.contains("task-0"), "{joined}");
+    a.on_key(Stroke::key("escape"));
+    assert_eq!(a.route, Route::Session("root".into()));
+    assert!(a.previous_route.is_none());
+}
+
+#[test]
+fn down_and_up_move_the_selection_and_enter_expands_the_row() {
+    let mut a = app_with_tasks(3);
+    a.open_factory();
+    install(&mut a, &FactorySnapshot {
+        tasks: vec![
+            wire_task("a", "/work/proj/wt/task-0"),
+            wire_task("b", "/work/proj/wt/task-1"),
+            wire_task("c", "/work/proj/wt/task-2"),
+        ],
+        claims: vec![],
+    });
+    assert_eq!(a.factory.selected, 0);
+    a.on_key(Stroke::key("down"));
+    assert_eq!(a.factory.selected, 1);
+    a.on_key(Stroke::key("j"));
+    assert_eq!(a.factory.selected, 2);
+    // Clamped at the end, and an expansion is dismissed by movement.
+    a.on_key(Stroke::key("down"));
+    assert_eq!(a.factory.selected, 2);
+    a.on_key(Stroke::key("return"));
+    assert!(a.factory.expanded);
+    let expanded = render(&mut a, 100, 24).join("\n");
+    assert!(expanded.contains("Agents"), "{expanded}");
+    assert!(expanded.contains("Claims"), "{expanded}");
+    a.on_key(Stroke::key("up"));
+    assert_eq!(a.factory.selected, 1);
+    assert!(!a.factory.expanded);
+}
+
+#[test]
+fn the_loading_state_is_shown_while_the_request_is_in_flight() {
+    let mut a = app_with_tasks(1);
+    a.open_factory();
+    a.factory.loading = true;
+    let lines = render(&mut a, 100, 20).join("\n");
+    assert!(lines.contains("Reading the floor"), "{lines}");
+}
+
+#[test]
+fn an_empty_floor_shows_the_leader_hint_and_never_crashes() {
+    let mut a = app();
+    a.clock = Some(10_000);
+    a.open_factory();
+    a.factory.loading = false;
+    a.factory.snapshot = Default::default();
+    let lines = render(&mut a, 120, 20).join("\n");
+    assert!(lines.contains("No active tasks"), "{lines}");
+    assert!(lines.contains("shift+F"), "{lines}");
+    a.on_key(Stroke::key("down"));
+    assert_eq!(a.factory.selected, 0);
+}
+
+#[test]
+fn a_snapshot_maps_to_rows_with_the_real_slug_and_branch() {
+    let mut a = app_with_tasks(1);
+    let wire = FactorySnapshot {
+        tasks: vec![wire_task("parser-fix", "/work/proj/wt/task-0")],
+        claims: vec![wire_claim("root", "/work/proj/wt/task-0/src/a.rs", "child-0", 20_000)],
+    };
+    install(&mut a, &wire);
+    let row = &rows(&a.factory.snapshot, 10_000)[0];
+    assert_eq!(row.slug, "parser-fix");
+    assert_eq!(row.branch, "feat/parser-fix");
+    assert_eq!(row.machine, "local");
+    assert_eq!(row.worktree, "/work/proj/wt/task-0");
+    assert!(row.claims.contains("src/a.rs"), "{}", row.claims);
+    assert_eq!(row.objective, MISSING);
+    assert_eq!(row.diffstat, MISSING);
+    assert_eq!(row.agents, "0 running · 1 idle");
+    // The agent is the session that runs in that worktree.
+    assert_eq!(a.factory.snapshot.tasks[0].agents[0].session_id, "child-0");
+}
+
+#[test]
+fn a_claim_outside_the_task_directory_does_not_attach() {
+    let mut a = app_with_tasks(2);
+    let wire = FactorySnapshot {
+        tasks: vec![wire_task("one", "/work/proj/wt/task-0"), wire_task("two", "/work/proj/wt/task-1")],
+        claims: vec![wire_claim("root", "/work/proj/wt/task-1/src/b.rs", "child-1", 20_000)],
+    };
+    install(&mut a, &wire);
+    let tasks = &a.factory.snapshot.tasks;
+    assert!(tasks[0].claims.is_empty(), "{:?}", tasks[0].claims);
+    assert_eq!(tasks[1].claims.len(), 1);
+}
+
+#[test]
+fn a_sibling_directory_sharing_a_prefix_does_not_attach() {
+    // `/w/task` must not claim `/w/task-2/...`.
+    assert!(path_inside("/w/task/a.rs", "/w/task"));
+    assert!(path_inside("/w/task", "/w/task"));
+    assert!(!path_inside("/w/task-2/a.rs", "/w/task"));
+    assert!(!path_inside("/w/task2", "/w/task"));
+
+    let sessions: Vec<SessionInfo> = vec![child("s1", "/w/task"), child("s2", "/w/task-2")];
+    let refs: Vec<&SessionInfo> = sessions.iter().collect();
+    let wire = FactorySnapshot {
+        tasks: vec![wire_task("task", "/w/task"), wire_task("task-2", "/w/task-2")],
+        claims: vec![wire_claim("root", "/w/task-2/a.rs", "s2", 20_000)],
+    };
+    let snap = map_wire(&wire, &refs, &HashMap::new(), &HashSet::new(), &HashSet::new(), 10_000);
+    let first = snap.tasks.iter().find(|t| t.directory == "/w/task").unwrap();
+    assert!(first.claims.is_empty(), "{:?}", first.claims);
+}
+
+#[test]
+fn a_claim_from_another_root_does_not_attach() {
+    let sessions: Vec<SessionInfo> = vec![child("s1", "/w/task")];
+    let refs: Vec<&SessionInfo> = sessions.iter().collect();
+    let wire = FactorySnapshot {
+        tasks: vec![wire_task("task", "/w/task")],
+        claims: vec![wire_claim("other-root", "/w/task/a.rs", "s1", 20_000)],
+    };
+    let snap = map_wire(&wire, &refs, &HashMap::new(), &HashSet::new(), &HashSet::new(), 10_000);
+    assert!(snap.tasks[0].claims.is_empty());
+}
+
+#[test]
+fn expired_claims_are_hidden_and_live_ones_are_shown() {
+    let agent = Agent { name: "build".into(), session_id: "s1".into(), agent: "build".into(), model: "anthropic/claude".into(), status: "running" };
+    let task = Task {
+        root: "root".into(),
+        directory: "/w/task".into(),
+        slug: "task".into(),
+        objective: String::new(),
+        machine: "local".into(),
+        branch: "feat/task".into(),
+        claims: vec![
+            Claim { root: "root".into(), path: "/w/task/src/a.rs".into(), owner: "build".into(), session_id: "s1".into(), expires: 20_000 },
+            Claim { root: "root".into(), path: "/w/task/src/old.rs".into(), owner: "build".into(), session_id: "s1".into(), expires: 9_999 },
+        ],
+        diffstat: String::new(),
+        attention: String::new(),
+        agents: vec![agent],
+    };
+    let snap = super::factory::Snapshot { tasks: vec![task] };
+    let row = &rows(&snap, 10_000)[0];
+    assert!(row.claims.contains("/w/task/src/a.rs"), "{}", row.claims);
+    assert!(!row.claims.contains("old.rs"), "{}", row.claims);
+    assert_eq!(row.branch, "feat/task");
+    assert_eq!(row.diffstat, MISSING);
+    assert_eq!(row.objective, MISSING);
+    assert_eq!(row.agents, "1 running · 0 idle");
+}
+
+#[test]
+fn mapping_groups_agents_by_worktree_and_flags_failures() {
+    let mut a = child("c1", "/work/proj/wt/one");
+    a.metadata = Some(serde_json::json!({ "agentName": "One" }));
+    a.outcome = Some("failed".into());
+    let b = child("c2", "/work/proj/wt/one");
+    let c = child("c3", "/work/proj/wt/two");
+    let wire = FactorySnapshot {
+        tasks: vec![wire_task("one", "/work/proj/wt/one"), wire_task("two", "/work/proj/wt/two")],
+        claims: vec![],
+    };
+    let active = HashMap::from([("c1".to_string(), true)]);
+    let snap = map_wire(&wire, &[&a, &b, &c], &active, &HashSet::new(), &HashSet::new(), 10_000);
+    assert_eq!(snap.tasks.len(), 2);
+    let one = snap.tasks.iter().find(|t| t.directory == "/work/proj/wt/one").unwrap();
+    assert_eq!(one.agents.len(), 2);
+    assert_eq!(one.running(), 1);
+    assert_eq!(one.idle(), 1);
+    assert_eq!(one.attention, "failed turn");
+    assert_eq!(one.agents[0].name, "One");
+    let r = &rows(&snap, 10_000)[0];
+    assert_eq!(r.slug, "one");
+    assert_eq!(r.machine, "local");
+}
+
+#[test]
+fn conflicting_live_claims_are_reported_as_attention() {
+    let sessions: Vec<SessionInfo> = vec![child("s1", "/w/t"), child("s2", "/w/t")];
+    let refs: Vec<&SessionInfo> = sessions.iter().collect();
+    let wire = FactorySnapshot {
+        tasks: vec![wire_task("t", "/w/t")],
+        claims: vec![wire_claim("root", "/w/t/a.rs", "s1", 20_000), wire_claim("root", "/w/t/a.rs", "s2", 20_000)],
+    };
+    let snap = map_wire(&wire, &refs, &HashMap::new(), &HashSet::new(), &HashSet::new(), 10_000);
+    assert_eq!(snap.tasks[0].attention, "claim conflict: /w/t/a.rs");
+}
+
+#[test]
+fn an_old_peer_is_a_too_old_notice_and_not_an_error() {
+    // 404 and 501 both arrive as a typed `ApiError`; both mean "upgrade that machine".
+    for status in [404u16, 501] {
+        let err = anyhow::Error::new(crate::api::ApiError {
+            status,
+            tag: "ServiceUnavailable".into(),
+            message: "no such route".into(),
+            body: serde_json::Value::Null,
+        });
+        assert!(too_old(&err), "{status} should read as an old peer");
+        let mut a = app();
+        a.clock = Some(10_000);
+        a.open_factory();
+        a.factory.loading = false;
+        a.factory.notice = Some(Notice::TooOld);
+        a.factory.snapshot = Default::default();
+        let lines = render(&mut a, 120, 20).join("\n");
+        assert!(lines.contains("too old to report the factory floor"), "{lines}");
+        assert!(lines.contains("No active tasks"), "{lines}");
+        assert!(!lines.contains("Could not read the factory floor"), "{lines}");
+    }
+}
+
+#[test]
+fn any_other_failure_is_a_retryable_notice() {
+    let err = anyhow::Error::new(crate::api::ApiError {
+        status: 500,
+        tag: "Internal".into(),
+        message: "database is locked".into(),
+        body: serde_json::Value::Null,
+    });
+    assert!(!too_old(&err));
+    let mut a = app();
+    a.clock = Some(10_000);
+    a.open_factory();
+    a.factory.loading = false;
+    a.factory.notice = Some(Notice::Failed("database is locked".into()));
+    a.factory.snapshot = Default::default();
+    let lines = render(&mut a, 120, 20).join("\n");
+    assert!(lines.contains("Could not read the factory floor"), "{lines}");
+    assert!(lines.contains("Press r to try again"), "{lines}");
+}
+
+#[test]
+fn r_refreshes_the_floor() {
+    let mut a = app_with_tasks(1);
+    a.open_factory();
+    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("a", "/work/proj/wt/task-0")], claims: vec![] });
+    assert!(!a.factory.loading);
+    a.on_key(Stroke::key("r"));
+    assert!(a.factory.loading, "r must start a reload");
+    assert_eq!(a.route, Route::Factory);
+}
+
+#[test]
+fn rendered_secrets_are_redacted() {
+    let mut a = app_with_tasks(1);
+    a.open_factory();
+    let mut task = wire_task("t", "/work/proj/wt/task-0");
+    task.branch = "feat/authToken-abc".into();
+    install(&mut a, &FactorySnapshot { tasks: vec![task], claims: vec![] });
+    let joined = render(&mut a, 140, 24).join("\n");
+    assert!(!joined.to_lowercase().contains("authtoken"), "{joined}");
+    assert!(joined.contains("<redacted>"), "{joined}");
+}
