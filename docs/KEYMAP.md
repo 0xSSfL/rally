@@ -116,4 +116,6 @@ the shell while the terminal has focus; focus the chat first to use the rest of 
 
 - `alt+up` / `alt+down` — previous / next message (`session.message.previous` /
   `session.message.next`).
-- `ctrl+space /` — copy mode (`copy.mode`): vim motions, `esc` or `q` closes it.
+- `ctrl+space /` — copy mode (`copy.mode`): vim motions, `esc` or `q` closes it. Visual
+  selection (`v` + motions) stays inside the chat pane — the rail and the terminal are never
+  highlighted or copied. On Home it selects the prompt, not the whole screen.
