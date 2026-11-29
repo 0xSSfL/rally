@@ -65,6 +65,9 @@ impl Tool for WriteTool {
         // Serialize the whole read-modify-write against every other mutation of this path.
         let lock = target.absolute.clone();
         let _guard = file_mutation::with_lock(&[lock]).await;
+        ctx.host.claim_check(&ctx.session_id, &target.absolute).await.map_err(|m| {
+            ToolError::with_cause(leaf.clone(), ErrorCause::Error(m))
+        })?;
         let current = match file_mutation::read_text(&target.absolute) {
             Ok(text) => Some(text),
             Err(FileError::NotFound) => None,

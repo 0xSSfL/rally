@@ -330,6 +330,9 @@ impl Tool for PatchTool {
             }
         }
         let _guard = file_mutation::with_lock(&locks).await;
+        for path in &locks {
+            ctx.host.claim_check(&ctx.session_id, path).await.map_err(ToolError::new)?;
+        }
         if input.patch_text.is_empty() {
             return Err(ToolError::new("patchText is required"));
         }

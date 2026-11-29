@@ -22,7 +22,13 @@ use crate::host::{SessionSummary, ToolHost};
 use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode};
 
 pub const LIST_DESCRIPTION: &str =
-    "List the agents in your own subtree (all descendants, not siblings or ancestors): each agent's name, sessionID, agent, model, running/idle status and directory. Reports how many are running and the active-agent limit. Read-only.";
+    "List the agents in your own subtree (all descendants, not siblings or ancestors): each agent's name, sessionID, agent, model, running/idle status, directory and claimed paths. Reports how many are running and the active-agent limit. Read-only.";
+pub const CLAIM_DESCRIPTION: &str =
+    "Publish an intention to work on one or more paths. A claim is not a lock: another agent sees who owns a path and can talk to it before reading a stale file. Claims expire after 10 minutes by default so a crashed child cannot hold a path forever. A second claim by another agent does not overwrite the first.";
+pub const RELEASE_DESCRIPTION: &str =
+    "Release claims you own on the given paths. Claims held by another agent are left alone.";
+pub const CLAIMS_DESCRIPTION: &str =
+    "List the live claims in your task worktree. Expired claims are never reported as held. Read-only.";
 pub const SEND_DESCRIPTION: &str =
     "Send a message to one of your descendant agents by name or sessionID. Steers a running child; resumes an idle one. Targets outside your subtree are refused.";
 pub const INTERRUPT_DESCRIPTION: &str =
@@ -103,10 +109,99 @@ fn lead_only(ctx: &DefinitionContext) -> bool {
     ctx.session_is_task_root
 }
 
+/// The ancestor at depth 0. Claims and task worktrees are keyed to this session so every agent in
+/// one team sees the same records, whoever made the call.
+pub async fn root_session(host: &dyn ToolHost, session_id: &str) -> Result<String, ToolError> {
+    let mut current = session_id.to_string();
+    let mut seen = std::collections::HashSet::new();
+    while seen.insert(current.clone()) {
+        let session = host.session_get(&current).await.map_err(|m| {
+            ToolError::with_cause(format!("Unable to find the root session of {session_id}"), ErrorCause::Error(m))
+        })?;
+        match session.parent_id {
+            Some(parent) => current = parent,
+            None => return Ok(current),
+        }
+    }
+    Err(ToolError::new("Subagent lineage contains a cycle; cannot resolve the task root"))
+}
+
+/// A claim record as stored in kv. `expires` is epoch milliseconds; the tools render ISO-8601.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Claim {
+    pub owner: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub expires: u64,
+}
+
+impl Claim {
+    pub fn to_json(&self, path: &str) -> Value {
+        json!({
+            "path": path,
+            "owner": self.owner,
+            "sessionID": self.session_id,
+            "expires": iso_utc(self.expires),
+        })
+    }
+}
+
+/// ISO-8601 UTC timestamp from epoch milliseconds, using only the standard library.
+pub fn iso_utc(ms: u64) -> String {
+    // Days → civil date (Howard Hinnant's algorithm); no chrono dependency needed in rally-tools.
+    let secs = (ms / 1000) as i64;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(month <= 2);
+    format!(
+        "{year:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        month,
+        day,
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+/// The refusal `write` / `edit` / `patch` return when another subagent holds a live claim on the
+/// path. Built here, next to [`iso_utc`], so the format has one owner and is testable without a
+/// host or a database.
+pub fn claimed_by_message(owner: &str, expires_ms: u64) -> String {
+    format!("FILE_CLAIMED_BY: {owner} (expires {})", iso_utc(expires_ms))
+}
+
+/// Claims held by `session_id` in `directory`, straight from kv (used by `list_agents`).
+pub async fn claims_for(host: &dyn ToolHost, root: &str, session_id: &str) -> Vec<String> {
+    let now = crate::util::now_ms();
+    let mut out = Vec::new();
+    let Ok(records) = host.claim_scan(root).await else { return out };
+    for (key, value) in records {
+        let path = key.rsplit_once(':').map(|(_, p)| p).unwrap_or(&key).to_string();
+        let Ok(claim) = serde_json::from_value::<Claim>(value) else { continue };
+        if claim.session_id == session_id && claim.expires > now {
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
 pub struct ListAgentsTool;
 pub struct SendMessageTool;
 pub struct InterruptAgentTool;
 pub struct WaitAgentTool;
+pub struct ClaimTool;
+pub struct ReleaseTool;
+pub struct ClaimsTool;
 
 #[async_trait]
 impl Tool for ListAgentsTool {
@@ -132,9 +227,12 @@ impl Tool for ListAgentsTool {
         let limit = ctx.config.subagent_max_active.unwrap_or(DEFAULT_LIMIT);
         let running_futures = list.iter().map(|d| ctx.host.subagent_running(&d.summary.id));
         let running_flags = futures::future::join_all(running_futures).await;
+        let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;
+        let claim_futures = list.iter().map(|d| claims_for(ctx.host.as_ref(), &root, &d.summary.id));
+        let claim_lists = futures::future::join_all(claim_futures).await;
         let mut agents = Vec::with_capacity(list.len());
         let mut running = 0u64;
-        for (d, is_running) in list.iter().zip(running_flags) {
+        for ((d, is_running), claims) in list.iter().zip(running_flags).zip(claim_lists) {
             let status = if is_running {
                 running += 1;
                 "running"
@@ -148,6 +246,7 @@ impl Tool for ListAgentsTool {
                 "model": model_text(d.summary.model.as_ref()),
                 "status": status,
                 "directory": d.summary.directory.clone(),
+                "claims": claims,
             }));
         }
         Ok(ToolResult::default().with_output(json!({"running": running, "limit": limit, "agents": agents})))
@@ -305,11 +404,135 @@ fn wait_timeout(session_id: &str) -> ToolResult {
     ToolResult::default().with_output(json!({"status": "timeout", "sessionID": session_id}))
 }
 
+#[derive(Deserialize)]
+struct ClaimInput {
+    paths: Vec<String>,
+    #[serde(rename = "ttl_ms")]
+    ttl_ms: Option<u64>,
+}
+
+/// Resolve a declared path to the absolute path in the caller's directory. The key is the resolved
+/// path, so `src/a.rs` and `./src/a.rs` cannot produce two claims for one file.
+fn absolute_claim_path(ctx: &ToolContext, path: &str) -> String {
+    let resolved = crate::file_access::resolve_path(&ctx.directory, path, &ctx.global.home);
+    crate::file_mutation::fs_resolve(&resolved)
+}
+
+#[async_trait]
+impl Tool for ClaimTool {
+    fn name(&self) -> &str { "claim" }
+    fn options(&self) -> ToolOptions { ToolOptions::direct() }
+    fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
+        super::definition("claim", CLAIM_DESCRIPTION, include_str!("../../schemas/subagent_control_claim.json"))
+    }
+    fn advertised(&self, ctx: &DefinitionContext) -> bool { lead_only(ctx) }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        let input: ClaimInput = decode(input)?;
+        let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;
+        let owner = ctx.agent.clone();
+        let ttl = input.ttl_ms.unwrap_or(600_000);
+        let mut claims = Vec::new();
+        for path in &input.paths {
+            let absolute = absolute_claim_path(&ctx, path);
+            let key = absolute.clone();
+            let now = crate::util::now_ms();
+            let existing = ctx.host.claim_get(&root, &key).await.map_err(|m| {
+                ToolError::with_cause(format!("Unable to read the claim on {absolute}"), ErrorCause::Error(m))
+            })?;
+            let held = existing.as_ref().and_then(|v| serde_json::from_value::<Claim>(v.clone()).ok())
+                .filter(|c| c.expires > now && c.session_id != ctx.session_id);
+            if let Some(held) = held {
+                claims.push(held.to_json(&absolute));
+                continue;
+            }
+            let record = Claim { owner: owner.clone(), session_id: ctx.session_id.clone(), expires: now.saturating_add(ttl) };
+            ctx.host.claim_set(&root, &key, serde_json::to_value(&record).unwrap()).await.map_err(|m| {
+                ToolError::with_cause(format!("Unable to claim {absolute}"), ErrorCause::Error(m))
+            })?;
+            claims.push(record.to_json(&absolute));
+        }
+        Ok(ToolResult::default().with_output(json!({"claims": claims})))
+    }
+}
+
+#[derive(Deserialize)]
+struct ReleaseInput {
+    paths: Vec<String>,
+}
+
+#[async_trait]
+impl Tool for ReleaseTool {
+    fn name(&self) -> &str { "release" }
+    fn options(&self) -> ToolOptions { ToolOptions::direct() }
+    fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
+        super::definition("release", RELEASE_DESCRIPTION, include_str!("../../schemas/subagent_control_release.json"))
+    }
+    fn advertised(&self, ctx: &DefinitionContext) -> bool { lead_only(ctx) }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        let input: ReleaseInput = decode(input)?;
+        let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;
+        let mut released = Vec::new();
+        for path in &input.paths {
+            let absolute = absolute_claim_path(&ctx, path);
+            let existing = ctx.host.claim_get(&root, &absolute).await.map_err(|m| {
+                ToolError::with_cause(format!("Unable to read the claim on {absolute}"), ErrorCause::Error(m))
+            })?;
+            let owned = existing.as_ref().and_then(|v| serde_json::from_value::<Claim>(v.clone()).ok())
+                .is_some_and(|c| c.session_id == ctx.session_id);
+            if owned {
+                ctx.host.claim_remove(&root, &absolute).await.map_err(|m| {
+                    ToolError::with_cause(format!("Unable to release {absolute}"), ErrorCause::Error(m))
+                })?;
+                released.push(absolute);
+            }
+        }
+        Ok(ToolResult::default().with_output(json!({"released": released})))
+    }
+}
+
+#[async_trait]
+impl Tool for ClaimsTool {
+    fn name(&self) -> &str { "claims" }
+    fn options(&self) -> ToolOptions { ToolOptions::direct() }
+    fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
+        super::definition("claims", CLAIMS_DESCRIPTION, include_str!("../../schemas/subagent_control_claims.json"))
+    }
+    fn advertised(&self, ctx: &DefinitionContext) -> bool { lead_only(ctx) }
+
+    async fn execute(&self, _input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;
+        let now = crate::util::now_ms();
+        let directory = crate::file_mutation::fs_resolve(&ctx.directory);
+        let mut claims = Vec::new();
+        let records = ctx.host.claim_scan(&root).await.map_err(|m| {
+            ToolError::with_cause("Unable to list claims", ErrorCause::Error(m))
+        })?;
+        for (key, value) in records {
+            let Some(path) = key.strip_prefix(&format!("subagent-claim:{root}:")).map(str::to_string) else { continue };
+            // Only claims in the caller's task worktree are visible.
+            if !path.starts_with(&directory) {
+                continue;
+            }
+            let Ok(claim) = serde_json::from_value::<Claim>(value) else { continue };
+            if claim.expires > now {
+                claims.push(claim.to_json(&path));
+            }
+        }
+        claims.sort_by(|a, b| a["path"].as_str().unwrap_or_default().cmp(b["path"].as_str().unwrap_or_default()));
+        Ok(ToolResult::default().with_output(json!({"claims": claims})))
+    }
+}
+
 pub fn tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(ListAgentsTool),
         Arc::new(SendMessageTool),
         Arc::new(InterruptAgentTool),
         Arc::new(WaitAgentTool),
+        Arc::new(ClaimTool),
+        Arc::new(ReleaseTool),
+        Arc::new(ClaimsTool),
     ]
 }

@@ -64,6 +64,16 @@ enum Context {
     Fork,
 }
 
+/// Where a new child runs. `Shared` (the default) is today's behaviour: the Lead's directory.
+/// `Task` puts every child naming the same task into one dedicated worktree on one branch.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+enum Workspace {
+    #[default]
+    Shared,
+    Task,
+}
+
 #[derive(Deserialize)]
 struct Input {
     agent: String,
@@ -76,7 +86,141 @@ struct Input {
     session_id: Option<String>,
     #[serde(default)]
     context: Option<Context>,
+    #[serde(default)]
+    workspace: Workspace,
+    task: Option<String>,
 }
+
+/// A valid task slug: lowercase letter, up to 39 lowercase letters, digits or dashes.
+fn valid_task(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
+        && s.len() <= 40
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// One per-process keyed mutex namespace, mirroring `file_mutation::with_lock`, so two simultaneous
+/// first-claimants for one task cannot both run `git worktree add`.
+static TASK_LOCKS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+async fn with_task_lock(key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = TASK_LOCKS.lock().entry(key.to_string()).or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))).clone();
+    lock.lock_owned().await
+}
+
+/// The resolved placement of a new child: `None` uses the parent's location; `Some` is the task
+/// worktree's directory. The branch is persisted in the task record and the completion notice reads
+/// it from there, so no duplicate lives in the spawn path.
+struct Placement {
+    directory: Option<String>,
+    task: Option<String>,
+}
+
+/// Resolve (and, for the first claimant, create) the task worktree. Any failure is a typed error:
+/// a Lead that asked for isolation and got the Lead's directory would merge the wrong branch.
+async fn resolve_workspace(host: &dyn ToolHost, ctx: &ToolContext, input: &Input, root: &str) -> Result<Placement, ToolError> {
+    if input.workspace == Workspace::Shared {
+        return Ok(Placement { directory: None, task: None });
+    }
+    let task = input.task.as_deref().filter(|t| valid_task(t)).ok_or_else(|| {
+        ToolError::new("workspace: \"task\" requires task: a lowercase letter followed by up to 39 lowercase letters, digits or dashes.")
+    })?;
+    let key = format!("subagent-task:{root}:{task}");
+    let _guard = with_task_lock(&key).await;
+    let existing = host.task_worktree_get(root, task).await.map_err(|m| {
+        ToolError::with_cause("Unable to read the task worktree record", ErrorCause::Error(m))
+    })?;
+    if let Some(record) = existing {
+        let directory = record.get("directory").and_then(Value::as_str).ok_or_else(|| {
+            ToolError::new(format!("Task worktree record for \"{task}\" has no directory"))
+        })?.to_string();
+        return Ok(Placement { directory: Some(directory), task: Some(task.into()) });
+    }
+    // The Lead's directory is the git source; the parent from config is a read-only seed.
+    let parent = host.worktree_parent(&ctx.project_id).await;
+    let parent = parent.as_deref();
+    let lead_slug = slug(&input.description);
+    let branch = format!("feat/{lead_slug}-{task}");
+    let created = host.worktree_create_from(&ctx.project_id, ctx.directory.to_string_lossy().as_ref(), &branch, task, parent)
+        .await
+        .map_err(|m| ToolError::with_cause(format!("Unable to create the task worktree for \"{task}\""), ErrorCause::Error(m)))?;
+    let directory = created.get("directory").and_then(Value::as_str).ok_or_else(|| {
+        ToolError::new(format!("Task worktree for \"{task}\" was created without a directory"))
+    })?.to_string();
+    let record = json!({
+        "directory": directory,
+        "branch": branch,
+        "created": crate::util::now_ms(),
+        "createdBy": ctx.session_id,
+    });
+    host.task_worktree_set(root, task, record).await.map_err(|m| {
+        ToolError::with_cause(format!("Unable to register the task worktree for \"{task}\""), ErrorCause::Error(m))
+    })?;
+    write_team_file(&directory, host, ctx, input, task, &branch).await;
+    Ok(Placement { directory: Some(directory), task: Some(task.into()) })
+}
+
+/// `.rally/team.md` is the team's shared, durable picture: objective, stop condition, subtasks with
+/// owners and declared paths, and merge order. It is written once, on the task branch, with an
+/// append-only section per agent; `.rally/` goes into the worktree's `.git/info/exclude`, never the
+/// repository's `.gitignore`.
+async fn write_team_file(directory: &str, _host: &dyn ToolHost, ctx: &ToolContext, input: &Input, task: &str, branch: &str) {
+    let brief = team_brief(task, &input.description, &ctx.agent, branch);
+    // team.md is a file, not an event; the host is taken for symmetry with the other spawn steps.
+    let _ = write_team_files(std::path::Path::new(directory), &brief);
+}
+
+/// The `.rally/team.md` body: objective, stop condition, branch, merge order and the first agent's
+/// section. Pure so the shape is testable without a filesystem.
+pub fn team_brief(task: &str, objective: &str, agent: &str, branch: &str) -> String {
+    format!(
+        "# Team: {task}\n\n- Objective: {objective}\n- Stop condition: `cargo test --workspace`\n- Task branch: `{branch}`\n- Merge order: the Lead merges `{branch}` when every child has settled; do not merge from a child.\n\n## {agent}\n\n- Declared paths: (none declared yet; append your own below)\n\n"
+    )
+}
+
+/// The filesystem half of [`write_team_file`]: write `.rally/team.md` and add `.rally/` to the
+/// worktree's own `info/exclude`. Never touches the repository's `.gitignore`.
+///
+/// A linked worktree's `.git` is a file pointing at the common dir, so its exclude lives under
+/// `<common>/worktrees/<name>/info/exclude`; when `.git` is a directory (a plain checkout) the
+/// conventional path is used.
+pub fn write_team_files(root: &std::path::Path, brief: &str) -> std::io::Result<()> {
+    let team = root.join(".rally").join("team.md");
+    crate::file_mutation::write_bytes(&team, brief.as_bytes()).map_err(io_error)?;
+    let dot_git = root.join(".git");
+    let git_dir = if dot_git.is_dir() { dot_git } else { common_worktree_git_dir(&dot_git).unwrap_or(dot_git) };
+    let exclude = git_dir.join("info").join("exclude");
+    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if !existing.lines().any(|l| l.trim() == ".rally/") {
+        // Keep the file's existing shape: append a line, never glue it onto a final line that had
+        // no trailing newline.
+        let suffix = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
+        crate::file_mutation::write_bytes(&exclude, format!("{existing}{suffix}.rally/\n").as_bytes()).map_err(io_error)?;
+    }
+    Ok(())
+}
+
+/// `FileError` carries the reason as a string; surface it as an `io::Error` so callers have one type.
+fn io_error(error: crate::file_mutation::FileError) -> std::io::Error {
+    use crate::file_mutation::FileError;
+    match error {
+        FileError::NotFound => std::io::Error::new(std::io::ErrorKind::NotFound, "not found"),
+        FileError::WrongKind(kind) => std::io::Error::other(format!("wrong kind: {kind}")),
+        FileError::Failed(message) => std::io::Error::other(message),
+    }
+}
+
+/// Resolve a linked worktree's private git dir from its `.git` file (`gitdir: /path/to/.git/worktrees/x`).
+fn common_worktree_git_dir(dot_git: &std::path::Path) -> Option<std::path::PathBuf> {
+    let text = std::fs::read_to_string(dot_git).ok()?;
+    let path = text.strip_prefix("gitdir:")?.trim();
+    let candidate = std::path::PathBuf::from(path);
+    Some(if candidate.is_absolute() { candidate } else { dot_git.parent()?.join(candidate) })
+}
+
+/// The line appended to every spawn brief so children know where the shared plan lives.
+pub const TEAM_BRIEF_LINE: &str = "the plan is `.rally/team.md`; append to your section, do not rewrite another agent's.";
 
 /// The `name` pattern (`^[a-z][a-z0-9_-]{0,31}$`): a lowercase letter, then up to 31 more of
 /// lowercase letters, digits, `_` and `-`. Pure so the rule is testable without a host.
@@ -408,21 +552,44 @@ impl Tool for SubagentTool {
             Some(transcript) => Seed::Fork { transcript },
             None => Seed::Fresh,
         };
+        // Phase D: resolve (and create on first claim) the task worktree before any session exists.
+        // A failure here is fatal — never silently share the Lead's directory.
+        let root = super::subagent_control::root_session(host.as_ref(), &ctx.session_id).await?;
+        let placement = resolve_workspace(host.as_ref(), &ctx, &input, &root).await?;
+        let task_note = placement.task.as_ref().map(|_| format!("\n\n{TEAM_BRIEF_LINE}"));
+        let prompt_with_team = match task_note {
+            Some(note) => format!("{}{}", input.prompt, note),
+            None => input.prompt.clone(),
+        };
+        let prompt_ref = prompt_with_team.as_str();
         let dispatch = Dispatch {
             parent_session_id: &ctx.session_id,
             description: &input.description,
             agent: &input.agent,
             model,
             existing: existing.as_ref(),
-            prompt: &input.prompt,
+            prompt: prompt_ref,
             resume: (!running).then_some(false),
             seed,
         };
-        let backend: &dyn Backend = match plan {
-            Plan::Fork => &IN_PROCESS_FORK,
-            Plan::Fresh | Plan::FollowUp => &IN_PROCESS,
+        let child = if let Some(directory) = placement.directory.clone() {
+            // A task child is created directly in its worktree. The backend seam still owns the
+            // seed text; only the session-create call differs (`session_create_in` vs `session_create`).
+            let text = super::subagent_backend::seed_text(&dispatch.seed, prompt_ref, dispatch.existing.is_some());
+            let child = host.session_create_in(&ctx.session_id, &input.description, &input.agent, dispatch.model.clone(), Some(directory.clone()))
+                .await
+                .map_err(|m| ToolError::with_cause(format!("Unable to create the task child in {directory}"), ErrorCause::Error(m)))?;
+            host.session_prompt(&child.id, &text, dispatch.resume).await.map_err(|m| {
+                ToolError::with_cause(format!("Failed to prompt subagent: {}", child.id), ErrorCause::Error(m))
+            })?;
+            child
+        } else {
+            let backend: &dyn Backend = match plan {
+                Plan::Fork => &IN_PROCESS_FORK,
+                Plan::Fresh | Plan::FollowUp => &IN_PROCESS,
+            };
+            backend.dispatch(&ctx, dispatch).await?
         };
-        let child = backend.dispatch(&ctx, dispatch).await?;
         // The name is stored, not merely returned: it is the handle a later control call addresses this child
         // by, and it rides on `session.created` as `metadata.agentName`. A metadata write that fails is not
         // worth aborting a spawn that already exists — the child works, it is only harder to address.

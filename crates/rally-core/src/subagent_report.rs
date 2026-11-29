@@ -228,13 +228,17 @@ async fn deliver_report(app: &Arc<App>, report: SubagentOutboxReport) -> anyhow:
         app.jobs.complete_background(&report.notification_id);
         return Ok(());
     }
-    let delivered = crate::job::deliver_subagent(
+    // Phase D: task children carry their branch in the session's kv record. The completion notice
+    // adds the branch, a diffstat, and this child's live claims — without changing JobRecovery.
+    let extras = crate::host::task_notice_extras(app, child_session_id).await;
+    let delivered = crate::job::deliver_subagent_extras(
         app,
         report.status,
         report.output.clone(),
         report.error.clone(),
         Some(report.notification_id.clone()),
         &report.recovery,
+        &extras,
     )
     .await;
     match delivered {

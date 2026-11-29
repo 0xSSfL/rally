@@ -207,6 +207,23 @@ the runtime check refuses a direct call from a leaf anyway. `wait_agent` subscri
 returns `{"status":"timeout"}` as a successful result, never an error. "Task root" currently
 falls back to depth 0 because no metadata marker is written yet.
 
+Phase D adds task isolation. `subagent` takes `workspace: "shared" | "task"` (default `shared`)
+plus a `task` slug; every child naming the same task is created in **one** worktree on **one**
+branch, keyed by `subagent-task:<root session>:<task>` in rally's own kv under a per-key mutex, so
+two simultaneous first-claimants cannot both run `git worktree add` and a later child reuses the
+stored directory. A worktree that cannot be created is a typed error — never a silent fallback to
+the Lead's directory. The worktree gets `.rally/team.md` (objective, stop condition, branch, merge
+order, one append-only section per agent), excluded through the worktree's own
+`.git/info/exclude`; the repository's `.gitignore` is never modified.
+
+Three tools make the shared checkout usable: `claim` / `release` / `claims` publish which paths an
+agent intends to work on (`subagent-claim:<root>:<absolute path>` in kv, 10-minute expiry, never
+reporting an expired claim as held), and `list_agents` reports each child's claims.
+`write` / `edit` / `patch` consult a claim before mutating; enforcement is off by default and
+`experimental.subagent_claim_enforce` turns it into `FILE_CLAIMED_BY: <owner> (expires …)`. A
+task child's completion notice adds `Task branch`, `Claimed paths` and `Diffstat` lines computed at
+delivery time, so the Lead merges one branch per task and rally still never merges on its own.
+
 ## Sessions and storage
 
 - One SQLite database per machine: `~/.local/share/rally/rally.db`.
