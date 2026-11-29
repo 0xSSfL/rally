@@ -20,7 +20,7 @@ pub mod util;
 
 pub use app::update::{UpdateCheck, UpdateNotice, UpdaterHooks};
 pub use app::{App, AppMsg, EndpointHook, Route, ServiceHooks, TuiOptions};
-pub use app::fleet::{FleetSnapshot, FleetSource, PendingPermission, RemoteMachine, RemoteSession, SwitchHook, TurnHook, parse_fleet_machine};
+pub use app::fleet::{FleetSnapshot, FleetSource, PendingPermission, RemoteFactoryMachine, RemoteFactoryRow, RemoteFactorySnapshot, RemoteFactoryStatus, RemoteMachine, RemoteSession, SwitchHook, TurnHook, parse_fleet_machine};
 pub use api::types::ModelRef;
 pub use app::local_models::LocalModels;
 pub use mini::{MiniOptions, run_mini};

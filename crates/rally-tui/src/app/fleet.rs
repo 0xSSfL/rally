@@ -12,7 +12,7 @@
 
 use super::tabs::{SESSION_CONTENT_MIN_WIDTH, SESSION_SIDEBAR_WIDTH, TabStatus, is_turn_running};
 use super::{App, Route, Toast};
-use crate::api::types::{ModelRef, SessionInfo};
+use crate::api::types::{FactorySnapshot, FactoryTask, FactoryClaim, ModelRef, SessionInfo};
 use crate::theme::{Rgba, Theme, tint};
 use crate::ui::dialog::{Action, Body, Dialog, Opt, Select, Size, TextDialog};
 use crate::ui::text::*;
@@ -154,6 +154,308 @@ impl TurnHook {
 impl std::fmt::Debug for TurnHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TurnHook")
+    }
+}
+
+// ---- remote factory floor: read-only per-machine snapshots (`plan/factory-floor.md` F4) --------
+//
+// The Factory tab's own data path (`app/factory.rs`) reads the connected server through
+// `Client::factory_snapshot()`. Putting the *fleet's* machines on that floor needs one read per
+// machine. The TUI cannot link `rally-connect`, so it cannot open the relay HTTP proxy itself; the
+// binary already resolves a `RemoteMachine` to a loopback endpoint through that proxy in
+// `switch_env_hook` (`crates/rally/src/commands/mod.rs`). [`SwitchHook::resolve`] is that same
+// seam, and it is a pure `Fn(&RemoteMachine) -> Endpoint`: resolving a machine for a *read* never
+// moves this app's client or its environment. Each gather builds a short-lived [`Client`] for the
+// resolved endpoint, calls the landed `/api/rally/factory/snapshot`, and drops it. No second
+// transport, no control action, no write, no config or credential material in any returned field.
+
+/// Why one machine's factory snapshot could not be read. A machine that answers with an empty
+/// floor is [`RemoteFactoryStatus::Ok`] with empty rows — an error is never disguised as emptiness.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RemoteFactoryStatus {
+    /// The peer answered (its rows may be empty).
+    #[default]
+    Ok,
+    /// `404`/`501`: the peer runs an older rally without the factory route.
+    TooOld,
+    /// The peer could not be reached or timed out. Not an empty floor.
+    Offline,
+    /// Any other failure, with a short, redacted reason.
+    Failed(String),
+}
+
+impl RemoteFactoryStatus {
+    /// A short label for the view, never a transport detail or a secret.
+    pub fn label(&self) -> &'static str {
+        match self {
+            RemoteFactoryStatus::Ok => "ok",
+            RemoteFactoryStatus::TooOld => "too old",
+            RemoteFactoryStatus::Offline => "offline",
+            RemoteFactoryStatus::Failed(_) => "failed",
+        }
+    }
+
+    /// The message a view may render, with the same redaction applied to the reason.
+    pub fn message(&self) -> String {
+        match self {
+            RemoteFactoryStatus::Ok => String::new(),
+            RemoteFactoryStatus::TooOld => "too old — upgrade rally there".into(),
+            RemoteFactoryStatus::Offline => "offline".into(),
+            RemoteFactoryStatus::Failed(e) => redact_factory_text(e),
+        }
+    }
+}
+
+/// One task or claim row with provenance: where it came from. `machine` is `LOCAL_MACHINE` for
+/// this machine's rows and the relay device name for a peer's. Reuses the landed wire types; no
+/// credential, config, `authToken` or turn-offer field is added.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteFactoryRow {
+    Task { machine: String, task: FactoryTask },
+    Claim { machine: String, claim: FactoryClaim },
+}
+
+impl RemoteFactoryRow {
+    pub fn machine(&self) -> &str {
+        match self {
+            RemoteFactoryRow::Task { machine, .. } | RemoteFactoryRow::Claim { machine, .. } => machine,
+        }
+    }
+}
+
+/// One machine's factory data, including machines that could not be read. Identity comes from the
+/// existing [`RemoteMachine`], so the view can show no more than id/name/online state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteFactoryMachine {
+    pub machine: RemoteMachine,
+    pub status: RemoteFactoryStatus,
+    pub tasks: Vec<FactoryTask>,
+    pub claims: Vec<FactoryClaim>,
+}
+
+impl RemoteFactoryMachine {
+    /// This machine's provenance label, for rows built from its snapshot.
+    fn provenance(&self) -> &str {
+        if self.machine.id.is_empty() || self.machine.name == LOCAL_MACHINE {
+            LOCAL_MACHINE
+        } else {
+            &self.machine.name
+        }
+    }
+}
+
+/// The combined result: one entry per machine in fleet order (this machine first), each with the
+/// landed `FactorySnapshot` rows and its own status. Pure data; the view owns rendering.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteFactorySnapshot {
+    pub machines: Vec<RemoteFactoryMachine>,
+}
+
+impl RemoteFactorySnapshot {
+    /// Every task row with its provenance, in machine order.
+    pub fn tasks(&self) -> Vec<RemoteFactoryRow> {
+        self.machines
+            .iter()
+            .flat_map(|m| m.tasks.iter().map(|t| RemoteFactoryRow::Task { machine: m.provenance().to_string(), task: t.clone() }))
+            .collect()
+    }
+
+    /// Every claim row with its provenance, in machine order.
+    pub fn claims(&self) -> Vec<RemoteFactoryRow> {
+        self.machines
+            .iter()
+            .flat_map(|m| m.claims.iter().map(|c| RemoteFactoryRow::Claim { machine: m.provenance().to_string(), claim: c.clone() }))
+            .collect()
+    }
+
+    /// Machines that could not be read, for a view that wants to explain an empty floor.
+    pub fn problems(&self) -> Vec<&RemoteFactoryMachine> {
+        self.machines.iter().filter(|m| m.status != RemoteFactoryStatus::Ok).collect()
+    }
+}
+
+/// Markers that mean "this is secret material", matched case-insensitively. The same policy the
+/// server applies before crossing the relay, applied again on the client so a peer that skipped it
+/// cannot turn the floor into a config/credential viewer.
+const FACTORY_SECRET_MARKERS: &[&str] = &[
+    "token", "apikey", "api_key", "secret", "password", "credential", "bearer", "private_key", "private-key", "authtoken", "auth_token", "auth-token", "turn_offer", "turn-offer", "turnoffer",
+];
+
+/// Replace secret-looking text before it reaches a returned field. Ordinary paths and names pass.
+pub fn redact_factory_text(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    if FACTORY_SECRET_MARKERS.iter().any(|m| lower.contains(m)) {
+        "[redacted]".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Apply the redaction policy to one wire task, field by field. Unknown fields are dropped by
+/// serde already; this covers a peer that echoes a secret-looking value in a rendered field.
+fn clean_task(mut t: FactoryTask) -> FactoryTask {
+    t.key = redact_factory_text(&t.key);
+    t.root = redact_factory_text(&t.root);
+    t.slug = redact_factory_text(&t.slug);
+    t.directory = redact_factory_text(&t.directory);
+    t.branch = redact_factory_text(&t.branch);
+    t.created_by = redact_factory_text(&t.created_by);
+    t
+}
+
+/// Apply the redaction policy to one wire claim, field by field.
+fn clean_claim(mut c: FactoryClaim) -> FactoryClaim {
+    c.key = redact_factory_text(&c.key);
+    c.root = redact_factory_text(&c.root);
+    c.path = redact_factory_text(&c.path);
+    c.owner = redact_factory_text(&c.owner);
+    c.session_id = redact_factory_text(&c.session_id);
+    c
+}
+
+/// Classify a read failure. `404`/`501` means "older peer" — a real answer saying the route is
+/// absent — while every transport/timeout failure means "offline". Never a crash or empty floor.
+pub fn factory_failure(e: &anyhow::Error) -> RemoteFactoryStatus {
+    if let Some(api) = e.downcast_ref::<crate::api::ApiError>() && matches!(api.status, 404 | 501) {
+        return RemoteFactoryStatus::TooOld;
+    }
+    // reqwest's top-level message is "error sending request for url (…)" — the real reason is in
+    // the source chain ("connection refused", "dns error", "operation timed out"). Walk it so a
+    // transport failure reads as offline, never as a floor with no explanation.
+    let mut text = crate::api::error_message(e).to_ascii_lowercase();
+    let mut source: Option<&(dyn std::error::Error + 'static)> = e.source();
+    while let Some(cause) = source {
+        text.push(' ');
+        text.push_str(&cause.to_string().to_ascii_lowercase());
+        source = cause.source();
+    }
+    if text.contains("offline")
+        || text.contains("timed out")
+        || text.contains("timeout")
+        || text.contains("connection")
+        || text.contains("connect")
+        || text.contains("unreachable")
+        || text.contains("dns")
+        || text.contains("error sending request")
+    {
+        RemoteFactoryStatus::Offline
+    } else {
+        RemoteFactoryStatus::Failed(redact_factory_text(&crate::api::error_message(e)))
+    }
+}
+
+/// Pure mapping: one machine plus its per-machine JSON reply → that machine's factory data.
+/// `reply` is the already-decoded `/api/rally/factory/snapshot` body. A parse failure is reported
+/// as a failed machine, never as an empty one.
+pub fn parse_factory_machine(machine: RemoteMachine, reply: &serde_json::Value) -> RemoteFactoryMachine {
+    let status = if !machine.online || machine.error.is_some() {
+        RemoteFactoryStatus::Offline
+    } else {
+        RemoteFactoryStatus::Ok
+    };
+    match serde_json::from_value::<FactorySnapshot>(reply.clone()) {
+        Ok(wire) if status == RemoteFactoryStatus::Ok => RemoteFactoryMachine {
+            machine,
+            status,
+            tasks: wire.tasks.into_iter().map(clean_task).collect(),
+            claims: wire.claims.into_iter().map(clean_claim).collect(),
+        },
+        Ok(_) => RemoteFactoryMachine { machine, status, tasks: Vec::new(), claims: Vec::new() },
+        Err(e) => RemoteFactoryMachine {
+            machine,
+            status: RemoteFactoryStatus::Failed(redact_factory_text(&format!("unexpected factory reply: {e}"))),
+            tasks: Vec::new(),
+            claims: Vec::new(),
+        },
+    }
+}
+
+/// Pure mapping: the combined result from a fleet snapshot and one reply per machine id. A
+/// machine with no reply is `offline` (a timeout), not empty. `local` is this machine and is read
+/// from `local_reply`, so a later phase can put both local and remote rows on one floor.
+pub fn combine_remote_factory(
+    fleet: &FleetSnapshot,
+    local_reply: Option<&serde_json::Value>,
+    replies: &HashMap<String, serde_json::Value>,
+) -> RemoteFactorySnapshot {
+    let mut machines = Vec::new();
+    // This machine first, named `local`, with the same identity shape a `RemoteMachine` has.
+    let local = RemoteMachine { id: String::new(), name: LOCAL_MACHINE.to_string(), online: true, error: None };
+    match local_reply {
+        Some(reply) => machines.push(parse_factory_machine(local, reply)),
+        None => machines.push(RemoteFactoryMachine { machine: local, status: RemoteFactoryStatus::Offline, tasks: Vec::new(), claims: Vec::new() }),
+    }
+    for (m, _) in &fleet.machines {
+        if fleet.local_id.as_deref().is_some_and(|id| !id.is_empty() && id == m.id) {
+            // The relay lists this machine too; it is already the `local` entry above.
+            continue;
+        }
+        if !m.online || m.error.is_some() {
+            machines.push(RemoteFactoryMachine { machine: m.clone(), status: RemoteFactoryStatus::Offline, tasks: Vec::new(), claims: Vec::new() });
+            continue;
+        }
+        match replies.get(&m.id) {
+            Some(reply) => machines.push(parse_factory_machine(m.clone(), reply)),
+            None => machines.push(RemoteFactoryMachine { machine: m.clone(), status: RemoteFactoryStatus::Offline, tasks: Vec::new(), claims: Vec::new() }),
+        }
+    }
+    RemoteFactorySnapshot { machines }
+}
+
+impl App {
+    /// Gather every machine's factory floor through the same proxy path the fleet rail uses.
+    /// For each online machine (this machine included) the injected [`SwitchHook`] resolves a
+    /// loopback endpoint; a short-lived `Client` reads `/api/rally/factory/snapshot` from it. The
+    /// app's own client and environment are never touched — this is a read, not a switch. The
+    /// returned future resolves even when machines fail: failures are per-machine statuses.
+    pub fn gather_remote_factory(&self) -> BoxFuture<'static, anyhow::Result<RemoteFactorySnapshot>> {
+        let Some(hook) = self.opts.switch_env.clone() else {
+            return Box::pin(async { Err(anyhow::anyhow!("run `rally connect setup` to see your other machines")) });
+        };
+        let fleet = self.fleet.snapshot.clone().unwrap_or_default();
+        let local_id = fleet.local_id.clone();
+        let directory = self.client.directory.clone();
+        Box::pin(async move {
+            // One short-lived client per machine. Clones of `App::client` would share its swappable
+            // `Conn`, so a switch mid-gather would redirect reads to the wrong peer; a fresh Client
+            // pins each machine's endpoint for the life of its own request.
+            let mut targets: Vec<(RemoteMachine, Option<crate::api::Client>)> = Vec::new();
+            let local = RemoteMachine { id: String::new(), name: LOCAL_MACHINE.to_string(), online: true, error: None };
+            for m in std::iter::once(local).chain(fleet.machines.iter().map(|(m, _)| m.clone())) {
+                if local_id.as_deref().is_some_and(|id| !id.is_empty() && id == m.id) {
+                    continue;
+                }
+                // A machine the fleet reported offline/error is not asked: it is a timeout row.
+                if !m.online || m.error.is_some() {
+                    targets.push((m, None));
+                    continue;
+                }
+                let client = match hook.resolve(&m) {
+                    Ok(Some(endpoint)) => crate::api::Client::new(&endpoint.url, endpoint.password.as_deref(), &directory),
+                    // No endpoint means this machine cannot be reached from here: offline, not empty.
+                    Ok(None) | Err(_) => {
+                        targets.push((m, None));
+                        continue;
+                    }
+                };
+                targets.push((m, Some(client)));
+            }
+            let reads = targets.into_iter().map(|(m, client)| async move {
+                let Some(client) = client else {
+                    return RemoteFactoryMachine { machine: m, status: RemoteFactoryStatus::Offline, tasks: Vec::new(), claims: Vec::new() };
+                };
+                match client.factory_snapshot().await {
+                    Ok(wire) => RemoteFactoryMachine {
+                        machine: m,
+                        status: RemoteFactoryStatus::Ok,
+                        tasks: wire.tasks.into_iter().map(clean_task).collect(),
+                        claims: wire.claims.into_iter().map(clean_claim).collect(),
+                    },
+                    Err(e) => RemoteFactoryMachine { machine: m, status: factory_failure(&e), tasks: Vec::new(), claims: Vec::new() },
+                }
+            });
+            Ok(RemoteFactorySnapshot { machines: futures::future::join_all(reads).await })
+        })
     }
 }
 

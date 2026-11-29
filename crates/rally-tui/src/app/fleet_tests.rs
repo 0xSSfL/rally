@@ -2505,3 +2505,196 @@ fn a_rail_row_that_cannot_be_selected_gets_no_hit_target() {
     assert_eq!(hit_rows.len(), selectable.len(), "{hit_rows:?}");
 }
 
+
+// ---- remote factory floor (F4 data half) -------------------------------------------------------
+
+use super::fleet::{
+    RemoteFactoryRow, RemoteFactoryStatus, combine_remote_factory, factory_failure, parse_factory_machine, redact_factory_text,
+};
+
+/// A factory snapshot reply as a peer's `/api/rally/factory/snapshot` answers it.
+fn factory_reply(slug: &str, claim_path: &str) -> serde_json::Value {
+    json!({
+        "tasks": [{
+            "key": format!("subagent-task:ses_root:{slug}"),
+            "root": "ses_root",
+            "slug": slug,
+            "directory": format!("/w/{slug}"),
+            "branch": format!("feat/{slug}"),
+            "created": 1_700_000_000_000i64,
+            "createdBy": "ses_root"
+        }],
+        "claims": [{
+            "key": format!("subagent-claim:ses_root:{claim_path}"),
+            "root": "ses_root",
+            "path": claim_path,
+            "owner": "builder",
+            "sessionID": "ses_child",
+            "expires": 1_800_000_000_000u64
+        }]
+    })
+}
+
+#[test]
+fn remote_factory_combines_local_and_online_machines_with_provenance() {
+    let fleet = FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![
+            machine("dev_b", "scraping", vec![]),
+            failed("dev_x", "offline box", "offline"),
+            machine("dev_c", "build box", vec![]),
+        ],
+    };
+    let local = factory_reply("local-task", "/w/local-task/src");
+    let mut replies = HashMap::new();
+    replies.insert("dev_b".into(), factory_reply("scrape-task", "/w/scrape-task/src"));
+    replies.insert("dev_c".into(), json!({ "tasks": [], "claims": [] }));
+
+    let combined = combine_remote_factory(&fleet, Some(&local), &replies);
+    assert_eq!(combined.machines.len(), 4, "local + three fleet machines (including the offline one)");
+    assert_eq!(combined.machines[0].machine.name, LOCAL_MACHINE);
+    assert_eq!(combined.machines[0].status, RemoteFactoryStatus::Ok);
+    assert_eq!(combined.machines[1].machine.name, "scraping");
+    assert_eq!(combined.machines[2].machine.name, "offline box");
+    assert_eq!(combined.machines[2].status, RemoteFactoryStatus::Offline);
+    assert!(combined.machines[2].tasks.is_empty(), "an offline machine has no rows");
+    assert_eq!(combined.machines[3].machine.name, "build box");
+    assert_eq!(combined.machines[3].status, RemoteFactoryStatus::Ok);
+
+    let tasks = combined.tasks();
+    assert_eq!(tasks.len(), 2, "one task from local, one from scraping");
+    assert_eq!(tasks[0].machine(), LOCAL_MACHINE);
+    assert_eq!(tasks[1].machine(), "scraping");
+    let claims = combined.claims();
+    assert_eq!(claims.len(), 2);
+    assert_eq!(claims[0].machine(), LOCAL_MACHINE);
+    assert_eq!(claims[1].machine(), "scraping");
+    let RemoteFactoryRow::Task { task, .. } = &tasks[1] else { panic!("a task row") };
+    assert_eq!(task.slug, "scrape-task");
+    assert_eq!(task.branch, "feat/scrape-task");
+    assert_eq!(combined.problems().len(), 1, "only the offline machine is a problem");
+}
+
+#[test]
+fn a_missing_reply_is_offline_not_an_empty_machine() {
+    let fleet = FleetSnapshot {
+        local_id: None,
+        machines: vec![machine("dev_b", "scraping", vec![])],
+    };
+    // No reply for `dev_b` — the read timed out. That must read as offline, not as a machine with
+    // no tasks and no explanation.
+    let combined = combine_remote_factory(&fleet, Some(&json!({ "tasks": [], "claims": [] })), &HashMap::new());
+    assert_eq!(combined.machines.len(), 2);
+    assert_eq!(combined.machines[1].status, RemoteFactoryStatus::Offline);
+    assert_eq!(combined.machines[1].status.label(), "offline");
+    assert!(combined.tasks().is_empty());
+    assert_eq!(combined.problems().len(), 1);
+}
+
+#[test]
+fn a_404_or_501_reply_is_too_old_for_that_machine() {
+    let too_old = |status: u16| {
+        let e = crate::api::ApiError { status, tag: "ServiceUnavailable".into(), message: "no route".into(), body: json!({}) };
+        factory_failure(&anyhow::Error::from(e))
+    };
+    assert_eq!(too_old(404), RemoteFactoryStatus::TooOld);
+    assert_eq!(too_old(501), RemoteFactoryStatus::TooOld);
+    assert_eq!(too_old(500).label(), "failed", "a 500 is not 'too old'");
+    // The view-facing message is explicit, so a later phase can render it without re-deriving.
+    assert!(too_old(404).message().contains("too old"));
+}
+
+#[test]
+fn transport_and_timeout_failures_are_offline_not_empty() {
+    let offline = |text: &str| factory_failure(&anyhow::anyhow!("{text}"));
+    for text in ["offline", "request timed out", "connection refused", "peer unreachable"] {
+        assert_eq!(offline(text), RemoteFactoryStatus::Offline, "{text}");
+    }
+    assert!(matches!(offline("database is locked"), RemoteFactoryStatus::Failed(_)));
+}
+
+#[test]
+fn remote_factory_rows_are_redacted_defensively() {
+    let fleet = FleetSnapshot { local_id: None, machines: vec![] };
+    let reply = json!({
+        "tasks": [{
+            "key": "subagent-task:ses_root:authToken-abc",
+            "root": "ses_root",
+            "slug": "feature",
+            "directory": "/w/private_key/path",
+            "branch": "feat/apiKEY-nope",
+            "created": 0,
+            "createdBy": "ses_root"
+        }],
+        "claims": [{
+            "key": "subagent-claim:ses_root:turn-offer-material",
+            "root": "ses_root",
+            "path": "/w/secret/path",
+            "owner": "bearer-token",
+            "sessionID": "ses_child",
+            "expires": 9999
+        }]
+    });
+    let combined = combine_remote_factory(&fleet, Some(&reply), &HashMap::new());
+    let tasks = combined.tasks();
+    let claims = combined.claims();
+    let RemoteFactoryRow::Task { task, .. } = &tasks[0] else { panic!("a task row") };
+    let RemoteFactoryRow::Claim { claim, .. } = &claims[0] else { panic!("a claim row") };
+    assert_eq!(task.key, "[redacted]");
+    assert_eq!(task.directory, "[redacted]");
+    assert_eq!(task.branch, "[redacted]");
+    assert_eq!(task.slug, "feature", "an ordinary slug is not a secret");
+    assert_eq!(claim.path, "[redacted]");
+    assert_eq!(claim.owner, "[redacted]");
+    assert_eq!(claim.session_id, "ses_child", "an ordinary session id is not a secret");
+    // No field anywhere in the combined result carries the secret text.
+    let rendered = format!("{combined:?}");
+    for secret in ["authToken-abc", "private_key/path", "apiKEY-nope", "turn-offer-material", "bearer-token"] {
+        assert!(!rendered.contains(secret), "a secret leaked into the result: {secret}");
+    }
+    assert_eq!(redact_factory_text("plain/path"), "plain/path");
+}
+
+#[test]
+fn a_malformed_factory_reply_is_a_failed_machine_not_an_empty_one() {
+    let reply = json!({ "tasks": "not an array" });
+    let m = parse_factory_machine(machine("dev_b", "scraping", vec![]).0, &reply);
+    assert!(matches!(m.status, RemoteFactoryStatus::Failed(_)));
+    assert_eq!(m.status.label(), "failed");
+    assert!(m.tasks.is_empty() && m.claims.is_empty());
+}
+
+#[test]
+fn the_fleet_gather_uses_the_switch_hook_without_moving_the_app_client() {
+    let mut a = seeded();
+    let requested = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    // A closed loopback port: the read fails fast and deterministically, without DNS or a live peer.
+    let sink = requested.clone();
+    a.opts.switch_env = Some(SwitchHook::new(move |m: &RemoteMachine| {
+        sink.lock().unwrap().push(m.id.clone());
+        Ok(Some(crate::api::Endpoint { url: "http://127.0.0.1:1".into(), password: None }))
+    }));
+    let before = a.client.base();
+    // reqwest needs a Tokio reactor: the real gather is spawned by `App::spawn` on the UI runtime.
+    let runtime = tokio::runtime::Runtime::new().expect("a test runtime");
+    let gathered = runtime.block_on(a.gather_remote_factory()).expect("a gather");
+    assert_eq!(a.client.base(), before, "a read never switches the app's environment");
+    assert_eq!(a.fleet.env, None, "a read never records an environment switch");
+    // Local + both online machines from `snapshot()`; no endpoint was resolved for the local
+    // machine's duplicate relay id, and the switch hook was used once per distinct machine.
+    let ids = requested.lock().unwrap().clone();
+    assert!(ids.contains(&"dev_b".to_string()) && ids.contains(&"dev_c".to_string()), "{ids:?}");
+    assert_eq!(gathered.machines.len(), 3, "this machine plus the two online peers: {gathered:?}");
+    // The two peers' loopback endpoints have no real server in the test, so they are offline rows,
+    // not empty floors — and the whole gather still resolved.
+    assert_eq!(gathered.machines[0].machine.name, LOCAL_MACHINE);
+    assert!(gathered.machines.iter().skip(1).all(|m| m.status == RemoteFactoryStatus::Offline), "{gathered:?}");
+}
+
+#[test]
+fn a_gather_without_a_switch_hook_reports_a_single_error() {
+    let mut a = app();
+    a.opts.switch_env = None;
+    let result = futures::executor::block_on(a.gather_remote_factory());
+    assert!(result.is_err(), "no proxy seam: report it rather than fabricate a floor");
+}
