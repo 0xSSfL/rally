@@ -2,7 +2,8 @@
 //!
 //! A purpose-built mock host keeps these tests in `rally-tools` without pulling in storage or git.
 //! The git-facing side (one `worktree add` per task) is exercised through the host's recorded
-//! calls; the `.rally/team.md` file is written into a temp worktree the test creates itself.
+//! calls; the `.rally/team.md` file is written, staged and committed by the real helpers in a
+//! temporary repository the test creates itself.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,7 +14,9 @@ use parking_lot::Mutex;
 use rally_schema::types::ModelRef;
 use rally_tools::host::{AgentSummary, PermissionError, PermissionRequest, SessionSummary, ToolHost};
 use rally_tools::tool::{Tool, ToolConfig, ToolContext, ToolResult};
-use rally_tools::tools::subagent::{SubagentTool, team_brief, write_team_files};
+use rally_tools::tools::subagent::{
+    PlanFile, SubagentTool, start_team_plan, team_brief,
+};
 use rally_tools::tools::subagent_control::{
     ClaimTool, ClaimsTool, ListAgentsTool, ReleaseTool, claimed_by_message, iso_utc,
 };
@@ -308,33 +311,284 @@ fn claim_error_names_the_holder_and_expiry_in_iso8601() {
     );
 }
 
-#[test]
-fn team_file_is_written_with_exclude_and_never_touches_gitignore() {
-    // Reproduces the file layout a linked worktree has, then calls the real writer.
-    let temp = std::env::temp_dir().join(format!("rally-phase-d-{}", std::process::id()));
-    let worktree = temp.join("wt");
-    let common = temp.join("common");
-    std::fs::create_dir_all(&worktree).unwrap();
-    std::fs::create_dir_all(common.join("worktrees/wt/info")).unwrap();
-    std::fs::write(worktree.join(".git"), format!("gitdir: {}\n", common.join("worktrees/wt").display())).unwrap();
-    let gitignore = worktree.join(".gitignore");
-    std::fs::write(&gitignore, "target/\n").unwrap();
-    let exclude = common.join("worktrees/wt/info/exclude");
-    std::fs::write(&exclude, "# existing\n").unwrap();
+/// Serialises the tests that point the process at an isolated git config.
+static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    let brief = team_brief("rate-limiting", "add limits", "lead", "feat/lead-rate-limiting");
-    write_team_files(&worktree, &brief).unwrap();
-    // A second write is idempotent: the exclude line is not duplicated.
-    write_team_files(&worktree, &brief).unwrap();
+/// A real repository with one commit, a linked worktree on a detached HEAD (what
+/// `git worktree add --detach` does), and a private `.git/info/exclude`.
+///
+/// The spawn's helpers run in this process, so the isolated config is the process's
+/// `GIT_CONFIG_GLOBAL` (an empty file, or one carrying a user identity); `HOME` is untouched.
+struct Repo {
+    /// Keeps the temporary repository alive for the test's lifetime.
+    _dir: tempfile::TempDir,
+    /// `GIT_CONFIG_GLOBAL` for this repo: no identity, or the test's.
+    config: std::path::PathBuf,
+    /// Undoes the process-wide `GIT_CONFIG_GLOBAL` when the test ends.
+    _env: std::sync::MutexGuard<'static, ()>,
+    /// The parent checkout's branch, which the plan commit turns into the worktree's branch.
+    branch: String,
+    /// The checkout the Lead works in, beside which the task worktree is created.
+    parent: std::path::PathBuf,
+    worktree: std::path::PathBuf,
+    exclude: std::path::PathBuf,
+}
+
+impl Repo {
+    /// A repository with a git identity, so the plan can be committed.
+    fn new() -> Self {
+        Self::build(true)
+    }
+
+    /// A repository whose config has no identity: a fresh machine, with rally's old exclude line.
+    fn without_identity() -> Self {
+        let repo = Self::build(false);
+        std::fs::write(&repo.exclude, ".rally/\n").unwrap();
+        repo
+    }
+
+    fn build(identity: bool) -> Self {
+        let env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        // git records the worktree's admin path through the realpath of the tempdir; use the same.
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        // Every production command runs from a path a shell already made canonical, and git records
+        // that path in the worktree's `.git`; build the fixture from the realpath for the same reason.
+        let root = base.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let worktree = base.join("wt");
+        let scope = base.join("scope");
+        let config = scope.join("gitconfig");
+        std::fs::create_dir_all(&scope).unwrap();
+        let text = if identity { "[user]\n\tname = Rally Test\n\temail = rally@example.test\n" } else { "" };
+        std::fs::write(&config, text).unwrap();
+        // SAFETY: serialised by `ENV`; the guard restores the process when the test ends.
+        unsafe {
+            std::env::set_var("GIT_CONFIG_GLOBAL", &config);
+            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+            std::env::set_var("XDG_CONFIG_HOME", &scope);
+        }
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Rally Test")
+                .env("GIT_AUTHOR_EMAIL", "rally@example.test")
+                .env("GIT_COMMITTER_NAME", "Rally Test")
+                .env("GIT_COMMITTER_EMAIL", "rally@example.test")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        git(&["add", ".gitignore"]);
+        git(&["commit", "-q", "-m", "init"]);
+        // A task worktree is a sibling of the repository, so `<worktree>/..` is the checkout the
+        // Lead works in and the plan commit takes its branch from there.
+        git(&["worktree", "add", "--detach", "--", worktree.to_str().unwrap(), "HEAD"]);
+        // The admin dir is named after the worktree's basename; find it rather than assume.
+        let admin = std::fs::read_dir(root.join(".git/worktrees")).unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.join("gitdir").is_file())
+            .expect("the linked worktree has an admin dir");
+        // A linked worktree's exclude is its own; git only materialises it with `--relative-paths`.
+        let exclude = admin.join("info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "# kept verbatim\n*.bak\n").unwrap();
+        Self { _dir: dir, config, _env: env, branch: "main".into(), parent: root, worktree, exclude }
+    }
+
+    /// `git <args>` inside the parent checkout (the Lead's) with the isolated config; stdout.
+    fn git_in_parent(&self, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&self.parent)
+            .env("GIT_CONFIG_GLOBAL", &self.config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} in {:?}: {}", self.parent, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// `git <args>` inside the worktree with the isolated config; stdout on success.
+    fn git_ok(&self, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&self.worktree)
+            .env("GIT_CONFIG_GLOBAL", &self.config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn git_fails(&self, args: &[&str]) -> bool {
+        !std::process::Command::new("git")
+            .current_dir(&self.worktree)
+            .env("GIT_CONFIG_GLOBAL", &self.config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    /// The branch the parent checkout is on: the branch the task worktree was created for.
+    fn task_branch(&self) -> &str {
+        self.branch.as_str()
+    }
+
+    /// The production spawn step: write `team.md`, then commit it on the task branch.
+    fn start_team(&self, task: &str) {
+        let brief = team_brief(task, "add limits", "lead", self.task_branch(), &self.worktree);
+        start_team_plan(&self.worktree, task, "feat/lead-rate-limiting", &brief).unwrap();
+    }
+}
+
+#[test]
+fn team_file_is_tracked_committed_and_gitignore_is_untouched() {
+    // `git worktree add --detach` leaves a detached HEAD: the branch named at creation is checked out
+    // by the same step that writes and commits `team.md`, so every child inherits the file.
+    let repo = Repo::new();
+    assert!(repo.git_fails(&["symbolic-ref", "--quiet", "HEAD"]), "precondition: created detached");
+    std::fs::write(repo.worktree.join("unrelated.rs"), "fn main() {}\n").unwrap();
+    repo.git_ok(&["add", "unrelated.rs"]);
+
+    repo.start_team("rate-limiting");
+
+    assert_eq!(repo.git_ok(&["symbolic-ref", "--short", "HEAD"]), "feat/lead-rate-limiting", "the plan commit checked out the task branch");
+    assert_eq!(repo.git_ok(&["status", "--porcelain", "--", ".rally"]), "", "the worktree index knows the plan");
+    assert_eq!(repo.git_ok(&["ls-tree", "-r", "--name-only", "HEAD", ".rally"]), ".rally/team.md", "team.md is tracked, nothing else under .rally/");
+    assert_eq!(repo.git_ok(&["log", "-1", "--format=%s"]), "rally: start team plan for rate-limiting");
+    assert_eq!(repo.git_ok(&["log", "-1", "--format=%B"]).lines().filter(|l| l.starts_with("Generated-By:")).collect::<Vec<_>>(), ["Generated-By: rally"]);
+    // Only the plan was committed, and a file the child had staged was neither committed nor lost.
+    assert_eq!(repo.git_ok(&["show", "--name-only", "--format=", "HEAD"]), ".rally/team.md");
+    assert!(std::fs::read_to_string(repo.worktree.join("unrelated.rs")).unwrap().contains("fn main"));
+    assert_eq!(repo.git_ok(&["diff", "--cached", "--name-only", "--", "unrelated.rs"]), "unrelated.rs", "still staged in the child's index");
+    let content = repo.git_ok(&["show", "HEAD:.rally/team.md"]);
+    assert!(content.contains("- Objective: add limits"), "{content}");
+    assert!(content.contains("## lead"), "{content}");
+    assert_eq!(std::fs::read_to_string(repo.worktree.join(".gitignore")).unwrap(), "target/\n", ".gitignore is untouched");
+    assert_eq!(std::fs::read_to_string(repo.worktree.join(".rally/team.md")).unwrap().trim_end(), content);
+}
+
+#[test]
+fn the_plan_commit_leaves_the_lead_s_and_the_child_s_staged_work_alone() {
+    // Seeding the plan commit from a checkout's index would import that checkout's staged work: the
+    // Lead's into the team branch, or the child's out of its own index. Both must survive untouched.
+    let repo = Repo::new();
+    std::fs::write(repo.parent.join("src.rs"), "fn b() {}\n").unwrap();
+    repo.git_in_parent(&["add", "src.rs"]);
+    assert_eq!(repo.git_in_parent(&["diff", "--cached", "--name-only"]), "src.rs", "precondition: the Lead has work staged");
+    std::fs::write(repo.worktree.join("child.rs"), "fn child() {}\n").unwrap();
+    repo.git_ok(&["add", "child.rs"]);
+
+    repo.start_team("rate-limiting");
+
+    // The commit is the team plan and nothing else.
+    assert_eq!(repo.git_ok(&["show", "--name-only", "--format=", "HEAD"]), ".rally/team.md");
+    assert!(!repo.git_ok(&["ls-tree", "--name-only", "HEAD"]).contains("src.rs"), "the Lead's staged file is not on the task branch");
+    assert_eq!(repo.git_ok(&["diff", "--cached", "--name-only", "--", "child.rs"]), "child.rs", "the child's staged work stays staged");
+    assert_eq!(repo.git_in_parent(&["diff", "--cached", "--name-only"]), "src.rs", "the Lead's staged work stays staged");
+    assert_eq!(repo.git_in_parent(&["status", "--porcelain", "src.rs"]), "A  src.rs", "and is still an addition, not a change");
+    assert_eq!(repo.git_ok(&["status", "--porcelain", "--", ".rally"]), "", "the worktree index knows the plan");
+}
+
+#[test]
+fn a_second_child_does_not_commit_again_and_keeps_the_appended_section() {
+    let repo = Repo::new();
+    repo.start_team("rate-limiting");
+    let first = repo.git_ok(&["log", "--format=%H"]);
+    assert_eq!(first.lines().count(), 2, "init + the plan");
+
+    // The first child appends its section and commits it with its own work.
+    let mut plan = std::fs::read_to_string(repo.worktree.join(".rally/team.md")).unwrap();
+    plan.push_str("## alpha\n\n- Did the limiter.\n");
+    std::fs::write(repo.worktree.join(".rally/team.md"), &plan).unwrap();
+    repo.git_ok(&["commit", "-q", "-am", "alpha: rate limiter"]);
+    let second = repo.git_ok(&["log", "--format=%H"]);
+
+    // The next child's spawn rewrites the worktree file (already current) and must not commit again —
+    // and must not sweep a staged file of its own into a plan commit.
+    std::fs::write(repo.worktree.join("staged.rs"), "fn staged() {}\n").unwrap();
+    repo.git_ok(&["add", "staged.rs"]);
+    repo.start_team("rate-limiting");
+
+    assert_eq!(repo.git_ok(&["log", "--format=%H"]), second, "no second plan commit");
+    assert_eq!(repo.git_ok(&["diff", "--cached", "--name-only"]), "staged.rs", "the staged file is left alone");
+    assert_eq!(std::fs::read_to_string(repo.worktree.join(".rally/team.md")).unwrap(), plan, "the appended section is not lost");
+}
+
+#[test]
+fn an_old_rally_exclude_line_is_removed_and_other_lines_survive() {
+    let repo = Repo::new();
+    // The old behaviour put `.rally/` in the worktree's exclude; git stores the pattern rooted at
+    // the worktree (`/.rally/`), which is what this reproduces.
+    std::fs::write(&repo.exclude, "# kept verbatim\n*.bak\n/.rally/").unwrap();
+
+    repo.start_team("rate-limiting");
+
+    assert_eq!(std::fs::read_to_string(&repo.exclude).unwrap(), "# kept verbatim\n*.bak\n");
+    assert_eq!(repo.git_ok(&["ls-tree", "-r", "--name-only", "HEAD", ".rally"]), ".rally/team.md", "the removed line no longer hides the file");
+    assert_eq!(repo.git_ok(&["status", "--porcelain", "--", ".rally"]), "");
+    // rally's own unanchored line is understood too, and an exclude file holding nothing but it
+    // goes back to not existing.
+    std::fs::write(&repo.exclude, ".rally/\n").unwrap();
+    PlanFile::locate(&repo.worktree, "feat/lead-rate-limiting").unwrap().write("again").unwrap();
+    assert!(!repo.exclude.exists());
+}
+
+#[test]
+fn no_git_identity_leaves_the_file_written_and_the_spawn_working() {
+    // The isolated `HOME` has no user.name / user.email and the system config is off, which is a
+    // fresh machine. The spawn's real helper returns an error for it to record as a warning; the
+    // file is written and nothing is lost.
+    let repo = Repo::without_identity();
+    let brief = team_brief("rate-limiting", "add limits", "lead", repo.task_branch(), &repo.worktree);
+    let reason = start_team_plan(&repo.worktree, "rate-limiting", "feat/lead-rate-limiting", &brief).expect_err("no identity, so no commit");
+    assert!(reason.contains("Author identity unknown") || reason.contains("user.email"), "{reason}");
+
+    assert_eq!(std::fs::read_to_string(repo.worktree.join(".rally/team.md")).unwrap(), brief, "the file is written");
+    assert_eq!(repo.git_ok(&["symbolic-ref", "--short", "HEAD"]), "feat/lead-rate-limiting", "the task branch, even without a commit");
+    assert_eq!(repo.git_ok(&["log", "--format=%s"]).lines().count(), 1, "only the init commit");
+    assert_eq!(repo.git_ok(&["diff", "--cached", "--name-only"]), "", "nothing left half-staged");
+}
+
+#[test]
+fn an_old_rally_exclude_line_does_not_error_the_spawn() {
+    // An old exclude entry is read and removed before `team.md` is written, so it never blocks the
+    // tracked plan. (Anchors differ between git and a hand-written pattern; both are recognised.)
+    let repo = Repo::new();
+    for line in ["/.rally/", ".rally/"] {
+        std::fs::write(&repo.exclude, format!("# kept verbatim\n*.bak\n{line}")).unwrap();
+        PlanFile::locate(&repo.worktree, "feat/lead-rate-limiting").unwrap().write("plan").unwrap();
+        assert_eq!(std::fs::read_to_string(&repo.exclude).unwrap(), "# kept verbatim\n*.bak\n", "{line} was removed");
+    }
+}
+
+#[test]
+fn a_plain_checkout_writes_the_plan_without_touching_gitignore() {
+    // `write` only: no commit, no exclude file, and the repository file that must stay put.
+    let temp = tempfile::tempdir().unwrap();
+    let worktree = temp.path().join("plain");
+    std::fs::create_dir_all(worktree.join(".git")).unwrap();
+    std::fs::write(worktree.join(".gitignore"), "target/\n").unwrap();
+
+    let brief = team_brief("rate-limiting", "add limits", "lead", "feat/lead-rate-limiting", &worktree);
+    PlanFile::locate(&worktree, "feat/lead-rate-limiting").unwrap().write(&brief).unwrap();
 
     let content = std::fs::read_to_string(worktree.join(".rally/team.md")).unwrap();
     assert_eq!(content, brief);
     assert!(content.contains("- Objective: add limits"));
     assert!(content.contains("- Stop condition: `cargo test --workspace`"));
     assert!(content.contains("## lead"));
-    let excluded = std::fs::read_to_string(&exclude).unwrap();
-    assert_eq!(excluded.lines().filter(|l| l.trim() == ".rally/").count(), 1);
-    assert!(excluded.starts_with("# existing\n"));
-    assert_eq!(std::fs::read_to_string(&gitignore).unwrap(), "target/\n", ".gitignore is untouched");
-    std::fs::remove_dir_all(temp).unwrap();
+    assert_eq!(std::fs::read_to_string(worktree.join(".gitignore")).unwrap(), "target/\n", ".gitignore is untouched");
+    assert!(!worktree.join(".git/info").exists(), "no exclude file is created");
 }
