@@ -69,7 +69,7 @@ impl App {
             Route::Session(id) => self.draw_session(buf, main, &t, &id, &mut cursor),
             Route::Plugin(name) => self.draw_plugin(buf, area, &t, &name),
             Route::Factory => {
-                crate::ui::factory_view::draw(buf, main, &t, &self.factory, self.now(), &self.keybinds.leader_text);
+                crate::ui::factory_view::draw_with_remote(buf, main, &t, &self.factory, self.fleet.remote_factory.as_ref(), self.now(), &self.keybinds.leader_text);
             }
         }
         self.draw_tab_menu(buf, area, &t);

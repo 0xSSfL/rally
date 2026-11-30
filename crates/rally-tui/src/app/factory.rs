@@ -613,7 +613,10 @@ impl App {
                     self.factory.selected_child = (self.factory.selected_child + 1).min(n - 1);
                 }
             }
-            "r" => self.load_factory(),
+            "r" => {
+                self.load_factory();
+                self.refresh_remote_factory();
+            },
             // Esc retains F1's return-to-prior-route when no detail is open; with one open it first
             // collapses the detail, so a second Esc is needed to leave.
             "escape" if self.factory.expanded => {

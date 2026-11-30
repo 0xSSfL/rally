@@ -136,8 +136,26 @@ touched.
 
 - The F3 key hints are in `Action::key()`/`Action::label()` as data, not rendered in
   `factory_view.rs` (owned by another agent this round).
-- The integration note asking to change the `r` arm to
-  `{ self.load_factory(); self.refresh_remote_factory(); }` was not applied: `App` in this
-  worktree has no such method. The note describes work in `wt/factory-f4-view`, where
-  `refresh_remote_factory` is defined on `Fleet`, not `App`. Applying it here would break the
-  build; the F4-view owner should land that seam with `view.rs`.
+- The `r` seam could not be applied inside this worktree: `App::refresh_remote_factory` arrived
+  with the parallel F4-view branch, so adding the call here alone would not compile. After both
+  branches were rebased together, the orchestrator applied it in the combined tree: the `r` arm
+  now calls both `self.load_factory()` and `self.refresh_remote_factory()`.
+
+## Workspace suite (combined F3 + F4-view tree)
+
+`TMPDIR=/var/tmp/rally-tmp cargo test --workspace --no-fail-fast` ran all 227 binaries; 3850 tests
+passed and two timing-sensitive tests failed under load:
+
+```
+run_stopped_by_a_signal_cancels_and_exits_at_once: ["run","--standalone","BG_SHELL","now"] took 2.21s
+app::perf::perf_frame_cost_independent_of_transcript_length: 1500 msgs took 49.32 ms (budget 40 ms)
+```
+
+Both passed when rerun alone in the same tree:
+
+```
+rally --test e2e run_stopped_by_a_signal...  ok. 1 passed; finished in 47.51s
+rally-tui --lib app::perf::perf_frame_cost... ok. 1 passed; finished in 16.82s
+```
+
+Neither test touches the files in this change.

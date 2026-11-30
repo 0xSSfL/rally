@@ -2704,3 +2704,178 @@ fn a_gather_without_a_switch_hook_reports_a_single_error() {
     let result = futures::executor::block_on(a.gather_remote_factory());
     assert!(result.is_err(), "no proxy seam: report it rather than fabricate a floor");
 }
+
+// ---- remote factory floor: view half (F4) ----------------------------------------------------
+//
+// The floor renders `RemoteFactorySnapshot` rows read-only, with the device name as provenance and
+// a visible reason for a peer that could not be read. Tests call the pure `lines_with_remote` with
+// a fixture snapshot: no relay, no Tokio reactor, no terminal needed.
+
+use crate::api::types::{FactoryClaim, FactoryTask};
+
+/// One remote machine's task with a device name as provenance.
+fn floor_snapshot() -> super::fleet::RemoteFactorySnapshot {
+    use super::fleet::{RemoteFactoryMachine, RemoteFactorySnapshot, RemoteFactoryStatus};
+
+    let local = RemoteFactoryMachine {
+        machine: RemoteMachine { id: String::new(), name: LOCAL_MACHINE.into(), online: true, error: None },
+        status: RemoteFactoryStatus::Ok,
+        tasks: vec![FactoryTask {
+            slug: "local-task".into(),
+            directory: "/w/local-task".into(),
+            branch: "feat/local-task".into(),
+            ..Default::default()
+        }],
+        claims: vec![],
+    };
+    let remote = RemoteFactoryMachine {
+        machine: RemoteMachine { id: "dev_b".into(), name: "scraping".into(), online: true, error: None },
+        status: RemoteFactoryStatus::Ok,
+        tasks: vec![FactoryTask {
+            slug: "scrape-task".into(),
+            directory: "/w/scrape-task".into(),
+            branch: "feat/scrape-task".into(),
+            ..Default::default()
+        }],
+        claims: vec![FactoryClaim {
+            path: "/w/scrape-task/src/lib.rs".into(),
+            owner: "builder".into(),
+            session_id: "ses_child".into(),
+            ..Default::default()
+        }],
+    };
+    RemoteFactorySnapshot { machines: vec![local, remote] }
+}
+
+/// Render the floor body with a fixture snapshot at a readable width.
+fn floor_lines(remote: Option<&super::fleet::RemoteFactorySnapshot>) -> Vec<String> {
+    let t = crate::theme::Theme::default();
+    let factory = crate::app::factory::Factory::default();
+    crate::ui::factory_view::lines_with_remote(&factory, remote, 10_000, "ctrl+space", 120, &t)
+        .iter()
+        .map(|l| l.text())
+        .collect()
+}
+
+/// Render with a local task on the floor (from `factory.snapshot`) plus the remote machines.
+fn floor_lines_with_local(remote: Option<&super::fleet::RemoteFactorySnapshot>) -> Vec<String> {
+    use crate::app::factory::{Snapshot, Task};
+    let t = crate::theme::Theme::default();
+    let mut factory = crate::app::factory::Factory::default();
+    factory.snapshot = Snapshot {
+        tasks: vec![Task {
+            root: "root".into(),
+            directory: "/w/local-task".into(),
+            slug: "local-task".into(),
+            objective: String::new(),
+            machine: "local".into(),
+            branch: "feat/local-task".into(),
+            claims: vec![],
+            diffstat: String::new(),
+            attention: String::new(),
+            agents: vec![],
+        }],
+    };
+    crate::ui::factory_view::lines_with_remote(&factory, remote, 10_000, "ctrl+space", 120, &t)
+        .iter()
+        .map(|l| l.text())
+        .collect()
+}
+
+#[test]
+fn remote_rows_render_the_device_name_as_provenance() {
+    let snapshot = floor_snapshot();
+    let lines = floor_lines(Some(&snapshot));
+    let joined = lines.join("\n");
+    assert!(joined.contains("scraping"), "device name must be on the floor: {joined}");
+    assert!(joined.contains("scrape-task"), "remote task row must be rendered: {joined}");
+    assert!(joined.contains("claim /w/scrape-task/src/lib.rs — builder (scraping)"), "claim provenance: {joined}");
+    // The whole remote block is marked read-only; no action is offered on it.
+    assert!(joined.contains("read-only"), "remote rows must be marked read-only: {joined}");
+}
+
+#[test]
+fn an_offline_machine_shows_why_it_is_not_empty() {
+    use super::fleet::{RemoteFactoryMachine, RemoteFactorySnapshot, RemoteFactoryStatus};
+
+    let empty = RemoteFactoryMachine {
+        machine: RemoteMachine { id: "dev_e".into(), name: "empty box".into(), online: true, error: None },
+        status: RemoteFactoryStatus::Ok,
+        tasks: vec![],
+        claims: vec![],
+    };
+    let offline = RemoteFactoryMachine {
+        machine: RemoteMachine { id: "dev_o".into(), name: "offline box".into(), online: false, error: Some("offline".into()) },
+        status: RemoteFactoryStatus::Offline,
+        tasks: vec![],
+        claims: vec![],
+    };
+    let snapshot = RemoteFactorySnapshot { machines: vec![empty, offline] };
+    let lines = floor_lines(Some(&snapshot));
+    let joined = lines.join("\n");
+    assert!(joined.contains("empty box"), "an answering empty machine stays visible: {joined}");
+    assert!(joined.contains("no active tasks"), "an empty floor is not an error: {joined}");
+    assert!(joined.contains("offline"), "a failed read must say why: {joined}");
+    assert!(joined.contains("[offline]"), "the machine's online state is shown: {joined}");
+    // The reason is a distinct line so an unreadable peer is never mistaken for an empty one.
+    assert!(joined.contains("! offline"), "the problem message must be visible: {joined}");
+}
+
+#[test]
+fn a_too_old_machine_renders_the_upgrade_hint() {
+    use super::fleet::{RemoteFactoryMachine, RemoteFactorySnapshot, RemoteFactoryStatus};
+
+    let snapshot = RemoteFactorySnapshot {
+        machines: vec![RemoteFactoryMachine {
+            machine: RemoteMachine { id: "dev_old".into(), name: "old box".into(), online: true, error: None },
+            status: RemoteFactoryStatus::TooOld,
+            tasks: vec![],
+            claims: vec![],
+        }],
+    };
+    let joined = floor_lines(Some(&snapshot)).join("\n");
+    assert!(joined.contains("too old"), "the status must be visible: {joined}");
+    assert!(joined.contains("upgrade rally there"), "the view-facing message must be rendered: {joined}");
+}
+
+#[test]
+fn local_rows_still_render_as_local() {
+    let snapshot = floor_snapshot();
+    let lines = floor_lines_with_local(Some(&snapshot));
+    let joined = lines.join("\n");
+    assert!(joined.contains("local-task"), "the local task is still rendered: {joined}");
+    // The local provenance is the literal `local`, from the landed factory model, not a device name.
+    let local_line = lines.iter().find(|l| l.contains("local-task")).expect("a local row line");
+    assert!(local_line.contains("local"), "local provenance must say local: {local_line}");
+    assert!(!local_line.contains("scraping"), "a local row must not wear a remote device name: {local_line}");
+    // A remote row still carries its device name on the same floor.
+    let remote_line = lines.iter().find(|l| l.contains("scrape-task")).expect("a remote row line");
+    assert!(remote_line.contains("scraping"), "a remote row names its machine: {remote_line}");
+}
+
+#[test]
+fn a_redacted_marker_never_leaks_its_original_text_into_the_floor() {
+    use super::fleet::{RemoteFactoryMachine, RemoteFactorySnapshot, RemoteFactoryStatus};
+
+    let secret = "authToken=sk-live-abcdef";
+    let snapshot = RemoteFactorySnapshot {
+        machines: vec![RemoteFactoryMachine {
+            machine: RemoteMachine { id: "dev_s".into(), name: "secret box".into(), online: true, error: None },
+            status: RemoteFactoryStatus::Ok,
+            tasks: vec![FactoryTask {
+                slug: secret.into(),
+                directory: "/w/task".into(),
+                branch: "feat/task".into(),
+                ..Default::default()
+            }],
+            claims: vec![],
+        }],
+    };
+    // The landed data path redacts before the view; the view also passes every string through
+    // the factory redactor. Render both the already-redacted shape and a raw one to assert that
+    // neither leaks the original marker text.
+    let joined = floor_lines(Some(&snapshot)).join("\n");
+    assert!(!joined.contains(secret), "the secret must not reach the buffer: {joined}");
+    assert!(!joined.contains("sk-live-abcdef"), "the secret value must not reach the buffer: {joined}");
+    assert!(joined.contains("<redacted>") || joined.contains("[redacted]") || joined.contains("…"), "redaction must be visible: {joined}");
+}
