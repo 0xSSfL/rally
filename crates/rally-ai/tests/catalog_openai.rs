@@ -177,13 +177,13 @@ fn filters_the_openai_catalog_to_the_codex_model_list_under_a_chatgpt_connection
     assert_eq!(settings["encoding"], "zstd");
     assert_eq!(settings["transport"], "websocket");
     let headers = provider.headers.as_ref().unwrap();
-    assert_eq!(headers["originator"], "opencode");
+    assert_eq!(headers["originator"], "codex_cli_rs");
     assert_eq!(headers["chatgpt-account-id"], "acct_123");
     assert_eq!(headers["x-codex-beta-features"], "remote_compaction_v2");
 
     let eligible = catalog.model("openai", "gpt-5.6-sol").unwrap();
     assert_eq!(eligible.package.as_deref(), Some("@opencode/ai/providers/openai"));
-    assert_eq!(eligible.headers.as_ref().unwrap()["originator"], "opencode");
+    assert_eq!(eligible.headers.as_ref().unwrap()["originator"], "codex_cli_rs");
     assert_eq!(eligible.headers.as_ref().unwrap()["chatgpt-account-id"], "acct_123");
     assert!(eligible.cost.is_empty());
     assert!(eligible.enabled);
@@ -677,6 +677,6 @@ async fn offers_gpt_image_2_after_a_codex_sign_in() {
         .unwrap();
     assert_eq!(call.url, format!("{CODEX_BASE_URL}/images/edits"));
     assert_eq!(call.headers["authorization"], "Bearer codex-token");
-    assert_eq!(call.headers["originator"], "opencode");
+    assert_eq!(call.headers["originator"], "codex_cli_rs");
     assert_eq!(call.headers["chatgpt-account-id"], "acct_123");
 }

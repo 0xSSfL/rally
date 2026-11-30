@@ -113,7 +113,7 @@ async fn codex_sign_in_routes_to_codex_with_its_headers_and_eligible_models() {
     assert!(settings.get("encoding").is_none());
     assert_eq!(settings["transport"], "websocket");
     let headers = provider.headers.as_ref().unwrap();
-    assert_eq!(headers["originator"], "opencode");
+    assert_eq!(headers["originator"], "codex_cli_rs");
     assert_eq!(headers["chatgpt-account-id"], "acct_123");
     assert_eq!(headers["x-codex-beta-features"], "remote_compaction_v2");
     let enabled: Vec<&str> = catalog.available_models().into_iter().filter(|m| m.provider_id == "openai").map(|m| m.id.as_str()).collect();
@@ -138,7 +138,7 @@ async fn codex_sign_in_routes_to_codex_with_its_headers_and_eligible_models() {
 
     let req = request(&env, &config, "openai", "gpt-6.1-sol", Kind::Primary).await;
     assert_eq!(req.model.route.endpoint.base_url.as_deref(), Some(CODEX_BASE_URL));
-    assert_eq!(header(&req, "originator"), Some("opencode"));
+    assert_eq!(header(&req, "originator"), Some("codex_cli_rs"));
     // ChatGPT routes its prompt cache on `session-id`, so children share the parent's.
     assert_eq!(header(&req, "session-id"), Some("ses_parent"));
     assert_eq!(header(&req, "thread-id"), None);
@@ -147,7 +147,7 @@ async fn codex_sign_in_routes_to_codex_with_its_headers_and_eligible_models() {
     assert_eq!(compiled.prepared.url, format!("{CODEX_BASE_URL}/responses"));
     let sent = |name: &str| compiled.prepared.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
     assert_eq!(sent("chatgpt-account-id").as_deref(), Some("acct_123"));
-    assert_eq!(sent("originator").as_deref(), Some("opencode"));
+    assert_eq!(sent("originator").as_deref(), Some("codex_cli_rs"));
     assert_eq!(sent("authorization").as_deref(), Some("Bearer fake-access"));
     assert!(compiled.prepared.json_body.get("max_output_tokens").is_none());
 }
@@ -162,7 +162,7 @@ async fn codex_moves_a_direct_openai_base_url_but_keeps_a_proxy() {
         let config = entries(json!({"providers": {"openai": {"models": {"gpt-6.1-sol": {"settings": {"baseURL": base}}}}}}));
         let req = request(&env, &config, "openai", "gpt-6.1-sol", Kind::Primary).await;
         assert_eq!(req.model.route.endpoint.base_url.as_deref(), Some(expected));
-        assert_eq!(header(&req, "originator"), Some("opencode"));
+        assert_eq!(header(&req, "originator"), Some("codex_cli_rs"));
         assert_eq!(header(&req, "session-id"), Some("ses_parent"));
     }
 }

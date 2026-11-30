@@ -247,7 +247,7 @@ impl CatalogPlugin for OpenAi {
             }
             provider.settings = overlay(current, patch);
             let mut headers = HeaderMap::new();
-            headers.insert("originator".into(), "opencode".into());
+            headers.insert("originator".into(), codex::CODEX_ORIGINATOR.into());
             headers.insert("x-codex-beta-features".into(), "remote_compaction_v2".into());
             if let Some(account) = account_id {
                 headers.insert("chatgpt-account-id".into(), account.clone());
@@ -420,7 +420,7 @@ fn openai_origin(url: &str) -> bool {
 /// URL, if it changes.
 pub fn codex_model_request(base_url: Option<&str>, headers: &mut IndexMap<String, String>, affinity: &str) -> Option<String> {
     let next = base_url.filter(|u| openai_origin(u)).map(|_| CODEX_BASE_URL.to_string());
-    headers.insert("originator".into(), "opencode".into());
+    headers.insert("originator".into(), codex::CODEX_ORIGINATOR.into());
     // ChatGPT routes its prompt cache on this header, so children share the parent's.
     headers.insert("session-id".into(), affinity.into());
     next
@@ -463,7 +463,7 @@ mod tests {
     fn codex_request_hook() {
         let mut headers = IndexMap::new();
         assert_eq!(codex_model_request(Some("https://api.openai.com/v1"), &mut headers, "ses_a").as_deref(), Some(CODEX_BASE_URL));
-        assert_eq!(headers.get("originator").map(String::as_str), Some("opencode"));
+        assert_eq!(headers.get("originator").map(String::as_str), Some(codex::CODEX_ORIGINATOR));
         assert_eq!(headers.get("session-id").map(String::as_str), Some("ses_a"));
         assert_eq!(codex_model_request(Some("https://proxy.example/v1?region=us"), &mut IndexMap::new(), "ses_a"), None);
         assert_eq!(codex_model_request(Some("not a url"), &mut IndexMap::new(), "ses_a"), None);

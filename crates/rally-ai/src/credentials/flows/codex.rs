@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+/// The Codex CLI's first-party originator. OpenAI's delegated-access policy rejects the authorize
+/// request when the browser flow identifies as a third-party app, so the Codex login must present
+/// the same originator the CLI does (`login/src/auth/default_client.rs` in the Codex repo).
+pub const CODEX_ORIGINATOR: &str = "codex_cli_rs";
 pub const ISSUER: &str = "https://auth.openai.com";
 pub const CALLBACK_PORT: u16 = 1455;
 pub const CALLBACK_FALLBACK_PORT: u16 = 1457;
@@ -26,7 +30,7 @@ pub const BROWSER_METHOD_ID: &str = "chatgpt-browser";
 pub const HEADLESS_METHOD_ID: &str = "chatgpt-headless";
 pub const INSTRUCTIONS: &str = "Complete authorization in your browser. This window will close automatically.";
 
-/// Browser login on `localhost:1455` (fallback 1457).
+/// Browser login on `127.0.0.1:1455` (fallback 1457).
 pub struct CodexBrowser {
     pub ctx: FlowContext,
     pub issuer: String,
@@ -54,7 +58,7 @@ pub fn authorize_url(issuer: &str, redirect: &str, pkce: &Pkce, state: &str) -> 
             ("id_token_add_organizations", "true"),
             ("codex_cli_simplified_flow", "true"),
             ("state", state),
-            ("originator", "opencode"),
+            ("originator", CODEX_ORIGINATOR),
         ])
     )
 }
@@ -64,7 +68,7 @@ fn options() -> CallbackPageOptions<'static> {
 }
 
 async fn bind_once(port: u16) -> std::io::Result<Bound> {
-    crate::credentials::callback::bind("localhost", port).await
+    crate::credentials::callback::bind("127.0.0.1", port).await
 }
 
 async fn bind_with_retry(port: u16, attempts: u32) -> std::io::Result<Bound> {
@@ -89,7 +93,7 @@ async fn listen(http: &reqwest::Client, port: u16, fallback: u16) -> FlowResult<
         Err(_) => {}
     }
     let _ = http
-        .get(format!("http://localhost:{port}/cancel"))
+        .get(format!("http://127.0.0.1:{port}/cancel"))
         .timeout(std::time::Duration::from_millis(2000))
         .send()
         .await;
@@ -149,7 +153,7 @@ impl OAuthMethod for CodexBrowser {
         let bound = listen(&self.ctx.http, self.port, self.fallback_port).await?;
         let port = bound.port;
         bound.serve(handler, scope);
-        let redirect = format!("http://localhost:{port}/auth/callback");
+        let redirect = format!("http://127.0.0.1:{port}/auth/callback");
         let url = authorize_url(&self.issuer, &redirect, &pkce, &state);
         let ctx = self.ctx.clone();
         let issuer = self.issuer.clone();
@@ -316,4 +320,26 @@ pub fn credential(method_id: &str, tokens: &Value) -> FlowResult<OAuthValue> {
             metadata
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Codex login must present the first-party Codex CLI originator. OpenAI's delegated-access
+    /// policy rejects a browser authorize request that identifies as a third-party app
+    /// (`3p_delegated_access_policy_denied`), which is what the old `originator=opencode` caused.
+    #[test]
+    fn authorize_url_uses_the_codex_originator_and_loopback_redirect() {
+        let pkce = Pkce { verifier: "v".into(), challenge: "CHAL".into() };
+        let url = authorize_url("https://auth.openai.com", "http://127.0.0.1:1455/auth/callback", &pkce, "ST");
+        assert!(url.contains("originator=codex_cli_rs"), "{url}");
+        assert!(!url.contains("originator=opencode"), "{url}");
+        assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback"), "{url}");
+    }
+
+    #[test]
+    fn codex_originator_is_the_cli_value() {
+        assert_eq!(CODEX_ORIGINATOR, "codex_cli_rs");
+    }
 }

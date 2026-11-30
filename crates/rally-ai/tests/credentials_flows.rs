@@ -190,8 +190,8 @@ fn exact_authorize_urls() {
         "https://auth.openai.com/api/accounts/authorize?client_id=app_saved&ext_agent_host_id=h&response_type=code&redirect_uri=r&scope=openid+profile+email+offline_access+resource.invoke+chatgpt.tokens.use.direct&resource=https%3A%2F%2Fapi.openai.com%2Fv1&state=ST&nonce=NO&code_challenge_method=S256&code_challenge=CHAL"
     );
     assert_eq!(
-        flows::codex::authorize_url("https://auth.openai.com", "http://localhost:1455/auth/callback", &pkce, "ST"),
-        "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid+profile+email+offline_access+api.connectors.read+api.connectors.invoke&code_challenge=CHAL&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state=ST&originator=opencode"
+        flows::codex::authorize_url("https://auth.openai.com", "http://127.0.0.1:1455/auth/callback", &pkce, "ST"),
+        "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&scope=openid+profile+email+offline_access+api.connectors.read+api.connectors.invoke&code_challenge=CHAL&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state=ST&originator=codex_cli_rs"
     );
     assert_eq!(flows::snowflake::scope_for_role(""), "refresh_token");
     assert_eq!(flows::snowflake::scope_for_role("ANALYST_1"), "refresh_token session:role:ANALYST_1");
@@ -400,11 +400,10 @@ async fn codex_browser_flow_and_refresh() {
     let scope = CancellationToken::new();
     let result = flow.authorize(FormAnswer::new(), scope.clone()).await.unwrap();
     let redirect = param(&result.url, "redirect_uri");
-    assert_eq!(redirect, format!("http://localhost:{}/auth/callback", flow.port));
+    assert_eq!(redirect, format!("http://127.0.0.1:{}/auth/callback", flow.port));
     let state = param(&result.url, "state");
     let finish = tokio::spawn(result.finish(None));
-    let local = redirect.replace("localhost", "127.0.0.1");
-    let response = client().get(format!("{local}?code=c1&state={state}")).send().await.unwrap();
+    let response = client().get(format!("{redirect}?code=c1&state={state}")).send().await.unwrap();
     assert_eq!(response.status(), 200);
     let value = finish.await.unwrap().unwrap();
     assert_eq!(value.method_id, "chatgpt-browser");
@@ -432,7 +431,7 @@ async fn codex_browser_port_fallback() {
     flow.fallback_port = free_port();
     let scope = CancellationToken::new();
     let result = flow.authorize(FormAnswer::new(), scope.clone()).await.unwrap();
-    assert_eq!(param(&result.url, "redirect_uri"), format!("http://localhost:{}/auth/callback", flow.fallback_port));
+    assert_eq!(param(&result.url, "redirect_uri"), format!("http://127.0.0.1:{}/auth/callback", flow.fallback_port));
     scope.cancel();
 }
 
