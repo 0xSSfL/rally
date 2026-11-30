@@ -44,3 +44,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 [dev-dependencies]
 tempfile = "3"
 rally-persistent-pty = { path = "../rally-persistent-pty", features = ["testing"] }
+# The task-worktree spawn test drives the production `Git::worktree_create` on a real repository.
+rally-git = { path = "../rally-git" }
