@@ -592,3 +592,137 @@ fn a_plain_checkout_writes_the_plan_without_touching_gitignore() {
     assert_eq!(std::fs::read_to_string(worktree.join(".gitignore")).unwrap(), "target/\n", ".gitignore is untouched");
     assert!(!worktree.join(".git/info").exists(), "no exclude file is created");
 }
+
+/// The Lead's checkout in a real repository, with just enough host to place a child: the create is
+/// the production git one, not a mock.
+struct GitHost {
+    lead: String,
+    parent: String,
+    sessions: Mutex<HashMap<String, SessionSummary>>,
+    placed: Mutex<Vec<(String, Option<String>)>>,
+}
+
+#[async_trait]
+impl ToolHost for GitHost {
+    async fn ask_permission(&self, _request: PermissionRequest) -> Result<(), PermissionError> {
+        Ok(())
+    }
+
+    async fn session_get(&self, id: &str) -> Result<SessionSummary, String> {
+        self.sessions.lock().get(id).cloned().ok_or_else(|| format!("session not found: {id}"))
+    }
+
+    async fn session_children(&self, _id: &str) -> Result<Vec<SessionSummary>, String> {
+        Ok(Vec::new())
+    }
+
+    async fn agent_resolve(&self, name: &str) -> Result<Option<AgentSummary>, String> {
+        Ok(Some(AgentSummary {
+            id: name.into(), name: name.into(), mode: "subagent".into(), hidden: false,
+            description: None, model: None,
+        }))
+    }
+
+    async fn session_create_in(
+        &self, _parent_id: &str, _title: &str, _agent: &str,
+        _model: Option<ModelRef>, directory: Option<String>,
+    ) -> Result<SessionSummary, String> {
+        let id = format!("ses_child{}", self.placed.lock().len() + 1);
+        self.placed.lock().push((id.clone(), directory.clone()));
+        Ok(session(&id, Some("ses_root"), None, directory.as_deref().unwrap_or(&self.lead)))
+    }
+
+    async fn session_prompt(&self, _session_id: &str, _text: &str, _resume: Option<bool>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The production create: discover the Lead's repo, then `Git::worktree_create` for the branch.
+    async fn worktree_create_from(
+        &self, _project_id: &str, from: &str, branch: &str, name: &str, _parent: Option<&str>,
+    ) -> Result<Value, String> {
+        let git = rally_git::Git::new();
+        let source = git.discover(Path::new(from)).await.ok_or_else(|| format!("{from} is not a repository"))?;
+        std::fs::create_dir_all(&self.parent).map_err(|e| e.to_string())?;
+        let target = rally_git::worktree::allocate_directory(Path::new(&self.parent), Some(name))
+            .map_err(|e| e.to_string())?;
+        git.worktree_create(&source, &target, Some(branch)).await.map_err(|e| e.message)?;
+        let directory = rally_git::worktree::canonical(&target).map_err(|e| e.to_string())?;
+        Ok(json!({"directory": directory.display().to_string(), "branch": branch}))
+    }
+}
+
+/// `git <args>` in `cwd`, asserting success; trimmed stdout.
+fn git_in(cwd: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git").args(args).current_dir(cwd).output().expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[tokio::test]
+async fn a_task_spawn_creates_its_worktree_on_a_branch_that_did_not_exist() {
+    // The existing spawn tests name `main`, which exists; a real spawn's first child names
+    // `feat/<lead>-<task>`, which does not. `git worktree add --detach` needs its ref to resolve, so
+    // that spawn failed live with `fatal: invalid reference`. This is that case, through real git.
+    let temp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let lead = base.join("lead");
+    std::fs::create_dir_all(&lead).unwrap();
+    git_in(&lead, &["init", "-q", "-b", "main"]);
+    git_in(&lead, &["config", "user.email", "test@rally.test"]);
+    git_in(&lead, &["config", "user.name", "Rally Test"]);
+    git_in(&lead, &["commit", "-q", "--allow-empty", "-m", "root"]);
+    let branch = "feat/first-child-rate-limiting";
+    let missing = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", branch])
+        .current_dir(&lead)
+        .output()
+        .unwrap();
+    assert!(!missing.status.success(), "precondition: the task branch does not exist");
+
+    let lead_text = lead.display().to_string();
+    let host = Arc::new(GitHost {
+        lead: lead_text.clone(),
+        parent: base.join("worktree").display().to_string(),
+        sessions: Mutex::new(HashMap::from([("ses_root".into(), session("ses_root", None, None, &lead_text))])),
+        placed: Mutex::new(Vec::new()),
+    });
+    let ctx = ToolContext {
+        session_id: "ses_root".into(),
+        message_id: "msg_test".into(),
+        call_id: "call_test".into(),
+        agent: "general".into(),
+        directory: lead.clone(),
+        worktree: lead.clone(),
+        project_id: "prj".into(),
+        workspace_id: None,
+        global: Arc::new(rally_util::Global::resolve()),
+        cancel: CancellationToken::new(),
+        stop: Default::default(),
+        progress: Arc::new(|_| {}),
+        config: Arc::new(ToolConfig::default()),
+        host: host.clone(),
+    };
+    let result = SubagentTool
+        .execute(spawn_input("rate-limiting", "First child"), ctx)
+        .await
+        .expect("a spawn on a task branch that does not exist yet succeeds");
+    assert_eq!(out(&result)["status"], json!("running"));
+
+    // The child's worktree exists, on the branch the spawn named, at the Lead's HEAD.
+    let placed = host.placed.lock().clone();
+    assert_eq!(placed.len(), 1, "the child was placed in a task worktree");
+    let directory = Path::new(placed[0].1.as_deref().expect("an explicit task directory"));
+    assert!(directory.is_dir(), "{} exists", directory.display());
+    assert_eq!(git_in(directory, &["rev-parse", "--abbrev-ref", "HEAD"]), branch, "the child is on the task branch");
+    let branch_head = git_in(&lead, &["rev-parse", "--verify", "--quiet", branch]);
+    assert_eq!(
+        git_in(&lead, &["rev-parse", &format!("{branch}^")]),
+        git_in(&lead, &["rev-parse", "HEAD"]),
+        "the task branch starts at the Lead's HEAD"
+    );
+    assert_eq!(
+        git_in(&lead, &["show", "--name-only", "--format=", &branch_head]),
+        ".rally/team.md",
+        "and the spawn's own plan commit sits on top of it"
+    );
+}

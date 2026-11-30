@@ -3535,6 +3535,7 @@ dependencies = [
  "libc",
  "mime_guess",
  "parking_lot",
+ "rally-git",
  "rally-persistent-pty",
  "rally-schema",
  "rally-util",

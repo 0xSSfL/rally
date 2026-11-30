@@ -1793,20 +1793,44 @@ impl Git {
         })
     }
 
+    /// Whether `reference` resolves in `repository`: `git rev-parse --verify --quiet <ref>`. Exit 1
+    /// is "no such ref"; anything else that fails is not proof the ref is absent, so it counts as
+    /// existing and the create keeps today's command and reports git's own error.
+    async fn reference_exists(&self, repository: &Repository, reference: &str) -> bool {
+        let args = vec![s("rev-parse"), s("--verify"), s("--quiet"), s(reference)];
+        match run(&repository.worktree, args).await {
+            result if result.exit_code == 0 => true,
+            result if result.exit_code == 1 => false,
+            _ => true,
+        }
+    }
+
     /// `worktree.create`: `git worktree add --detach -- <dir> <ref or HEAD>`.
+    ///
+    /// A reference that does not exist yet is a branch the caller wants created (a task's
+    /// `feat/<lead>-<task>` on its first child): `git worktree add --detach` requires its ref to
+    /// resolve, so the worktree is created *on* that new branch at `HEAD` instead
+    /// (`git worktree add -b <ref> -- <dir> HEAD`; git refuses `-b` together with `--detach`).
+    /// Once the branch exists, the next create for the same name takes the detached path again.
+    /// A name git rejects is not retried: its own error is returned.
     pub async fn worktree_create(
         &self,
         repository: &Repository,
         directory: &Path,
         reference: Option<&str>,
     ) -> Result<Repository, WorktreeError> {
-        self.worktree_run(
-            WorktreeOperation::Create,
-            vec![s("worktree"), s("add"), s("--detach"), s("--"), p(directory), s(reference.unwrap_or("HEAD"))],
-            Some(directory),
-            &repository.worktree,
-        )
-        .await?;
+        let reference = reference.filter(|r| !r.is_empty());
+        let branch = match reference {
+            Some(reference) if !self.reference_exists(repository, reference).await => Some(reference),
+            _ => None,
+        };
+        let args = match branch {
+            Some(branch) => vec![s("worktree"), s("add"), s("-b"), s(branch), s("--"), p(directory), s("HEAD")],
+            None => {
+                vec![s("worktree"), s("add"), s("--detach"), s("--"), p(directory), s(reference.unwrap_or("HEAD"))]
+            }
+        };
+        self.worktree_run(WorktreeOperation::Create, args, Some(directory), &repository.worktree).await?;
         match self.discover(directory).await {
             Some(repository) => Ok(repository),
             None => Err(WorktreeError {

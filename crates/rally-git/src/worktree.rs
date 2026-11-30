@@ -111,7 +111,8 @@ impl GitWorktreeStrategy {
         GitWorktreeStrategy { git }
     }
 
-    /// Discover the source repo, `git worktree add --detach -- <dir> <branch or HEAD>`, realpath the result.
+    /// Discover the source repo, `git worktree add`, realpath the result. An existing (or absent)
+    /// reference is checked out detached; a branch that does not exist yet is created at `HEAD`.
     pub async fn create(
         &self,
         directory: &Path,
