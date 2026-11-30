@@ -2231,20 +2231,14 @@ fn ctrl_shift_tab_from_the_first_chat_wraps_to_the_last() {
 }
 
 #[test]
-fn ctrl_tab_reaches_a_remote_chat_and_previews_it_in_place() {
+fn ctrl_tab_reaches_a_remote_chat_and_switches_to_its_machine() {
     let (mut a, requested) = switcher();
     // The rail: the local chat first, then scraping's, then build box's.
     a.route = Route::Session("ses_test".into());
     a.on_key(ctrl_tab());
-    // `ctrl+tab` reads a remote chat instead of switching: the scoped client is resolved through
-    // the hook, but the live client and route never move.
-    assert_eq!(requested.lock().unwrap().as_slice(), &["dev_b".to_string()][..], "the preview resolved its own endpoint");
-    assert_eq!(a.client.base(), "http://127.0.0.1:1", "the live client did not move");
-    assert_eq!(a.route, Route::Session("ses_test".into()), "the local chat stays open");
-    assert_eq!(a.fleet.restore_open.as_deref(), None, "no workspace was restored: nothing switched");
-    let p = a.remote_preview.as_ref().expect("the remote chat is previewed");
-    assert_eq!(p.machine.name, "scraping");
-    assert_eq!(p.sid, "ses_r1");
+    assert_eq!(requested.lock().unwrap().as_slice(), &["dev_b".to_string()][..], "the remote chat went through the switch hook");
+    assert_eq!(a.client.base(), "http://scraping:4096");
+    assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_r1"), "and is entered once its list arrives");
 }
 
 #[test]

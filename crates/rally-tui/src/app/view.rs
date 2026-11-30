@@ -15,7 +15,7 @@ use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 static SLINE_BLANK: SLine = SLine { segs: Vec::new(), bg: None, click: None };
 
@@ -42,15 +42,7 @@ impl App {
         if self.dirty || (area.width, area.height) != self.size {
             self.render_rev += 1;
         }
-        let resized = self.size != (area.width, area.height);
         self.size = (area.width, area.height);
-        // The remote preview's lines are rendered for a width: on a resize, rebuild them and
-        // replace the dialog body before drawing, or a narrower terminal shows clipped text.
-        if resized
-            && !self.loading_remote_preview()
-        {
-            self.refresh_remote_preview_width(area.width as usize);
-        }
         self.hits.clear();
         self.dialog_hits.clear();
         self.dialog_rect = None;
@@ -898,51 +890,6 @@ impl App {
             out.extend(transcript::revert_banner(&ctx, count, &files));
         }
         (out, marks)
-    }
-
-    /// Render a transcript out of a store that is not this app's routed one. The read-only remote
-    /// chat preview keeps a scoped client, store and shell-output map so browsing another machine
-    /// never moves the live session state or the SSE connection. This is the same renderer as
-    /// [`Self::render_transcript_lines`], with the store reads made explicit.
-    pub(crate) fn render_store_transcript_lines(&self, store: &crate::store::Store, shell_output: &HashMap<String, String>, sid: &str, width: usize, home: String) -> Vec<SLine> {
-        let messages = store.messages(sid).to_vec();
-        let pending = store.pending.get(sid).cloned().unwrap_or_default();
-        let queued: HashSet<String> = pending.iter().filter(|i| i.kind == "user" && i.delivery == "queue").map(|i| i.id.clone()).collect();
-        let boundary = store.session(sid).and_then(|s| s.revert.as_ref().map(|r| r.message_id.clone()));
-        let visible: Vec<Message> = messages
-            .iter()
-            .filter(|m| !queued.contains(&m.id))
-            .filter(|m| boundary.as_ref().is_none_or(|b| m.id < *b))
-            .cloned()
-            .collect();
-        let inputs: HashSet<String> = pending.iter().filter(|i| i.kind != "compaction").map(|i| i.id.clone()).collect();
-        let compactions: Vec<String> = pending.iter().filter(|i| i.kind == "compaction").map(|i| i.id.clone()).collect();
-        let blocked: HashSet<String> = store
-            .permissions
-            .get(sid)
-            .map(|l| l.iter().filter_map(|p| p.tool_id().map(|s| s.to_string())).collect())
-            .unwrap_or_default();
-        let legacy = transcript::is_legacy(&visible);
-        let rows = transcript::build_rows_with(&visible, &inputs, &compactions, self.config.turn_tokens().is_some(), self.config.verbosity(), &blocked, legacy);
-        let env = self.transcript_env_store(store, sid, home);
-        let ctx = self.transcript_ctx_store(&env, &visible, width, None, Some(legacy), shell_output);
-        let light = self.themes.effective_mode() == crate::theme::Mode::Light;
-        let mut out = Vec::new();
-        for row in &rows {
-            let lines = transcript::render_row(&ctx, row, light);
-            if lines.is_empty() {
-                continue;
-            }
-            out.push(SLine::blank());
-            out.extend(lines);
-        }
-        if let Some(b) = boundary {
-            let count = messages.iter().filter(|m| m.kind == "user" && m.id >= b).count();
-            let files = store.session(sid).and_then(|s| s.revert.as_ref().and_then(|r| r.files.clone())).unwrap_or_default();
-            out.push(SLine::blank());
-            out.extend(transcript::revert_banner(&ctx, count, &files));
-        }
-        out
     }
 
     fn draw_transcript(&mut self, buf: &mut Buffer, area: Rect, _t: &Theme, sid: &str, width: usize) {
