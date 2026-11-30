@@ -1,21 +1,13 @@
 //! The factory floor's read-only body: a header, one two-line row per active task, and an expanded
-//! detail block. Nothing here mutates state; selection lives in [`crate::app::factory::Factory`].
+//! detail block with the team plan, agent cards, claims and the observable timeline. Nothing here
+//! mutates state; selection and focus live in [`crate::app::factory::Factory`].
 
-use crate::app::factory::{Factory, MISSING, rows};
+use crate::app::factory::{Focus, MISSING, TeamPlan, clean, rows};
 use crate::theme::Theme;
 use crate::ui::text::{SLine, Seg, bold, fg, fill, put_segs};
 use crate::util::locale::width as sw;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-
-/// Markers a rendered string must never carry (defense in depth, even though the floor is local).
-const SECRET_MARKERS: [&str; 8] =
-    ["authtoken", "auth_token", "api_key", "apikey", "private_key", "privatekey", "turn_offer", "turnoffer"];
-
-fn clean(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    if SECRET_MARKERS.iter().any(|m| lower.contains(m)) { "<redacted>".into() } else { text.to_string() }
-}
 
 /// Truncate to `max` cells with an ellipsis, measured in display width.
 fn short(text: &str, max: usize) -> String {
@@ -59,19 +51,24 @@ fn fit(width: usize, segs: Vec<Seg>) -> Vec<Seg> {
     out
 }
 
+fn line(text: impl Into<String>, style: ratatui::style::Style, width: usize) -> SLine {
+    let text: String = text.into();
+    SLine::new(fit(width, vec![seg(short(&text, width), style)]))
+}
+
 /// The floor's body lines at `width` cells. `leader` is the formatted leader chord from the keymap,
 /// so neither the header nor the empty state hard-codes a user override.
-pub fn lines(factory: &Factory, now: i64, leader: &str, width: usize, t: &Theme) -> Vec<SLine> {
+pub fn lines(factory: &crate::app::factory::Factory, now: i64, leader: &str, width: usize, t: &Theme) -> Vec<SLine> {
     let mut out = Vec::new();
-    let hint = format!("{leader} shift+F · ↑↓ select · enter details · r refresh · esc back");
+    let hint = format!("{leader} shift+F · ↑↓ select · enter details · tab panels · r refresh · esc back");
     out.push(SLine::new(fit(
         width,
         vec![seg("FACTORY FLOOR", bold(fg(t.text.base))), seg("   ", fg(t.text.muted)), seg(hint, fg(t.text.muted))],
     )));
 
     if factory.loading {
-        out.push(SLine::new(vec![seg(" ", fg(t.text.muted))]));
-        out.push(SLine::new(vec![seg("Reading the floor…", fg(t.text.muted))]));
+        out.push(line(" ", fg(t.text.muted), width));
+        out.push(line("Reading the floor…", fg(t.text.muted), width));
         return out;
     }
 
@@ -80,18 +77,18 @@ pub fn lines(factory: &Factory, now: i64, leader: &str, width: usize, t: &Theme)
             crate::app::factory::Notice::TooOld => t.text.feedback.warning.base,
             crate::app::factory::Notice::Failed(_) => t.text.feedback.error.base,
         };
-        out.push(SLine::new(vec![seg(" ", fg(t.text.muted))]));
-        out.push(SLine::new(fit(width, vec![seg(notice.message(), fg(color))])));
+        out.push(line(" ", fg(t.text.muted), width));
+        out.push(line(notice.message(), fg(color), width));
         if matches!(notice, crate::app::factory::Notice::Failed(_)) {
-            out.push(SLine::new(vec![seg("Press r to try again.", fg(t.text.muted))]));
+            out.push(line("Press r to try again.", fg(t.text.muted), width));
         }
     }
 
     let floor = rows(&factory.snapshot, now);
     if floor.is_empty() {
-        out.push(SLine::new(vec![seg(" ", fg(t.text.muted))]));
-        out.push(SLine::new(vec![seg("No active tasks in this environment.", fg(t.text.muted))]));
-        out.push(SLine::new(vec![seg("Rows appear when a child session runs in its own worktree.", fg(t.text.muted))]));
+        out.push(line(" ", fg(t.text.muted), width));
+        out.push(line("No active tasks in this environment.", fg(t.text.muted), width));
+        out.push(line("Rows appear when a child session runs in its own worktree.", fg(t.text.muted), width));
         return out;
     }
 
@@ -112,8 +109,8 @@ pub fn lines(factory: &Factory, now: i64, leader: &str, width: usize, t: &Theme)
         if row.attention != MISSING {
             first.push(seg(format!("  ! {}", short(&row.attention, 26)), fg(t.text.feedback.warning.base)));
         }
-        let line = SLine::new(fit(width, first));
-        out.push(if selected { line.with_bg(Some(bg.tui())) } else { line });
+        let line0 = SLine::new(fit(width, first));
+        out.push(if selected { line0.with_bg(Some(bg.tui())) } else { line0 });
 
         let detail = format!(
             "    branch {} · {} · diff {} · claims {}",
@@ -122,48 +119,112 @@ pub fn lines(factory: &Factory, now: i64, leader: &str, width: usize, t: &Theme)
             short(&row.diffstat, 14),
             short(&row.claims, 22),
         );
-        out.push(SLine::new(fit(width, vec![seg(detail, fg(t.text.muted))])));
+        out.push(line(detail, fg(t.text.muted), width));
 
         if selected && factory.expanded {
             let task = &factory.snapshot.tasks[i];
-            out.push(SLine::new(vec![seg("    Agents", bold(fg(t.text.base)))]));
-            if task.agents.is_empty() {
-                out.push(SLine::new(vec![seg(format!("      {MISSING}"), fg(t.text.muted))]));
-            }
-            for agent in &task.agents {
-                let line = format!(
-                    "      {} · {} · {} · {} · {}",
-                    short(&agent.name, 18),
-                    short(&agent.session_id, 18),
-                    short(&agent.agent, 12),
-                    short(&agent.model, 26),
-                    agent.status,
-                );
-                out.push(SLine::new(fit(width, vec![seg(line, fg(t.text.formfield.base))])));
-            }
-            out.push(SLine::new(vec![seg("    Claims", bold(fg(t.text.base)))]));
-            let live = task.live_claims(now);
-            if live.is_empty() {
-                out.push(SLine::new(vec![seg(format!("      {MISSING}"), fg(t.text.muted))]));
-            }
-            for c in live {
-                let line = format!("      {} — {} ({})", short(&c.path, 40), short(&c.owner, 18), short(&c.session_id, 16));
-                out.push(SLine::new(fit(width, vec![seg(line, fg(t.text.formfield.base))])));
+            let on_timeline = factory.focus == Focus::Timeline;
+            out.push(line(
+                if on_timeline { "    Detail  · [Timeline]   (tab to switch)" } else { "    [Detail]  · Timeline   (tab to switch)" },
+                bold(fg(t.text.base)),
+                width,
+            ));
+            if on_timeline {
+                out.extend(timeline_lines(factory, width, t));
+            } else {
+                out.extend(detail_lines(factory, task, now, width, t));
             }
         }
     }
     out
 }
 
+/// The team plan, agent cards and claims. Everything is read-only and every string has already
+/// passed through the redactor.
+fn detail_lines(
+    factory: &crate::app::factory::Factory,
+    task: &crate::app::factory::Task,
+    now: i64,
+    width: usize,
+    t: &Theme,
+) -> Vec<SLine> {
+    let mut out = Vec::new();
+    out.push(line("    Team plan  (.rally/team.md, read-only)", bold(fg(t.text.base)), width));
+    match &factory.team_plan {
+        TeamPlan::Lines(lines) if !lines.is_empty() => {
+            for l in lines {
+                out.push(line(format!("      {l}"), fg(t.text.formfield.base), width));
+            }
+        }
+        TeamPlan::Lines(_) => out.push(line(format!("      {MISSING}"), fg(t.text.muted), width)),
+        TeamPlan::Missing(reason) => out.push(line(format!("      {MISSING}  {reason}"), fg(t.text.muted), width)),
+    }
+    out.push(line("    Agents", bold(fg(t.text.base)), width));
+    if task.agents.is_empty() {
+        out.push(line(format!("      {MISSING}"), fg(t.text.muted), width));
+    }
+    for agent in &task.agents {
+        out.push(line(
+            format!("      {} · {} · {} · {} · {}", short(&agent.name, 18), short(&agent.session_id, 18), short(&agent.agent, 12), short(&agent.model, 26), agent.status),
+            fg(t.text.formfield.base),
+            width,
+        ));
+        out.push(line(
+            format!("        step {} · tool {} · last {}", short(&agent.step, 20), short(&agent.tool, 22), short(&agent.activity, width.saturating_sub(48).max(10))),
+            fg(t.text.muted),
+            width,
+        ));
+    }
+    out.push(line("    Claims", bold(fg(t.text.base)), width));
+    let live = task.live_claims(now);
+    if live.is_empty() {
+        out.push(line(format!("      {MISSING}"), fg(t.text.muted), width));
+    }
+    for c in live {
+        out.push(line(
+            format!("      {} — {} ({})", short(&c.path, 40), short(&c.owner, 18), short(&c.session_id, 16)),
+            fg(t.text.formfield.base),
+            width,
+        ));
+    }
+    out
+}
+
+/// The single chronological stream. The timestamp is local time, the kind is a plain label, and
+/// prose is shown as data — never interpreted as instructions.
+fn timeline_lines(factory: &crate::app::factory::Factory, width: usize, t: &Theme) -> Vec<SLine> {
+    let mut out = Vec::new();
+    let entries = factory.timeline();
+    let scroll = factory.timeline_scroll;
+    out.push(line(
+        format!("    Observable timeline — {} entries · local · ↑↓ scroll", entries.len()),
+        fg(t.text.muted),
+        width,
+    ));
+    if entries.is_empty() {
+        out.push(line("      No events observed since the floor was opened.", fg(t.text.muted), width));
+        return out;
+    }
+    for e in entries.iter().skip(scroll) {
+        let at = crate::util::locale::time(e.timestamp);
+        let text = format!("      {at}  [{}] {} · {} · {}", short(e.kind, 12), short(&e.session_id, 16), e.provenance.raw(), e.text);
+        out.push(line(text, fg(t.text.formfield.base), width));
+    }
+    if scroll > 0 {
+        out.push(line(format!("      … {scroll} earlier entries hidden"), fg(t.text.muted), width));
+    }
+    out
+}
+
 /// Draw the floor into `area`, clipped to its height.
-pub fn draw(buf: &mut Buffer, area: Rect, t: &Theme, factory: &Factory, now: i64, leader: &str) {
+pub fn draw(buf: &mut Buffer, area: Rect, t: &Theme, factory: &crate::app::factory::Factory, now: i64, leader: &str) {
     fill(buf, area, t.background.base.tui());
     let body = lines(factory, now, leader, area.width as usize, t);
-    for (i, line) in body.iter().take(area.height as usize).enumerate() {
+    for (i, l) in body.iter().take(area.height as usize).enumerate() {
         let y = area.y + i as u16;
-        if let Some(bg) = line.bg {
+        if let Some(bg) = l.bg {
             fill(buf, Rect::new(area.x, y, area.width, 1), bg);
         }
-        put_segs(buf, area.x, y, &line.segs, area.width as usize);
+        put_segs(buf, area.x, y, &l.segs, area.width as usize);
     }
 }
