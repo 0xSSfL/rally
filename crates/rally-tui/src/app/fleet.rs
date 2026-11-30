@@ -457,6 +457,23 @@ impl App {
             Ok(RemoteFactorySnapshot { machines: futures::future::join_all(reads).await })
         })
     }
+
+    /// Spawn a read-only remote gather and keep the result in [`Fleet::remote_factory`]. The floor
+    /// calls this from its `r` refresh path; a whole-gather failure leaves the previous snapshot in
+    /// place and is reported as a toast, never as an empty floor. Per-machine failures are already
+    /// statuses inside the snapshot.
+    pub fn refresh_remote_factory(&mut self) {
+        let fut = self.gather_remote_factory();
+        self.spawn(fut, |app, result| match result {
+            Ok(snapshot) => {
+                app.fleet.remote_factory = Some(snapshot);
+                app.dirty = true;
+            }
+            Err(e) => {
+                app.toast(crate::app::Toast::new("error", format!("Could not read other machines: {e}")));
+            }
+        });
+    }
 }
 
 /// Fleet state: the source, the last snapshot, and the rail's keyboard cursor.
@@ -468,6 +485,10 @@ pub struct Fleet {
     /// failures live in the snapshot instead.
     pub error: Option<String>,
     pub loading: bool,
+    /// The last read-only factory snapshot gathered across every Connect machine. `None` until
+    /// the first gather; per-machine failures are statuses inside it, never an error that blanks
+    /// the floor. Refreshed from the same `r` key that reloads the local floor.
+    pub remote_factory: Option<RemoteFactorySnapshot>,
     /// Index into the selectable chats, i.e. the chat rows only — a machine header is never a
     /// selection, so the arrow keys cannot land on one.
     pub selected: usize,

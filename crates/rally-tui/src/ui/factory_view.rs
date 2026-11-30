@@ -1,6 +1,11 @@
 //! The factory floor's read-only body: a header, one two-line row per active task, and an expanded
 //! detail block with the team plan, agent cards, claims and the observable timeline. Nothing here
 //! mutates state; selection and focus live in [`crate::app::factory::Factory`].
+//!
+//! F4 adds the Connect machines: each machine from a `RemoteFactorySnapshot` gets a header, its
+//! task rows (device name as provenance, visibly read-only), and a problem line when the peer
+//! could not be read. A machine that answered with an empty floor is shown as empty, never as an
+//! error. No action is offered on a remote row.
 
 use crate::app::factory::{Focus, MISSING, TeamPlan, clean, rows};
 use crate::theme::Theme;
@@ -59,6 +64,20 @@ fn line(text: impl Into<String>, style: ratatui::style::Style, width: usize) -> 
 /// The floor's body lines at `width` cells. `leader` is the formatted leader chord from the keymap,
 /// so neither the header nor the empty state hard-codes a user override.
 pub fn lines(factory: &crate::app::factory::Factory, now: i64, leader: &str, width: usize, t: &Theme) -> Vec<SLine> {
+    lines_with_remote(factory, None, now, leader, width, t)
+}
+
+/// The floor with a landed per-machine snapshot. `remote` is the result of
+/// `App::gather_remote_factory`; its rows are read-only and carry their device name as provenance.
+/// The pure form is testable without an `App` or a network.
+pub fn lines_with_remote(
+    factory: &crate::app::factory::Factory,
+    remote: Option<&crate::app::fleet::RemoteFactorySnapshot>,
+    now: i64,
+    leader: &str,
+    width: usize,
+    t: &Theme,
+) -> Vec<SLine> {
     let mut out = Vec::new();
     let hint = format!("{leader} shift+F · ↑↓ select · enter details · tab panels · r refresh · esc back");
     out.push(SLine::new(fit(
@@ -85,7 +104,8 @@ pub fn lines(factory: &crate::app::factory::Factory, now: i64, leader: &str, wid
     }
 
     let floor = rows(&factory.snapshot, now);
-    if floor.is_empty() {
+    let has_remote = remote.is_some_and(|s| !s.machines.is_empty());
+    if floor.is_empty() && !has_remote {
         out.push(line(" ", fg(t.text.muted), width));
         out.push(line("No active tasks in this environment.", fg(t.text.muted), width));
         out.push(line("Rows appear when a child session runs in its own worktree.", fg(t.text.muted), width));
@@ -135,6 +155,76 @@ pub fn lines(factory: &crate::app::factory::Factory, now: i64, leader: &str, wid
                 out.extend(detail_lines(factory, task, now, width, t));
             }
         }
+    }
+
+    if let Some(snapshot) = remote {
+        out.extend(remote_lines(snapshot, width, t));
+    }
+    out
+}
+
+/// Every Connect machine: its name and online state, its task rows with the device name as
+/// provenance, and any problem that explains why the floor could not be read. A peer that
+/// answered with zero tasks remains an empty machine — no error line, no fabricated rows.
+fn remote_lines(snapshot: &crate::app::fleet::RemoteFactorySnapshot, width: usize, t: &Theme) -> Vec<SLine> {
+    use crate::app::fleet::{RemoteFactoryRow, RemoteFactoryStatus};
+
+    let mut out = Vec::new();
+    if !snapshot.machines.is_empty() {
+        out.push(line(" ", fg(t.text.muted), width));
+        out.push(line("MACHINES  (read-only)", bold(fg(t.text.base)), width));
+    }
+    for machine in &snapshot.machines {
+        let local = machine.machine.name == crate::app::fleet::LOCAL_MACHINE || machine.machine.id.is_empty();
+        if local {
+            // This machine's rows are already on the floor above via `factory.snapshot`.
+            continue;
+        }
+        let name = short(&machine.machine.name, 30);
+        let online = if machine.machine.online { "online" } else { "offline" };
+        let status = machine.status.label();
+        out.push(line(
+            format!("  {name}  [{online}]  {status}  · read-only"),
+            bold(fg(t.text.base)),
+            width,
+        ));
+        // `problems()` is the data path's own list of machines that could not be read, so the
+        // view never has to guess which statuses count as a problem.
+        if snapshot.problems().iter().any(|p| p.machine.id == machine.machine.id && p.machine.name == machine.machine.name) {
+            let message = machine.status.message();
+            let color = match machine.status {
+                RemoteFactoryStatus::Ok => t.text.muted,
+                RemoteFactoryStatus::TooOld => t.text.feedback.warning.base,
+                RemoteFactoryStatus::Offline | RemoteFactoryStatus::Failed(_) => t.text.feedback.error.base,
+            };
+            out.push(line(format!("    ! {message}"), fg(color), width));
+        }
+        let tasks: Vec<&crate::api::types::FactoryTask> = machine.tasks.iter().collect();
+        if tasks.is_empty() && machine.status == RemoteFactoryStatus::Ok {
+            out.push(line("    no active tasks", fg(t.text.muted), width));
+        }
+        for task in tasks {
+            let slug = short(if task.slug.is_empty() { MISSING } else { &task.slug }, 22);
+            let branch = short(&task.branch, 20);
+            out.push(line(
+                format!("    {slug}  · branch {branch}  · {name}  · read-only"),
+                fg(t.text.formfield.base),
+                width,
+            ));
+        }
+    }
+    // Claims are flattened with provenance for a view that wants them; no rendered field comes
+    // from outside the landed types and every string has already passed through the redactor.
+    for row in snapshot.claims() {
+        let RemoteFactoryRow::Claim { machine, claim } = row else { continue };
+        if machine == crate::app::fleet::LOCAL_MACHINE {
+            continue;
+        }
+        out.push(line(
+            format!("      claim {} — {} ({machine}) · read-only", short(&claim.path, 36), short(&claim.owner, 16)),
+            fg(t.text.muted),
+            width,
+        ));
     }
     out
 }
@@ -218,8 +308,22 @@ fn timeline_lines(factory: &crate::app::factory::Factory, width: usize, t: &Them
 
 /// Draw the floor into `area`, clipped to its height.
 pub fn draw(buf: &mut Buffer, area: Rect, t: &Theme, factory: &crate::app::factory::Factory, now: i64, leader: &str) {
+    draw_with_remote(buf, area, t, factory, None, now, leader);
+}
+
+/// Draw with the landed per-machine snapshot. Kept separate so the live call site can opt in
+/// without changing the existing `draw` signature used by other callers and tests.
+pub fn draw_with_remote(
+    buf: &mut Buffer,
+    area: Rect,
+    t: &Theme,
+    factory: &crate::app::factory::Factory,
+    remote: Option<&crate::app::fleet::RemoteFactorySnapshot>,
+    now: i64,
+    leader: &str,
+) {
     fill(buf, area, t.background.base.tui());
-    let body = lines(factory, now, leader, area.width as usize, t);
+    let body = lines_with_remote(factory, remote, now, leader, area.width as usize, t);
     for (i, l) in body.iter().take(area.height as usize).enumerate() {
         let y = area.y + i as u16;
         if let Some(bg) = l.bg {
