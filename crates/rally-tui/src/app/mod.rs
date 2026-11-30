@@ -29,7 +29,6 @@ pub mod panel;
 pub mod plugins;
 pub mod program_status;
 pub mod provider_add;
-pub mod remote_preview;
 pub mod restore;
 pub mod tab_fx;
 pub mod copy_mode;
@@ -456,9 +455,6 @@ pub struct App {
     pub local_models: local_models::LocalCatalog,
     /// The read-only factory floor's snapshot and cursor.
     pub factory: factory::Factory,
-    /// The open read-only preview of another machine's chat (`ctrl+tab` on a remote rail chat).
-    /// Kept apart from the live store: its own client, store and shell output.
-    pub remote_preview: Option<remote_preview::RemotePreview>,
 }
 
 impl App {
@@ -609,7 +605,6 @@ impl App {
             fleet: fleet::Fleet { hook: opts.fleet.clone(), ..Default::default() },
             local_models: local_models::LocalCatalog { hook: opts.local_models.clone(), ..Default::default() },
             factory: factory::Factory::default(),
-            remote_preview: None,
             config,
             opts,
         };
@@ -1739,8 +1734,6 @@ mod import_tests;
 mod prefix_tests;
 #[cfg(test)]
 mod remote_notify_tests;
-#[cfg(test)]
-mod remote_preview_tests;
 #[cfg(test)]
 mod health_tests;
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Keyboard/mouse/paste dispatch (spec §5.7–5.8), prompt submission (§4.9), autocomplete (§4.7),
 //! permission (§2.8) and form (§2.9) interaction.
 
-use super::{AcItem, App, Autocomplete, FormUi, PermissionUi, Route, Toast, remote_preview};
+use super::{AcItem, App, Autocomplete, FormUi, PermissionUi, Route, Toast};
 use crate::api::types::*;
 use crate::keymap::{Match, Stroke};
 use crate::ui::dialog::{self, Body, DialogHit, Outcome};
@@ -1470,9 +1470,6 @@ impl App {
 
     pub fn close_dialog(&mut self) {
         if let Some(d) = self.dialogs.pop() {
-            if d.purpose == remote_preview::PURPOSE {
-                self.remote_preview = None;
-            }
             if d.purpose == "theme"
                 && let Some(initial) = self.theme_preview_initial.take()
             {
