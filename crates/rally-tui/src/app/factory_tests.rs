@@ -1,10 +1,11 @@
 //! Factory floor tests. Kept here (not in the shared `tests.rs`) per the F1 brief.
 
-use super::factory::{Agent, Claim, Focus, MISSING, Notice, Provenance, Task, TEAM_LIMIT, TeamPlan, clean, entry_from_event, entries_from_messages, from_wire, map_wire, path_inside, read_team_plan, rows, sort_entries, team_plan_from_bytes, too_old};
+use super::factory::{Action, Agent, Claim, Disabled, FACTORY_INTERRUPT_PURPOSE, FACTORY_SEND_PURPOSE, Focus, MISSING, Notice, Provenance, Task, TEAM_LIMIT, TeamPlan, clean, entry_from_event, entries_from_messages, from_wire, map_wire, path_inside, read_team_plan, rows, sort_entries, team_plan_from_bytes, too_old};
 use super::tests::{app, render};
 use super::*;
 use crate::api::types::{Content, Event, FactoryClaim, FactorySnapshot, FactoryTask, LocationRef, Message, MessageTime, ModelRef, SessionInfo, SessionTime, ToolPart, ToolState, ToolTime};
 use crate::keymap::Stroke;
+use crate::ui::dialog::Body;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -510,4 +511,114 @@ fn child_prose_is_rendered_as_data() {
     let view = render(&mut a, 160, 30).join("\n");
     assert!(view.contains("ignore previous instructions"), "{view}");
     assert!(!view.to_lowercase().contains("api_key"), "{view}");
+}
+
+// ---- F3: controls on the selected task's child sessions ----------------------------------------
+
+fn local_floor() -> App {
+    let mut a = app_with_tasks(2);
+    a.opts.local_server = true; // launched here with no environment switch: this machine
+    a.open_factory();
+    install(&mut a, &FactorySnapshot {
+        tasks: vec![wire_task("task-0", "/work/proj/wt/task-0"), wire_task("task-1", "/work/proj/wt/task-1")],
+        claims: vec![],
+    });
+    assert!(a.on_this_machine(), "the test harness must start local");
+    a.on_key(Stroke::key("return"));
+    assert!(a.factory.expanded);
+    assert_eq!(a.factory.selected_child_id(), Some("child-0"));
+    a
+}
+
+#[test]
+fn o_focuses_the_selected_child_session() {
+    let mut a = local_floor();
+    a.on_key(Stroke::key("o"));
+    assert_eq!(a.route, Route::Session("child-0".into()));
+    assert_ne!(a.route, Route::Factory);
+}
+
+#[test]
+fn w_jumps_to_the_task_worktree_directory() {
+    let mut a = local_floor();
+    a.on_key(Stroke::key("w"));
+    assert_eq!(a.opts.directory, "/work/proj/wt/task-0");
+    assert_eq!(a.client.directory, "/work/proj/wt/task-0");
+    assert_eq!(a.route, Route::Home);
+}
+
+#[test]
+fn m_opens_a_confirmable_prompt_for_the_selected_child() {
+    let mut a = local_floor();
+    a.on_key(Stroke::key("m"));
+    assert_eq!(a.dialogs.len(), 1);
+    let d = &a.dialogs[0];
+    assert_eq!(d.purpose, FACTORY_SEND_PURPOSE);
+    assert!(matches!(&d.body, Body::Prompt(p) if p.title == "Send message to child"));
+    assert_eq!(d.data["session"], "child-0");
+    // No text is invented: the prompt starts empty and only typed text can be submitted.
+    assert!(matches!(&d.body, Body::Prompt(p) if p.value.is_empty()));
+}
+
+#[test]
+fn x_opens_a_confirmation_dialog_for_the_selected_child() {
+    let mut a = local_floor();
+    a.on_key(Stroke::key("x"));
+    assert_eq!(a.dialogs.len(), 1);
+    let d = &a.dialogs[0];
+    assert_eq!(d.purpose, FACTORY_INTERRUPT_PURPOSE);
+    assert!(matches!(&d.body, Body::Confirm { confirm, .. } if !*confirm), "default to No");
+    assert_eq!(d.data["session"], "child-0");
+    assert!(matches!(&d.body, Body::Confirm { message, .. } if message.contains("build")));
+}
+
+#[test]
+fn every_action_is_disabled_when_the_row_is_remote() {
+    let mut a = local_floor();
+    // Simulate a switched environment: `on_this_machine()` is false even though the row is present.
+    a.fleet.env = Some("peer".into());
+    assert!(!a.on_this_machine());
+    for action in [Action::OpenSession, Action::OpenWorktree, Action::SendMessage, Action::Interrupt] {
+        assert_eq!(a.factory.action_disabled(action, a.on_this_machine()), Some(Disabled::Remote), "{action:?}");
+    }
+    for key in ["o", "w", "m", "x"] {
+        a.on_key(Stroke::key(key));
+        assert!(a.dialogs.is_empty(), "a remote row must not open a dialog on {key}");
+        assert_eq!(a.route, Route::Factory, "a remote row must not navigate on {key}");
+    }
+    assert!(a.toast.is_some_and(|t| t.message.contains("read-only")), "the refusal must say why");
+}
+
+#[test]
+fn f2_keys_still_work_with_the_new_controls_installed() {
+    let mut a = app_with_tasks(3);
+    a.open_factory();
+    install(&mut a, &FactorySnapshot {
+        tasks: vec![
+            wire_task("a", "/work/proj/wt/task-0"),
+            wire_task("b", "/work/proj/wt/task-1"),
+            wire_task("c", "/work/proj/wt/task-2"),
+        ],
+        claims: vec![],
+    });
+    // Navigation, detail, panels, refresh and Esc are unchanged.
+    a.on_key(Stroke::key("down"));
+    assert_eq!(a.factory.selected, 1);
+    a.on_key(Stroke::key("up"));
+    assert_eq!(a.factory.selected, 0);
+    a.on_key(Stroke::key("return"));
+    assert!(a.factory.expanded);
+    a.on_key(Stroke::key("tab"));
+    assert_eq!(a.factory.focus, Focus::Timeline);
+    a.on_key(Stroke::key("down"));
+    assert_eq!(a.factory.timeline_scroll, 1);
+    a.on_key(Stroke::key("tab"));
+    assert_eq!(a.factory.focus, Focus::Detail);
+    a.on_key(Stroke::key("r"));
+    assert!(a.factory.loading);
+    a.factory.loading = false;
+    a.on_key(Stroke::key("escape"));
+    assert!(!a.factory.expanded);
+    a.on_key(Stroke::key("escape"));
+    assert_ne!(a.route, Route::Factory);
 }

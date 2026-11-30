@@ -1602,6 +1602,19 @@ impl App {
                     });
                 }
             }
+            Outcome::Confirm(yes) if purpose == super::factory::FACTORY_INTERRUPT_PURPOSE => {
+                self.close_dialog();
+                if yes {
+                    let sid = d.data.get("session").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                    if !sid.is_empty() {
+                        let c = self.client.clone();
+                        self.call(
+                            async move { c.interrupt(&sid, false).await },
+                            |app, _| app.info("Child interrupted"),
+                        );
+                    }
+                }
+            }
             Outcome::Confirm(_) => self.close_dialog(),
             Outcome::Action(id, v) => self.dialog_action(&purpose, &id, v),
             Outcome::Key(k) => self.dialog_key(&purpose, &k, &d),
@@ -1831,6 +1844,20 @@ impl App {
                 if !text.trim().is_empty() {
                     self.run_command_args_btw(&sid, text);
                 }
+            }
+            super::factory::FACTORY_SEND_PURPOSE => {
+                self.close_dialog();
+                let text = text.trim();
+                let sid = d.data.get("session").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                if text.is_empty() || sid.is_empty() {
+                    return;
+                }
+                let body = serde_json::json!({ "id": crate::util::message_id(), "text": text, "delivery": "steer" });
+                let c = self.client.clone();
+                self.call(
+                    async move { c.prompt(&sid, body).await.map(|_| ()) },
+                    |app, _| app.info("Message sent to child"),
+                );
             }
             "new-worktree" | "worktree-name" => {
                 let project = d.data.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();

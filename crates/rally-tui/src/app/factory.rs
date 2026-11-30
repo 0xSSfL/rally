@@ -17,6 +17,10 @@ pub const MISSING: &str = "—";
 
 /// `.rally/team.md`, relative to a task's worktree. Read-only, never executed.
 pub const TEAM_FILE: &str = ".rally/team.md";
+/// Dialog purposes for the two confirmed F3 controls. Kept here so `input.rs` can route outcomes
+/// without a second source of truth.
+pub const FACTORY_SEND_PURPOSE: &str = "factory-send";
+pub const FACTORY_INTERRUPT_PURPOSE: &str = "factory-interrupt";
 /// Above this size the file is not read into the view.
 pub const TEAM_LIMIT: usize = 64 * 1024;
 /// How many timeline entries may accumulate while the tab is mounted.
@@ -164,6 +168,64 @@ impl Provenance {
     }
 }
 
+/// A control action the floor can take on a task's child sessions. Every variant is disabled for a
+/// task whose server is not this machine: remote rows are read-only and never dispatch a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Focus the selected child's session in this TUI (local navigation, never a tool call).
+    OpenSession,
+    /// Change this TUI's home directory to the task worktree (`App::set_home_location`).
+    OpenWorktree,
+    /// Ask the selected child to take a user-typed message (the `send_message` path).
+    SendMessage,
+    /// Stop the selected child's current turn (the `interrupt_agent` path).
+    Interrupt,
+}
+
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::OpenSession => "open session",
+            Action::OpenWorktree => "open worktree",
+            Action::SendMessage => "send message",
+            Action::Interrupt => "interrupt",
+        }
+    }
+
+    /// The unmodified key that invokes this action while a task row is selected.
+    pub fn key(self) -> &'static str {
+        match self {
+            Action::OpenSession => "o",
+            Action::OpenWorktree => "w",
+            Action::SendMessage => "m",
+            Action::Interrupt => "x",
+        }
+    }
+}
+
+/// Why an F3 action cannot run. Returned as data so the view can show the reason without owning any
+/// control logic, and so a refused key can explain itself in a toast.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Disabled {
+    /// The task lives on a peer: opening a local route or sending a control request would target the
+    /// wrong machine.
+    Remote,
+    /// The selected task has no child session in this TUI's store.
+    NoChild,
+    /// No child is selected in the task's agent list.
+    NoSelection,
+}
+
+impl Disabled {
+    pub fn message(&self) -> String {
+        match self {
+            Disabled::Remote => "Controls are unavailable for a machine other than this one; this row is read-only.".into(),
+            Disabled::NoChild => "This task has no child session to control.".into(),
+            Disabled::NoSelection => "Select a child session first.".into(),
+        }
+    }
+}
+
 /// One observable thing in the expanded task's timeline. `text` is already redacted; `seq` is the
 /// discovery order, used to keep equal timestamps deterministic.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -283,6 +345,8 @@ pub struct Factory {
     pub timeline_scroll: usize,
     /// Redacted lines from the selected task's `.rally/team.md`, or a note.
     pub team_plan: TeamPlan,
+    /// Which child of the selected task the F3 controls act on (index into `Task.agents`).
+    pub selected_child: usize,
     /// Message parts already in the store, rebuilt on expand/refresh.
     message_entries: Vec<TimelineEntry>,
     /// Events that arrived while the tab was mounted, appended by `App::on_event`.
@@ -311,8 +375,32 @@ impl Factory {
         self.focus = Focus::Detail;
         self.timeline_scroll = 0;
         self.team_plan = TeamPlan::Missing("team plan unavailable on this machine");
+        self.selected_child = 0;
         self.message_entries.clear();
         self.event_entries.clear();
+    }
+
+    /// Why `action` cannot run on the selected task right now. Remote rows are refused for every
+    /// action, including local navigation: a session or worktree shown by a peer is not ours to open.
+    pub fn action_disabled(&self, action: Action, local: bool) -> Option<Disabled> {
+        if !local {
+            return Some(Disabled::Remote);
+        }
+        let task = self.selected_task()?;
+        if task.agents.is_empty() {
+            return Some(Disabled::NoChild);
+        }
+        if action != Action::OpenWorktree && self.selected_child >= task.agents.len() {
+            return Some(Disabled::NoSelection);
+        }
+        None
+    }
+
+    /// Session ID of the child the controls act on. `task.agents[selected_child]` is built from the
+    /// session store by [`enrich_agents`], so its `session_id` is the same ID `send_message` resolves.
+    pub fn selected_child_id(&self) -> Option<&str> {
+        let task = self.selected_task()?;
+        task.agents.get(self.selected_child).map(|a| a.session_id.as_str())
     }
 }
 
@@ -406,6 +494,62 @@ impl App {
         }
     }
 
+    /// Run one F3 control against the selected task. Refusals are surfaced as an info toast with the
+    /// reason; a remote row never reaches a request or a local route change.
+    pub fn factory_action(&mut self, action: Action) {
+        let local = self.on_this_machine();
+        if let Some(why) = self.factory.action_disabled(action, local) {
+            self.info(&why.message());
+            return;
+        }
+        let task = self.factory.selected_task().cloned().expect("action_disabled checked the task");
+        match action {
+            Action::OpenSession => {
+                let sid = self.factory.selected_child_id().expect("action_disabled checked the selection").to_string();
+                self.close_factory();
+                self.navigate(crate::Route::Session(sid));
+            }
+            Action::OpenWorktree => {
+                let dir = task.directory.clone();
+                self.close_factory();
+                self.set_home_location(&dir);
+            }
+            Action::SendMessage => self.open_factory_send_prompt(),
+            Action::Interrupt => self.open_factory_interrupt_confirm(),
+        }
+    }
+
+    /// Ask for a message with a Prompt dialog, then send it through the same HTTP endpoint the
+    /// `send_message` control tool backs: `POST /api/session/{id}/prompt` with `resume=true`. The
+    /// text is whatever the person typed; no text is ever invented or taken from a tool result.
+    fn open_factory_send_prompt(&mut self) {
+        use crate::ui::dialog::{Body, Dialog, PromptDialog};
+        let sid = self.factory.selected_child_id().unwrap_or("").to_string();
+        let name = self.factory.selected_task().and_then(|t| t.agents.get(self.factory.selected_child)).map(|a| a.name.clone()).unwrap_or_else(|| sid.clone());
+        let mut d = Dialog::new(FACTORY_SEND_PURPOSE, Body::Prompt(PromptDialog::new(
+            "Send message to child",
+            "Message",
+            "",
+        )));
+        d.data = serde_json::json!({ "session": sid, "name": name });
+        self.open_dialog(d);
+    }
+
+    /// Confirm before stopping the selected child's current turn. This is the `interrupt_agent`
+    /// path: `POST /api/session/{id}/interrupt?resume=false` stops the turn without touching inbox.
+    fn open_factory_interrupt_confirm(&mut self) {
+        use crate::ui::dialog::{Body, Dialog};
+        let sid = self.factory.selected_child_id().unwrap_or("").to_string();
+        let name = self.factory.selected_task().and_then(|t| t.agents.get(self.factory.selected_child)).map(|a| a.name.clone()).unwrap_or_else(|| sid.clone());
+        let mut d = Dialog::new(FACTORY_INTERRUPT_PURPOSE, Body::Confirm {
+            title: "Interrupt child?".into(),
+            message: format!("Stop {name}'s current turn? Its inbox is left alone."),
+            confirm: false,
+        });
+        d.data = serde_json::json!({ "session": sid, "name": name });
+        self.open_dialog(d);
+    }
+
     /// The floor's own keys. Unmodified navigation, `r` to refresh, Enter to expand, Tab to switch
     /// the expanded detail's panel, Esc to collapse then leave. Modified keys fall through so
     /// global bindings keep working.
@@ -451,6 +595,23 @@ impl App {
                     Focus::Timeline => Focus::Detail,
                 };
                 self.factory.timeline_scroll = 0;
+            }
+            // F3 controls. They need an expanded detail (a selected child); every action is
+            // gated by `factory_action` on `on_this_machine()`, so a remote row cannot dispatch
+            // a control to the peer or navigate to a session/worktree that is not local.
+            "o" if self.factory.expanded => self.factory_action(Action::OpenSession),
+            "w" if self.factory.expanded => self.factory_action(Action::OpenWorktree),
+            "m" if self.factory.expanded => self.factory_action(Action::SendMessage),
+            "x" if self.factory.expanded => self.factory_action(Action::Interrupt),
+            // Move the child selection in the expanded detail's agent list.
+            "left" | "h" if self.factory.expanded => {
+                self.factory.selected_child = self.factory.selected_child.saturating_sub(1);
+            }
+            "right" | "l" if self.factory.expanded => {
+                let n = self.factory.selected_task().map(|t| t.agents.len()).unwrap_or(0);
+                if n > 0 {
+                    self.factory.selected_child = (self.factory.selected_child + 1).min(n - 1);
+                }
             }
             "r" => self.load_factory(),
             // Esc retains F1's return-to-prior-route when no detail is open; with one open it first
