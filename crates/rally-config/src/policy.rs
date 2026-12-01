@@ -179,11 +179,10 @@ pub fn decode_update_policy(text: &str) -> Option<UpdatePolicy> {
     }
 }
 
-/// Updater policy: `G/config.json`, the read-only `G/opencode.json[c]` fallbacks, then rally's own
-/// `G/rally.json[c]`; last decodable wins, so a rally file takes precedence. Default `notify`.
-/// Project-level values are ignored.
+/// Update policy: `G/config.json`, then rally's own `G/rally.json[c]`; last decodable wins.
+/// Default `notify`. Project-level values are ignored.
 pub fn read_update_policy(global_config: &Path) -> UpdatePolicy {
-    ["config.json", "opencode.json", "opencode.jsonc", "rally.json", "rally.jsonc"]
+    ["config.json", "rally.json", "rally.jsonc"]
         .iter()
         .filter_map(|n| std::fs::read_to_string(global_config.join(n)).ok())
         .filter_map(|t| decode_update_policy(&t))

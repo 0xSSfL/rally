@@ -82,13 +82,13 @@ fn loads_global_and_ancestor_configuration_across_the_project_boundary() {
         std::fs::create_dir_all(root.join(d)).unwrap();
         std::fs::create_dir_all(directory.join(d)).unwrap();
     }
-    tmp.write("opencode.json", r#"{"$schema":"outside"}"#);
-    tmp.write("global/opencode.json", r#"{"$schema":"global"}"#);
-    tmp.write("repo/opencode.json", r#"{"$schema":"root"}"#);
-    tmp.write("repo/packages/opencode.jsonc", r#"{"$schema":"parent"}"#);
-    tmp.write("repo/packages/app/opencode.json", r#"{"$schema":"directory"}"#);
-    tmp.write("repo/.opencode/opencode.json", r#"{"$schema":"root-dot"}"#);
-    tmp.write("repo/packages/app/.opencode/opencode.jsonc", r#"{"$schema":"directory-dot"}"#);
+    tmp.write("rally.json", r#"{"$schema":"outside"}"#);
+    tmp.write("global/rally.json", r#"{"$schema":"global"}"#);
+    tmp.write("repo/rally.json", r#"{"$schema":"root"}"#);
+    tmp.write("repo/packages/rally.jsonc", r#"{"$schema":"parent"}"#);
+    tmp.write("repo/packages/app/rally.json", r#"{"$schema":"directory"}"#);
+    tmp.write("repo/.opencode/rally.json", r#"{"$schema":"root-dot"}"#);
+    tmp.write("repo/packages/app/.opencode/rally.jsonc", r#"{"$schema":"directory-dot"}"#);
 
     let l = loader(&tmp, &directory, &global, Options::default());
     let (sources, entries) = block_on(l.entries()).unwrap();
@@ -117,9 +117,9 @@ fn loads_global_and_ancestor_configuration_across_the_project_boundary() {
 fn loads_json_then_jsonc_and_caches_nothing_itself() {
     let tmp = Tmp::new();
     let global = tmp.mkdir("global");
-    tmp.write("opencode.json", r#"{"$schema":"base","providers":{"base":{"name":"Base"}}}"#);
+    tmp.write("rally.json", r#"{"$schema":"base","providers":{"base":{"name":"Base"}}}"#);
     tmp.write(
-        "opencode.jsonc",
+        "rally.jsonc",
         "{\n  // Later files override scalar fields while retaining providers.\n  \"$schema\": \"last\",\n  \"providers\": { \"last\": { \"name\": \"Last\" } },\n}",
     );
     let l = loader(&tmp, tmp.path(), &global, Options::default());
@@ -127,15 +127,19 @@ fn loads_json_then_jsonc_and_caches_nothing_itself() {
     let docs: Vec<&Entry> = entries.iter().filter(|e| matches!(e, Entry::Document { .. }) && in_fixture(&tmp, e)).collect();
     assert_eq!(docs.len(), 2);
     assert_eq!(docs.iter().map(|d| schema_or_path(d)).collect::<Vec<_>>(), vec!["base", "last"]);
-    assert_eq!(docs[0].path().unwrap(), &tmp.path().join("opencode.json"));
+    assert_eq!(docs[0].path().unwrap(), &tmp.path().join("rally.json"));
     assert_eq!(fold::latest(&entries, |i| i.schema.as_ref()).map(String::as_str), Some("last"));
 }
 
 #[test]
-fn rally_config_is_primary_and_opencode_files_are_read_only_fallbacks() {
+fn opencode_config_files_are_never_read() {
     let tmp = Tmp::new();
     let global = tmp.mkdir("global");
+    // A sibling tool's config, in both extensions, on the project and in the global dir. Rally owns
+    // no part of it and must not read it: only `rally.json[c]` is a source.
     tmp.write("opencode.json", r#"{"$schema":"fallback","providers":{"only-fallback":{"name":"Fallback"}}}"#);
+    tmp.write("opencode.jsonc", r#"{"shell":"opencode-shell"}"#);
+    tmp.write("global/opencode.json", r#"{"shell":"opencode-global"}"#);
     tmp.write("rally.json", r#"{"$schema":"rally","providers":{"only-rally":{"name":"Rally"}}}"#);
     let l = loader(&tmp, tmp.path(), &global, Options::default());
     let (_, entries) = block_on(l.entries()).unwrap();
@@ -144,10 +148,11 @@ fn rally_config_is_primary_and_opencode_files_are_read_only_fallbacks() {
         .filter(|e| in_fixture(&tmp, e) && matches!(e, Entry::Document { .. }))
         .map(schema_or_path)
         .collect();
-    assert_eq!(docs, vec!["fallback", "rally"]);
+    assert_eq!(docs, vec!["rally"], "only rally's own file is a document");
     let providers = fold::providers(&entries);
-    assert!(providers.contains_key("only-fallback"), "opencode fallback stays readable");
+    assert!(!providers.contains_key("only-fallback"), "opencode's providers are not imported");
     assert!(providers.contains_key("only-rally"), "rally's own providers load");
+    assert_eq!(fold::shell(&entries), None, "opencode's shell setting is not read");
     assert_eq!(fold::latest(&entries, |i| i.schema.as_ref()).map(String::as_str), Some("rally"));
 }
 
@@ -174,7 +179,7 @@ fn substitutes_environment_variables_and_relative_file_contents() {
     }
     tmp.write("token.txt", "file\n\"token\"\n");
     tmp.write(
-        "opencode.jsonc",
+        "rally.jsonc",
         &format!(
             r#"{{
   // Ignored reference: {{file:.}}
@@ -213,7 +218,7 @@ fn substitutes_environment_variables_and_relative_file_contents() {
 fn missing_file_reference_substitutes_empty() {
     let tmp = Tmp::new();
     let global = tmp.path().join("global");
-    tmp.write("opencode.json", r#"{"username":"{file:nope.txt}","shell":"kept"}"#);
+    tmp.write("rally.json", r#"{"username":"{file:nope.txt}","shell":"kept"}"#);
     let l = loader(&tmp, tmp.path(), &global, Options::default());
     let (_, entries) = block_on(l.entries()).unwrap();
     let info = entries.iter().filter(|e| in_fixture(&tmp, e)).find_map(Entry::info).unwrap();
@@ -225,8 +230,8 @@ fn does_not_load_legacy_config_json_and_ignores_invalid_files() {
     let tmp = Tmp::new();
     let global = tmp.path().join("global");
     tmp.write("config.json", r#"{"$schema":"legacy"}"#);
-    tmp.write("opencode.json", r#"{"$schema":"base"}"#);
-    tmp.write("opencode.jsonc", "{ invalid");
+    tmp.write("rally.json", r#"{"$schema":"base"}"#);
+    tmp.write("rally.jsonc", "{ invalid");
     let l = loader(&tmp, tmp.path(), &global, Options::default());
     let (sources, entries) = block_on(l.entries()).unwrap();
     let docs: Vec<String> =
@@ -235,7 +240,7 @@ fn does_not_load_legacy_config_json_and_ignores_invalid_files() {
     assert!(plan(&sources).contains(&WatchTarget::Entries {
         path: tmp.path().to_path_buf(),
         kind: rally_config::discovery::EntriesKind::Entries,
-        names: vec![".agents", ".claude", ".opencode", "opencode.json", "opencode.jsonc", "rally.json", "rally.jsonc"]
+        names: vec![".agents", ".claude", ".opencode", "rally.json", "rally.jsonc"]
             .into_iter()
             .map(String::from)
             .collect(),
@@ -247,7 +252,7 @@ fn explicit_file_ranks_below_project_files_and_content_is_highest() {
     let tmp = Tmp::new();
     let global = tmp.path().join("global");
     let project = tmp.mkdir("project");
-    tmp.write("project/opencode.json", r#"{"shell":"project"}"#);
+    tmp.write("project/rally.json", r#"{"shell":"project"}"#);
     let explicit = tmp.write("custom/explicit.json", r#"{"shell":"explicit","username":"explicit"}"#);
     let options = Options {
         file: Some(explicit.to_string_lossy().to_string()),
@@ -267,8 +272,8 @@ fn explicit_file_ranks_below_project_files_and_content_is_highest() {
 fn project_false_skips_the_walk_and_global_false_skips_global() {
     let tmp = Tmp::new();
     let global = tmp.mkdir("global");
-    tmp.write("global/opencode.json", r#"{"shell":"global"}"#);
-    tmp.write("opencode.json", r#"{"shell":"project"}"#);
+    tmp.write("global/rally.json", r#"{"shell":"global"}"#);
+    tmp.write("rally.json", r#"{"shell":"project"}"#);
     let l = loader(&tmp, tmp.path(), &global, Options { project: Some(false), ..Default::default() });
     let (sources, entries) = block_on(l.entries()).unwrap();
     assert!(sources.direct.is_empty());
@@ -330,7 +335,7 @@ fn treats_unreadable_discovery_roots_as_absent() {
     let locked = tmp.mkdir("locked");
     std::fs::create_dir_all(locked.join("agents")).unwrap();
     std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(project.join("opencode.json"), r#"{"shell":"project"}"#).unwrap();
+    std::fs::write(project.join("rally.json"), r#"{"shell":"project"}"#).unwrap();
     std::os::unix::fs::symlink(locked.join("agents"), home.join(".agents")).unwrap();
     std::os::unix::fs::symlink(locked.join("agents"), project.join(".opencode")).unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -381,19 +386,19 @@ fn managed_integration_use_withholds_integration_documents_but_keeps_their_polic
         entries.into_iter().find(|e| e.integration().is_some()).unwrap()
     };
     // A deny on the organization's account withholds everything but the policies.
-    tmp.write("system/opencode.json", &policy("opencode#org_1").to_string());
+    tmp.write("system/rally.json", &policy("opencode#org_1").to_string());
     let withheld = load(Some("org_1"));
     let info = withheld.info().unwrap();
     assert!(info.providers.is_none());
     assert_eq!(info.policies.as_ref().map(Vec::len), Some(1));
     assert!(load(Some("org_2")).info().unwrap().providers.is_some());
     // A bare id matches only connectionless use.
-    tmp.write("system/opencode.json", &policy("opencode").to_string());
+    tmp.write("system/rally.json", &policy("opencode").to_string());
     assert!(load(Some("org_1")).info().unwrap().providers.is_some());
     assert!(load(None).info().unwrap().providers.is_none());
     // A project file cannot withhold it.
-    tmp.write("system/opencode.json", "{}");
-    tmp.write("project/opencode.json", &policy("*").to_string());
+    tmp.write("system/rally.json", "{}");
+    tmp.write("project/rally.json", &policy("*").to_string());
     assert!(load(Some("org_1")).info().unwrap().providers.is_some());
 }
 
@@ -408,11 +413,11 @@ fn loads_system_configuration_at_highest_priority() {
     let project = tmp.mkdir("project");
     let tool = |effect: &str| json!({ "action": "tool.use", "resource": "shell:*", "effect": effect });
     tmp.write(
-        "system/opencode.json",
+        "system/rally.json",
         &json!({ "shell": "system", "username": "system-user", "experimental": { "policies": [tool("deny")] } }).to_string(),
     );
-    tmp.write("global/opencode.json", r#"{"shell":"global"}"#);
-    tmp.write("project/opencode.json", &json!({ "shell": "project", "experimental": { "policies": [tool("allow")] } }).to_string());
+    tmp.write("global/rally.json", r#"{"shell":"global"}"#);
+    tmp.write("project/rally.json", &json!({ "shell": "project", "experimental": { "policies": [tool("allow")] } }).to_string());
     let l = loader(&tmp, &project, &global, Options { system: System::Path(system.clone()), ..Default::default() });
     let (sources, entries) = block_on(l.entries()).unwrap();
     let shells: Vec<&str> = entries.iter().filter_map(Entry::info).filter_map(|i| i.shell.as_deref()).collect();
@@ -500,7 +505,7 @@ fn watch_sources() -> (PathBuf, PathBuf, Sources) {
         preferences: None,
         global: None,
         explicit: None,
-        direct: vec![project.join("opencode.json"), project.join("opencode.jsonc")],
+        direct: vec![project.join("rally.json"), project.join("rally.jsonc")],
         project: vec![ProjectRoot { path: root.clone(), present: false }],
         claude: vec![project.join(".claude")],
         agents: vec![project.join(".agents")],
@@ -514,7 +519,7 @@ fn watch_plan_groups_missing_candidates_and_keeps_parent_watches() {
     let missing = plan(&sources);
     assert_eq!(
         serde_json::to_value(&missing).unwrap(),
-        json!([{ "path": project, "type": "entries", "names": [".agents", ".claude", ".opencode", "opencode.json", "opencode.jsonc"] }])
+        json!([{ "path": project, "type": "entries", "names": [".agents", ".claude", ".opencode", "rally.json", "rally.jsonc"] }])
     );
     let present = plan(&Sources { project: vec![ProjectRoot { path: root.clone(), present: true }], ..sources.clone() });
     let ignore = json!(["node_modules", ".git", ".venv", "venv", "__pycache__", "**/{node_modules,.git,.venv,venv,__pycache__}/**"]);
@@ -534,7 +539,7 @@ fn watch_plan_groups_missing_candidates_and_keeps_parent_watches() {
         json!([
             { "path": system, "type": "directory", "ignore": ignore },
             { "path": root, "type": "directory", "ignore": ignore },
-            { "path": project, "type": "entries", "names": [".agents", ".claude", ".opencode", "opencode.json", "opencode.jsonc", "system-opencode"] },
+            { "path": project, "type": "entries", "names": [".agents", ".claude", ".opencode", "rally.json", "rally.jsonc", "system-opencode"] },
         ])
     );
 }
@@ -824,7 +829,7 @@ fn plugin_directory_discovery_and_operations() {
     tmp.mkdir("root/plugins/a-dir");
     tmp.write("root/plugins/c.js", "");
     let file_plugin = tmp.write("files/plugin.ts", "");
-    let doc_path = tmp.write("project/opencode.json", "{}");
+    let doc_path = tmp.write("project/rally.json", "{}");
     let entries = vec![
         Entry::Directory { path: root.clone() },
         Entry::Document {

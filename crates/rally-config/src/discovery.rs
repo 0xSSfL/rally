@@ -5,15 +5,13 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
-/// Config file names, primary first. Rally owns `rally.json`; the upstream `opencode.json` /
-/// `opencode.jsonc` names are kept as read-only compatibility fallbacks so existing
-/// upstream-format configs can still be loaded. Rally never writes to those fallback files.
-pub const NAMES: [&str; 4] = ["rally.json", "rally.jsonc", "opencode.json", "opencode.jsonc"];
+/// Config file names, primary first. Rally owns `rally.json` and reads no other tool's config
+/// file: the upstream `opencode.json` / `opencode.jsonc` names are deliberately not discovered.
+pub const NAMES: [&str; 2] = ["rally.json", "rally.jsonc"];
 
-/// Document load order: lowest priority first (the folds let the last document win). This is
-/// the reverse of [`NAMES`] within each family so a rally file always outranks an opencode one,
-/// while `.jsonc` still outranks `.json` as upstream does.
-pub const LOAD_ORDER: [&str; 4] = ["opencode.json", "opencode.jsonc", "rally.json", "rally.jsonc"];
+/// Document load order: lowest priority first (the folds let the last document win). The reverse
+/// of [`NAMES`] within the family, so `.jsonc` outranks `.json` as upstream does.
+pub const LOAD_ORDER: [&str; 2] = ["rally.json", "rally.jsonc"];
 
 /// The one config file rally writes to. Never write to the opencode compatibility fallbacks.
 pub const WRITE_NAME: &str = "rally.json";
