@@ -51,10 +51,14 @@ so `ctrl+d` / `ctrl+u` were consumed and did nothing.
 
 ## Motions, as they now stand
 
-`h j k l` · `0` `$` · `w` `b` · `gg` `G` · `v` `V` · `y` · `/` `n` · `pageup` `pagedown` ·
+`h j k l` · `0` `$` · `w` `b` · `gg` `G` · `v` `V` · `y` · `/` `n` `N` · `pageup` `pagedown` ·
 `ctrl+d` `ctrl+u` `ctrl+f` `ctrl+b`, with counts on the motions.
 
-**Not present (deliberately, not silently missing):** `e`, `^`, `{`, `}`, `N`.
+**Not present:** `e`, `^`, `{`, `}` — left out on purpose after the user said they don't use them.
+
+`N` (backwards search) already worked: `n` routes through `copy_search(&q, !s.shift)`, so shift-`n`
+reverses the direction. An earlier draft of the PR description wrongly listed it as missing; it was
+never broken.
 
 ## Files changed
 
