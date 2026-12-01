@@ -553,6 +553,38 @@ impl ToolHost for CoreHost {
         Err(expires_text)
     }
 
+    // A team is the expensive path: the second child onward is refused unless triage says the task
+    // warrants helpers. Every failure here is `Ok(())` — this guard only adds refusals, and a spawn
+    // that used to work must not break because a message could not be read.
+    async fn subagent_team_allowed(&self, session_id: &str, _active: u64) -> Result<(), String> {
+        if !self.triage_enabled() {
+            return Ok(());
+        }
+        let Some(root) = self.root_session(session_id).await else { return Ok(()) };
+        let Ok(messages) = self.app.db.session_messages(&root) else { return Ok(()) };
+        let Some(text) = last_user_task(&messages) else { return Ok(()) };
+        team_verdict(crate::triage::triage(&text))
+    }
+
+    // The ladder is a hint the Lead reads before choosing: any missing piece of information (no
+    // session model, no location, no catalog, no config) yields no lines rather than a failed spawn.
+    async fn subagent_ladder(&self, session_id: &str, model: &str) -> Result<Vec<String>, String> {
+        let Some(key) = self.location.as_deref() else { return Ok(Vec::new()) };
+        let Some(catalog) = self.app.plugins.catalog(key) else { return Ok(Vec::new()) };
+        let Some(entries) = self.app.plugins.entries(key) else { return Ok(Vec::new()) };
+        // The session's own model is what bounds the offer; a session that has not resolved one yet
+        // offers nothing. `model` is the parent id the caller asked about (`"providerID/modelID"`).
+        let Ok(session) = self.app.sessions.get(session_id) else { return Ok(Vec::new()) };
+        if session.model.is_none() {
+            return Ok(Vec::new());
+        }
+        let allowlist = rally_config::fold::subagent_models(&entries).unwrap_or_default();
+        let override_rungs = rally_config::fold::subagent_ladders(&entries).and_then(|ladders| ladders.get(model));
+        // No reliable per-session reasoning-effort accessor exists yet: pass `None` rather than guess one.
+        let ladder = crate::ladder::ladder(catalog.models(), model, None, allowlist, override_rungs.map(Vec::as_slice));
+        Ok(ladder_lines(&ladder.rungs))
+    }
+
     async fn worktree_parent(&self, _project_id: &str) -> Option<String> {
         let session = self.location.as_deref()?;
         let entries = self.app.plugins.entries(session)?;
@@ -724,6 +756,65 @@ impl CoreHost {
         let Some(entries) = self.app.plugins.entries(key) else { return false };
         rally_config::fold::subagent_claim_enforce(&entries)
     }
+
+    /// `experimental.subagent_triage` of this host's location, defaulting on (like the fold). A missing
+    /// location or config falls back to `false`, so the guard never fires without information.
+    fn triage_enabled(&self) -> bool {
+        let Some(key) = self.location.as_deref() else { return false };
+        let Some(entries) = self.app.plugins.entries(key) else { return false };
+        rally_config::fold::subagent_triage(&entries)
+    }
+}
+
+/// Text prefixes the harness injects (subagent notices, task records, reminders); they describe the
+/// conversation rather than the user's request, so triage must not read them as the task.
+const INJECTED: [&str; 3] = ["<subagent", "<task", "<system-reminder"];
+
+/// The user's own request: the last `user` message without attachments, skipping injected text.
+/// Injected notices are `synthetic`/`system` messages, and a user message that changed files or
+/// agents now is not the original request, so both are passed over.
+pub(crate) fn last_user_task(messages: &[(i64, rally_schema::Message)]) -> Option<String> {
+    messages.iter().rev().find_map(|(_, message)| match message {
+        rally_schema::Message::User { text, files, agents, .. } => {
+            let plain = files.as_ref().is_none_or(|f| f.is_empty()) && agents.as_ref().is_none_or(|a| a.is_empty());
+            let text = text.trim();
+            (plain && !text.is_empty() && !INJECTED.iter().any(|p| text.starts_with(p))).then(|| text.to_string())
+        }
+        _ => None,
+    })
+}
+
+/// Whether a spawn of this task would warrant a team: only [`Shape::Solo`] is refused, so the
+/// error names the triage reason — the Lead can then spawn solo or rephrase, never argue with it.
+pub(crate) fn team_verdict(verdict: crate::triage::Triage) -> Result<(), String> {
+    match verdict.shape {
+        crate::triage::Shape::Team => Ok(()),
+        crate::triage::Shape::Solo => Err(format!("TEAM_NOT_JUSTIFIED: {}", verdict.reason)),
+    }
+}
+
+/// One line per ladder rung for a spawn brief: `"<model> — $<in>/$<out> per M tok — <kind>"`.
+///
+/// Prices are trimmed to at most two decimals (`1.5`, `0`, `0.28`), and the kind is the rung label
+/// lowercased, so the Lead reads a price and a purpose without parsing the enum.
+fn ladder_lines(rungs: &[crate::ladder::LadderRung]) -> Vec<String> {
+    rungs.iter()
+        .map(|rung| {
+            let kind = match rung.rung {
+                crate::ladder::Rung::Lookup => "lookup",
+                crate::ladder::Rung::Bounded => "bounded",
+                crate::ladder::Rung::Focused => "focused",
+            };
+            format!("{} — ${}/{} per M tok — {kind}", rung.model, price(rung.input), price(rung.output))
+        })
+        .collect()
+}
+
+/// A USD-per-million-tokens price, at most two decimals and no trailing zeros (`3.00` → `3`, `0.50` → `0.5`).
+fn price(value: f64) -> String {
+    let text = format!("{value:.2}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text.is_empty() || text == "-0" { "0".to_string() } else { text.to_string() }
 }
 
 /// A catalog model as the `opencode_models` tool lists it.
@@ -738,5 +829,89 @@ fn model_summary(model: &rally_ai::catalog::ModelInfo) -> ModelSummary {
         cost: serde_json::to_value(&model.cost).unwrap_or(Value::Array(vec![])),
         status: serde_json::to_value(model.status).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "active".into()),
         input: model.capabilities.input.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The config path (`triage_enabled` → `fold::subagent_triage`) needs a real location, so the
+    /// decision itself is what these cover; the guard's early `Ok(())` paths are visible above.
+    #[test]
+    fn solo_verdict_refuses_with_reason() {
+        let verdict = crate::triage::triage("fix this typo in the README");
+        let err = team_verdict(verdict).expect_err("solo verdict must refuse");
+        assert!(err.starts_with("TEAM_NOT_JUSTIFIED:"), "error: {err}");
+        assert!(err.contains("mechanical"), "error: {err}");
+    }
+
+    #[test]
+    fn team_verdict_allows() {
+        let verdict = crate::triage::triage("add rate limiting to every API endpoint and update the docs");
+        assert_eq!(team_verdict(verdict), Ok(()));
+    }
+
+    /// The brief's rung lines: price trimmed to at most two decimals, the kind lowercased.
+    #[test]
+    fn ladder_lines_are_priced_and_lowercased() {
+        use crate::ladder::{LadderRung, Rung};
+        let rungs = vec![
+            LadderRung { model: "p1/tiny".into(), input: 0.15, output: 0.6, rung: Rung::Lookup },
+            LadderRung { model: "p1/mid".into(), input: 3.0, output: 12.5, rung: Rung::Bounded },
+            LadderRung { model: "p1/big#low".into(), input: 0.0, output: 1.0, rung: Rung::Focused },
+        ];
+        assert_eq!(
+            ladder_lines(&rungs),
+            vec![
+                "p1/tiny — $0.15/0.6 per M tok — lookup",
+                "p1/mid — $3/12.5 per M tok — bounded",
+                "p1/big#low — $0/1 per M tok — focused",
+            ]
+        );
+        assert!(ladder_lines(&[]).is_empty());
+        assert_eq!(price(0.284), "0.28", "rounded to two decimals");
+        assert_eq!(price(-0.001), "0", "never a negative zero");
+    }
+
+    #[test]
+    fn unclear_verdict_refuses() {
+        let err = team_verdict(crate::triage::triage("make it better")).expect_err("unclear task must refuse");
+        assert!(err.contains("unclear"), "error: {err}");
+    }
+
+    #[test]
+    fn last_user_task_skips_injected_and_unreadable_messages() {
+        fn user(id: &str, text: &str) -> (i64, rally_schema::Message) {
+            (
+                0,
+                rally_schema::Message::User {
+                    id: id.into(),
+                    metadata: None,
+                    time: rally_schema::message::Created { created: 0 },
+                    text: text.into(),
+                    files: None,
+                    agents: None,
+                    skills: None,
+                },
+            )
+        }
+        let messages = vec![
+            user("u1", "add rate limiting to every API endpoint and update the docs"),
+            user("u2", "  <system-reminder>budget</system-reminder>  "),
+            (0, rally_schema::Message::Synthetic {
+                id: "i1".into(),
+                metadata: None,
+                time: rally_schema::message::Created { created: 0 },
+                text: "<subagent>done</subagent>".into(),
+                description: None,
+            }),
+        ];
+        assert_eq!(
+            last_user_task(&messages).as_deref(),
+            Some("add rate limiting to every API endpoint and update the docs")
+        );
+        assert_eq!(last_user_task(&[]), None);
+        assert_eq!(last_user_task(&messages[1..]), None, "an injected reminder is not the task");
     }
 }

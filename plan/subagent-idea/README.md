@@ -41,10 +41,13 @@ worktree is a bug.
 | D0 — the `write` lock gap | **landed** — `docs/phases/59-write-takes-the-transaction-lock.md` |
 | A — fork seed + `Backend` seam | **landed** — `docs/phases/65-a-forked-subagent-is-seeded-with-its-parents-turns.md` |
 | B — names, ceiling, lineage | **landed** — `docs/phases/66-a-subagent-has-a-name-a-ceiling-and-a-lineage.md` |
-| C — control tools | not started |
-| D — one worktree per task + `.rally/team.md` | not started |
+| C — control tools | **landed** — `docs/phases/72-phase-c-control-tools.md` |
+| D — one worktree per task + `.rally/team.md` | **landed** — `docs/phases/74-phase-d-one-worktree-per-task.md` |
 | E — CAS board as tools | not started (build last, likely never) |
 | A′ — optional seed reduction | not started, only if A's duplication hurts |
+| F1 — triage + team guard | in flight — `feat/subagent-triage` |
+| F2 — staffing + allowlist | implemented — `feat/subagent-triage` |
+| F3 — reviewer loop | in flight — `feat/subagent-triage` |
 
 Two placements moved during implementation, and one step did not land; the phase text below
 records each:
@@ -65,7 +68,7 @@ records each:
 
 | File | What it is |
 |---|---|
-| [`subagent-teams.md`](subagent-teams.md) | the proposal: the Lead's `/goal` loop (§1), D0 (`write` lock gap), A (fork seed + `Backend` seam), B (names/ceiling/authority), C (control tools), D (one worktree per task + `.rally/team.md`), E (CAS board, likely never) |
+| [`subagent-teams.md`](subagent-teams.md) | the proposal: the Lead's `/goal` loop (§1), D0 (`write` lock gap), A (fork seed + `Backend` seam), B (names/ceiling/authority), C (control tools), D (one worktree per task + `.rally/team.md`), E (CAS board, likely never), F (triage, staffing, reviewer) |
 | [`example-walkthrough.md`](example-walkthrough.md) | one worked session with the plan implemented, including the verifier that closes the loop |
 
 ## The one-paragraph version
@@ -78,6 +81,8 @@ come back as completion notices, coordination happens through file claims, and t
 picture is `.rally/team.md` inside the task worktree.
 
 **What the plan adds:** names and a ceiling (B), control tools (C), one worktree per task with
-claims and the state file (D), plus the `write` lock fix (D0) and the fork seed (A).
-**What it does not add:** a second loop engine, peer messaging, per-agent worktrees, or a
-delegation-backend registry.
+claims and the state file (D), plus the `write` lock fix (D0) and the fork seed (A). Phase F adds
+the decision to form a team at all (F1), a model ladder the Lead chooses from (F2), and a
+reviewer that closes the `/goal` loop (F3).
+**What it does not add:** a second loop engine, peer messaging, per-agent worktrees, a
+delegation-backend registry, or a cost-optimising router.

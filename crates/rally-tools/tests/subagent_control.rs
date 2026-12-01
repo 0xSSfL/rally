@@ -201,7 +201,7 @@ async fn send_message_resolves_a_name_and_refuses_a_non_descendant() {
     let host = Arc::new(ControlHost::tree());
     let ctx = context(host.clone(), "ses_root", CancellationToken::new());
     let ok = SendMessageTool.execute(json!({"target": "bravo", "text": "ship it"}), ctx.clone()).await.unwrap();
-    assert_eq!(output(&ok), json!({"status": "sent", "sessionID": "ses_b"}));
+    assert_eq!(output(&ok), json!({"status": "sent", "sessionID": "ses_b", "delivery": "resumed"}));
     assert_eq!(host.prompts.lock().as_slice(), &[("ses_b".into(), "ship it".into(), Some(true))]);
     let err = SendMessageTool.execute(json!({"target": "ses_other", "text": "hi"}), ctx.clone()).await.unwrap_err();
     assert!(err.message.contains("ses_other"), "the error names the target: {}", err.message);
@@ -209,6 +209,41 @@ async fn send_message_resolves_a_name_and_refuses_a_non_descendant() {
     // The caller itself is not its own descendant either.
     let err = SendMessageTool.execute(json!({"target": "ses_root", "text": "hi"}), ctx).await.unwrap_err();
     assert!(err.message.contains("ses_root"), "{}", err.message);
+}
+
+/// A child that has finished has no run to steer: the message must start one (`resume = true`), and
+/// the result says so. A running child is steered: no wake, and the result says `steered`.
+#[tokio::test]
+async fn send_message_resumes_a_finished_child_and_steers_a_running_one() {
+    let host = Arc::new(ControlHost::tree());
+    let ctx = context(host.clone(), "ses_root", CancellationToken::new());
+
+    // Finished (idle) descendant: resumed, with the wake that starts its run.
+    let resumed = SendMessageTool.execute(json!({"target": "alpha", "text": "reviewer blocked: fix it"}), ctx.clone())
+        .await
+        .unwrap();
+    assert_eq!(output(&resumed), json!({"status": "sent", "sessionID": "ses_a", "delivery": "resumed"}));
+    assert_eq!(
+        host.prompts.lock().last().cloned(),
+        Some(("ses_a".into(), "reviewer blocked: fix it".into(), Some(true))),
+        "a finished child is prompted with resume = true"
+    );
+
+    // The same descendant while running: steered, without a second wake.
+    host.running.lock().push("ses_a".into());
+    let steered = SendMessageTool.execute(json!({"target": "alpha", "text": "also cover src/b.rs"}), ctx.clone())
+        .await
+        .unwrap();
+    assert_eq!(output(&steered), json!({"status": "sent", "sessionID": "ses_a", "delivery": "steered"}));
+    assert_eq!(
+        host.prompts.lock().last().cloned(),
+        Some(("ses_a".into(), "also cover src/b.rs".into(), None)),
+        "a running child is steered: no resume flag"
+    );
+
+    // A grandchild is reached the same way: resumed while idle.
+    let nested = SendMessageTool.execute(json!({"target": "nested", "text": "status?"}), ctx).await.unwrap();
+    assert_eq!(output(&nested), json!({"status": "sent", "sessionID": "ses_a1", "delivery": "resumed"}));
 }
 
 #[tokio::test]

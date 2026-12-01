@@ -133,6 +133,12 @@ pub struct ToolConfig {
     pub subagent_depth: Option<u64>,
     /// experimental.subagent_max_active.
     pub subagent_max_active: Option<u64>,
+    /// `experimental.subagent_triage`: when true, a second-or-later child of a task is only spawned
+    /// when the host's triage says the task warrants a team (`None`/`false` → the guard is off).
+    pub subagent_triage: bool,
+    /// `experimental.subagent_models`: the hard bound on the models a subagent may be spawned on
+    /// (`None`/empty → any model; `"p/"` allows every `p/*`).
+    pub subagent_models: Option<Vec<String>>,
     /// `shell` config.
     pub shell: Option<String>,
     /// `media.image.*`.
@@ -151,6 +157,8 @@ impl Default for ToolConfig {
             formatter: crate::formatter::FormatterConfig::Disabled,
             subagent_depth: None,
             subagent_max_active: None,
+            subagent_triage: true,
+            subagent_models: None,
             shell: None,
             image: ImageLimits::default(),
             image_model: None,
