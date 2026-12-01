@@ -561,6 +561,23 @@ pub trait ToolHost: Send + Sync {
         Ok(true)
     }
 
+    /// Whether a **team** spawn is justified for the caller's current task. The guard is about teams,
+    /// not delegation: a first child is always allowed, and only a second-or-later child of the same
+    /// task can be refused. `active` is the live size of the caller's tree, counted the way the
+    /// `subagent_max_active` ceiling does.
+    ///
+    /// The default allows everything, so every existing host keeps working; `CoreHost` applies triage.
+    async fn subagent_team_allowed(&self, _session_id: &str, _active: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Cheaper models legal for `model`, cheapest first, as one short line per rung for a spawn brief
+    /// (`"provider/model — $x/$y per M tok — suits <kind>"`). Empty when the host cannot offer any, which
+    /// leaves today's brief unchanged. A hint, never an override: the Lead still chooses.
+    async fn subagent_ladder(&self, _session_id: &str, _model: &str) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
     /// Subscribe to the host's session event bus. `wait_agent` listens for
     /// `session.inbox.delivered` events on the caller's session; a host with no bus
     /// reports the capability unavailable and the tool returns a benign timeout.

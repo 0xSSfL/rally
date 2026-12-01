@@ -25,6 +25,8 @@ pub fn description(subagents: Option<&[crate::tool::SubagentSummary]>) -> String
             agent.description.unwrap_or_else(|| "This subagent should only be called when explicitly requested.".into())
         ));
     }
+    lines.push(String::new());
+    lines.push("A `reviewer` child is staffed from a model in a different provider when one is available, else the strongest allowed model; it never reviews work on the model that wrote it.".into());
     lines.join("\n")
 }
 
@@ -51,6 +53,18 @@ pub fn parse_model(input: &str) -> Option<ModelRef> {
         return None;
     }
     Some(ModelRef { id: id.into(), provider_id: provider.into(), variant: variant.map(String::from) })
+}
+
+/// Whether `model` (`"providerID/modelID"`, `#variant` ignored) is allowed by an allowlist.
+///
+/// An entry ending in `/` is a provider prefix and allows every model of that provider (`"p/"` allows
+/// `"p/anything"`); any other entry must equal the model exactly. The caller handles an empty list.
+pub(crate) fn model_allowed(model: &str, allowed: &[String]) -> bool {
+    let model = model.split('#').next().unwrap_or(model);
+    allowed.iter().any(|entry| match entry.strip_suffix('/') {
+        Some(provider) => model.split_once('/').is_some_and(|(p, _)| p == provider),
+        None => entry == model,
+    })
 }
 
 /// How a new child is seeded (`context` in the schema).
@@ -89,6 +103,9 @@ struct Input {
     #[serde(default)]
     workspace: Workspace,
     task: Option<String>,
+    /// The user's override of the triage guard: set only when the user explicitly asked for a team.
+    #[serde(rename = "forceTeam", default)]
+    force_team: Option<bool>,
 }
 
 /// A valid task slug: lowercase letter, up to 39 lowercase letters, digits or dashes.
@@ -382,6 +399,25 @@ fn common_worktree_git_dir(dot_git: &std::path::Path) -> Option<std::path::PathB
 /// The line appended to every spawn brief so children know where the shared plan lives.
 pub const TEAM_BRIEF_LINE: &str = "the plan is `.rally/team.md`, committed on the task branch; append to your section and commit it with your work, do not rewrite another agent's.";
 
+/// What opens the model ladder block of a new child's brief: the offer is a hint the Lead weighs,
+/// never a rule it must obey.
+pub const LADDER_BRIEF_INTRO: &str =
+    "Legal cheaper models for a helper (cheapest first; a hint, not a rule — choose the cheapest that can do the job, never above your own model's price):";
+
+/// The model ladder block for a new child's brief, one bullet per rung, or `None` when the host
+/// offered nothing — in which case the brief is exactly what it was before.
+fn ladder_note(ladder: &[String]) -> Option<String> {
+    if ladder.is_empty() {
+        return None;
+    }
+    let mut out = format!("\n\n{LADDER_BRIEF_INTRO}");
+    for line in ladder {
+        out.push_str("\n- ");
+        out.push_str(line);
+    }
+    Some(out)
+}
+
 /// The `name` pattern (`^[a-z][a-z0-9_-]{0,31}$`): a lowercase letter, then up to 31 more of
 /// lowercase letters, digits, `_` and `-`. Pure so the rule is testable without a host.
 fn valid_name(s: &str) -> bool {
@@ -554,6 +590,17 @@ impl SubagentTool {
                 ),
             }));
         };
+        // The allowlist is checked before the variant checks: a model outside `experimental.subagent_models`
+        // is refused whatever its variant, so the user hears the bound, not a variant mismatch.
+        if let Some(allowed) = &ctx.config.subagent_models
+            && !allowed.is_empty()
+            && !model_allowed(&format!("{}/{}", reference.provider_id, reference.id), allowed)
+        {
+            return Err(ToolError::new(format!(
+                "MODEL_ROUTE_NOT_ALLOWED: \"{}/{}\" is not in experimental.subagent_models. Allowed: {}.",
+                reference.provider_id, reference.id, allowed.join(", ")
+            )));
+        }
         if let Some(variant) = &reference.variant {
             if !model.variants.iter().any(|v| v == variant) {
                 return Err(ToolError::new(if model.variants.is_empty() {
@@ -665,6 +712,13 @@ impl Tool for SubagentTool {
                     "Subagent limit reached ({active} active of {limit}). Wait for a child to finish, or raise \"experimental.subagent_max_active\"."
                 )));
             }
+            // A team is the expensive path: a second-or-later child of a task is only spawned when triage
+            // says the task warrants helpers. A first child is never refused, and the guard is off when
+            // `experimental.subagent_triage` is false. `forceTeam` is the user's override and the only way
+            // past the guard; it never raises the ceiling above.
+            if active > 0 && ctx.config.subagent_triage && !input.force_team.unwrap_or(false) {
+                host.subagent_team_allowed(&ctx.session_id, active).await.map_err(ToolError::new)?;
+            }
         }
         // A new child's name is claimed here, before it exists: a taken name suffixes rather than fails.
         let name = match existing.is_none() {
@@ -721,6 +775,20 @@ impl Tool for SubagentTool {
             Some(note) => format!("{}{}", input.prompt, note),
             None => input.prompt.clone(),
         };
+        // A new child is told the cheaper models it may be staffed with. The ladder is a hint from the
+        // host, never an override: a host that errors or offers nothing leaves the brief byte-for-byte
+        // as it was, and a follow-up child already holds its own history and is not re-briefed.
+        let ladder = match (&existing, &model) {
+            (None, Some(m)) => host
+                .subagent_ladder(&ctx.session_id, &format!("{}/{}", m.provider_id, m.id))
+                .await
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let prompt_with_team = match ladder_note(&ladder) {
+            Some(note) => format!("{prompt_with_team}{note}"),
+            None => prompt_with_team,
+        };
         let prompt_ref = prompt_with_team.as_str();
         let dispatch = Dispatch {
             parent_session_id: &ctx.session_id,
@@ -776,9 +844,12 @@ impl Tool for SubagentTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::{AgentSummary, PermissionError, PermissionRequest, SessionSummary};
     use crate::tool::SubagentSummary;
     use crate::tools::subagent_backend;
+    use async_trait::async_trait;
     use rally_schema::Message;
+    use std::sync::Arc;
     use rally_schema::message::{AssistantContent, CompactionReason, CompactionStatus, ToolState};
     use rally_schema::types::FinishReason;
 
@@ -792,6 +863,28 @@ mod tests {
         assert!(parse_model("a/#v").is_none());
     }
 
+    /// A provider prefix allows every model of that provider; anything else must match exactly; the
+    /// `#variant` suffix never decides the match.
+    #[test]
+    fn model_allowed_rules() {
+        let allowed = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // `"p/"` is the whole provider, with or without a variant.
+        assert!(model_allowed("p/x", &allowed(&["p/"])));
+        assert!(model_allowed("p/x#low", &allowed(&["p/"])));
+        assert!(!model_allowed("q/x", &allowed(&["p/"])));
+        // An exact entry allows that model only.
+        assert!(model_allowed("p/x", &allowed(&["p/x"])));
+        assert!(model_allowed("p/x#low", &allowed(&["p/x"])));
+        assert!(!model_allowed("p/y", &allowed(&["p/x"])));
+        // An exact entry never reaches across providers.
+        assert!(!model_allowed("q/x", &allowed(&["p/x"])));
+        assert!(!model_allowed("q/xaide", &allowed(&["q/x"])));
+        // Several entries: any one match is enough.
+        assert!(model_allowed("q/y", &allowed(&["p/", "q/y"])));
+        // An empty list allows nothing; the caller is the one that skips the check.
+        assert!(!model_allowed("p/x", &allowed(&[])));
+    }
+
     #[test]
     fn hook_description() {
         let list = vec![
@@ -800,9 +893,12 @@ mod tests {
         ];
         assert_eq!(
             description(Some(&list)),
-            format!("{DESCRIPTION}\n\nAvailable subagents:\n- explore: This subagent should only be called when explicitly requested.\n- review: Reviews code")
+            format!("{DESCRIPTION}\n\nAvailable subagents:\n- explore: This subagent should only be called when explicitly requested.\n- review: Reviews code\n\nA `reviewer` child is staffed from a model in a different provider when one is available, else the strongest allowed model; it never reviews work on the model that wrote it.")
         );
         assert_eq!(description(Some(&[])), DESCRIPTION);
+        // The staffing rule rides with the list; it is an instruction, never model selection here.
+        let out = description(Some(&list));
+        assert!(out.contains("A `reviewer` child is staffed from a model in a different provider when one is available, else the strongest allowed model; it never reviews work on the model that wrote it."), "{out}");
     }
 
     #[test]
@@ -1091,6 +1187,384 @@ mod tests {
             .chain((2..=99).map(|n| format!("a-{n}")))
             .collect();
         assert_eq!(unique_name("a", &all), None);
+    }
+
+    /// The smallest host a spawn needs, plus the one thing these tests observe: every
+    /// `subagent_team_allowed` call, as `(session_id, active)`.
+    #[derive(Default)]
+    struct GuardHost {
+        children: std::sync::Mutex<Vec<SessionSummary>>,
+        guard_calls: std::sync::Mutex<Vec<(String, u64)>>,
+        /// When set, the guard refuses with this string (the `TEAM_NOT_JUSTIFIED: …` the host returns).
+        refuse: Option<String>,
+        created: std::sync::Mutex<usize>,
+        /// The chat models `models_available` answers with (none unless a test sets one).
+        models: Vec<crate::host::ModelSummary>,
+        /// The rung lines `subagent_ladder` offers (empty: the default host answer).
+        ladder: Vec<String>,
+        /// When set, `subagent_ladder` fails with this string.
+        ladder_err: Option<String>,
+        /// Every prompt `session_prompt` received, in order.
+        prompts: std::sync::Mutex<Vec<String>>,
+    }
+
+    fn session(id: &str) -> Result<SessionSummary, String> {
+        let parent_id = match id {
+            "ses_test" => None,
+            "ses_child" => Some("ses_test".to_string()),
+            other => return Err(format!("session not found: {other}")),
+        };
+        Ok(SessionSummary {
+            id: id.to_string(),
+            parent_id,
+            agent: Some("build".into()),
+            model: None,
+            name: None,
+            directory: "/mock".into(),
+        })
+    }
+
+    #[async_trait]
+    impl ToolHost for GuardHost {
+        async fn ask_permission(&self, _request: PermissionRequest) -> Result<(), PermissionError> {
+            Ok(())
+        }
+
+        async fn session_get(&self, session_id: &str) -> Result<SessionSummary, String> {
+            session(session_id)
+        }
+
+        async fn session_children(&self, session_id: &str) -> Result<Vec<SessionSummary>, String> {
+            Ok(if session_id == "ses_test" { self.children.lock().unwrap().clone() } else { Vec::new() })
+        }
+
+        async fn session_create(
+            &self,
+            _parent_id: &str,
+            _title: &str,
+            _agent: &str,
+            _model: Option<ModelRef>,
+        ) -> Result<SessionSummary, String> {
+            *self.created.lock().unwrap() += 1;
+            session("ses_child")
+        }
+
+        async fn session_prompt(&self, _session_id: &str, text: &str, _resume: Option<bool>) -> Result<(), String> {
+            self.prompts.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+
+        async fn agent_resolve(&self, name: &str) -> Result<Option<AgentSummary>, String> {
+            Ok(Some(AgentSummary {
+                id: name.to_string(),
+                name: name.to_string(),
+                mode: "subagent".into(),
+                hidden: false,
+                description: None,
+                model: None,
+            }))
+        }
+
+        async fn subagent_team_allowed(&self, session_id: &str, active: u64) -> Result<(), String> {
+            self.guard_calls.lock().unwrap().push((session_id.to_string(), active));
+            match &self.refuse {
+                Some(message) => Err(message.clone()),
+                None => Ok(()),
+            }
+        }
+
+        async fn models_available(&self) -> Result<Vec<crate::host::ModelSummary>, String> {
+            Ok(self.models.clone())
+        }
+
+        async fn subagent_ladder(&self, _session_id: &str, _model: &str) -> Result<Vec<String>, String> {
+            match &self.ladder_err {
+                Some(message) => Err(message.clone()),
+                None => Ok(self.ladder.clone()),
+            }
+        }
+    }
+
+    fn guard_context(dir: &std::path::Path, host: Arc<GuardHost>) -> ToolContext {
+        let mut global = rally_util::Global::resolve();
+        global.data = dir.join(".data");
+        global.bin = dir.join(".bin");
+        global.home = dir.join(".home");
+        ToolContext {
+            session_id: "ses_test".into(),
+            message_id: "msg_test".into(),
+            call_id: "call_1".into(),
+            agent: "build".into(),
+            directory: dir.to_path_buf(),
+            worktree: dir.to_path_buf(),
+            project_id: "prj".into(),
+            workspace_id: None,
+            global: Arc::new(global),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            stop: Default::default(),
+            progress: Arc::new(|_| {}),
+            config: Arc::new(crate::tool::ToolConfig::default()),
+            host,
+        }
+    }
+
+    fn spawn_input() -> Value {
+        json!({"agent": "general", "description": "do a thing", "prompt": "the task"})
+    }
+
+    /// The same spawn naming a model, so a new child has a resolved model to price a ladder against.
+    fn spawn_input_with_model() -> Value {
+        json!({"agent": "general", "description": "do a thing", "prompt": "the task", "model": "p/x"})
+    }
+
+    /// A first child is delegation, never a team: the guard is not consulted at all.
+    #[tokio::test]
+    async fn first_child_never_asks_the_team_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        // A host that would refuse a team if it were asked.
+        let host = Arc::new(GuardHost { refuse: Some("TEAM_NOT_JUSTIFIED: solo work".into()), ..Default::default() });
+        let out = SubagentTool.execute(spawn_input(), guard_context(dir.path(), host.clone())).await;
+        assert!(out.is_ok(), "a first child is never refused: {:?}", out.err().map(|e| e.message));
+        assert!(host.guard_calls.lock().unwrap().is_empty(), "the guard is not called with no live children");
+        assert_eq!(*host.created.lock().unwrap(), 1, "the first child is created");
+    }
+
+    /// A second-or-later child is a team: the guard is asked with the live count, and its refusal is the
+    /// tool's error, verbatim, so the model reads `TEAM_NOT_JUSTIFIED: <reason>`.
+    #[tokio::test]
+    async fn second_child_asks_the_guard_and_surfaces_its_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost {
+            children: std::sync::Mutex::new(vec![session("ses_child").unwrap()]),
+            refuse: Some("TEAM_NOT_JUSTIFIED: a single-file edit is solo work".into()),
+            ..Default::default()
+        });
+        let err = SubagentTool.execute(spawn_input(), guard_context(dir.path(), host.clone())).await.unwrap_err();
+        assert_eq!(err.message, "TEAM_NOT_JUSTIFIED: a single-file edit is solo work");
+        assert_eq!(*host.guard_calls.lock().unwrap(), vec![("ses_test".to_string(), 1)], "the guard sees the live count");
+        assert_eq!(*host.created.lock().unwrap(), 0, "a refused team spawns nothing");
+    }
+
+    /// The guard allowing a team lets the second child through.
+    #[tokio::test]
+    async fn second_child_spawns_when_the_guard_allows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost {
+            children: std::sync::Mutex::new(vec![session("ses_child").unwrap()]),
+            ..Default::default()
+        });
+        SubagentTool.execute(spawn_input(), guard_context(dir.path(), host.clone())).await.unwrap();
+        assert_eq!(*host.guard_calls.lock().unwrap(), vec![("ses_test".to_string(), 1)]);
+        assert_eq!(*host.created.lock().unwrap(), 1);
+    }
+
+    /// `experimental.subagent_triage: false` turns the guard off: a second child spawns without asking.
+    #[tokio::test]
+    async fn triage_off_disables_the_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost {
+            children: std::sync::Mutex::new(vec![session("ses_child").unwrap()]),
+            refuse: Some("TEAM_NOT_JUSTIFIED: solo work".into()),
+            ..Default::default()
+        });
+        let mut ctx = guard_context(dir.path(), host.clone());
+        ctx.config = Arc::new(crate::tool::ToolConfig { subagent_triage: false, ..Default::default() });
+        SubagentTool.execute(spawn_input(), ctx).await.unwrap();
+        assert!(host.guard_calls.lock().unwrap().is_empty(), "the guard is off, so it is never asked");
+        assert_eq!(*host.created.lock().unwrap(), 1);
+    }
+
+    /// `forceTeam` is the user's override: a task the guard would refuse is spawned when the caller sets
+    /// it, and the guard is not asked at all.
+    #[tokio::test]
+    async fn a_forced_team_skips_the_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost {
+            children: std::sync::Mutex::new(vec![session("ses_child").unwrap()]),
+            refuse: Some("TEAM_NOT_JUSTIFIED: small task".into()),
+            ..Default::default()
+        });
+        let ctx = guard_context(dir.path(), host.clone());
+        // Without the override the same call is refused.
+        let err = SubagentTool.execute(spawn_input(), ctx).await.unwrap_err();
+        assert_eq!(err.message, "TEAM_NOT_JUSTIFIED: small task");
+        assert_eq!(*host.created.lock().unwrap(), 0);
+        assert_eq!(*host.guard_calls.lock().unwrap(), vec![("ses_test".to_string(), 1)], "the guard is asked");
+        // With it, the guard is skipped and the child is created.
+        host.guard_calls.lock().unwrap().clear();
+        let mut input = spawn_input();
+        input["forceTeam"] = json!(true);
+        SubagentTool.execute(input, guard_context(dir.path(), host.clone())).await.unwrap();
+        assert!(host.guard_calls.lock().unwrap().is_empty(), "a forced team never asks the guard");
+        assert_eq!(*host.created.lock().unwrap(), 1, "a forced team creates the child");
+    }
+
+    /// `forceTeam` is not a way past the ceiling: the live-session cap is checked first and still refuses.
+    #[tokio::test]
+    async fn force_team_does_not_bypass_the_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost {
+            children: std::sync::Mutex::new(vec![session("ses_child").unwrap()]),
+            ..Default::default()
+        });
+        let mut ctx = guard_context(dir.path(), host.clone());
+        ctx.config = Arc::new(crate::tool::ToolConfig { subagent_max_active: Some(1), ..Default::default() });
+        let mut input = spawn_input();
+        input["forceTeam"] = json!(true);
+        let err = SubagentTool.execute(input, ctx).await.unwrap_err();
+        assert_eq!(
+            err.message,
+            "Subagent limit reached (1 active of 1). Wait for a child to finish, or raise \"experimental.subagent_max_active\"."
+        );
+        assert_eq!(*host.created.lock().unwrap(), 0, "a capped spawn creates nothing");
+        assert!(host.guard_calls.lock().unwrap().is_empty(), "the ceiling refuses before the guard is asked");
+    }
+
+    /// A first child is delegation, never a team: `forceTeam` changes nothing and the guard stays unasked.
+    #[tokio::test]
+    async fn force_team_is_ignored_for_a_first_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost { refuse: Some("TEAM_NOT_JUSTIFIED: solo work".into()), ..Default::default() });
+        let mut input = spawn_input();
+        input["forceTeam"] = json!(true);
+        SubagentTool.execute(input, guard_context(dir.path(), host.clone())).await.unwrap();
+        assert!(host.guard_calls.lock().unwrap().is_empty(), "the guard is not called with no live children");
+        assert_eq!(*host.created.lock().unwrap(), 1);
+    }
+
+    fn chat_model(provider_id: &str, id: &str) -> crate::host::ModelSummary {
+        crate::host::ModelSummary {
+            provider_id: provider_id.into(),
+            id: id.into(),
+            name: id.into(),
+            family: None,
+            released: 0.0,
+            variants: vec![],
+            cost: json!([]),
+            status: "active".into(),
+            input: vec![],
+        }
+    }
+
+    /// The host with one chat model `p/x`, so a spawn naming it gets past model resolution.
+    fn allowlist_host() -> Arc<GuardHost> {
+        Arc::new(GuardHost { models: vec![chat_model("p", "x")], ..Default::default() })
+    }
+
+    /// A model outside `experimental.subagent_models` is refused by name, before anything is created, and
+    /// `resolve_model` is the one that refuses it.
+    #[tokio::test]
+    async fn subagent_models_refuses_a_model_outside_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = allowlist_host();
+        let mut ctx = guard_context(dir.path(), host.clone());
+        ctx.config = Arc::new(crate::tool::ToolConfig {
+            subagent_models: Some(vec!["other/".into()]),
+            ..Default::default()
+        });
+        // `resolve_model` itself.
+        let err = SubagentTool.resolve_model(&ctx, "p/x").await.unwrap_err();
+        assert!(
+            err.message.starts_with("MODEL_ROUTE_NOT_ALLOWED:"),
+            "the error is the allowlist's: {}",
+            err.message
+        );
+        assert_eq!(err.message, "MODEL_ROUTE_NOT_ALLOWED: \"p/x\" is not in experimental.subagent_models. Allowed: other/.");
+        // And through a spawn, which creates nothing.
+        let mut input = spawn_input();
+        input["model"] = json!("p/x");
+        let err = SubagentTool.execute(input, ctx).await.unwrap_err();
+        assert!(err.message.starts_with("MODEL_ROUTE_NOT_ALLOWED:"), "{}", err.message);
+        assert_eq!(*host.created.lock().unwrap(), 0, "a refused model spawns nothing");
+    }
+
+    /// A model inside the list resolves as before: an exact entry and a provider prefix both pass.
+    #[tokio::test]
+    async fn subagent_models_allows_a_model_inside_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = guard_context(dir.path(), allowlist_host());
+        for allowed in [vec!["p/x".to_string()], vec!["other/".to_string(), "p/".to_string()]] {
+            ctx.config = Arc::new(crate::tool::ToolConfig { subagent_models: Some(allowed), ..Default::default() });
+            let resolved = SubagentTool.resolve_model(&ctx, "p/x").await.unwrap();
+            assert_eq!(resolved.provider_id, "p");
+            assert_eq!(resolved.id, "x");
+        }
+    }
+
+    /// No bound (or an empty one) leaves `resolve_model` exactly as it was.
+    #[tokio::test]
+    async fn subagent_models_unset_or_empty_allows_any_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = guard_context(dir.path(), allowlist_host());
+        for allowed in [None, Some(Vec::new())] {
+            ctx.config = Arc::new(crate::tool::ToolConfig { subagent_models: allowed, ..Default::default() });
+            assert_eq!(SubagentTool.resolve_model(&ctx, "p/x").await.unwrap().id, "x");
+        }
+    }
+
+    fn ladder_lines() -> Vec<String> {
+        vec![
+            "p/small — $0.5/2 per M tok — lookup".to_string(),
+            "p/mid — $3/12 per M tok — bounded".to_string(),
+        ]
+    }
+
+    /// A host that offers a ladder puts it in a new child's first prompt, after the team line.
+    #[tokio::test]
+    async fn a_new_child_is_briefed_with_the_model_ladder() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost { ladder: ladder_lines(), models: vec![chat_model("p", "x")], ..Default::default() });
+        SubagentTool.execute(spawn_input_with_model(), guard_context(dir.path(), host.clone())).await.unwrap();
+        let prompts = host.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "a new child receives exactly one prompt");
+        let prompt = &prompts[0];
+        assert!(prompt.contains("Legal cheaper models for a helper"), "{prompt}");
+        for line in ladder_lines() {
+            assert!(prompt.contains(&format!("\n- {line}")), "missing rung {line}: {prompt}");
+        }
+        assert!(prompt.ends_with(&format!("- {}", ladder_lines()[1])), "the ladder closes the brief: {prompt}");
+    }
+
+    /// The default host answer offers nothing, so the brief is exactly what it was before the ladder.
+    #[tokio::test]
+    async fn an_empty_ladder_leaves_the_brief_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost { models: vec![chat_model("p", "x")], ..Default::default() });
+        SubagentTool.execute(spawn_input_with_model(), guard_context(dir.path(), host.clone())).await.unwrap();
+        let prompts = host.prompts.lock().unwrap().clone();
+        assert_eq!(prompts, vec![subagent_backend::fresh("the task")], "today's brief, byte for byte");
+        assert!(!prompts[0].contains("Legal cheaper models"), "{}", prompts[0]);
+    }
+
+    /// The ladder is a hint: a host that cannot compute one still spawns the child.
+    #[tokio::test]
+    async fn a_failing_ladder_never_blocks_a_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost {
+            ladder_err: Some("catalog unavailable".into()),
+            models: vec![chat_model("p", "x")],
+            ..Default::default()
+        });
+        let out = SubagentTool.execute(spawn_input_with_model(), guard_context(dir.path(), host.clone())).await;
+        assert!(out.is_ok(), "the hint never fails a spawn: {:?}", out.err().map(|e| e.message));
+        assert_eq!(*host.created.lock().unwrap(), 1);
+        let prompts = host.prompts.lock().unwrap().clone();
+        assert_eq!(prompts, vec![subagent_backend::fresh("the task")]);
+    }
+
+    /// The block itself: nothing for an empty ladder, one bullet per rung otherwise.
+    #[test]
+    fn ladder_note_renders_one_bullet_per_rung() {
+        assert_eq!(ladder_note(&[]), None);
+        let note = ladder_note(&ladder_lines()).unwrap();
+        assert!(note.starts_with("\n\n"), "{note}");
+        assert!(note.contains(LADDER_BRIEF_INTRO), "{note}");
+        assert_eq!(
+            note,
+            format!(
+                "\n\n{LADDER_BRIEF_INTRO}\n- p/small — $0.5/2 per M tok — lookup\n- p/mid — $3/12 per M tok — bounded"
+            )
+        );
     }
 }
 

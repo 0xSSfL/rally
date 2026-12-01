@@ -1,5 +1,12 @@
 # Control plane: your config everywhere, servers hold none
 
+> **Status: landed.** A1/A2 (`ChatOp::TurnConfig`, per-turn credential and provider carry) and B/C/D
+> are on `main` — see `crates/rally-core/src/turn_config.rs`, `crates/rally-core/src/local_models.rs`,
+> `crates/rally-tui/src/app/input.rs`, `crates/rally-tui/src/app/fleet.rs`, and
+> `crates/rally/src/commands/connect.rs`. This file is kept as the design record; the details below
+> describe what shipped, with the notes from implementation added where the text was wrong. The
+> only open part is Phase E (the `rally connect config grant|revoke|list` CLI), which was not built.
+
 Design + implementation plan. Verified against `main` at `f034111`.
 
 **This file is the spec.** The other two in this folder are earlier drafts, kept

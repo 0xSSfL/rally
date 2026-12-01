@@ -15,6 +15,13 @@ by every agent working that task), then collects their diffs and decides what to
 
 In one sentence: a board dsh has and rally does not, over isolated workspaces dsh cannot build.
 
+**First the Lead decides whether it needs a team at all.** Phases A–E make a team *possible*;
+Phase F makes it *earned*. A pure, model-free triage reads the task and answers `Solo` or `Team`
+before anything is spawned: a typo, a lookup, a question or a review stays with one agent; a
+feature, a refactor or a design spanning files gets helpers. When the task is unclear the answer is
+`Solo` — the expensive path is never the default. An enforcement guard refuses a second child of
+a `Solo` task, so the rule is not advice the model can ignore. See §5, Phase F.
+
 **The Lead runs a loop, and the loop is the point.** It does not hand out work once and stop. It
 keeps going until a **machine-checkable** stop condition holds — a test command that exits 0, not
 a model's opinion that the work looks finished. rally already ships that engine (`/goal`); this
@@ -302,6 +309,13 @@ Reusing it directly breaks three things:
     `model: "<otherProvider>/<model>"` — whose report the judge then weighs. This keeps
     `goal.rs` untouched and makes "a different model checks the work" a config choice rather
     than a code path.
+13. **The ladder is a hint; the allowlist is the bound; the human reads the bill.** The Lead
+    decides which model staffs a child. Phase F computes a short, inspectable ladder of cheaper
+    models that are legal for the parent, labels each rung with the task kind it suits, and the
+    spawn brief tells the Lead to choose from it. `experimental.subagent_models` (globs, empty =
+    today's behaviour) is the hard bound; a rung outside it is refused with a typed error naming
+    the allowed set. No automatic cost router, no auto-escalation from history: outcome stats are
+    *shown* in `/usage`, never applied behind the user's back.
 
 ---
 
@@ -872,6 +886,150 @@ compaction learns a prefix it did not produce. Do not build this speculatively.
 
 ---
 
+### Phase F — Triage, staffing, and the reviewer
+
+> **In flight:** F1 is being built on `feat/subagent-triage`; F2 and F3 are designed but not
+> started. Ideas from `github.com/JacobNWolf/opencode-subagent-router`; the parts taken are marked
+> below and the parts rejected are recorded at the end of this section. The ladder is a **hint**,
+> never an override (decision 13), which is why open question 9 stays answered by F2 rather than
+> reopened here.
+
+Today rally never asks **whether a task needs helpers**. `subagent` exists, and Phases A–D make a
+team *possible*, but nothing decides that a feature request should be split, and nothing stops the
+Lead from spawning five children for a one-line typo. The whole plan is opt-in (decision 1), which
+is right for a single child and wrong for "the agent runs the job by itself".
+
+Two smaller gaps sit next to it: the schema still says *"NEVER set this model unless the user
+explicitly asks"* — the opposite of what a Lead staffing a team must do — and a team needs
+`experimental.subagent_depth: 2` with no user-facing warning (Phase B step 3, still open).
+
+#### Phase F1 — Triage: should this be a team at all?
+
+**Value:** the expensive path is taken only when the task earns it. A solo fix beats a team that
+steps on itself, so the default on an unclear task is **solo**.
+
+**Shape:** pure function, no model call. `crates/rally-core/src/triage.rs`:
+
+```rust
+pub enum TaskKind { Lookup, Mechanical, Review, Implementation, Architecture }
+pub enum Shape { Solo, Team }
+pub fn triage(task: &str) -> Triage;
+// Triage { kind, shape, reason: String, signals: Vec<Signal> }
+```
+
+Rules, cheapest first:
+
+| Signal | Reads as | Shape |
+|---|---|---|
+| one file named, or < ~200 chars, or "typo/rename/format/fix this line" | Mechanical | **Solo** |
+| "explain/look up/search/list/where is" | Lookup | **Solo** (one child at most) |
+| "review/check/inspect/audit" | Review | **Solo**, may staff one `reviewer` |
+| "add/implement/feature/refactor" + more than one file or crate named | Implementation | **Team** |
+| "design/architecture/why/race/debug root cause" | Architecture | **Team** with a strong Lead; no downgrade |
+| nothing matches, or conflicting signals | — | **Solo**, and say so |
+
+**Enforcement, not just advice.** `ToolHost::subagent_team_allowed(&self, session_id: &str,
+active: u64) -> Result<(), String>` gets a default `Ok(())` (decision 8). `CoreHost` refuses a
+**team** spawn (the second child of the same task) when triage of the Lead's current objective says
+`Solo`, with `TEAM_NOT_JUSTIFIED: <reason>`. A first child is always allowed — the guard is about
+*teams*, not delegation. `experimental.subagent_triage` (bool, default `true`) turns the guard off.
+The model also learns the rule from `assets/prompt/subagent/triage.txt`, so it usually never hits
+the refusal.
+
+**Files owned:** `crates/rally-core/src/triage.rs` (new), `crates/rally-core/src/lib.rs`,
+`crates/rally-core/src/host.rs` (implementation), `crates/rally-tools/src/host.rs` (default impl),
+`crates/rally-tools/src/tool.rs` (`ToolConfig`), `crates/rally-tools/src/tools/subagent.rs` (call
+the guard), `crates/rally-config/src/{schema,normalize,fold}.rs`,
+`assets/prompt/subagent/triage.txt` (new). The prompt text is created but not loaded yet.
+
+**Acceptance**
+
+- `cargo test -p rally-core triage`, `cargo test -p rally-core host`,
+  `cargo test -p rally-config`, `cargo test -p rally-tools subagent`.
+- "fix this typo in README" → Solo; "add rate limiting to every endpoint" → Team; an ambiguous
+  prompt → Solo (asserted, not just observed); a second child under a Solo objective is refused
+  with `TEAM_NOT_JUSTIFIED` naming the reason; a first child is never refused; `subagent_triage:
+  false` disables the guard.
+
+#### Phase F2 — Staffing: whose model does a child get?
+
+**Value:** a lookup runs on a cheap model; a verifier runs on a different, strong one. Today the
+schema forbids the Lead from choosing and there is no allowlist.
+
+**Steps**
+
+1. Replace the "NEVER set this model" text in `crates/rally-tools/schemas/subagent.json`: keep it
+   for the non-team case, and add "choose from the ladder in your brief for team staffing, or when
+   the user asked for a model" for the team case.
+2. **The ladder.** `crates/rally-core/src/ladder.rs`, computed from the existing catalog
+   (`catalog/models_dev.rs`), deliberately simpler than the upstream router: candidates are the
+   same provider and family, strictly cheaper at the base tier, keep tool calling and a context
+   window `>= min(parent, 200_000)`; `parent#low` is appended when the parent runs at `high` or
+   above; at most 4 rungs, cheapest first, each labelled `lookup` / `bounded` / `focused`;
+   `experimental.subagent_ladders` allows an explicit per-parent override, which wins (the
+   upstream router's `routes`).
+3. **The allowlist.** `experimental.subagent_models: Vec<String>` (globs, default empty = any).
+   `resolve_model` (`subagent.rs:71`) refuses a model outside it with `MODEL_ROUTE_NOT_ALLOWED`
+   naming the allowed set.
+4. The brief (`assets/prompt/subagent/staffing.txt`) tells the Lead the triage kind, the ladder,
+   and that price comes from the `models` tool's `cost`. The Lead still chooses.
+
+**Files owned:** `crates/rally-tools/schemas/subagent.json`,
+`crates/rally-tools/src/tools/subagent.rs`, `crates/rally-core/src/ladder.rs` (new),
+`crates/rally-config/src/schema.rs`, `crates/rally-config/src/normalize.rs`,
+`assets/prompt/subagent/staffing.txt` (new).
+
+**Acceptance**
+
+- `cargo test -p rally-core ladder`, `cargo test -p rally-config`, `cargo test -p rally-tools subagent`.
+- A cheaper same-family model yields that rung, never a more expensive one; a candidate that drops
+  tool calling is excluded; `parent#low` appears only for a high-effort parent; an explicit
+  `subagent_ladders` entry overrides the computed rungs; a model outside `subagent_models` is
+  refused with the typed error; an empty allowlist changes nothing. The ladder never contains a
+  model more expensive than the parent, at any effort level.
+
+#### Phase F3 — The reviewer closes the loop
+
+**Value:** "they check each other until it's done" without sibling chat, which decision 3 and §7
+keep out. `/goal` is the loop (decision 11); the reviewer is the independent witness it weighs.
+
+1. After the last child of a task settles, the Lead spawns one `reviewer` child: its model is a
+   rung from a **different** provider when one exists, else the strongest allowed model; its brief
+   carries the task branch, `vcs::diff` (`vcs.rs:271`) and the stop condition.
+2. The reviewer replies with
+   `{"verdict":"approve"|"block","blocking":[{"path","line","issue"}]}`. A `block` becomes the
+   next round's brief; the child that owns the path is resumed via `send_message` rather than a new
+   spawn.
+3. `/goal`'s objective is what the human was given: `cargo test ... passes and reviewer
+   approves`. Nothing in `goal.rs` changes — `goal.rs:650` already refuses to judge while children
+   work, and `goal_touch` already keeps the goal alive for a working grandchild.
+4. If the project has no test command, the objective is reviewer-only, and the plan says so in
+   `.rally/team.md`.
+
+**Files owned:** `assets/prompt/subagent/reviewer.txt` (new),
+`crates/rally-core/src/subagent_report.rs`,
+`crates/rally-tools/src/tools/subagent_control.rs` (resume path), and `crates/rally-core/src/goal.rs`
+**only** if the reviewer verdict needs an accessor.
+
+**Acceptance:** `cargo test -p rally-core goal`, `cargo test -p rally-core subagent`. A `block`
+produces a `continue` round whose brief names the blocked paths; `approve` with red tests still
+continues; the reviewer is never the same model as the child it reviews when another provider is
+available; a project without tests produces a reviewer-only objective. Manual: one feature request
+→ team → reviewer blocks once → child fixes → reviewer approves → `/goal` settles `done`, and the
+human sees one branch.
+
+**Order:** F1 → F2 → F3. F1 and F2 both edit `subagent.rs`, so they must not run in parallel; F1
+can start as soon as D is green. F3 needs F2's ladder to give the reviewer a different model.
+
+**Upstream ideas deliberately not taken:** a fallback model call to classify the task (a second
+model call on every spawn; triage is rules-first and free); writing routing text into
+`session.instructions` (rally has no keyed instruction API; the brief carries it); auto-escalation
+from prompt-similarity history (invisible model changes; `/usage` shows the stats instead); vector
+embeddings (heavy dependency for an escalation-only heuristic); a parent-chosen model with no
+allowlist (decision 13 needs a bound).
+
+---
+
 ## 6. Order and parallelisation
 
 | # | Phase | Value | Est. | Depends on |
@@ -882,6 +1040,9 @@ compaction learns a prefix it did not produce. Do not build this speculatively.
 | 3 | C — `list_agents`, `send_message`, `interrupt_agent`, `wait_agent` | Lead becomes a manager | 3–4 days | B (names) |
 | 4 | D — one worktree per task + claims | agents share files and still don't clobber | 3–4 days | B (names), C (messaging), D0 |
 | 5 | E — board as CAS tools | only if the D step 9 file proves insufficient | 5+ days | D |
+| 6 | F1 — triage + team guard | no team for a one-file fix or an unclear task | 1–2 days | D |
+| 7 | F2 — staffing + allowlist | cheap models for cheap work, bounded | 2–3 days | F1, B |
+| 8 | F3 — reviewer loop | "they check each other until done" | 2–3 days | F2, C |
 
 **D0 is independent and should ship first** — it is a one-file fix to shipped behaviour, so it does
 not need any of the others.
@@ -943,7 +1104,9 @@ value — not a rewrite.
 7. **Who may claim.** Only the writer, or any child in the task? (Recommendation: any child —
    claims are communication; enforcement is the option that restricts.)
 8. **Board persistence without tool results.** Only matters if Phase E is built; resolve then.
-9. **Who allocates a model, and how.** The Lead needs to choose per child (a cheap model for a
+9. **Who allocates a model, and how.** *(Resolved by Phase F2 and decision 13: the Lead chooses,
+   the ladder is a hint, `experimental.subagent_models` is the bound, and no cost router is built.)*
+   The original question: the Lead needs to choose per child (a cheap model for a
    mechanical edit, a strong one for the verifier), but `subagent`'s schema tells the model to
    **never** choose one, and there is no allowlist: `resolve_model` (`subagent.rs:71`) only checks
    that the model exists in the catalog and is a chat model. Three parts, one small phase:

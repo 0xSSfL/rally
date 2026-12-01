@@ -89,6 +89,25 @@ pub fn last_assistant_after(c: &Connection, session: &str, after_seq: Option<i64
     }
 }
 
+/// The agent name whose completion report carries a machine-readable verdict.
+const REVIEWER: &str = "reviewer";
+
+/// Append a reviewer child's verdict to its report body. Any other child, and any reply that does not
+/// parse, gets the body back unchanged: a verdict is machine-readable or it did not happen.
+fn with_verdict(body: String, agent: Option<&str>, text: Option<&str>) -> String {
+    if agent != Some(REVIEWER) {
+        return body;
+    }
+    match text.and_then(crate::reviewer::parse) {
+        Some(crate::reviewer::Verdict::Approve) => format!("{body}\n\nREVIEWER_APPROVED"),
+        Some(crate::reviewer::Verdict::Block { blocking }) => {
+            let lines: Vec<String> = crate::reviewer::blocking_lines(&blocking).into_iter().map(|l| format!("- {l}")).collect();
+            format!("{body}\n\nREVIEWER_BLOCKED:\n{}", lines.join("\n"))
+        }
+        None => body,
+    }
+}
+
 /// A prepared settlement: [`Settlement::commit`] runs inside the terminal event's commit, then
 /// [`Settlement::deliver`] after it.
 pub struct Settlement {
@@ -170,6 +189,24 @@ impl Settlement {
                     Ok(None) => return Ok(()),
                 }
             }
+        };
+        // Phase F3: a reviewer child's answer is a verdict, not prose. The Lead reads it off the notice
+        // to brief the next round; an unreadable one leaves the body exactly as it was.
+        let (status, body) = match status {
+            JobStatus::Completed => {
+                let text = child.agent.as_deref().and_then(|agent| {
+                    if agent != REVIEWER {
+                        return None;
+                    }
+                    // The same read the succeeded branch above made; a second one only for a reviewer.
+                    last_assistant_after(c, &self.session_id, self.period.map(|p| p.started_seq))
+                        .ok()
+                        .flatten()
+                        .map(|m| crate::job::subagent_text(Some(&m)))
+                });
+                (status, with_verdict(body, child.agent.as_deref(), text.as_deref()))
+            }
+            _ => (status, body),
         };
         // The outbox keeps the raw body and a snapshot of the work still running; delivery formats it (#64026).
         let (notification_id, mut recovery, started_at) = match &self.job {
@@ -311,6 +348,26 @@ mod tests {
         match message? {
             Message::Assistant(a) => Some((a.id.clone(), crate::job::subagent_text(Some(&Message::Assistant(a))))),
             _ => None,
+        }
+    }
+
+    /// Phase F3: the verdict markers the Lead reads, and nothing when there is no verdict to read.
+    #[test]
+    fn with_verdict_appends_reviewer_markers() {
+        let block = r#"{"verdict":"block","blocking":[
+            {"path":"a.rs","line":9,"issue":"unchecked unwrap"},
+            {"path":"docs/b.md","issue":"stale flag"}
+        ]}"#;
+        assert_eq!(
+            with_verdict("reviewed".into(), Some("reviewer"), Some(block)),
+            "reviewed\n\nREVIEWER_BLOCKED:\n- a.rs:9 — unchecked unwrap\n- docs/b.md — stale flag"
+        );
+        assert_eq!(
+            with_verdict("reviewed".into(), Some("reviewer"), Some(r#"{"verdict": "approve"}"#)),
+            "reviewed\n\nREVIEWER_APPROVED"
+        );
+        for (agent, text) in [(Some("reviewer"), Some("looks fine")), (Some("build"), Some(r#"{"verdict":"approve"}"#)), (None, None)] {
+            assert_eq!(with_verdict("reviewed".into(), agent, text), "reviewed", "agent: {agent:?}");
         }
     }
 

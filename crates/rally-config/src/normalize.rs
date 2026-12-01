@@ -748,6 +748,22 @@ fn normalize_experimental(input: &Obj, encoded: &mut Obj, d: &mut Diags) {
                 {
                     result.insert("subagent_claim_ttl_ms".into(), value);
                 }
+                if let Some(v) = e.get("subagent_triage")
+                    && let Some(value) = decode_encoded::<bool>(v, p(&["experimental", "subagent_triage"]), d)
+                {
+                    result.insert("subagent_triage".into(), value);
+                }
+                if let Some(v) = e.get("subagent_models")
+                    && let Some(value) = decode_encoded::<Vec<String>>(v, p(&["experimental", "subagent_models"]), d)
+                {
+                    result.insert("subagent_models".into(), value);
+                }
+                if let Some(v) = e.get("subagent_ladders")
+                    && let Some(value) =
+                        decode_encoded_with(crate::schema::ladder_map, v, p(&["experimental", "subagent_ladders"]), d)
+                {
+                    result.insert("subagent_ladders".into(), value);
+                }
                 if let Some(v) = e.get("location_idle_timeout")
                     && let Some(value) =
                         decode_encoded::<IdleTimeout>(v, p(&["experimental", "location_idle_timeout"]), d)

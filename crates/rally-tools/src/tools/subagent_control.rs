@@ -30,7 +30,7 @@ pub const RELEASE_DESCRIPTION: &str =
 pub const CLAIMS_DESCRIPTION: &str =
     "List the live claims in your task worktree. Expired claims are never reported as held. Read-only.";
 pub const SEND_DESCRIPTION: &str =
-    "Send a message to one of your descendant agents by name or sessionID. Steers a running child; resumes an idle one. Targets outside your subtree are refused.";
+    "Send a message to one of your descendant agents by name or sessionID. A running child is steered (delivery \"steered\"); a finished or idle child is resumed and starts a new run (delivery \"resumed\"). Targets outside your subtree are refused.";
 pub const INTERRUPT_DESCRIPTION: &str =
     "Interrupt one of your descendant agents by name or sessionID. Stops its current turn; queued messages survive. Targets outside your subtree are refused.";
 pub const WAIT_DESCRIPTION: &str =
@@ -286,11 +286,21 @@ impl Tool for SendMessageTool {
         let input: MessageInput = decode(input)?;
         let list = descendants(ctx.host.as_ref(), &ctx.session_id).await?;
         let found = resolve(&list, &input.target)?;
+        // A running child picks the text up on its next step (steer). A child that has finished has no
+        // run to steer, so the message must start one: `resume = Some(true)` wakes the session. Sending
+        // it without the wake would queue the message forever behind a run that never comes.
+        let running = ctx.host.subagent_running(&found.summary.id).await;
+        let resume = (!running).then_some(true);
         ctx.host
-            .session_prompt(&found.summary.id, &input.text, Some(true))
+            .session_prompt(&found.summary.id, &input.text, resume)
             .await
             .map_err(|m| ToolError::with_cause(format!("Unable to message {}", input.target), ErrorCause::Error(m)))?;
-        Ok(ToolResult::default().with_output(json!({"status": "sent", "sessionID": found.summary.id})))
+        let delivery = if running { "steered" } else { "resumed" };
+        Ok(ToolResult::default().with_output(json!({
+            "status": "sent",
+            "sessionID": found.summary.id,
+            "delivery": delivery,
+        })))
     }
 }
 

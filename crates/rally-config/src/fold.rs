@@ -125,6 +125,25 @@ pub fn subagent_claim_ttl_ms(entries: &[Entry]) -> Option<u64> {
     latest(entries, |i| i.experimental.as_ref().and_then(|e| e.subagent_claim_ttl_ms.as_ref())).copied()
 }
 
+/// `experimental.subagent_triage`: when true, a team spawn on a trivially small task is refused.
+/// Read per field like [`subagent_claim_enforce`]; `true` when no document sets it.
+pub fn subagent_triage(entries: &[Entry]) -> bool {
+    latest(entries, |i| i.experimental.as_ref().and_then(|e| e.subagent_triage.as_ref())).copied().unwrap_or(true)
+}
+
+/// `experimental.subagent_models`: the hard bound on the models a `subagent` may be spawned on, read per
+/// field like [`subagent_triage`]. `None` when no document sets it; an empty list means any model.
+pub fn subagent_models(entries: &[Entry]) -> Option<&[String]> {
+    latest(entries, |i| i.experimental.as_ref().and_then(|e| e.subagent_models.as_ref())).map(Vec::as_slice)
+}
+
+/// `experimental.subagent_ladders`: the explicit per-parent ladder override, model lists keyed by the
+/// parent's `"providerID/modelID"`, read per field like [`subagent_models`]. `None` when no document sets
+/// it.
+pub fn subagent_ladders(entries: &[Entry]) -> Option<&std::collections::BTreeMap<String, Vec<String>>> {
+    latest(entries, |i| i.experimental.as_ref().and_then(|e| e.subagent_ladders.as_ref()))
+}
+
 /// Compaction settings overlaid field-wise (defaults: auto true, background true, keep 15000, buffer unset).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CompactionSettings {
@@ -796,5 +815,88 @@ mod tests {
             Some(AgentInstructions::Selected { selected: "S".into(), unselected: "U".into() })
         );
         assert_eq!(folded.agents["plain"].instructions, Some(AgentInstructions::Text("Be kind.".into())));
+    }
+
+    /// `experimental.subagent_triage` decodes through `Info`, folds per field, and defaults to `true`
+    /// when no document sets it — the opposite of [`subagent_claim_enforce`]'s default.
+    #[test]
+    fn subagent_triage_defaults_on_and_folds_per_field() {
+        let doc = |value: serde_json::Value| {
+            let info = Info::decode(&value).unwrap();
+            vec![Entry::Document { path: None, info, integration: None, wellknown: None }]
+        };
+        // Unset: the guard is on.
+        assert!(subagent_triage(&[]));
+        assert!(subagent_triage(&doc(json!({ "experimental": { "subagent_depth": 2 } }))));
+        // Explicit values decode and win.
+        for triage in [false, true] {
+            let entries = doc(json!({ "experimental": { "subagent_triage": triage } }));
+            assert_eq!(entries[0].info().unwrap().experimental.as_ref().unwrap().subagent_triage, Some(triage));
+            assert_eq!(subagent_triage(&entries), triage);
+        }
+        // A later document that sets only `subagent_depth` does not hide an earlier opt-out.
+        let low = Info::decode(&json!({ "experimental": { "subagent_triage": false } })).unwrap();
+        let high = Info::decode(&json!({ "experimental": { "subagent_depth": 3 } })).unwrap();
+        let entries = vec![
+            Entry::Document { path: None, info: low, integration: None, wellknown: None },
+            Entry::Document { path: None, info: high, integration: None, wellknown: None },
+        ];
+        assert!(!subagent_triage(&entries));
+    }
+
+    /// `experimental.subagent_models` is `None` when no document sets it (any model), decodes a list, and
+    /// folds per field like [`subagent_triage`].
+    #[test]
+    fn subagent_models_is_none_unset_and_folds_per_field() {
+        let doc = |value: serde_json::Value| {
+            let info = Info::decode(&value).unwrap();
+            vec![Entry::Document { path: None, info, integration: None, wellknown: None }]
+        };
+        // Unset: no bound.
+        assert_eq!(subagent_models(&[]), None);
+        assert_eq!(subagent_models(&doc(json!({ "experimental": { "subagent_depth": 2 } }))), None);
+        // Decoded through `Info`, in order.
+        let entries = doc(json!({ "experimental": { "subagent_models": ["a/", "b/c"] } }));
+        assert_eq!(
+            entries[0].info().unwrap().experimental.as_ref().unwrap().subagent_models,
+            Some(vec!["a/".to_string(), "b/c".to_string()])
+        );
+        assert_eq!(subagent_models(&entries), Some(["a/".to_string(), "b/c".to_string()].as_slice()));
+        // A later document that sets only `subagent_depth` does not hide an earlier bound.
+        let low = Info::decode(&json!({ "experimental": { "subagent_models": ["p/"] } })).unwrap();
+        let high = Info::decode(&json!({ "experimental": { "subagent_depth": 3 } })).unwrap();
+        let entries = vec![
+            Entry::Document { path: None, info: low, integration: None, wellknown: None },
+            Entry::Document { path: None, info: high, integration: None, wellknown: None },
+        ];
+        assert_eq!(subagent_models(&entries), Some(["p/".to_string()].as_slice()));
+        // An empty list decodes too: set, and meaning any model.
+        assert_eq!(subagent_models(&doc(json!({ "experimental": { "subagent_models": [] } }))), Some([].as_slice()));
+    }
+
+    /// `experimental.subagent_ladders` is `None` when no document sets it and folds per field: the later
+    /// document's map wins, and one that sets another experimental option does not hide it.
+    #[test]
+    fn subagent_ladders_is_none_unset_and_folds_per_field() {
+        let doc = |value: serde_json::Value| {
+            let info = Info::decode(&value).unwrap();
+            vec![Entry::Document { path: None, info, integration: None, wellknown: None }]
+        };
+        // Unset: the built-in ladder.
+        assert_eq!(subagent_ladders(&[]), None);
+        assert_eq!(subagent_ladders(&doc(json!({ "experimental": { "subagent_depth": 2 } }))), None);
+        // Decoded through `Info`.
+        let entries = doc(json!({ "experimental": { "subagent_ladders": { "p/m": ["p/x"] } } }));
+        let map = entries[0].info().unwrap().experimental.as_ref().unwrap().subagent_ladders.clone().unwrap();
+        assert_eq!(map, std::collections::BTreeMap::from([("p/m".to_string(), vec!["p/x".to_string()])]));
+        assert_eq!(subagent_ladders(&entries), Some(&map));
+        // An earlier document's ladder survives a later one that sets only `subagent_depth`.
+        let low = Info::decode(&json!({ "experimental": { "subagent_ladders": { "p/m": ["p/x"] } } })).unwrap();
+        let high = Info::decode(&json!({ "experimental": { "subagent_depth": 3 } })).unwrap();
+        let entries = vec![
+            Entry::Document { path: None, info: low, integration: None, wellknown: None },
+            Entry::Document { path: None, info: high, integration: None, wellknown: None },
+        ];
+        assert_eq!(subagent_ladders(&entries).and_then(|m| m.get("p/m")).cloned(), Some(vec!["p/x".to_string()]));
     }
 }

@@ -1865,6 +1865,19 @@ pub struct Experimental {
     /// Default TTL in milliseconds for a subagent path claim. Defaults to 600000 (10 minutes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_claim_ttl_ms: Option<u64>,
+    /// Refuse a team spawn on a trivially small task: a second-or-later child of the same task is only
+    /// spawned when triage says the task warrants helpers. On by default; a first child is never refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_triage: Option<bool>,
+    /// Hard bound on the models a `subagent` may be spawned on. An entry is a model
+    /// (`"providerID/modelID"`) or a provider prefix (`"providerID/"`, every model of that provider); a
+    /// model outside the list is refused. Empty or unset means any model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_models: Option<Vec<String>>,
+    /// Explicit per-parent ladder override: model strings keyed by the parent's `"providerID/modelID"`,
+    /// each a cheapest-first list of models the children may take. Unset means the built-in ladder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_ladders: Option<std::collections::BTreeMap<String, Vec<String>>>,
     /// Parent directory for task worktrees (phase D). Takes precedence over `worktree.directory`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_parent: Option<String>,
@@ -1875,6 +1888,12 @@ pub struct Experimental {
     /// Deprecated: use top-level policies. Ordered policies controlling access to configured resources.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policies: Option<Vec<Policy>>,
+}
+
+/// `experimental.subagent_ladders`: a record of model lists keyed by the parent's `"providerID/modelID"`,
+/// decoded through the record impl and kept sorted.
+pub(crate) fn ladder_map(value: &Value) -> Option<std::collections::BTreeMap<String, Vec<String>>> {
+    IndexMap::<String, Vec<String>>::decode(value)?.into_iter().collect::<std::collections::BTreeMap<_, _>>().into()
 }
 
 impl Experimental {
@@ -1919,6 +1938,9 @@ impl Decode for Experimental {
             subagent_max_active: opt_with(o, "subagent_max_active", non_negative_int)?,
             subagent_claim_enforce: opt(o, "subagent_claim_enforce")?,
             subagent_claim_ttl_ms: opt_with(o, "subagent_claim_ttl_ms", non_negative_int)?,
+            subagent_triage: opt(o, "subagent_triage")?,
+            subagent_models: opt(o, "subagent_models")?,
+            subagent_ladders: opt_with(o, "subagent_ladders", ladder_map)?,
             worktree_parent: opt(o, "worktree_parent")?,
             location_idle_timeout: opt(o, "location_idle_timeout")?,
             policies: opt(o, "policies")?,
