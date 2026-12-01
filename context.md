@@ -8,7 +8,7 @@ Read this first. `AGENTS.md` has the workflow rules, `docs/phases/` is the recor
 sessions, its own database, its own config — that can drive any provider you have
 access to and switch between them freely:
 
-- **opencode** (Zen free models included), **opencode-go**, **opencode console**
+- **opencode** (Zen free models included), **opencode-go**, **OpenCode Console**
 - **ChatGPT / Codex** (the OpenAI account you already pay for)
 - **Claude** (Anthropic API and Claude Code)
 - **your own** OpenAI-compatible endpoints, local runtimes, and anything models.dev lists
@@ -29,7 +29,7 @@ list so you can work on any of them from any of them.
 XDG-derived and overridable (`XDG_*`), so nothing is hard-coded to a home directory.
 
 **Never** read or write another tool's data directory. Concretely: rally does not open
-opencode's database, does not write into `~/.config/opencode/`, and does not touch
+upstream's database, does not write into `~/.config/opencode/`, and does not touch
 `~/.local/share/opencode/`. This is a hard requirement, not a preference.
 
 ### What is deliberately shared (upstream compatibility)
@@ -77,8 +77,8 @@ Provider families present:
 
 - `opencode`, `opencode-go` — Zen models. Signed out, the **free** models stay enabled
   and lead the list (`PREFERRED_FREE` in `catalog/registry.rs`). This is how "use
-  opencode's free models through rally" works: no opencode install required.
-  "opencode console" is one of the `opencode` integration's sign-in methods
+  upstream's free models through rally" works: no upstream install required.
+  "OpenCode Console" is one of the `opencode` integration's sign-in methods
   (`credentials/flows/console.rs`, `INTEGRATION_ID = "opencode"`), not a separate
   provider id.
 - `openai` / `chatgpt` / `codex` — ChatGPT and Codex account logins
@@ -175,7 +175,7 @@ Console; anything else shows recorded totals and says it reports no quota.
 
 `subagent.rs` takes `model: "providerID/modelID"` (optionally `#variant`) and resolves
 it against the live catalog, so a Claude session can dispatch a GPT subagent, or an
-opencode free model can dispatch one on your own endpoint. Agent definitions are
+upstream free model can dispatch one on your own endpoint. Agent definitions are
 markdown under `{agent,agents}/**/*.md` in a config root
 (`crates/rally-config/src/sources.rs`), i.e. `~/.config/rally/agent/*.md` or
 `.opencode/agent/*.md` in a project.
@@ -302,9 +302,9 @@ and `fleet.trusted_devices` gate it on the peer (`rally connect config grant|rev
 2. **No importer for other CLIs' chats.** Only rally's own session JSON and its own v1
    database import today. Wanted: import Codex sessions and Claude Code transcripts
    into rally sessions so history follows you in.
-3. **No importer for opencode's provider config.** If `~/.config/opencode/opencode.json`
+3. **No importer for upstream's provider config.** If `~/.config/opencode/opencode.json`
    already declares providers and keys, rally does not read it; you re-add them through
-   `/connect`. Wanted: an explicit, opt-in "import providers from opencode's config"
+   `/connect`. Wanted: an explicit, opt-in "import providers from upstream's config"
    that reads that file once — still without touching its data directory.
 
 ## Repo

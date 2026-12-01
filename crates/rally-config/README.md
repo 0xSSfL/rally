@@ -1,6 +1,6 @@
 # rally-config
 
-The location configuration system of opencode v2, ported from TypeScript to Rust. It covers
+The location configuration system of upstream v2, ported from TypeScript to Rust. It covers
 discovery, JSONC with `{env:}`/`{file:}` substitution, v1→v2 normalization, folding values per
 key, Markdown agents/commands/skills, managed policy, and the `cli.json` client configuration.
 The behavior is specified in `docs/spec/01-cli-config-service.md` §6.
@@ -184,7 +184,7 @@ agent/provider registries. It uses the functions below to do that work.
 ### `template`: evaluating command templates
 - `expand(template, input)` handles `$1..$N` (the last placeholder takes the rest) and
   `$ARGUMENTS` in one pass, so argument text is never expanded again, and appends the input when
-  no placeholder is present. `$0` stays literal (e.g. awk's `{print $0}`), as in opencode 2.2.
+  no placeholder is present. `$0` stays literal (e.g. awk's `{print $0}`), as in upstream 2.2.
 - `parse_arguments` and `shell_commands`.
 - `evaluate(template, input, run).await` runs `` !`cmd` `` with a concurrency of 2 and keeps the
   output in order. Failures produce the verbatim
@@ -218,7 +218,7 @@ agent/provider registries. It uses the functions below to do that work.
   the `opencode.json` / `opencode.jsonc` fallbacks and then `rally.json` / `rally.jsonc`
   (last decodable wins), defaulting to `notify`.
 
-### `redact`: `opencode debug config`
+### `redact`: `rally debug config`
 - `SECRET_NAME` (the exact regex), `redact_config(&Value)`, and `render_debug_config`, which
   produces 2-space JSON plus a newline.
 

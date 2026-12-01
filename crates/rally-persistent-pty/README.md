@@ -1,6 +1,6 @@
 # rally-persistent-pty
 
-Client side of opencode's process daemon, a port of `packages/core/src/persistent-pty/**` of 2.3.1
+Client side of upstream's process daemon, a port of `packages/core/src/persistent-pty/**` of 2.3.1
 (plus the handoff sidecar from `packages/client/src/pty-handoff.ts`). Persistent terminals and pipe
 processes (the shell service's commands, see `rally-tools`) live in the external MIT Rust daemon
 `opencode-pty` (npm `@opencode/pty@0.6.0`, protocol 9; upstream vendors its sources as

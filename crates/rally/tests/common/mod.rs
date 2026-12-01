@@ -52,15 +52,19 @@ impl Env {
             // `HOME` is a temporary directory here, so a `SHELL` that resolves its binary relative to `HOME` (a
             // wrapper script such as `~/.local/bin/zsh`) would fail to start. Tests get a plain system shell.
             .env("SHELL", system_shell())
-            .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
-            .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+            .env("RALLY_DISABLE_MODELS_FETCH", "1")
+            .env("RALLY_DISABLE_AUTOUPDATE", "1")
             // Test-only: the local model discovery plugins ask a dead port, never a real LM Studio, Ollama or vLLM.
             .env("RALLY_TEST_LOCAL_PROVIDER_ORIGIN", "http://127.0.0.1:9")
+            .env_remove("RALLY_TEST_HOME")
             .env_remove("OPENCODE_TEST_HOME")
             .env_remove("OPENCODE_CONFIG_DIR")
+            .env_remove("RALLY_PASSWORD")
+            .env_remove("RALLY_SERVER_PASSWORD")
             .env_remove("OPENCODE_PASSWORD")
             .env_remove("OPENCODE_SERVER_PASSWORD")
             .env_remove("NO_COLOR")
+            .env_remove("RALLY_PRINT_LOGS")
             .env_remove("OPENCODE_PRINT_LOGS")
             .stdin(std::process::Stdio::null());
         c
@@ -81,10 +85,10 @@ pub fn exists(p: &Path) -> bool {
 }
 
 /// What `rally --version` prints: the rally build (`RALLY_BUILD_VERSION`, always set by build.rs unless set empty) and
-/// the opencode version.
+/// the upstream version it reports compatibility with.
 pub fn version_line() -> String {
     match option_env!("RALLY_BUILD_VERSION") {
-        Some(build) if !build.is_empty() => format!("rally v{build} (opencode {})\n", env!("CARGO_PKG_VERSION")),
+        Some(build) if !build.is_empty() => format!("rally v{build} (upstream {})\n", env!("CARGO_PKG_VERSION")),
         _ => format!("rally v{}\n", env!("CARGO_PKG_VERSION")),
     }
 }

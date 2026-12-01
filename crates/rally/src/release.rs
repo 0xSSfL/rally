@@ -13,7 +13,7 @@
 //!   and the new file takes its name. The `.old` file is removed on the next upgrade or start.
 //!
 //! The update check behind the notice runs at most once a day (the result is kept in
-//! `<cache>/rally-update.json`) and follows upstream's policy: `OPENCODE_DISABLE_AUTOUPDATE`, then the `update` /
+//! `<cache>/rally-update.json`) and follows upstream's policy: `RALLY_DISABLE_AUTOUPDATE`, then the `update` /
 //! `autoupdate` setting of the global config (default `notify`; `auto` installs, but unlike `rally upgrade` never
 //! restarts the background service). A local build (one not made from a release tag) never checks, as upstream's
 //! `local` channel doesn't, and only a newer release counts (upstream offers any other version).
@@ -50,7 +50,7 @@ pub struct Source {
     /// Sent as a bearer token (`GITHUB_TOKEN` / `GH_TOKEN`, real API only).
     pub token: Option<String>,
     pub installed: Installed,
-    /// `OPENCODE_DISABLE_AUTOUPDATE` is set: no background check.
+    /// `RALLY_DISABLE_AUTOUPDATE` is set: no background check.
     pub disabled: bool,
     /// The executable to replace (`None`: the running one).
     pub exe: Option<PathBuf>,
@@ -635,15 +635,17 @@ async fn sanity_check(bin: &Path, version: &Version) -> Result<(), String> {
         cmd.arg("--version")
             .env("HOME", root.join("home"))
             .env("USERPROFILE", root.join("home"))
-            .env("OPENCODE_TEST_HOME", root.join("home"))
+            .env("RALLY_TEST_HOME", root.join("home"))
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join("data"))
             .env("XDG_STATE_HOME", root.join("state"))
             .env("XDG_CACHE_HOME", root.join("cache"))
-            .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+            .env("RALLY_DISABLE_AUTOUPDATE", "1")
             .env("NO_COLOR", "1")
             .env_remove("OPENCODE_CONFIG_DIR")
+            .env_remove("RALLY_CONFIG")
             .env_remove("OPENCODE_CONFIG")
+            .env_remove("RALLY_CONFIG_CONTENT")
             .env_remove("OPENCODE_CONFIG_CONTENT")
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
@@ -740,9 +742,9 @@ pub async fn install(global: &Global, release: &Release, platform: &str, exe: &P
 // ---------------------------------------------------------------------------------------------
 // update check (`updater.run`, `check`, `apply`)
 
-/// `OPENCODE_DISABLE_AUTOUPDATE` is `1` or `true`.
+/// `RALLY_DISABLE_AUTOUPDATE` is `1` or `true`.
 pub fn disabled_by_env() -> bool {
-    std::env::var("OPENCODE_DISABLE_AUTOUPDATE").is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"))
+    rally_util::variable::env_var("DISABLE_AUTOUPDATE").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"))
 }
 
 /// `<cache>/rally-update.json`: when the latest release was last looked up and what it was.

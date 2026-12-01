@@ -118,7 +118,7 @@ impl Drop for H {
 
 /// Signs in to the fake Console with an API key, in a project where artifacts are on.
 async fn start() -> H {
-    unsafe { std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
     let tmp = tempfile::tempdir().unwrap();
     let root = rally_util::fs::canonicalize(tmp.path()).unwrap();
     let project = root.join("project");

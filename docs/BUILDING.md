@@ -138,7 +138,7 @@ python3 -B scripts/parity.py -q              # side-by-side comparison with upst
 ```
 
 - **Keep real data safe:** run tests and parity runs with isolated `XDG_*_HOME` folders and `OPENCODE_TEST_HOME`,
-  so they never touch your opencode data. [PORTING.md](PORTING.md) has the details.
+  so they never touch your upstream data. [PORTING.md](PORTING.md) has the details.
 - **Upgrade tests:** `crates/rally/tests/upgrade.rs` points copies of the binary at a local stand-in for GitHub with
   `RALLY_TEST_RELEASES_API`. It sets the build they report with `RALLY_TEST_BUILD_VERSION`, which is only honoured
   together with the first; both are for tests only.

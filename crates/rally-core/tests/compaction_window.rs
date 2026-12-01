@@ -96,8 +96,8 @@ impl Harness {
             unsafe { std::env::set_var(k, root.join(v)) };
         }
         unsafe {
-            std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-            std::env::set_var("OPENCODE_TEST_HOME", root.join("home"));
+            std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+            std::env::set_var("RALLY_TEST_HOME", root.join("home"));
         }
         let bodies = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
         let seen = bodies.clone();

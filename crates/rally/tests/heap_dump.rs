@@ -192,7 +192,7 @@ fn explains_when_the_server_predates_heap_dumps() {
 
     let out = env
         .command(&["debug", "heap-dump", "--server", &url])
-        .env("OPENCODE_PASSWORD", "secret")
+        .env("RALLY_PASSWORD", "secret")
         .output()
         .unwrap();
 

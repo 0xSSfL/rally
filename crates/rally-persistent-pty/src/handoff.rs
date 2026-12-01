@@ -1,9 +1,9 @@
-//! Restart handoff (`PersistentPty.Handoff`, `OPENCODE_PTY_HANDOFF`, `client/src/pty-handoff.ts`).
+//! Restart handoff (`PersistentPty.Handoff`, `RALLY_PTY_HANDOFF`, `client/src/pty-handoff.ts`).
 //!
 //! Flow: before a managed background service is replaced, the CLI calls the old server's
 //! `persistentPty.handoff` route (→ `prepare_handoff` on the owner connection) and writes a
 //! sidecar `<service-file>.pty-handoff`; [`environment`] then yields the JSON for
-//! `OPENCODE_PTY_HANDOFF`, which the replacement server reads ([`take_from_env`]) and passes to
+//! `RALLY_PTY_HANDOFF`, which the replacement server reads ([`take_from_env`]) and passes to
 //! [`crate::Options::handoff`] so it adopts the daemon with the ticket.
 
 use std::future::Future;
@@ -13,7 +13,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 /// Environment variable carrying the inherited handoff.
-pub const ENV: &str = "OPENCODE_PTY_HANDOFF";
+pub const ENV: &str = "RALLY_PTY_HANDOFF";
+/// The upstream name, still read as a fallback for a service started by an older client.
+pub const ENV_UPSTREAM: &str = "OPENCODE_PTY_HANDOFF";
 
 /// `PersistentPty.Handoff` (`{directory, instanceID, ticket, expiresAt}`; `expiresAt` is Unix ms).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +37,7 @@ fn js_integer<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Erro
 }
 
 impl Handoff {
-    /// Decode `OPENCODE_PTY_HANDOFF` (`Schema.fromJsonString(Handoff)`).
+    /// Decode `RALLY_PTY_HANDOFF` (`Schema.fromJsonString(Handoff)`).
     pub fn parse(text: &str) -> Result<Self, String> {
         serde_json::from_str(text).map_err(|e| e.to_string())
     }
@@ -56,15 +58,23 @@ impl Handoff {
     }
 }
 
-/// `server-process.ts:48-58`: read and delete `OPENCODE_PTY_HANDOFF`. Invalid JSON logs
+/// `server-process.ts:48-58`: read and delete the handoff variable. Invalid JSON logs
 /// `Ignoring invalid PTY restart handoff; persistent terminals will start fresh`.
 ///
 /// Mutates the process environment; call during startup before spawning threads that read it.
 pub fn take_from_env() -> Option<Handoff> {
-    let inherited = std::env::var(ENV).ok();
-    // SAFETY: documented requirement — called during single-threaded startup.
-    unsafe { std::env::remove_var(ENV) };
+    let inherited = rally_util::variable::env_var("PTY_HANDOFF");
+    remove_from_env();
     parse_inherited(inherited.as_deref())
+}
+
+/// Drop both spellings of the handoff variable, so the replacement server's children cannot re-read it.
+pub fn remove_from_env() {
+    // SAFETY: documented requirement — called during single-threaded startup.
+    unsafe {
+        std::env::remove_var(ENV);
+        std::env::remove_var(ENV_UPSTREAM);
+    }
 }
 
 /// Decoding half of [`take_from_env`] (no env mutation).
@@ -207,7 +217,7 @@ pub async fn publish(file: &Path, source: &Source, handoff: Option<Handoff>) -> 
     result
 }
 
-/// `environment(file)`: the `OPENCODE_PTY_HANDOFF` value for a replacement server, if the
+/// `environment(file)`: the `RALLY_PTY_HANDOFF` value for a replacement server, if the
 /// sidecar is unexpired and still describes the current service (`None` = leave unset).
 pub async fn environment(file: &Path) -> Option<String> {
     let record = read(file).await?;

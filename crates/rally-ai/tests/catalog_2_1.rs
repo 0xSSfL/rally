@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Mutex;
 
-/// Tests that read `OPENCODE_DISABLE_FREE_MODELS` run one at a time.
+/// Tests that read `RALLY_DISABLE_FREE_MODELS` run one at a time.
 static ENV: Mutex<()> = Mutex::new(());
 
 struct Fold<P: FnMut(&mut ProviderEditor), M: FnMut(&mut ModelEditor<'_>)> {
@@ -238,8 +238,8 @@ fn opencode_disable_free_models_hides_zero_cost_opencode_models() {
             // SAFETY: tests touching this variable hold `ENV`.
             unsafe {
                 match flag {
-                    Some(f) => std::env::set_var("OPENCODE_DISABLE_FREE_MODELS", f),
-                    None => std::env::remove_var("OPENCODE_DISABLE_FREE_MODELS"),
+                    Some(f) => std::env::set_var("RALLY_DISABLE_FREE_MODELS", f),
+                    None => std::env::remove_var("RALLY_DISABLE_FREE_MODELS"),
                 }
             }
             let catalog = build(vec![
@@ -271,7 +271,7 @@ fn opencode_disable_free_models_hides_zero_cost_opencode_models() {
         }
     }
     // The keyless `opencode` provider no longer turns itself on.
-    unsafe { std::env::set_var("OPENCODE_DISABLE_FREE_MODELS", "1") };
+    unsafe { std::env::set_var("RALLY_DISABLE_FREE_MODELS", "1") };
     let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![
         providers(|e| {
             e.update("opencode", |_| {});
@@ -281,7 +281,7 @@ fn opencode_disable_free_models_hides_zero_cost_opencode_models() {
     ];
     let catalog = Catalog::build(&mut plugins, &Access::new().integration("opencode", vec![]));
     assert!(catalog.provider("opencode").unwrap().setting("apiKey").is_none());
-    unsafe { std::env::remove_var("OPENCODE_DISABLE_FREE_MODELS") };
+    unsafe { std::env::remove_var("RALLY_DISABLE_FREE_MODELS") };
     let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![
         providers(|e| {
             e.update("opencode", |_| {});

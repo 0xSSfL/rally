@@ -3,7 +3,7 @@
 
 #[test]
 fn either_claude_code_flag_turns_claude_md_off() {
-    let vars = ["OPENCODE_DISABLE_CLAUDE_CODE", "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT", "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS"];
+    let vars = ["RALLY_DISABLE_CLAUDE_CODE", "RALLY_DISABLE_CLAUDE_CODE_PROMPT", "RALLY_DISABLE_CLAUDE_CODE_SKILLS"];
     let set = |values: [Option<&str>; 3]| {
         for (var, value) in vars.iter().zip(values) {
             // SAFETY: the only test in this binary.

@@ -144,14 +144,14 @@ struct ActiveTurn {
     shell_deadline: Option<Instant>,
 }
 
-/// `OPENCODE_DIRECT_TRACE`: JSONL trace under `<data>/log/direct/`.
+/// `RALLY_DIRECT_TRACE`: JSONL trace under `<data>/log/direct/`.
 struct Trace {
     file: std::fs::File,
 }
 
 impl Trace {
     fn open(argv: &[String], cwd: &str) -> Option<Trace> {
-        std::env::var_os("OPENCODE_DIRECT_TRACE")?;
+        rally_util::variable::env_var("DIRECT_TRACE")?;
         let dir = crate::util::paths::data_dir().join("log").join("direct");
         std::fs::create_dir_all(&dir).ok()?;
         let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();

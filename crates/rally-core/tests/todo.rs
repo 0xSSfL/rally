@@ -13,9 +13,9 @@ async fn todowrite_is_absent_unless_experimental_todo_is_enabled() {
         unsafe { std::env::set_var(k, root.path().join(v)) };
     }
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        std::env::set_var("OPENCODE_DISABLE_FILEWATCHER", "1");
-        std::env::set_var("OPENCODE_TEST_HOME", root.path().join("home"));
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_DISABLE_FILEWATCHER", "1");
+        std::env::set_var("RALLY_TEST_HOME", root.path().join("home"));
     }
     let global = rally_util::Global::acquire().unwrap();
     let db = rally_storage::Database::open(&global.database("latest"), &global.data).unwrap();

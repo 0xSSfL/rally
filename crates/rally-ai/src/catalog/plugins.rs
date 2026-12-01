@@ -181,20 +181,20 @@ impl CatalogPlugin for DataPlugins {
 }
 
 /// The keyless part of the built-in OpenCode Zen provider plugin (`core/src/plugin/provider/opencode.ts`):
-/// without `OPENCODE_API_KEY`, an active `opencode` connection or a configured `apiKey`, the `opencode`
-/// provider is enabled with the `"public"` key and every model with a positive input price is disabled,
-/// leaving the free models usable. Runs after models.dev and before configured providers, like upstream.
+/// without `RALLY_API_KEY` (or the upstream `OPENCODE_API_KEY`), an active `opencode` connection or a configured
+/// `apiKey`, the `opencode` provider is enabled with the `"public"` key and every model with a positive input price
+/// is disabled, leaving the free models usable. Runs after models.dev and before configured providers, like upstream.
 pub struct OpencodeZen {
-    /// `OPENCODE_API_KEY` is set or the `opencode` integration has an active connection.
+    /// `RALLY_API_KEY` is set or the `opencode` integration has an active connection.
     pub connected: bool,
 }
 
 const OPENCODE_PROVIDER: &str = "opencode";
 
-/// `OPENCODE_DISABLE_FREE_MODELS=1|true` hides zero-cost OpenCode models and keeps the keyless
+/// `RALLY_DISABLE_FREE_MODELS=1|true` (case-insensitive) hides zero-cost OpenCode models and keeps the keyless
 /// `opencode` provider from turning itself on.
 pub fn free_models_disabled() -> bool {
-    std::env::var("OPENCODE_DISABLE_FREE_MODELS").is_ok_and(|v| matches!(v.to_lowercase().as_str(), "1" | "true"))
+    rally_util::variable::env_var("DISABLE_FREE_MODELS").is_some_and(|v| matches!(v.to_lowercase().as_str(), "1" | "true"))
 }
 
 impl CatalogPlugin for OpencodeZen {

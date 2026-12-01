@@ -4,6 +4,29 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// Resolve `RALLY_<suffix>`, falling back to `OPENCODE_<suffix>` for upstream compatibility.
+/// An empty value counts as unset. `lookup` is the process environment in production and a fixed
+/// map in tests.
+fn resolve(suffix: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let read = |name: String| lookup(&name).filter(|value| !value.is_empty());
+    read(format!("RALLY_{suffix}")).or_else(|| read(format!("OPENCODE_{suffix}")))
+}
+
+/// Read `RALLY_<suffix>`, falling back to `OPENCODE_<suffix>` for upstream compatibility.
+/// An empty value counts as unset, matching the rest of the codebase.
+pub fn env_var(suffix: &str) -> Option<String> {
+    resolve(suffix, |name| std::env::var(name).ok())
+}
+
+fn flag(value: Option<String>) -> bool {
+    value.is_some_and(|value| value == "1" || value == "true")
+}
+
+/// Same as [`env_var`] but panics-free boolean form: `"1"` or `"true"` (case-sensitive, as before).
+pub fn env_flag(suffix: &str) -> bool {
+    flag(env_var(suffix))
+}
+
 pub struct Input<'a> {
     pub text: &'a str,
     /// Base directory for relative `{file:}` paths.
@@ -145,5 +168,44 @@ mod tests {
         let out = substitute(Input { text, dir: &dir, source: "test", env: None });
         assert_eq!(out, "{\n  // {file:nope}\n  \"a\": \"x\", \"b\": \"\"\n}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `resolve` over a fixed environment, so the tests never mutate the process environment.
+    fn lookup<'a>(env: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| env.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn rally_name_wins_over_the_opencode_fallback() {
+        let env = [("RALLY_FOO", "rally"), ("OPENCODE_FOO", "opencode")];
+        assert_eq!(resolve("FOO", lookup(&env)).as_deref(), Some("rally"));
+    }
+
+    #[test]
+    fn the_opencode_name_is_still_read_as_a_fallback() {
+        let env = [("OPENCODE_FOO", "opencode")];
+        assert_eq!(resolve("FOO", lookup(&env)).as_deref(), Some("opencode"));
+        assert_eq!(resolve("BAR", lookup(&env)), None);
+    }
+
+    #[test]
+    fn an_empty_value_counts_as_unset() {
+        // Empty rally name: the fallback applies.
+        let env = [("RALLY_FOO", ""), ("OPENCODE_FOO", "opencode")];
+        assert_eq!(resolve("FOO", lookup(&env)).as_deref(), Some("opencode"));
+        // Empty in both: unset.
+        let env = [("RALLY_FOO", ""), ("OPENCODE_FOO", "")];
+        assert_eq!(resolve("FOO", lookup(&env)), None);
+    }
+
+    #[test]
+    fn flags_accept_only_1_and_true() {
+        assert!(flag(Some("1".into())));
+        assert!(flag(Some("true".into())));
+        assert!(!flag(Some("TRUE".into())));
+        assert!(!flag(Some("0".into())));
+        assert!(!flag(Some("yes".into())));
+        assert!(!flag(Some(String::new())));
+        assert!(!flag(None));
     }
 }

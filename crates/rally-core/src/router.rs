@@ -275,7 +275,7 @@ pub struct Config {
     /// Upper bound for that exponential backoff.
     pub max_cooldown_ms: f64,
     /// A `policy` value that could not be decoded. `decode` drops the whole file for an invalid
-    /// `policy` (so this is only reachable through `OPENCODE_CLI_CONFIG_CONTENT` or a future lenient
+    /// `policy` (so this is only reachable through `RALLY_CLI_CONFIG_CONTENT` or a future lenient
     /// decode), but the decoder must never silently accept a typo, so the failure is kept here for
     /// the caller to surface as a transcript warning instead of being lost.
     pub policy_error: Option<String>,
@@ -340,12 +340,11 @@ impl Config {
         Config { enabled, chain, on, policy, rotate_accounts, account_scheduler, cooldown_ms, max_cooldown_ms, policy_error }
     }
 
-    /// Load `router` from the global `cli.json` (and `OPENCODE_CLI_CONFIG_CONTENT`).
+    /// Load `router` from the global `cli.json` (and `RALLY_CLI_CONFIG_CONTENT`).
     pub fn load(global: &rally_util::Global) -> Config {
         let file = global.config.join("cli.json");
         let mut raw = std::fs::read_to_string(&file).ok().and_then(|t| rally_config::cli::migrate::parse_jsonc(&t));
-        if let Some(extra) = std::env::var("OPENCODE_CLI_CONFIG_CONTENT")
-            .ok()
+        if let Some(extra) = rally_util::variable::env_var("CLI_CONFIG_CONTENT")
             .and_then(|s| rally_config::cli::migrate::parse_jsonc(&s))
         {
             raw = Some(match raw {

@@ -1,6 +1,6 @@
 # rally-storage
 
-SQLite storage shared with upstream opencode (`core/src/database`, `core/src/session`): the same database file,
+SQLite storage shared with upstream (`core/src/database`, `core/src/session`): the same database file,
 schema and migrations, the durable session event commit and its projection into the session tables, and the reads
 that turn stored rows back into messages. rally and upstream 2.3.1 open each other's databases.
 

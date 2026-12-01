@@ -1,6 +1,6 @@
 # rally-mcp
 
-MCP (Model Context Protocol) client for the opencode Rust port. Port of
+MCP (Model Context Protocol) client for the upstream Rust port. Port of
 `packages/core/src/mcp/**` (upstream v2) plus the parts of `@modelcontextprotocol/client@2.0.0`
 upstream relies on (JSON-RPC client, Streamable HTTP transport, era negotiation, `auth()`).
 Spec: `docs/spec/08-mcp-pty-plugins-misc.md` §1.

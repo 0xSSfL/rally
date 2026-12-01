@@ -105,7 +105,7 @@ pub fn resume_suspended(engine: &Arc<Engine>) {
 }
 
 /// Start the models.dev background refresh (`ModelsDev.layer`: when the catalog is first needed, then every
-/// 5 minutes, unless `OPENCODE_DISABLE_MODELS_FETCH` is set). A refresh that changed the catalog publishes
+/// 5 minutes, unless `RALLY_DISABLE_MODELS_FETCH` is set). A refresh that changed the catalog publishes
 /// `models-dev.refreshed` server-wide, then the models.dev plugin of every loaded location reloads its
 /// integrations and providers (`integration.updated`, `provider.updated`, and `model.updated` from the
 /// model State that follows providers). Catalogs rebuild on their next read, since they are keyed by

@@ -19,7 +19,7 @@ use crate::service;
 use crate::ui;
 
 fn home() -> PathBuf {
-    std::env::var_os("OPENCODE_TEST_HOME").map(PathBuf::from).or_else(std::env::home_dir).unwrap_or_default()
+    rally_util::variable::env_var("TEST_HOME").map(PathBuf::from).or_else(std::env::home_dir).unwrap_or_default()
 }
 
 fn exe() -> PathBuf {

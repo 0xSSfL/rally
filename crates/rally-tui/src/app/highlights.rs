@@ -67,7 +67,7 @@ impl App {
         if self.opts.prompt.is_some() || self.opts.continue_last || self.opts.session.is_some() {
             return false;
         }
-        if ["OPENCODE_DRIVE", "OPENCODE_STORY", "OPENCODE_ROUTE"].iter().any(|k| std::env::var_os(k).is_some()) {
+        if ["DRIVE", "STORY", "ROUTE"].iter().any(|k| rally_util::variable::env_var(k).is_some()) {
             return false;
         }
         let history = self.history.path.as_ref().is_some_and(|p| p.exists());

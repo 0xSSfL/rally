@@ -1,7 +1,7 @@
 //! models.dev catalog: fetch, cache, bundled snapshot and normalization
 //! (`packages/core/src/models-dev.ts`, `packages/core/src/models-dev/v1.ts`,
 //! `packages/core/src/plugin/models-dev.ts`). The catalog is models.dev's v2 API; v1 catalogs from
-//! `OPENCODE_MODELS_PATH` or a custom mirror are converted first ([`super::models_dev_v1`]).
+//! `RALLY_MODELS_PATH` or a custom mirror are converted first ([`super::models_dev_v1`]).
 
 use super::config::{ConfigReasoning, ConfigReasoningBudget};
 use super::models_dev_v1::{is_v1, to_v2};
@@ -1190,11 +1190,11 @@ impl HttpGet for ReqwestGet {
 /// `ModelsDev.Options`.
 #[derive(Debug, Clone)]
 pub struct ModelsDevOptions {
-    /// Source origin (`OPENCODE_MODELS_URL`); empty → default.
+    /// Source origin (`RALLY_MODELS_URL`); empty → default.
     pub url: Option<String>,
-    /// Local `api.json` override (`OPENCODE_MODELS_PATH`).
+    /// Local `api.json` override (`RALLY_MODELS_PATH`).
     pub file: Option<PathBuf>,
-    /// Network fetch enabled (`!OPENCODE_DISABLE_MODELS_FETCH`).
+    /// Network fetch enabled (`!RALLY_DISABLE_MODELS_FETCH`).
     pub fetch: bool,
     /// Use the bundled snapshot as boot floor.
     pub snapshot: bool,
@@ -1208,17 +1208,14 @@ impl Default for ModelsDevOptions {
     }
 }
 
-fn env_truthy(value: Option<String>) -> bool {
-    value.map(|v| v == "1" || v.to_lowercase() == "true").unwrap_or(false)
-}
-
 impl ModelsDevOptions {
-    /// Options from `OPENCODE_MODELS_URL`, `OPENCODE_MODELS_PATH`, `OPENCODE_DISABLE_MODELS_FETCH`.
+    /// Options from `RALLY_MODELS_URL`, `RALLY_MODELS_PATH`, `RALLY_DISABLE_MODELS_FETCH`.
     pub fn from_env(user_agent: impl Into<String>) -> Self {
         Self {
-            url: std::env::var("OPENCODE_MODELS_URL").ok(),
-            file: std::env::var("OPENCODE_MODELS_PATH").ok().map(PathBuf::from),
-            fetch: !env_truthy(std::env::var("OPENCODE_DISABLE_MODELS_FETCH").ok()),
+            url: rally_util::variable::env_var("MODELS_URL"),
+            file: rally_util::variable::env_var("MODELS_PATH").map(PathBuf::from),
+            fetch: !rally_util::variable::env_var("DISABLE_MODELS_FETCH")
+                .is_some_and(|v| v == "1" || v.to_lowercase() == "true"),
             snapshot: true,
             user_agent: user_agent.into(),
         }

@@ -124,12 +124,12 @@ never checks.
 
 ## Versions
 
-`rally --version` prints rally's own version next to the opencode version it's compatible with:
+`rally --version` prints rally's own version next to the upstream version it's compatible with:
 
 ```
 rally v0.2.2+1a2b3c4 (opencode 2.2.5)
 ```
 
-`0.2.2` is the release tag and `1a2b3c4` the commit. Providers, plugins and the background service see opencode
+`0.2.2` is the release tag and `1a2b3c4` the commit. Providers, plugins and the background service see upstream
 2.2.5 on the `latest` channel, so they treat rally like upstream. Local builds are described in
 [BUILDING.md](BUILDING.md#version-numbers).

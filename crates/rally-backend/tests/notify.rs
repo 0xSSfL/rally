@@ -43,7 +43,7 @@ async fn wait_for(rx: &mut Rx, kind: &str) -> Vec<String> {
 
 #[tokio::test]
 async fn reloads_announce_only_changed_domains() {
-    unsafe { std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
     let root = tempfile::tempdir().unwrap();
     let root_path = rally_util::fs::canonicalize(root.path()).unwrap();
     let project = root_path.join("project");
@@ -125,7 +125,7 @@ async fn reloads_announce_only_changed_domains() {
 /// than starting on the first MCP request. Recorded from the 2.2.2 binary (wire22_mcp_malformed_tools).
 #[tokio::test]
 async fn mcp_servers_start_before_the_boot_burst() {
-    unsafe { std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
     let root = tempfile::tempdir().unwrap();
     let root_path = rally_util::fs::canonicalize(root.path()).unwrap();
     let project = root_path.join("project");

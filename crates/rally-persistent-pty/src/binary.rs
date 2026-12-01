@@ -5,7 +5,7 @@
 //! `<global.bin>/opencode-pty/<version>-<sha256[0..16]>/opencode-pty[.exe]`. The Rust port cannot embed
 //! it, so the same bytes are fetched from the npm registry tarball (pinned sha512 `integrity`
 //! and pinned binary sha256) and installed with exactly the same layout and validation.
-//! `OPENCODE_PTY_BIN` overrides everything; unsupported platforms fall back to `opencode-pty`
+//! `RALLY_PTY_BIN` overrides everything; unsupported platforms fall back to `opencode-pty`
 //! on `PATH`. Since 0.3.1 Windows has binaries too (`opencode-pty.exe`, served over named pipes).
 
 use std::io::Read;
@@ -152,7 +152,7 @@ impl BinaryResolver {
 
     /// `resolveBinary(bin)`.
     pub async fn resolve(&self) -> Result<String, String> {
-        if let Some(path) = std::env::var("OPENCODE_PTY_BIN").ok().filter(|v| !v.is_empty()) {
+        if let Some(path) = rally_util::variable::env_var("PTY_BIN") {
             return Ok(path);
         }
         if !AVAILABLE {
@@ -162,10 +162,10 @@ impl BinaryResolver {
         self.install(package).await.map(|p| p.to_string_lossy().into_owned())
     }
 
-    /// The executable when it needs no download: `OPENCODE_PTY_BIN`, the installed pinned binary (validated), or
+    /// The executable when it needs no download: `RALLY_PTY_BIN`, the installed pinned binary (validated), or
     /// `opencode-pty` on `PATH` on targets without a package. `None` when it would have to be downloaded first.
     pub fn installed(&self) -> Option<String> {
-        if let Some(path) = std::env::var("OPENCODE_PTY_BIN").ok().filter(|v| !v.is_empty()) {
+        if let Some(path) = rally_util::variable::env_var("PTY_BIN") {
             return Some(path);
         }
         let Some(package) = current_package().filter(|_| AVAILABLE) else {

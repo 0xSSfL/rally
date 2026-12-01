@@ -20,8 +20,8 @@ async fn always_reply_saves_rule_for_session_project() {
         unsafe { std::env::set_var(k, root.join(v)) };
     }
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        std::env::set_var("OPENCODE_TEST_HOME", root.join("home"));
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_TEST_HOME", root.join("home"));
     }
     let global = rally_util::Global::acquire().unwrap();
     let db = rally_storage::Database::open(&global.database("latest"), &global.data).unwrap();

@@ -164,9 +164,9 @@ pub async fn load_preferences(plist: &Path) -> Vec<Entry> {
         .collect()
 }
 
-/// Inline content (`OPENCODE_CONFIG_CONTENT`) document; `{file:}` base dir = location directory.
+/// Inline content (`RALLY_CONFIG_CONTENT`) document; `{file:}` base dir = location directory.
 pub fn load_content(content: &str, directory: &Path) -> Result<Option<Entry>, LoadError> {
-    let source = "OPENCODE_CONFIG_CONTENT";
+    let source = "RALLY_CONFIG_CONTENT";
     let text =
         rally_util::variable::substitute(rally_util::variable::Input { text: content, dir: directory, source, env: None });
     Ok(parse_info(&text, source).map(|info| Entry::Document { path: None, info, integration: None, wellknown: None }))

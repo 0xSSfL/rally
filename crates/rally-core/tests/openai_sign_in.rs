@@ -33,9 +33,9 @@ fn setup() -> Env {
     let home = tempfile::tempdir().unwrap();
     // SAFETY: every test of this binary sets the same values.
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        std::env::set_var("OPENCODE_TEST_HOME", home.path());
-        for name in ["OPENAI_API_KEY", "OPENCODE_API_KEY", "GITHUB_TOKEN"] {
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_TEST_HOME", home.path());
+        for name in ["OPENAI_API_KEY", "RALLY_API_KEY", "OPENCODE_API_KEY", "GITHUB_TOKEN"] {
             std::env::remove_var(name);
         }
     }

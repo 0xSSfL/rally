@@ -363,9 +363,17 @@ pub fn decision_model(package: &str, model_id: &str, settings: &Object) -> Optio
     let mut s = Settings::new(settings);
     Some(match name {
         "vercel-ai-gateway/decisions" => vercel_decision(model_id, &mut s),
-        "typesafe-ai/decisions" => typesafe_like(model_id, &mut s, "typesafe-ai", "typesafe", "https://api.typesafe.ai/v1", "TYPESAFE_API_KEY"),
+        "typesafe-ai/decisions" => typesafe_like(model_id, &mut s, "typesafe-ai", "typesafe", "https://api.typesafe.ai/v1", &["TYPESAFE_API_KEY"]),
         "opencode/decisions" => {
-            typesafe_like(model_id, &mut s, "opencode", "opencode", "https://opencode.ai/inference/systemone/v1", "OPENCODE_API_KEY")
+            // `RALLY_API_KEY` wins; the upstream `OPENCODE_API_KEY` name is still read.
+            typesafe_like(
+                model_id,
+                &mut s,
+                "opencode",
+                "opencode",
+                "https://opencode.ai/inference/systemone/v1",
+                &["RALLY_API_KEY", "OPENCODE_API_KEY"],
+            )
         }
         "google/decisions" => google_decision(model_id, &mut s),
         "openrouter/decisions" => openrouter_decision(model_id, &mut s),
@@ -393,7 +401,7 @@ fn vercel_decision(model_id: &str, s: &mut Settings) -> Result<DecisionModel> {
 }
 
 /// TypeSafe and OpenCode Zen: System One with TypeSafe's image opt-in header.
-fn typesafe_like(model_id: &str, s: &mut Settings, provider: &str, key: &str, default_base: &str, env: &str) -> Result<DecisionModel> {
+fn typesafe_like(model_id: &str, s: &mut Settings, provider: &str, key: &str, default_base: &str, env: &[&str]) -> Result<DecisionModel> {
     let api_key = s.string("apiKey");
     let base = s.string("baseURL").unwrap_or_else(|| default_base.into());
     let headers = s.headers();
@@ -406,7 +414,7 @@ fn typesafe_like(model_id: &str, s: &mut Settings, provider: &str, key: &str, de
     let route = system_one::route()
         .with_provider(provider, Some(key))
         .with_base_url(Some(base))
-        .with_auth(bearer(api_key, &[env]))
+        .with_auth(bearer(api_key, env))
         .with_headers(Some(merged))
         .with_http(http_body(body));
     Ok(route.model(model_id, None, Some(take_rest(s))))

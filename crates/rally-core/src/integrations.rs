@@ -25,7 +25,7 @@ use rally_ai::credentials::{EnvSource, Integrations, KvStore, Method};
 pub struct Environment {
     /// Process environment.
     pub env: EnvSource,
-    /// `Global.Path.home` (honours `OPENCODE_TEST_HOME`).
+    /// `Global.Path.home` (honours `RALLY_TEST_HOME`).
     pub home: PathBuf,
     /// Provider settings as the plugins see them (`configuredSettings`): models.dev settings overlaid with every
     /// configuration document's `providers[id].settings`.
@@ -48,9 +48,9 @@ impl Environment {
     }
 }
 
-/// `Global.Path.home`: `OPENCODE_TEST_HOME`, else the user's home directory.
+/// `Global.Path.home`: `RALLY_TEST_HOME`, else the user's home directory.
 pub fn global_home() -> PathBuf {
-    std::env::var_os("OPENCODE_TEST_HOME")
+    rally_util::variable::env_var("TEST_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .unwrap_or_default()

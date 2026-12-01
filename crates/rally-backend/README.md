@@ -199,7 +199,7 @@ responses always match `openapi.json` key order and shapes (a mismatch is a defe
   its plugins (`Locations::get_activating`): until the request ends it only announces its Provider State's
   first notify, then its boot burst follows (`Locations::finish_boot`). GitHub Copilot reloads every loaded
   location running the plugin when its loaded state changed (the cached list at once, then a forced load, and
-  every 10 minutes), Claude Agent after its login check. Not reproduced: the OpenCode plugin's `provider.updated`/`model.updated` after the
+  every 10 minutes), Claude Agent after its login check. Not reproduced: the upstream plugin's `provider.updated`/`model.updated` after the
   Console request a switch triggers (rally announces only a changed Console document, as a config reload), and
   an integration change (`integration.updated`) re-checking the available providers.
 * **prompt attachments**: png/jpeg/gif/webp/bmp images are normalized with `rally_tools::image::normalize`

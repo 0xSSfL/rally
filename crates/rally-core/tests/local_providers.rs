@@ -108,7 +108,7 @@ fn ctx(kind: Kind, origin: Option<&str>, interval: Duration) -> Ctx {
     let home = tempfile::tempdir().unwrap();
     // SAFETY: every test sets the same values.
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
         std::env::set_var(rally_core::local_providers::ORIGIN_OVERRIDE, "off");
         std::env::remove_var("LMSTUDIO_API_KEY");
     }

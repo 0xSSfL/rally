@@ -67,8 +67,8 @@ async fn repairs_tool_input_unless_removed() {
         unsafe { std::env::set_var(k, root.join(v)) };
     }
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        std::env::set_var("OPENCODE_TEST_HOME", root.join("home"));
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_TEST_HOME", root.join("home"));
     }
 
     // Each prompt runs: read with coercible strings and an extra key, read with an invalid path, a call to

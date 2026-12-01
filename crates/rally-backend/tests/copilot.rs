@@ -195,7 +195,7 @@ struct Setup {
 async fn setup(model: &str) -> Setup {
     let mock = mock().await;
     // SAFETY: tests only ever set this to the same value.
-    unsafe { std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
     let root = tempfile::tempdir().unwrap();
     let root_path = rally_util::fs::canonicalize(root.path()).unwrap();
     let cwd = root_path.join("work");

@@ -63,7 +63,7 @@ impl rally_tools::websearch::WebSearchStore for NoStore {
 }
 
 async fn harness(flag: bool) -> H {
-    unsafe { std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
     let server = modern::serve_http(Options {
         events: true,
         event_pages: Some(vec![vec![json!({

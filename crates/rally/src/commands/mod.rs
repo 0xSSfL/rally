@@ -148,7 +148,7 @@ fn tui_options(input: &Input, server: &connection::Resolved, requested_server: b
         model: input.str("model"),
         agent: input.str("agent"),
         auto: input.flag("auto") || input.flag("yolo") || input.flag("dangerouslySkipPermissions"),
-        channel: std::env::var("OPENCODE_TUI_CHANNEL").unwrap_or_else(|_| rally_util::version::CHANNEL.to_string()),
+        channel: rally_util::variable::env_var("TUI_CHANNEL").unwrap_or_else(|| rally_util::version::CHANNEL.to_string()),
         version: rally_util::version::VERSION.to_string(),
         environment: if requested_server { Default::default() } else { connection::session_env().into_iter().collect() },
         service: server.service.clone().map(service_hooks),

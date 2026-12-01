@@ -671,7 +671,9 @@ pub async fn ensure(options: &EnsureOptions, on_start: OnStart<'_>) -> anyhow::R
             if pool.should_recruit(registration.info.is_some()) {
                 announce(StartReason::Missing, None);
                 let mut env: IndexMap<String, Option<String>> = options.env.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect();
-                env.insert("OPENCODE_PTY_HANDOFF".into(), pty_environment(&options.file));
+                // Handed to rally's own `serve` replacement; read through the same helper (the
+                // upstream `OPENCODE_PTY_HANDOFF` name is still read as a fallback).
+                env.insert(rally_persistent_pty::handoff::ENV.into(), pty_environment(&options.file));
                 match Contender::spawn(&options.command, &env) {
                     Ok(c) => pool.add(c),
                     Err(e) => anyhow::bail!(e),
@@ -818,7 +820,7 @@ fn pty_complete(file: &Path, info: &Registration) {
     }
 }
 
-/// `PtyHandoff.environment(file)` → the `OPENCODE_PTY_HANDOFF` value (None removes it).
+/// `PtyHandoff.environment(file)` → the `RALLY_PTY_HANDOFF` value (None removes it).
 fn pty_environment(file: &Path) -> Option<String> {
     let record = read_sidecar(file)?;
     let current = read_registration(file);

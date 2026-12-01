@@ -38,7 +38,8 @@ fn main() {
     // child process inherits.
     // SAFETY: nothing else runs yet; this is the first thing the process does.
     unsafe { rally_util::proxy::merge_process_no_proxy() };
-    // SSH askpass helper mode never parses CLI args (`index.ts:23-26`).
+    // SSH askpass helper mode never parses CLI args (`index.ts:23-26`). The `OPENCODE_SSH_ASKPASS_*`
+    // names stay as they are: they are handed to the helper (this same binary, spawned by ssh).
     if std::env::var_os("OPENCODE_SSH_ASKPASS_PORT").is_some_and(|v| !v.is_empty()) {
         std::process::exit(askpass::run());
     }
@@ -49,7 +50,7 @@ fn main() {
 
     // Internal: print the decoded handler input like the TS framework would (`tests/parse.rs`).
     if let Outcome::Run(inv) = &outcome
-        && std::env::var("OPENCODE_CLI_PARSE_DUMP").as_deref() == Ok("1")
+        && rally_util::variable::env_var("CLI_PARSE_DUMP").as_deref() == Some("1")
     {
         println!("HANDLER {} {} {}", inv.leaf(), inv.input.dump(), inv.settings.dump());
         return;
@@ -87,7 +88,7 @@ fn main() {
         other => std::process::exit(cli::emit(&root, &other)),
     };
     if inv.print_logs {
-        unsafe { std::env::set_var("OPENCODE_PRINT_LOGS", "1") };
+        unsafe { std::env::set_var("RALLY_PRINT_LOGS", "1") };
     }
     let role = if inv.name == "serve" { "server" } else { "cli" };
     rally_util::log::init(&global.log_file(rally_util::version::CHANNEL), role, inv.log_level.as_deref());

@@ -1,7 +1,7 @@
 # rally-tunnel
 
 A Rust OpenTunnel client, wire-compatible with `@opentunnel/client` 0.6.1 and `@opentunnel/protocol` 0.6.1 (MIT,
-anomalyco/opentunnel), which upstream opencode 2.2.2 uses for `pair --remote` and `service set remote true`. rally's
+anomalyco/opentunnel), which upstream 2.2.2 uses for `pair --remote` and `service set remote true`. rally's
 side of that feature is in `crates/rally/src/remote_tunnel.rs`.
 
 OpenTunnel is a "blind TLS" tunnel: the device holds the private key and certificate for its tunnel hostname, the
@@ -77,7 +77,7 @@ or a dropped connection), `bridge attach timed out` (10 s), `bridge idle timeout
 
 ## Proxies (`proxy.rs`)
 
-As the SDK behaves in upstream's runtime (Bun 1.4.4), with no `proxy` option (opencode passes none):
+As the SDK behaves in upstream's runtime (Bun 1.4.4), with no `proxy` option (upstream passes none):
 
 - **API calls and the certificate check** go through `fetch`, which picks the proxy with Bun's rules
   (`rally_util::proxy`: `http_proxy`/`HTTP_PROXY` or `https_proxy`/`HTTPS_PROXY` by the API's scheme, lower case first,
@@ -100,7 +100,7 @@ As the SDK behaves in upstream's runtime (Bun 1.4.4), with no `proxy` option (op
   session before connecting (`connecting` then `stopped {error}`), and `connect` fails with
   `Failed to connect tunnel: HTTPS_PROXY uses an unsupported proxy scheme 'socks5': OpenTunnel connects through
   http:// and https:// proxies` or `Failed to connect tunnel: HTTPS_PROXY is not a valid proxy URL` (the variable's
-  name; never the URL). `Error::is_fatal` matches `/unsupported proxy scheme|not a valid proxy URL/` as opencode's
+  name; never the URL). `Error::is_fatal` matches `/unsupported proxy scheme|not a valid proxy URL/` as upstream's
   `services/remote-tunnel.ts` does, so the remote tunnel stops instead of retrying. With a stored certificate that has
   not expired, the unreachable API is skipped first (after its retries), so this is how a bad proxy shows up.
 - **The `proxy` option** (`Client::with_options`, `ClientOptions::proxy`) replaces the environment's proxy for all

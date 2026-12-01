@@ -26,8 +26,8 @@ async fn catalog_is_shared_until_an_input_changes() {
     let home = tempfile::tempdir().unwrap();
     // SAFETY: this test binary runs only this test.
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        std::env::set_var("OPENCODE_TEST_HOME", home.path());
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_TEST_HOME", home.path());
     }
     let db = rally_storage::Database::memory().unwrap();
     let models = Arc::new(rally_core::models::Models::new(db.clone(), rally_core::bus::Bus::new(db), "latest", "1.2.3"));

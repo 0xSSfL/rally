@@ -37,9 +37,9 @@ async fn pending_background_jobs_are_settled() {
         unsafe { std::env::set_var(k, root.join(v)) };
     }
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        std::env::set_var("OPENCODE_TEST_HOME", root.join("home"));
-        std::env::set_var("OPENCODE_DISABLE_FILEWATCHER", "1");
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_TEST_HOME", root.join("home"));
+        std::env::set_var("RALLY_DISABLE_FILEWATCHER", "1");
     }
     let global = rally_util::Global::acquire().unwrap();
     let db = rally_storage::Database::open(&global.database("latest"), &global.data).unwrap();

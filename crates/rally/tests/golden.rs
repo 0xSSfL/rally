@@ -66,7 +66,7 @@ fn decoded_inputs_match_effect_cli() {
         }
         let a = args(&c);
         let refs: Vec<&str> = a.iter().map(String::as_str).collect();
-        let out = env.command(&refs).env("OPENCODE_CLI_PARSE_DUMP", "1").output().unwrap();
+        let out = env.command(&refs).env("RALLY_CLI_PARSE_DUMP", "1").output().unwrap();
         let got = common::text(&out.stdout);
         if got != expected {
             failures.push(format!("args {a:?}\nexpected {expected}got      {got}"));

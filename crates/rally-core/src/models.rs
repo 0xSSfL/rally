@@ -825,7 +825,7 @@ impl Models {
         if let (Some(plugins), Some(key)) = (&host, key) {
             plugins.openai.set(key, sign_in.clone());
         }
-        let connected = std::env::var("OPENCODE_API_KEY").is_ok_and(|v| !v.is_empty())
+        let connected = rally_util::variable::env_var("API_KEY").is_some()
             || access.connections("opencode").is_some_and(|c| !c.is_empty());
         // The provider plugins' login settings, from each integration's stored credential (a credential update
         // or switch that changes them rebuilds the catalog).

@@ -84,14 +84,14 @@ impl Config {
         Self::load_from(Self::path())
     }
 
-    /// The config at `path`, with `OPENCODE_CLI_CONFIG_CONTENT` merged over it.
+    /// The config at `path`, with `RALLY_CLI_CONFIG_CONTENT` merged over it.
     pub fn load_from(path: PathBuf) -> Config {
         let mut raw = std::fs::read_to_string(&path)
             .ok()
             .and_then(|t| parse_jsonc(&t))
             .filter(|v| v.is_object())
             .unwrap_or_else(|| Value::Object(Map::new()));
-        if let Ok(content) = std::env::var("OPENCODE_CLI_CONFIG_CONTENT")
+        if let Some(content) = rally_util::variable::env_var("CLI_CONFIG_CONTENT")
             && let Some(extra) = parse_jsonc(&content)
         {
             raw = crate::theme::resolve::merge(&raw, &extra);

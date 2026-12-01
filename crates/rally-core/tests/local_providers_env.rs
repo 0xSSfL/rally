@@ -16,7 +16,7 @@ use serde_json::json;
 async fn lmstudio_keeps_sending_the_integration_env_key_after_models_load() {
     // SAFETY: the only test of this binary.
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
         std::env::set_var(rally_core::local_providers::ORIGIN_OVERRIDE, "off");
         std::env::set_var("LMSTUDIO_API_KEY", "env-key");
     }
