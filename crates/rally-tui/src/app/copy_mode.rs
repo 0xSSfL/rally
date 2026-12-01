@@ -28,6 +28,9 @@ pub struct CopyMode {
     pub query: Option<String>,
     /// A `g` waits for a second `g`.
     pub pending_g: bool,
+    /// The copy mode is over the transcript and vertical motions may scroll it. Prompt/Home copy
+    /// mode stays inside its fixed rect.
+    pub transcript: bool,
 }
 
 impl App {
@@ -39,7 +42,8 @@ impl App {
         // The chat first. On the Home route there is no transcript and the prompt is the only
         // content, so falling back to the whole frame would put the logo, the footer and any dialog
         // under the selection as well.
-        let pick = if !self.transcript_rect.is_empty() {
+        let transcript = !self.transcript_rect.is_empty();
+        let pick = if transcript {
             self.transcript_rect
         } else if !self.prompt_rect.is_empty() {
             self.prompt_rect
@@ -54,7 +58,9 @@ impl App {
             return;
         }
         let cursor = (area.x, area.bottom() - 1);
-        self.copy_mode = Some(CopyMode { cursor, area, anchor: cursor, ..Default::default() });
+        // `transcript` gates scrolling: prompt/Home copy mode moves inside its fixed rect, never
+        // through chat scrollback.
+        self.copy_mode = Some(CopyMode { cursor, area, anchor: cursor, transcript, ..Default::default() });
         self.info("Copy mode: v select · y copy · esc quit");
         self.dirty = true;
     }
@@ -78,6 +84,26 @@ impl App {
             self.copy_search_typing(s);
             return true;
         }
+        // Copy mode captures its rect on entry; a resize or dock change can stale it. Re-read the
+        // live transcript rect before handling the key so motions and selection bounds stay on screen.
+        if let Some(cm) = self.copy_mode.as_mut()
+            && cm.transcript
+            && !self.transcript_rect.is_empty()
+        {
+            let frame = self.last_frame.as_ref().map(|b| b.area).unwrap_or(Rect::new(0, 0, self.size.0.max(1), self.size.1.max(1)));
+            let new_area = self.transcript_rect.intersection(frame);
+            if !new_area.is_empty() && new_area != cm.area {
+                let clamp = |p: (u16, u16), a: Rect| -> (u16, u16) {
+                    let x = p.0.saturating_sub(a.x).min(a.width.saturating_sub(1));
+                    let y = p.1.saturating_sub(a.y).min(a.height.saturating_sub(1));
+                    (a.x + x, a.y + y)
+                };
+                cm.cursor = clamp(cm.cursor, new_area);
+                cm.anchor = clamp(cm.anchor, new_area);
+                cm.area = new_area;
+                self.copy_sync_visual();
+            }
+        }
         // Digits build a count prefix; any other key takes (and clears) it.
         if let Some(c) = s.is_char()
             && c.is_ascii_digit()
@@ -94,8 +120,23 @@ impl App {
         }
         let n = self.copy_take_count();
         if s.ctrl {
-            if s.name == "c" {
-                self.exit_copy_mode();
+            // Neovim's ctrl motions, which used to be swallowed here and did nothing. `ctrl+d`/`ctrl+u`
+            // move half a screen and `ctrl+f`/`ctrl+b` a whole one, cursor and view together, so they
+            // read the same as the scroll keys the app already has.
+            let half = self.copy_mode.as_ref().map(|c| (c.area.height as usize / 2).max(1)).unwrap_or(1);
+            match s.name.as_str() {
+                "c" => self.exit_copy_mode(),
+                "d" => self.copy_scroll_by(half.saturating_mul(n), false),
+                "u" => self.copy_scroll_by(half.saturating_mul(n), true),
+                "f" => {
+                    let page = self.copy_mode.as_ref().map(|c| c.area.height as usize).unwrap_or(1);
+                    self.copy_scroll_by(page.saturating_mul(n), false);
+                }
+                "b" => {
+                    let page = self.copy_mode.as_ref().map(|c| c.area.height as usize).unwrap_or(1);
+                    self.copy_scroll_by(page.saturating_mul(n), true);
+                }
+                _ => {}
             }
             return true;
         }
@@ -109,8 +150,8 @@ impl App {
                 cm.pending_g = false;
             }
         }
-        let a = match self.copy_mode.as_ref() {
-            Some(cm) => cm.area,
+        let (a, is_transcript) = match self.copy_mode.as_ref() {
+            Some(cm) => (cm.area, cm.transcript),
             None => return true,
         };
         let (cx, cy) = {
@@ -121,8 +162,20 @@ impl App {
         match key {
             "h" | "left" => self.copy_move_to(cx.saturating_sub(n), cy),
             "l" | "right" => self.copy_move_to(cx.saturating_add(n), cy),
-            "j" | "down" => self.copy_move_to(cx, cy.saturating_add(n)),
-            "k" | "up" => self.copy_move_to(cx, cy.saturating_sub(n)),
+            "j" | "down" => {
+                if is_transcript {
+                    self.copy_move_vertical(n, false);
+                } else {
+                    self.copy_move_to(cx, cy.saturating_add(n));
+                }
+            }
+            "k" | "up" => {
+                if is_transcript {
+                    self.copy_move_vertical(n, true);
+                } else {
+                    self.copy_move_to(cx, cy.saturating_sub(n));
+                }
+            }
             "0" | "home" => self.copy_move_to(0, cy),
             "$" | "end" => {
                 let end = self.copy_grid().map(|g| Self::copy_row_end(&g, cy)).unwrap_or(0);
@@ -130,12 +183,36 @@ impl App {
             }
             "w" => self.copy_word(true),
             "b" => self.copy_word(false),
-            "pageup" => self.copy_move_to(cx, cy.saturating_sub(h.saturating_mul(n).max(1))),
-            "pagedown" => self.copy_move_to(cx, cy.saturating_add(h.saturating_mul(n).max(1))),
-            "g" if s.shift => self.copy_move_to(cx, h.saturating_sub(1)),
+            "pageup" => {
+                let delta = h.saturating_mul(n).max(1);
+                if is_transcript {
+                    self.copy_move_vertical(delta, true);
+                } else {
+                    self.copy_move_to(cx, cy.saturating_sub(delta));
+                }
+            }
+            "pagedown" => {
+                let delta = h.saturating_mul(n).max(1);
+                if is_transcript {
+                    self.copy_move_vertical(delta, false);
+                } else {
+                    self.copy_move_to(cx, cy.saturating_add(delta));
+                }
+            }
+            "g" if s.shift => {
+                if is_transcript {
+                    self.copy_g_bottom();
+                } else {
+                    self.copy_move_to(cx, h.saturating_sub(1));
+                }
+            }
             "g" => {
                 if was_g {
-                    self.copy_move_to(0, 0);
+                    if is_transcript {
+                        self.copy_g_top();
+                    } else {
+                        self.copy_move_to(0, 0);
+                    }
                 } else if let Some(cm) = self.copy_mode.as_mut() {
                     cm.pending_g = true;
                 }
@@ -206,6 +283,162 @@ impl App {
         }
         self.copy_sync_visual();
         self.dirty = true;
+    }
+
+    /// Neovim-like vertical motion through the transcript: move `n` lines, scrolling the view by one
+    /// line at a time when the cursor reaches an edge. `up` means `k`/older; `down` means `j`/newer.
+    ///
+    /// Scrolling goes through `App::scroll`, so it keeps `max`/`nav_slack` clamping and the
+    /// `fetch_older` trigger. When a scroll is clamped (top/bottom of history), the cursor stays at
+    /// the edge instead of moving into nowhere.
+    ///
+    /// Visual-mode rule: any scroll re-anchors the selection to the current cursor. Copy mode selects
+    /// cells in the last rendered frame; after a scroll those cells show different text, so keeping an
+    /// old anchor would silently select content the user never saw. Re-anchoring keeps the selection
+    /// honest and on screen; `Selection::bounds` still confines the copy to the transcript pane.
+    fn copy_move_vertical(&mut self, n: usize, up: bool) {
+        let Some(cm) = self.copy_mode.as_ref() else { return };
+        if !cm.transcript {
+            return;
+        }
+        let h = cm.area.height as usize;
+        if h == 0 {
+            return;
+        }
+        let mut moved = 0usize;
+        while moved < n {
+            let Some(cm) = self.copy_mode.as_ref() else { return };
+            let a = cm.area;
+            let h = a.height as usize;
+            if h == 0 {
+                return;
+            }
+            let cx = (cm.cursor.0 - a.x) as usize;
+            let cy = (cm.cursor.1 - a.y) as usize;
+            if up {
+                if cy > 0 {
+                    // Move inside the visible area.
+                    let step = (n - moved).min(cy);
+                    self.copy_move_to(cx, cy - step);
+                    moved += step;
+                } else {
+                    // Top edge: scroll the transcript up by one line and keep the cursor pinned to
+                    // the top row, same visual column. `scroll` clamps and fetches older messages.
+                    let Some(sid) = self.session_id().map(|s| s.to_string()) else { return };
+                    let before = self.views.get(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
+                    self.scroll(true, 1);
+                    let after = self.views.get(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
+                    if after == before {
+                        // Cannot scroll further up; cursor stays at the edge.
+                        break;
+                    }
+                    self.copy_pin_after_scroll(true);
+                    moved += 1;
+                }
+            } else if cy + 1 < h {
+                let step = (n - moved).min(h.saturating_sub(1) - cy);
+                self.copy_move_to(cx, cy + step);
+                moved += step;
+            } else {
+                let Some(sid) = self.session_id().map(|s| s.to_string()) else { return };
+                let before = self.views.get(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
+                self.scroll(false, 1);
+                let after = self.views.get(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
+                if after == before {
+                    break;
+                }
+                self.copy_pin_after_scroll(false);
+                moved += 1;
+            }
+        }
+    }
+
+    /// Scroll `n` lines without caring about the cursor's distance from an edge: the view moves and
+    /// the cursor keeps its row inside the area, so `ctrl+d`/`ctrl+u` read like the app's own
+    /// half-page keys instead of a sequence of `j`s. Clamped at both ends of the history.
+    fn copy_scroll_by(&mut self, n: usize, up: bool) {
+        let Some(cm) = self.copy_mode.as_ref() else { return };
+        if !cm.transcript {
+            // Prompt/Home copy mode has no scrollback to move through; the cursor walks its rect.
+            let (cx, cy) = ((cm.cursor.0 - cm.area.x) as usize, (cm.cursor.1 - cm.area.y) as usize);
+            let h = cm.area.height as usize;
+            if up {
+                self.copy_move_to(cx, cy.saturating_sub(n));
+            } else {
+                self.copy_move_to(cx, cy.saturating_add(n).min(h.saturating_sub(1)));
+            }
+            return;
+        }
+        let Some(sid) = self.session_id().map(|s| s.to_string()) else { return };
+        let before = self.views.get(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
+        self.scroll(up, n);
+        let after = self.views.get(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
+        // The view may have moved less than asked (the top or the live bottom); pinning the cursor to
+        // its edge row keeps it inside the frame either way.
+        let moved = after.abs_diff(before);
+        if moved > 0 {
+            self.copy_pin_after_scroll(up);
+        }
+    }
+
+    /// After a transcript scroll, keep the cursor on the same visual edge row and column. Re-anchor
+    /// visual selection so it never refers to off-screen text (see `copy_move_vertical` comment).
+    fn copy_pin_after_scroll(&mut self, up: bool) {
+        let Some(cm) = self.copy_mode.as_mut() else { return };
+        let a = cm.area;
+        let x = cm.cursor.0.min(a.right().saturating_sub(1)).max(a.x);
+        let y = if up { a.y } else { a.bottom().saturating_sub(1) };
+        cm.cursor = (x, y);
+        cm.pending_g = false;
+        if cm.visual {
+            // A scroll changed the text under the selection; re-anchor at the cursor so the selection
+            // remains an on-screen range the user can see and intentionally copy.
+            cm.anchor = cm.cursor;
+        }
+        self.copy_sync_visual();
+        self.dirty = true;
+    }
+
+    /// `gg`: the oldest loaded line. The scroll goes through the view's own clamp (`nav_slack`), so it
+    /// stops at the top of what is fetched; `scroll` is what triggers the fetch for older messages.
+    fn copy_g_top(&mut self) {
+        if let Some(sid) = self.session_id().map(|s| s.to_string()) {
+            // `transcript_complete` recomputes `transcript_lines` from the rendered cache. Keep the
+            // larger total: a transcript whose rows are not all rendered yet still has real history
+            // above the window, and `gg` must be allowed to reach it (`scroll` clamps at `max`).
+            let known = self.transcript_lines;
+            self.transcript_complete();
+            self.transcript_lines = self.transcript_lines.max(known);
+            let slack = self.views.get(&sid).map(|v| v.nav_slack).unwrap_or(0);
+            let max = self.transcript_lines.saturating_sub(self.transcript_rect.height as usize + slack);
+            let v = self.view(&sid);
+            v.scroll_from_bottom = max;
+            v.nav_slack = 0;
+            if let Some(cm) = self.copy_mode.as_mut() {
+                let x = cm.cursor.0;
+                cm.cursor = (x.min(cm.area.right().saturating_sub(1)).max(cm.area.x), cm.area.y);
+                cm.pending_g = false;
+            }
+            self.copy_sync_visual();
+            self.dirty = true;
+        }
+    }
+
+    fn copy_g_bottom(&mut self) {
+        // G: return to live bottom (scroll_from_bottom == 0)
+        if let Some(sid) = self.session_id().map(|s| s.to_string()) {
+            self.view(&sid).scroll_from_bottom = 0;
+            self.view(&sid).nav_slack = 0;
+            // Move cursor to bottom row
+            if let Some(cm) = self.copy_mode.as_mut() {
+                let x = cm.cursor.0;
+                let bottom_y = cm.area.bottom().saturating_sub(1);
+                cm.cursor = (x.min(cm.area.right().saturating_sub(1)).max(cm.area.x), bottom_y);
+                cm.pending_g = false;
+            }
+            self.copy_sync_visual();
+            self.dirty = true;
+        }
     }
 
     /// Visual mode keeps `App::selection` in step with the cursor, `dragged` so the highlight paints
@@ -480,6 +713,158 @@ mod tests {
         for k in keys {
             a.on_key(Stroke::key(k));
         }
+    }
+
+    /// A copy-mode app over a transcript far taller than the screen, starting on the last row (the
+    /// live bottom) so `k` has history above it to walk into. `transcript_lines` and
+    /// `transcript_rect` have to agree, because `scroll` clamps against both.
+    fn tall(total: usize, rows: u16, w: u16) -> App {
+        let text: Vec<String> = (0..rows).map(|i| format!("line {i:03}")).collect();
+        let refs: Vec<&str> = text.iter().map(|s| s.as_str()).collect();
+        let mut a = with_lines(&refs, w);
+        a.transcript_rect = Rect::new(0, 0, w, rows);
+        a.transcript_lines = total;
+        let sid = a.session_id().map(|s| s.to_string()).expect("session");
+        a.views.entry(sid).or_default().scroll_from_bottom = 0;
+        a.enter_copy_mode();
+        a
+    }
+
+    /// How far the view is scrolled from the live bottom.
+    fn from_bottom(a: &App) -> usize {
+        let sid = a.session_id().expect("session");
+        a.views.get(sid).map(|v| v.scroll_from_bottom).unwrap_or(0)
+    }
+
+    #[test]
+    fn k_at_the_first_row_scrolls_the_view_up_one_line() {
+        let mut a = tall(500, 20, 40);
+        // The cursor starts on the last row; walk it to the top of the screen first.
+        press(&mut a, &["k"]);
+        let top = a.copy_mode.clone().expect("copy mode");
+        for _ in 0..top.area.height {
+            a.on_key(Stroke::key("k"));
+        }
+        let scrolled = from_bottom(&a);
+        assert!(scrolled > 0, "walking k to the top edge must have scrolled the view into history");
+        let cm = a.copy_mode.clone().expect("copy mode");
+        assert_eq!(cm.cursor.1, cm.area.y, "the cursor stays pinned to the first row");
+    }
+
+    /// The report, as a test: `k` must walk the whole chat, not stop after one screen. The first
+    /// `height - 1` presses move inside the visible area before the view starts scrolling, so the
+    /// view moves by the rest — the point is that it keeps going past the first screen at all.
+    #[test]
+    fn a_hundred_k_walks_the_view_far_past_the_first_screen() {
+        let mut a = tall(500, 20, 40);
+        let rows = a.copy_mode.clone().expect("copy mode").area.height as usize;
+        for _ in 0..100 {
+            a.on_key(Stroke::key("k"));
+        }
+        assert_eq!(from_bottom(&a), 100 - (rows - 1), "100 k walks the view through history, well past one screen");
+        assert!(from_bottom(&a) > rows as usize, "it got further than a single screen");
+        let cm = a.copy_mode.clone().expect("copy mode");
+        assert!(cm.cursor.1 < cm.area.bottom(), "the cursor never leaves the area");
+        assert!(cm.cursor.1 >= cm.area.y, "the cursor never leaves the area");
+    }
+
+    /// A count has to mean lines, the way `8k` does in vim: it counts cursor steps, and the view
+    /// follows once the cursor has walked to the edge.
+    #[test]
+    fn a_count_moves_that_many_lines() {
+        let mut a = tall(500, 20, 40);
+        let start_row = a.copy_mode.clone().expect("copy mode").cursor.1;
+        press(&mut a, &["8", "k"]);
+        let cm = a.copy_mode.clone().expect("copy mode");
+        assert_eq!(cm.cursor.1, start_row - 8, "8k moves the cursor eight rows");
+    }
+
+    /// A count at the edge scrolls that many lines — and stops at the top of the history, as vim
+    /// stops at the top of a file.
+    #[test]
+    fn a_count_at_the_edge_scrolls_that_many_lines() {
+        let mut a = tall(500, 20, 40);
+        // Walk the cursor to the top edge without consuming history with a count.
+        let rows = a.copy_mode.clone().expect("copy mode").area.height as usize;
+        for _ in 0..(rows - 1) {
+            a.on_key(Stroke::key("k"));
+        }
+        let top = from_bottom(&a);
+        assert_eq!(top, 0, "walking to the top row inside the screen has not scrolled yet");
+        press(&mut a, &["8", "k"]);
+        assert_eq!(from_bottom(&a), 8, "8k at the edge is eight lines of history");
+    }
+
+    #[test]
+    fn ctrl_u_and_ctrl_d_move_half_a_screen() {
+        let mut a = tall(500, 20, 40);
+        a.on_key(Stroke { name: "u".into(), ctrl: true, ..Default::default() });
+        assert_eq!(from_bottom(&a), 10, "ctrl+u is half of a 20-row area");
+        a.on_key(Stroke { name: "d".into(), ctrl: true, ..Default::default() });
+        assert_eq!(from_bottom(&a), 0, "ctrl+d comes back the same distance");
+    }
+
+    #[test]
+    fn ctrl_b_and_ctrl_f_move_a_whole_screen() {
+        let mut a = tall(500, 20, 40);
+        a.on_key(Stroke { name: "b".into(), ctrl: true, ..Default::default() });
+        assert_eq!(from_bottom(&a), 20, "ctrl+b is a screen back");
+        a.on_key(Stroke { name: "f".into(), ctrl: true, ..Default::default() });
+        assert_eq!(from_bottom(&a), 0, "ctrl+f comes back");
+    }
+
+    #[test]
+    fn gg_reaches_the_oldest_loaded_line_and_g_the_live_bottom() {
+        let mut a = tall(500, 20, 40);
+        press(&mut a, &["g", "g"]);
+        assert_eq!(from_bottom(&a), 480, "gg reaches the oldest loaded line");
+        a.on_key(shift_key("g"));
+        assert_eq!(from_bottom(&a), 0, "G returns to the live bottom");
+    }
+
+    #[test]
+    fn scrolling_stops_at_the_live_bottom_instead_of_running_past_it() {
+        let mut a = tall(500, 20, 40);
+        press(&mut a, &["g", "g"]);
+        assert!(from_bottom(&a) > 0, "gg moved into history");
+        a.on_key(shift_key("g"));
+        // Past the bottom there is nothing: `j` cannot go below the live bottom.
+        for _ in 0..40 {
+            a.on_key(Stroke::key("j"));
+        }
+        assert_eq!(from_bottom(&a), 0, "there is nothing below the live bottom");
+    }
+
+    #[test]
+    fn line_wise_visual_across_a_scroll_copies_whole_lines_from_the_transcript() {
+        let mut a = tall(500, 20, 40);
+        // Put the cursor on the last row, start line-wise visual, then walk up into history.
+        press(&mut a, &["g", "g"]);
+        a.on_key(shift_key("v"));
+        for _ in 0..3 {
+            a.on_key(Stroke::key("k"));
+        }
+        assert!(a.copy_mode.as_ref().unwrap().visual, "still selecting");
+        a.on_key(Stroke::key("y"));
+        let text = copied().unwrap_or_default();
+        assert!(!text.trim().is_empty(), "the yank copied something");
+        assert!(text.contains("line "), "it copied transcript lines: {text:?}");
+        assert!(a.copy_mode.is_none(), "y leaves copy mode");
+    }
+
+    #[test]
+    fn the_prompt_route_never_scrolls_the_transcript() {
+        let mut a = app();
+        let _ = session(&mut a);
+        let _ = render_buf(&mut a, 80, 24);
+        a.transcript_rect = Rect::default();
+        a.prompt_rect = Rect::new(0, 0, 40, 4);
+        a.last_frame = Some(frame(&["a", "b", "c", "d"], 40));
+        a.enter_copy_mode();
+        assert!(!a.copy_mode.as_ref().unwrap().transcript, "the prompt is not the transcript");
+        let before = from_bottom(&a);
+        press(&mut a, &["k", "k"]);
+        assert_eq!(from_bottom(&a), before, "prompt copy mode moves the cursor, never the chat");
     }
 
     /// A shifted key as the terminal reports it: `name` lowercased, `shift` set.
