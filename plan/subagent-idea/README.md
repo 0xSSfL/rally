@@ -1,9 +1,8 @@
 # `plan/subagent-idea/` — the subagent-teams proposal
 
-Proposals written down before any code exists. The phase text below is the original design, not
-a spec of current behaviour; where a phase has landed, the **Status** table and the landed-notes
-record what actually shipped and what moved. For current behaviour, quote `context.md` and the
-linked `docs/phases/` entries.
+**Every phase of this proposal has landed.** The phase text below is the original design, not a
+spec of current behaviour; the **Status** table names the phase record for each. For current
+behaviour, quote `context.md` and the linked `docs/phases/` entries.
 
 One idea per directory under `plan/`, so two unrelated proposals never share a README or a
 phase table.
@@ -43,11 +42,11 @@ worktree is a bug.
 | B — names, ceiling, lineage | **landed** — `docs/phases/66-a-subagent-has-a-name-a-ceiling-and-a-lineage.md` |
 | C — control tools | **landed** — `docs/phases/72-phase-c-control-tools.md` |
 | D — one worktree per task + `.rally/team.md` | **landed** — `docs/phases/74-phase-d-one-worktree-per-task.md` |
-| E — CAS board as tools | not started (build last, likely never) |
-| A′ — optional seed reduction | not started, only if A's duplication hurts |
-| F1 — triage + team guard | in flight — `feat/subagent-triage` |
-| F2 — staffing + allowlist | implemented — `feat/subagent-triage` |
-| F3 — reviewer loop | in flight — `feat/subagent-triage` |
+| E — CAS board as tools | **landed** — `docs/phases/92-the-team-gets-a-shared-task-board.md` |
+| A′ — optional seed reduction | **landed** — `docs/phases/93-a-seeded-child-points-at-its-parents-turns.md` |
+| F1 — triage + team guard | **landed** — `docs/phases/87-triage-decides-whether-a-task-needs-a-team.md` (PR #70) |
+| F2 — staffing + allowlist | **landed** — `docs/phases/88-staffing-a-model-ladder-bounded-by-an-allowlist.md` (PR #70) |
+| F3 — reviewer loop | **landed** — `docs/phases/89-the-reviewer-closes-the-loop.md` (PR #70), completed by `docs/phases/90-the-reviewer-exists-and-the-rules-are-files.md` |
 
 Two placements moved during implementation, and one step did not land; the phase text below
 records each:
@@ -61,8 +60,9 @@ records each:
   `claim_name` reads the siblings and writes the name after the child exists. Two simultaneous
   spawns with the same explicit name can both take it. Phase B step 1 said "reserved
   synchronously at admission"; that was not achievable and is not what landed.
-- **Phase B step 3 is not done.** No document yet tells a user that a team needs
-  `experimental.subagent_depth: 2`. It is still only in this plan and in the walkthrough.
+- **Phase B step 3 was open when this table was last written, and is now done.** `context.md`
+  states that a team (Lead → teammate) needs `experimental.subagent_depth: 2` and that the
+  default `1` allows only one level.
 
 ## Files
 

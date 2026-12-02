@@ -453,3 +453,145 @@ fn hides_instruction_updates_before_the_baseline_epoch() {
     // Clients still see every message.
     assert_eq!(db.session_messages(&sid).unwrap().iter().filter(|(_, m)| matches!(m, Message::System { .. })).count(), 2);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Phase A′ — a seeded child points at its parent's turns instead of copying them
+// ---------------------------------------------------------------------------------------------
+
+/// A child session created with whatever metadata the caller names, so the seed pointer can be set
+/// the way `CoreHost::session_set_seed` sets it.
+fn child(db: &Database, parent: &str, metadata: Option<Metadata>) -> String {
+    let sid = id::session();
+    commit(
+        db,
+        SessionEvent::Created {
+            session_id: sid.clone(),
+            project_id: "global".into(),
+            location: LocationRef { directory: "/project".into(), workspace_id: None },
+            subpath: None,
+            parent_id: Some(parent.into()),
+            slug: "child".into(),
+            title: None,
+            agent: None,
+            model: None,
+            metadata,
+            permissions: None,
+            version: "test".into(),
+        },
+    );
+    sid
+}
+
+fn seed_metadata(from: &str, seq: i64) -> Metadata {
+    let mut map = Metadata::new();
+    map.insert("seed".into(), json!({ "from": from, "seq": seq }));
+    map
+}
+
+/// The prefix is the parent's turns up to the pointer, and the child's own turns follow it. Nothing
+/// is copied: the parent's rows are read, not rewritten.
+#[test]
+fn a_seeded_child_reads_its_parents_turns_from_the_pointer() {
+    let (db, parent) = setup();
+    user(&db, &parent, "First");
+    let second = user(&db, &parent, "Second");
+    let pointer = db.session_seq(&parent).unwrap();
+
+    let kid = child(&db, &parent, Some(seed_metadata(&parent, pointer)));
+    // The child's own store holds only what it said itself.
+    user(&db, &kid, "Mine");
+
+    let seen = texts(&history::load(&db, &kid, Boundary::Latest).unwrap());
+    assert_eq!(seen, ["First", "Second", "Mine"], "parent prefix, then the child's own turns");
+
+    // A parent turn added *after* the spawn is not silently inherited.
+    user(&db, &parent, "Later");
+    let seen = texts(&history::load(&db, &kid, Boundary::Latest).unwrap());
+    assert_eq!(seen, ["First", "Second", "Mine"], "the pointer is a snapshot, not a subscription");
+
+    // And nothing was duplicated: the child's message table has one row, its own prompt.
+    let own = db.session_messages(&kid).unwrap().len();
+    assert_eq!(own, 1, "a seeded child stores no copy of the parent's turns");
+    assert_eq!(db.session_seq(&kid).unwrap(), 1);
+    let _ = second;
+}
+
+/// A child with no pointer is a plain child: its history is exactly its own turns.
+#[test]
+fn an_unseeded_child_reads_only_its_own_turns() {
+    let (db, parent) = setup();
+    user(&db, &parent, "Parent said this");
+    let kid = child(&db, &parent, None);
+    user(&db, &kid, "Mine");
+    assert_eq!(texts(&history::load(&db, &kid, Boundary::Latest).unwrap()), ["Mine"]);
+}
+
+/// A pointer that cannot be resolved degrades to an unseeded child rather than failing the turn: the
+/// child still has its own brief, so a shorter context is better than no answer.
+#[test]
+fn a_broken_seed_degrades_to_a_fresh_child() {
+    let (db, parent) = setup();
+    user(&db, &parent, "Parent said this");
+    for metadata in [
+        seed_metadata("ses_missing", 5),
+        seed_metadata(&parent, 0),
+        {
+            let mut map = Metadata::new();
+            map.insert("seed".into(), json!({}));
+            map
+        },
+        {
+            let mut map = Metadata::new();
+            map.insert("seed".into(), json!("not an object"));
+            map
+        },
+    ] {
+        let kid = child(&db, &parent, Some(metadata));
+        user(&db, &kid, "Mine");
+        assert_eq!(
+            texts(&history::load(&db, &kid, Boundary::Latest).unwrap()),
+            ["Mine"],
+            "an unusable pointer reads as no pointer"
+        );
+    }
+}
+
+/// A self-pointer would make `load` recurse forever, so it is ignored rather than followed.
+#[test]
+fn a_self_seed_is_ignored() {
+    let (db, parent) = setup();
+    user(&db, &parent, "First");
+    let kid = child(&db, &parent, None);
+    user(&db, &kid, "Mine");
+    let pointer = db.session_seq(&kid).unwrap();
+    // Rewrite the child's metadata to point at itself.
+    commit(
+        &db,
+        SessionEvent::MetadataUpdated { session_id: kid.clone(), metadata: seed_metadata(&kid, pointer) },
+    );
+    assert_eq!(texts(&history::load(&db, &kid, Boundary::Latest).unwrap()), ["Mine"]);
+}
+
+/// Once a seeded child compacts, its summary covers the prefix, so the raw turns must not be
+/// prepended again — that would send the parent's history twice.
+#[test]
+fn a_compaction_retires_the_seeded_prefix() {
+    let (db, parent) = setup();
+    user(&db, &parent, "First");
+    user(&db, &parent, "Second");
+    let pointer = db.session_seq(&parent).unwrap();
+    let kid = child(&db, &parent, Some(seed_metadata(&parent, pointer)));
+    let kid_turn = user(&db, &kid, "Mine");
+
+    // Before compaction the child sees the prefix.
+    let before = texts(&history::load(&db, &kid, Boundary::Latest).unwrap());
+    assert_eq!(before, ["First", "Second", "Mine"]);
+
+    // After it, the summary stands in for everything before it.
+    compact(&db, &kid, None, model(), Some(&kid_turn));
+    let after = texts(&history::load(&db, &kid, Boundary::Latest).unwrap());
+    assert_eq!(after.len(), 1, "one summary message: {after:?}");
+    assert!(after[0].contains("local summary"), "{}", after[0]);
+    assert!(!after[0].contains("First"), "the retired prefix must not be re-sent: {}", after[0]);
+    assert!(!after[0].contains("Second"), "the retired prefix must not be re-sent: {}", after[0]);
+}

@@ -185,6 +185,57 @@ fn with_recent_text(db: &Database, session: &str, mut entries: Vec<(i64, Message
 }
 
 /// `SessionHistory.load`
+///
+/// Phase A′: a session may carry `metadata.seed = { from, seq }`, which names a **prefix** of another
+/// session rather than copying it. The prefix is prepended here, so a seeded child holds no second
+/// copy of the parent's turns in its own message store — the duplication A introduced by inlining a
+/// transcript into the first message is gone, and compaction only ever sees messages the child
+/// produced itself.
 pub fn load(db: &Database, session: &str, boundary: Boundary) -> anyhow::Result<Vec<Message>> {
-    Ok(entries(db, session, boundary)?.into_iter().map(|(_, m)| m).collect())
+    let own = entries(db, session, boundary)?;
+    // Once the child has compacted, its summary already covers the seeded prefix, so prepending the
+    // raw turns again would duplicate them. A compaction at the head of the child's own history
+    // retires the prefix, exactly as a copied checkpoint retires a fork's inherited sequences.
+    let compacted = matches!(own.first(), Some((_, Message::Compaction(_))));
+    let mut messages = if compacted { Vec::new() } else { prefix(db, session, boundary)? };
+    messages.extend(own.into_iter().map(|(_, m)| m));
+    Ok(messages)
+}
+
+/// The seeded prefix for `session`, if it carries one: the parent's turns up to and including `seq`,
+/// the last sequence that existed when the child was spawned.
+///
+/// A seed that cannot be read — no parent, a truncated parent, a parent that was pruned — yields no
+/// prefix rather than an error. A child that loses its prefix is a child with a shorter context, which
+/// is the same failure as a fork whose parent history was compacted away; failing the turn would be
+/// worse, because the child can still do its work from its own brief.
+pub fn prefix(db: &Database, session: &str, boundary: Boundary) -> anyhow::Result<Vec<Message>> {
+    let Some(seed) = seed_of(db, session)? else { return Ok(Vec::new()) };
+    let Ok(entries) = entries(db, &seed.from, boundary) else { return Ok(Vec::new()) };
+    Ok(entries
+        .into_iter()
+        .take_while(|(seq, _)| (*seq as u64) <= seed.seq)
+        .map(|(_, m)| m)
+        .collect())
+}
+
+/// `metadata.seed`, when it names another session. A self-seed is refused: it would make `load`
+/// recursive without ever terminating.
+fn seed_of(db: &Database, session: &str) -> anyhow::Result<Option<Seed>> {
+    let Some(info) = db.session_get(session)? else { return Ok(None) };
+    let Some(metadata) = info.metadata else { return Ok(None) };
+    let Some(seed) = metadata.get("seed") else { return Ok(None) };
+    let from = seed.get("from").and_then(Value::as_str).unwrap_or_default();
+    let seq = seed.get("seq").and_then(Value::as_u64).unwrap_or(0);
+    if from.is_empty() || from == session || seq == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Seed { from: from.to_string(), seq }))
+}
+
+/// A seeded prefix: `from` up to (excluding) `seq`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seed {
+    pub from: String,
+    pub seq: u64,
 }

@@ -1186,7 +1186,29 @@ async fn registry_snapshot_and_execute() {
     let rules = vec![PermissionRule { action: "webfetch".into(), resource: "*".into(), effect: Effect::Deny }];
     let snapshot = registry.snapshot(&rules);
     let names: Vec<String> = snapshot.registered_definitions().into_iter().map(|d| d.name).collect();
-    assert_eq!(names, vec!["edit", "experimental_image_generate", "glob", "grep", "patch", "question", "read", "shell", "skill", "subagent", "todowrite", "websearch", "write"]);
+    assert_eq!(
+        names,
+        vec![
+            "edit",
+            "experimental_image_generate",
+            "glob",
+            "grep",
+            "patch",
+            "question",
+            "read",
+            "shell",
+            "skill",
+            "subagent",
+            // Phase E: the shared task board, advertised to every session.
+            "team_task_create",
+            "team_task_get",
+            "team_task_list",
+            "team_task_update",
+            "todowrite",
+            "websearch",
+            "write",
+        ]
+    );
     // opencode.* (6), mcp_resource.* (1), machine.list (1)
     assert_eq!(snapshot.codemode.len(), 9);
     let claude = DefinitionContext { model_id: Some("claude-sonnet".into()), shell: Some("/bin/bash".into()), ..Default::default() };

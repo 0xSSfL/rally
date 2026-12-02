@@ -401,6 +401,17 @@ impl ToolHost for CoreHost {
         self.app.sessions.set_metadata(session_id, metadata).map_err(|e| e.to_string())
     }
 
+    /// Phase A′: store `metadata.seed = {from, seq}` on the child. `seq` is the parent's latest
+    /// sequence number, so the prefix is exactly the turns that had completed when the child was
+    /// spawned — a later parent turn is not silently inherited.
+    async fn session_set_seed(&self, session_id: &str, parent_id: &str) -> Result<(), String> {
+        let session = self.app.sessions.get(session_id).map_err(|e| e.to_string())?;
+        let boundary = self.app.db.session_seq(parent_id).map_err(|e| e.to_string())?;
+        let mut metadata = session.metadata.unwrap_or_default();
+        metadata.insert("seed".into(), serde_json::json!({"from": parent_id, "seq": boundary}));
+        self.app.sessions.set_metadata(session_id, metadata).map_err(|e| e.to_string())
+    }
+
     async fn session_move(&self, session_id: &str, directory: &str) -> Result<(), String> {
         let Some(mover) = self.app.session_mover.get() else { return Err("Session moves are not available".into()) };
         mover(session_id.to_string(), directory.to_string()).await
@@ -529,6 +540,19 @@ impl ToolHost for CoreHost {
 
     async fn claim_remove(&self, root: &str, path: &str) -> Result<(), String> {
         self.app.db.kv_remove(&claim_key(root, path)).map_err(|e| e.to_string())
+    }
+
+    // Phase E board rows share the same kv store, under `team:<root>:`.
+    async fn team_task_get(&self, root: &str, id: u64) -> Result<Option<Value>, String> {
+        self.app.db.kv_get(&team_key(root, id)).map_err(|e| e.to_string())
+    }
+
+    async fn team_task_set(&self, root: &str, id: u64, record: Value) -> Result<(), String> {
+        self.app.db.kv_set(&team_key(root, id), &record).map_err(|e| e.to_string())
+    }
+
+    async fn team_task_scan(&self, root: &str) -> Result<Vec<(String, Value)>, String> {
+        self.app.db.kv_scan(&format!("team:{root}:"), None, Some(1000)).map(|(entries, _)| entries).map_err(|e| e.to_string())
     }
 
     async fn claim_check(&self, session_id: &str, path: &std::path::Path) -> Result<(), String> {
@@ -728,6 +752,10 @@ fn task_key(root: &str, task: &str) -> String {
 
 fn claim_key(root: &str, path: &str) -> String {
     format!("subagent-claim:{root}:{path}")
+}
+
+fn team_key(root: &str, id: u64) -> String {
+    format!("team:{root}:task:{id}")
 }
 
 /// The ancestor at depth 0: claims and task worktrees are keyed by the root, not the caller, so

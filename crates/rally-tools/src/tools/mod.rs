@@ -16,6 +16,7 @@ pub mod skill;
 pub mod subagent;
 pub mod subagent_backend;
 pub mod subagent_control;
+pub mod team;
 pub mod todo;
 pub mod webfetch;
 pub mod websearch;
@@ -98,6 +99,7 @@ pub fn builtin(services: &Services) -> (Vec<Arc<dyn crate::tool::Tool>>, Vec<cra
     tools.push(Arc::new(skill::SkillTool));
     tools.push(Arc::new(subagent::SubagentTool));
     tools.extend(subagent_control::tools());
+    tools.extend(team::tools());
     tools.push(Arc::new(todo::TodoTool));
     tools.push(Arc::new(webfetch::WebFetchTool::new()));
     tools.push(Arc::new(websearch::WebSearchTool::new(services.websearch.clone())));

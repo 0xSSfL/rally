@@ -1,6 +1,9 @@
 # Plan — Subagent Teams: a Lead chat that builds a workspace of subagents
 
-**Status:** proposal, not started.
+**Status:** **implemented** — every phase landed (D0, A, B, C, D, E, A′, F1, F2, F3). The status
+table in `README.md` names the phase record for each, and the phase text below is the original
+design, not a description of current behaviour. For what ships, read `context.md` and the
+`docs/phases/` entries.
 **Owner:** main session (orchestrator) + one subagent per phase.
 **Rule reminder:** each phase lands in its own worktree `wt/<feature>` and its own PR
 (see `AGENTS.md`). This file is the brief; it is not an implementation.
@@ -875,6 +878,15 @@ If it is built:
 - Tests: stale revision rejected; claim blocked on an incomplete dependency; deleted task leaves
   the active list but stays in history; the 257th create fails with the typed error.
 
+**Landed** — `docs/phases/92-the-team-gets-a-shared-task-board.md`, built to the design above with
+one addition the spec did not spell out: **ids are never recycled**. The next id is one past the
+highest ever used, including deleted rows, so a stale `id` can never come to mean a different task.
+The cap counts live rows only, so deleting frees a slot without reusing a number.
+
+The "rally advantage" bullet is **not** wired: `writeScopes` is stored and returned but nothing
+enforces it against a claimed worktree. Enforcing it needs the worktree record from Phase D to name
+an owner, which is a separate change to `subagent.rs` and its claim path.
+
 ---
 
 ### Phase A′ — optional, only if A's duplication hurts
@@ -883,6 +895,18 @@ Seeded, no-copy child: `metadata.seed = {from: parentID, seq: N}` on a normally-
 (`parent_id` kept, so depth/ownership/authority are untouched), and `history.rs` prepends that
 prefix at load. Cost: `history::entries_before` (`history.rs:122`) learns a cross-session case and
 compaction learns a prefix it did not produce. Do not build this speculatively.
+
+**Landed** as `context: "seed"` — `docs/phases/93-a-seeded-child-points-at-its-parents-turns.md`.
+Two details differ from the sketch above, both because they are required for correctness:
+
+- The prefix is read in `history::load`, not inside `entries_before`. `entries` stays the function
+  that answers "what did *this* session say", which `session_messages`, compaction and the backend
+  store all rely on; `load` is the reader that a model sees, and it is the one place a prefix
+  belongs.
+- Compaction does not "learn a prefix it did not produce" — it **retires** it. Once the child's own
+  history starts with a `Compaction`, `load` stops prepending, because the summary already covers
+  those turns. Without that, a compacted seeded child would re-send its parent's history raw on top
+  of the summary.
 
 ---
 
@@ -1044,6 +1068,10 @@ allowlist (decision 13 needs a bound).
 | 7 | F2 — staffing + allowlist | cheap models for cheap work, bounded | 2–3 days | F1, B |
 | 8 | F3 — reviewer loop | "they check each other until done" | 2–3 days | F2, C |
 
+Every row above is landed — including 5 (E) and A′, which the plan had marked "likely never" and
+"only if A's duplication hurts" respectively, and which the human asked for once everything else was
+done. See the status table in `README.md` and, for each, the phase record it names.
+
 **D0 is independent and should ship first** — it is a one-file fix to shipped behaviour, so it does
 not need any of the others.
 
@@ -1116,3 +1144,40 @@ value — not a rewrite.
    weigh price — the `models` tool already returns `cost` per million tokens
    (`opencode_models.json`), so this may only need the spawn brief to say so. Do **not** build a
    cost-optimising router: the Lead chooses, the allowlist bounds it, the human reads the bill.
+
+### 8a. What the built code already answers
+
+Written after F and D landed, by reading the implementation rather than deciding in the abstract.
+Each answer matches what ships today, so this section is a record, not a wish list. Where the
+recommendation above and the code differ, the code is what a reader should trust — and the difference
+is called out.
+
+1. **Fork boundary — messages only.** `subagent_backend::transcript` keeps user text and assistant
+   text parts from **completed** turns only (reasoning and tool parts are the parent's private
+   working, and a turn still in flight is dropped). The child keeps its own system prompt and its
+   own tool scope; `fork` never carries the parent's system prompt. This matches the recommendation.
+2. **Name lifetime — never recycled.** `unique_name` derives a slug from the description and takes
+   the first free suffix from `-2` to `-99`, then refuses with a message telling the model to pass a
+   different name. A removed child's name is not reused within the task, so a stale `send_message`
+   target is dead rather than silently reaching a different agent.
+3. **Where the ceiling is counted — per tree root.** `active` is counted from `root_session(...)`,
+   the same root the claims use, so `experimental.subagent_max_active` bounds the whole tree and not
+   one location. A follow-up to an existing child is not counted again; refusing it at the cap would
+   strand a team already running.
+4. **`wait_agent` ceiling — 1 hour, default 60s.** `TIMEOUT_MIN_MS` 10s, `TIMEOUT_DEFAULT_MS` 60s,
+   `TIMEOUT_MAX_MS` 3_600_000, clamped rather than rejected. Matches the recommendation.
+5. **Claim enforcement default — warn.** `experimental.subagent_claim_enforce` defaults to off; when
+   it is on, `write` / `edit` / `patch` refuse a path another subagent holds. The refusal message
+   names the owner and the expiry, so the model can talk to it instead of retrying.
+6. **Claim lifetime — single TTL, no renewal on edit, default 10 min.** This is the one place the
+   code does **not** follow the recommendation: `subagent_claim_ttl_ms` defaults to `600000` and a
+   claim is not renewed when the owner edits. A child working longer than the TTL loses the claim and
+   has to publish it again. That is safe (a stale claim is worse than a lapsed one) but it is not what
+   this document proposed; changing it is a small, separate piece of work.
+7. **Who may claim — any child in the task.** The tool takes the path and the caller's session; it
+   does not require the caller to be the one that will write. Claims are communication; enforcement
+   is the option that restricts.
+8. **Board persistence without tool results — not applicable.** Phase E (the CAS board) was never
+   built, deliberately: `.rally/team.md` already carries the committed plan, and the timeline is
+   observed from events. Nothing needs a board.
+

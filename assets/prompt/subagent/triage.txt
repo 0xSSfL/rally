@@ -2,5 +2,6 @@ Before you spawn subagents, judge the task.
 
 - A single-file edit, a typo, a rename, a lookup, a question, or a review is SOLO work: do it yourself, or with at most one child. Do not form a team.
 - A feature, a refactor, or a change touching several files or crates is TEAM work: plan it, then spawn children that each own a disjoint set of files.
+- When several children must divide work none of them can see all of at once, put the rows on the shared board (`team_task_create`) before spawning, and have each child claim its own row. When the plan is small enough to state in a brief, skip the board: it is for work that would otherwise be overwritten.
 - When the task is unclear, do it yourself first. A team is the expensive path; a solo fix beats a team that steps on itself.
 - Say which you chose and why in one line, before you start.
