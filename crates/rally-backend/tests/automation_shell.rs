@@ -18,7 +18,7 @@ struct Api {
 
 fn write(dir: &std::path::Path, config: Value) {
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
+    std::fs::write(dir.join("rally.json"), config.to_string()).unwrap();
 }
 
 fn api() -> Api {
