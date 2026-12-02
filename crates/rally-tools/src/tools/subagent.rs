@@ -241,6 +241,29 @@ pub fn team_brief(task: &str, objective: &str, agent: &str, branch: &str, root: 
 /// The trailing line of every plan commit, so rally-made commits are recognisable in history.
 const RALLY_TRAILER: &str = "Generated-By: rally";
 
+/// The temporary index `commit` seeds, one per call.
+///
+/// `pid + now_ms` alone is not unique enough: every commit in one process shares the pid, so two
+/// plans committed in the same millisecond asked for the same file. Git creates `<index>.lock`
+/// while it writes, so the loser failed with `Unable to create ...: File exists` and its commit
+/// never landed — the task branch kept one commit instead of two, and `write_team_file` only logs
+/// that failure. The counter makes the name unique per call without a random source or any
+/// coordination between committing threads.
+fn plan_index_path() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "rally-plan-{}-{}-{}.index",
+        std::process::id(),
+        crate::util::now_ms(),
+        unique_suffix()
+    ))
+}
+
+/// A per-call discriminator, process-wide and monotonic.
+fn unique_suffix() -> u64 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `.rally/team.md` and the worktree's private exclude file. Only `team.md` is ever tracked;
 /// everything else under `.rally/` stays untracked, and the repository's `.gitignore` is never read
 /// or written.
@@ -335,7 +358,7 @@ impl PlanFile {
         checkout_branch(root, &self.branch)?;
         // Seed from the commit, never from a checkout's index: the parent's index may carry the
         // Lead's staged work, and the child's may carry its own, and neither belongs in this commit.
-        let index = std::env::temp_dir().join(format!("rally-plan-{}-{}.index", std::process::id(), crate::util::now_ms()));
+        let index = plan_index_path();
         let spec = index.as_os_str();
         let result = (|| {
             git_env(root, &["read-tree", "HEAD"], Some(spec))?;
@@ -1660,5 +1683,44 @@ mod tests {
         assert!(out.is_ok(), "{:?}", out.err().map(|e| e.message));
         assert_eq!(*host.created.lock().unwrap(), 1);
     }
-}
 
+    /// The temporary index must be unique per call, including calls that start in the same
+    /// millisecond from different threads.
+    ///
+    /// This is the bug it guards: the path used to be `pid + now_ms`. Every commit in one process
+    /// shares the pid, so two plans committed in the same millisecond asked for the same file; git's
+    /// `<index>.lock` made the loser fail with `Unable to create ...: File exists`, its commit never
+    /// landed, and `write_team_file` only logged that. A task branch then carried one commit instead
+    /// of two and the plan commit was silently absent.
+    ///
+    /// Written against the path function rather than through two real commits on purpose: the
+    /// interleaving that trips the old code is a same-millisecond collision, which a barrier placed
+    /// before the whole spawn step does not reproduce (the threads drift by milliseconds doing file
+    /// I/O first). Calling the function directly makes the property under test explicit and the
+    /// result deterministic, instead of a race that passes when the timer happens to move.
+    #[test]
+    fn the_plan_index_path_is_unique_per_call() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            assert!(seen.insert(plan_index_path()), "a repeated temporary index path");
+        }
+    }
+
+    #[test]
+    fn the_plan_index_path_is_unique_across_threads_starting_together() {
+        use std::sync::{Arc, Barrier};
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    plan_index_path()
+                })
+            })
+            .collect();
+        let paths: Vec<_> = handles.into_iter().map(|h| h.join().expect("no panic")).collect();
+        let unique: std::collections::HashSet<_> = paths.iter().collect();
+        assert_eq!(unique.len(), paths.len(), "two threads asked for the same temporary index");
+    }
+}
