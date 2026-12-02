@@ -1,7 +1,7 @@
 # Control plane: your config everywhere, servers hold none
 
 > **Status: landed.** A1/A2 (`ChatOp::TurnConfig`, per-turn credential and provider carry) and B/C/D
-> are on `main` — see `crates/rally-core/src/turn_config.rs`, `crates/rally-core/src/local_models.rs`,
+> are on `main` — see `crates/rally-core/src/turn_config.rs`, `crates/rally-tui/src/app/local_models.rs`,
 > `crates/rally-tui/src/app/input.rs`, `crates/rally-tui/src/app/fleet.rs`, and
 > `crates/rally/src/commands/connect.rs`. **Phase E is landed too**: `rally connect config
 > grant|revoke|list` is wired in `crates/rally/src/cli/spec.rs` (the `config` group) and dispatched in
