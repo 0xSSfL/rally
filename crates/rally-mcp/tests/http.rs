@@ -383,7 +383,7 @@ async fn http_oauth_flow() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "text/html");
     let html = response.text().await.unwrap();
-    assert!(html.contains("OpenCode is now connected to secure."));
+    assert!(html.contains("Rally is now connected to secure."));
     // Duplicate callback.
     let response = http.get(format!("{redirect}?code=abc&state={state}")).send().await;
     if let Ok(response) = response {
@@ -487,7 +487,7 @@ async fn oauth_callback_state_mismatch() {
     let response = reqwest::get(format!("{redirect}?code=abc&state=wrong")).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let html = response.text().await.unwrap();
-    assert!(html.contains("<title>Authorization failed · OpenCode</title>"));
+    assert!(html.contains("<title>Authorization failed · Rally</title>"));
     assert!(html.contains(">OAuth state mismatch</pre>"));
     assert_eq!(handle.wait().await.unwrap_err(), "OAuth state mismatch");
 

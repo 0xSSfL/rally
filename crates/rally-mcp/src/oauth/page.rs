@@ -209,7 +209,7 @@ mod tests {
     fn success_page() {
         let html = success(&CallbackPageOptions::provider("My <Server>"));
         assert!(html.starts_with("<!doctype html>\n<html lang=\"en\">"));
-        assert!(html.contains("<title>Authorization successful · OpenCode</title>"));
+        assert!(html.contains("<title>Authorization successful · Rally</title>"));
         assert!(html.contains("Rally is now connected to My &lt;Server&gt;."));
         assert!(html.contains("You can close this window."));
         assert!(html.contains("<pre class=\"detail\" id=\"rally-detail\" hidden></pre>"));
@@ -219,8 +219,8 @@ mod tests {
     #[test]
     fn error_page() {
         let html = error("OAuth state mismatch", &CallbackPageOptions::provider("srv"));
-        assert!(html.contains("<title>Authorization failed · OpenCode</title>"));
-        assert!(html.contains("OpenCode couldn&#39;t finish connecting to srv.") == false);
+        assert!(html.contains("<title>Authorization failed · Rally</title>"));
+        assert!(html.contains("Rally couldn&#39;t finish connecting to srv.") == false);
         assert!(html.contains("Rally couldn't finish connecting to srv."));
         assert!(html.contains("<pre class=\"detail\" id=\"rally-detail\">OAuth state mismatch</pre>"));
         assert!(html.contains("Close this window and try again from Rally."));
