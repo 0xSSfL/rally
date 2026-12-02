@@ -11,6 +11,7 @@ pub mod usage;
 
 use rally_util::Global;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 
 use crate::cli::Invocation;
 use crate::cli::parse::Input;
@@ -156,6 +157,9 @@ fn tui_options(input: &Input, server: &connection::Resolved, requested_server: b
         local_server: !requested_server,
         // The rail's fleet (`tabs.fleet`); the TUI only calls it when that flag is on.
         fleet: Some(fleet_hook()),
+        // The rail's live feed: the same fleet, pushed as it changes instead of polled. The poll
+        // above stays as the fallback for a dropped watch and for a peer too old to stream.
+        fleet_watch: Some(fleet_watch_hook()),
         // The fleet rail's environment switch (`ctrl+x e` + `enter` in the rail).
         switch_env: Some(switch_env_hook()),
         // The driver's provider key for the next turn a driven peer runs (`App::turn_offer`).
@@ -262,6 +266,222 @@ fn fleet_hook() -> rally_tui::FleetSource {
                 .collect();
             Ok(rally_tui::FleetSnapshot { machines, local_id: Some(local_id) })
         })
+    })
+}
+
+/// The fleet rail's live feed (`plan/control-plane/live-fleet.md`, F3): hold one
+/// `chat.fleetWatch` open per machine and hand the rail each machine's snapshot as it changes,
+/// instead of letting it learn a turn ended on its next 5-second poll.
+///
+/// The shape mirrors [`fleet_hook`], which stays as the fallback:
+/// - the same device list, the same online rule, and the same [`rally_tui::parse_fleet_machine`], so
+///   a pushed frame and a polled answer decode into exactly the same row;
+/// - the same merge into one [`rally_tui::FleetSnapshot`]. Every machine is pushed on its own as its
+///   watch answers or fires, and the TUI merges each frame by machine id, so two machines can never
+///   overwrite each other's rows in the rail.
+///
+/// One relay loop for the whole fleet rather than one per device: a control frame is addressed by
+/// its `from`/`to`, so a single loop reads every watch's pushes and acks only what it consumed.
+///
+/// A machine whose watch cannot be opened — an older peer answering with an error, or no reply — is
+/// simply not pushed. The fallback poll still draws it, which is what polling is for; nothing here
+/// pretends a peer is quiet when it is only not watching.
+///
+/// The reply to `chat.fleetWatch` **is** the current snapshot (the peer's contract), so a watch also
+/// serves as that machine's first read and the rail fills in at startup without a poll.
+fn fleet_watch_hook() -> rally_tui::FleetWatchSource {
+    use rally_connect::chat::{ChatFrame, ChatOp, POLL_INTERVAL};
+    use rally_connect::config::ConnectConfig;
+    use rally_connect::protocol::Device;
+
+    /// What the peer pushes on one stream: the stream it names, and the snapshot to apply. Both are
+    /// on the wire (`fleet_watch`'s frame) and neither is needed to read the snapshot — a frame is
+    /// already addressed to the machine this loop is reading for — so only `stream` is taken, and
+    /// only to prove a `chat.response` really is a push and not this device's other chat traffic.
+    fn is_push(data: &Value) -> bool {
+        data.get("stream").is_some() && data.get("sessions").is_some()
+    }
+
+    /// How long one watch request may wait for its reply. Longer than a poll's 8 s: this is the one
+    /// answer that opens the stream, and a peer that is slow to start is still worth watching.
+    const OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+    /// How long a watch on a machine the relay no longer lists is kept before it is forgotten. Long
+    /// enough for a laptop to wake up and resume pushing; short enough that a machine removed for
+    /// good does not hold a slot for the life of the process.
+    const SILENT_WATCH: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+    /// One machine's watch, as the loop holds it.
+    struct Watch {
+        device: Device,
+        /// The stream the peer pushes on; `close: true` with this id ends it.
+        stream: String,
+        /// The account group that can read frames from `device`, holding the token and keypair the
+        /// peer sealed its pushes to. Resolved once, when the watch opens.
+        account: rally_connect::config::AccountState,
+        /// When this watch was last heard from.
+        heard: std::time::Instant,
+    }
+
+    /// Close every watch this loop opened, when the TUI drops the handle.
+    ///
+    /// Best effort on purpose: the peer also reaps an idle watch on its own, so a `close` lost to a
+    /// relay that is down costs the peer a task for a while, never a stream that outlives the TUI.
+    struct CloseWatches {
+        config: ConnectConfig,
+        streams: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl Drop for CloseWatches {
+        fn drop(&mut self) {
+            let streams = match self.streams.lock() {
+                Ok(s) => s.clone(),
+                Err(_) => return,
+            };
+            let config = self.config.clone();
+            // The TUI is going away; the runtime may already be shutting down, so this never waits.
+            let Some(handle) = tokio::runtime::Handle::try_current().ok() else { return };
+            handle.spawn(async move {
+                // All closes at once, and each bounded: quitting must not wait on a relay that is
+                // down, machine by machine.
+                let closes = streams.into_iter().map(|(device, stream)| {
+                    let config = config.clone();
+                    async move {
+                        let op = ChatOp::FleetWatch { stream_id: stream, cursor: None, close: true };
+                        if let Err(e) = rally_connect::chat::request(&config, &device, op, std::time::Duration::from_secs(5)).await {
+                            tracing::debug!(error = %e, "could not close a fleet watch");
+                        }
+                    }
+                });
+                futures::future::join_all(closes).await;
+            });
+        }
+    }
+
+    rally_tui::FleetWatchSource::new(|on_frame: Box<dyn Fn(rally_tui::FleetSnapshot) + Send + Sync>| {
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let config = match ConnectConfig::load_from(&rally_util::Global::resolve().config) {
+            Ok(Some(config)) => config,
+            // No relay configured: polling is the rail, exactly as before the watch existed.
+            _ => return None,
+        };
+        let local_id = config.device.id.clone();
+        let streams: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let closes = CloseWatches { config: config.clone(), streams: streams.clone() };
+        handle.spawn(async move {
+            let mut watches: Vec<Watch> = Vec::new();
+            loop {
+                // Every peer, tagged with the account group that can address it. The group is what
+                // a push's ciphertext is sealed to, so it is resolved here rather than guessed — a
+                // machine in a second group is otherwise unreadable and would look silent forever.
+                // One group being unreachable does not hide the others (`devices_by_account`).
+                let mut peers: Vec<(rally_connect::config::AccountState, Device)> = Vec::new();
+                for (account, devices) in rally_connect::multi::devices_by_account(&config).await {
+                    let Some(state) = config.accounts().into_iter().find(|a| a.account == account) else { continue };
+                    peers.extend(devices.into_iter().map(|d| (state.clone(), d)));
+                }
+                let now = rally_connect::now_ms();
+                let online: Vec<(rally_connect::config::AccountState, Device)> = peers
+                    .into_iter()
+                    .filter(|(_, d)| now.saturating_sub(d.last_seen) <= rally_connect::ONLINE_WINDOW_MS)
+                    .collect();
+
+                // A watch on every online machine this loop is not already watching. Opened one at
+                // a time: each is a relay round trip, and a fleet is a handful of machines, so the
+                // only cost is a few seconds at startup and nothing afterwards.
+                for (account, device) in &online {
+                    if watches.iter().any(|w| w.device.id == device.id) {
+                        continue;
+                    }
+                    let account = account.clone();
+                    let stream = format!("fleet-{}-{:08x}", rally_connect::now_ms(), rand::random::<u32>());
+                    let op = ChatOp::FleetWatch { stream_id: stream.clone(), cursor: None, close: false };
+                    match rally_connect::chat::request(&config, &device.id, op, OPEN_TIMEOUT).await {
+                        Ok(answer) => {
+                            // The reply is the first frame — the current snapshot — so a watch
+                            // doubles as that machine's first read.
+                            match rally_tui::parse_fleet_machine(&device.name, &answer) {
+                                Ok((machine, sessions)) => {
+                                    on_frame(rally_tui::FleetSnapshot { machines: vec![(machine, sessions)], local_id: Some(local_id.clone()) });
+                                }
+                                Err(e) => tracing::debug!(machine = %device.name, error = %e, "fleet watch: bad first snapshot"),
+                            }
+                            watches.push(Watch { device: device.clone(), stream: stream.clone(), account, heard: std::time::Instant::now() });
+                            if let Ok(mut held) = streams.lock() {
+                                held.push((device.id.clone(), stream));
+                            }
+                        }
+                        // An older peer answers with an error; a relay that is down fails the same
+                        // way. Either leaves the machine to the fallback poll, and the next pass of
+                        // this loop tries again — which is how a peer that was merely waking up
+                        // comes back to pushing on its own.
+                        Err(e) => tracing::debug!(machine = %device.name, error = %e, "fleet watch: not opened"),
+                    }
+                }
+
+                // Read the pushes. `poll_frames_peek` because this loop only acks the frames it
+                // actually consumed: `rally serve`'s own receive loop drains this device's queue for
+                // everything else, and a consuming read here would steal those frames.
+                for account in config.accounts() {
+                    let frames = match rally_connect::client::poll_frames_peek(&config.relay, &account.token, &account.device.id).await {
+                        Ok(frames) => frames,
+                        Err(e) => {
+                            tracing::debug!(error = %e, "fleet watch: could not read frames");
+                            continue;
+                        }
+                    };
+                    let mut consumed: Vec<String> = Vec::new();
+                    for frame in frames.iter() {
+                        // A push is from a machine this loop watches, and carries the `stream` the
+                        // watch was opened under. A frame from anyone else is not this loop's, and
+                        // is left for `rally serve`.
+                        let Some(watch) = watches.iter_mut().find(|w| w.device.id == frame.from && w.account.account == account.account) else {
+                            continue;
+                        };
+                        let Ok(keypair) = watch.account.keypair() else { continue };
+                        let Ok(plain) = keypair.decrypt(&watch.device.public_key, &frame.ciphertext) else {
+                            continue;
+                        };
+                        let Ok(ChatFrame::Response { ok, data, .. }) = serde_json::from_slice::<ChatFrame>(&plain) else { continue };
+                        // A push names its stream and carries a snapshot; a reply to another chat
+                        // op on this device does not, and must not be taken from the server's own
+                        // reader.
+                        if !is_push(&data) {
+                            continue;
+                        }
+                        // Only the stream this loop currently holds for the machine. A peer that
+                        // was re-opened after a relay blink can have a push in flight from the
+                        // stream that was replaced; applying it would draw state this loop already
+                        // moved past, and the ack would retire a frame the live watch never saw.
+                        if data.get("stream").and_then(|s| s.as_str()) != Some(watch.stream.as_str()) {
+                            continue;
+                        }
+                        consumed.push(frame.id.clone());
+                        watch.heard = std::time::Instant::now();
+                        if !ok {
+                            continue;
+                        }
+                        match rally_tui::parse_fleet_machine(&watch.device.name, &data) {
+                            Ok((machine, sessions)) => {
+                                on_frame(rally_tui::FleetSnapshot { machines: vec![(machine, sessions)], local_id: Some(local_id.clone()) });
+                            }
+                            Err(e) => tracing::debug!(machine = %watch.device.name, error = %e, "fleet watch: bad frame"),
+                        }
+                    }
+                    if !consumed.is_empty()
+                        && let Err(e) = rally_connect::client::ack_frames(&config.relay, &account.token, &account.device.id, &consumed).await
+                    {
+                        tracing::debug!(error = %e, "fleet watch: could not ack");
+                    }
+                }
+
+                // A machine that went offline keeps its watch for a while — it may just be asleep,
+                // and the peer reaps an idle stream itself. Only a machine gone from the relay for
+                // longer than `SILENT_WATCH` is forgotten, so the list cannot grow without bound.
+                watches.retain(|w| online.iter().any(|(_, d)| d.id == w.device.id) || w.heard.elapsed() < SILENT_WATCH);
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        });
+        Some(Box::new(closes))
     })
 }
 

@@ -95,7 +95,7 @@ async fn heartbeat(
             let mut acked = Vec::new();
             let mut handled = 0;
             for frame in &frames {
-                if handle_frame(&config.relay, &db, fleet.as_deref(), http.as_ref(), &keypair, &account, devices, frame, &mut receiver, &turn).await {
+                if handle_frame(&config.relay, &db, fleet.clone(), http.as_ref(), &keypair, &account, devices, frame, &mut receiver, &turn).await {
                     acked.push(frame.id.clone());
                     handled += 1;
                 }
@@ -120,7 +120,7 @@ async fn heartbeat(
 async fn handle_frame(
     relay: &str,
     db: &Database,
-    fleet: Option<&dyn Fleet>,
+    fleet: Option<Arc<dyn Fleet>>,
     http: Option<&HttpBridge>,
     keypair: &Keypair,
     account: &AccountState,
@@ -145,6 +145,32 @@ async fn handle_frame(
             if let Some(reply) = chat::respond(db, fleet.as_deref(), &machine, &chat, &account.device.id, &frame.from, keypair, devices, http, turn).await {
                 if let Err(e) = crate::client::send_frame(relay, &reply).await {
                     tracing::warn!(error = %e, "could not answer chat request");
+                }
+                // A watch is opened only once its reply is on the wire: a push that arrives before
+                // the driver knows the stream's id would be a frame for a stream it has not been
+                // told about. `chat.respond` already refused one this app cannot observe, so a
+                // `None` subscription here means the peer answered with the snapshot and nothing
+                // more — the shape an older peer has, and the driver falls back to polling.
+                if let ChatFrame::Request { id, op: chat::ChatOp::FleetWatch { stream_id, cursor, close: false } } = &chat
+                    && let Some(fleet) = fleet
+                    && let Some(receiver) = fleet.watch(&frame.from)
+                {
+                    crate::fleet_watch::start(
+                        &frame.from,
+                        stream_id,
+                        id,
+                        cursor.unwrap_or(0),
+                        &machine,
+                        chat::DEFAULT_FLEET_LIMIT as i64,
+                        keypair.clone(),
+                        sender,
+                        db.clone(),
+                        fleet,
+                        receiver,
+                        Arc::new(|relay: &'static str, frame: crate::protocol::Frame| {
+                            Box::pin(async move { crate::client::send_frame(relay, &frame).await })
+                        }),
+                    );
                 }
             }
             return true;

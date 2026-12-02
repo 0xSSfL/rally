@@ -62,11 +62,20 @@ fn server_options(
 /// This is the one piece of responder state the database cannot supply, and the only reason the
 /// relay ops need the runtime at all. It lives here rather than in `rally-connect` so that crate
 /// stays a transport and does not link core's provider/plugin tree.
-struct LivePermissions(std::sync::Arc<rally_core::permission::Permissions>);
+/// The live permission registry **and the event bus**, behind `rally_connect::chat::Fleet`.
+///
+/// The bus is what makes the fleet watch work from the peer's side: `Fleet::watch` hands a
+/// subscriber to `rally_connect::fleet_watch`, which re-reads this machine's store on every event a
+/// rail row would notice. Without it a `rally serve` deployment could answer a `chat.fleetWatch`
+/// with a snapshot and never push again — every driver would silently fall back to polling.
+struct LivePermissions {
+    permissions: std::sync::Arc<rally_core::permission::Permissions>,
+    bus: std::sync::Arc<rally_core::bus::Bus>,
+}
 
 impl rally_connect::chat::Fleet for LivePermissions {
     fn pending(&self) -> Vec<rally_connect::chat::Pending> {
-        self.0
+        self.permissions
             .list_with_agent()
             .into_iter()
             .map(|(r, agent)| rally_connect::chat::Pending {
@@ -93,7 +102,15 @@ impl rally_connect::chat::Fleet for LivePermissions {
         // `reply` only fails when the request is gone — it was answered or abandoned after the
         // ownership check. That is the same "not found" the HTTP route reports, so a remote client
         // can retry or refresh its fleet instead of showing a raw request id.
-        Box::pin(async move { self.0.reply(request, reply, message).await.map_err(|_| "permission not found".to_string()) })
+        Box::pin(async move {
+            self.permissions.reply(request, reply, message).await.map_err(|_| "permission not found".to_string())
+        })
+    }
+
+    /// Everything this machine commits, from now on. `fleet_watch` filters it to the events the rail
+    /// draws and re-reads the store; nothing is decided here.
+    fn watch(&self, _requester: &str) -> Option<tokio::sync::broadcast::Receiver<std::sync::Arc<rally_schema::event::Envelope>>> {
+        Some(self.bus.subscribe())
     }
 }
 
@@ -107,7 +124,10 @@ fn spawn_connect(rt: &crate::runtime::Runtime, global: &Global) {
     let share_root = rally_connect::presence::default_share_root(&global.data);
     // Spelled out: the trait object is the type `spawn` wants, so the coercion is explicit here
     // rather than inferred through the `Option`.
-    let fleet: std::sync::Arc<dyn rally_connect::chat::Fleet> = std::sync::Arc::new(LivePermissions(rt.app.permissions.clone()));
+    let fleet: std::sync::Arc<dyn rally_connect::chat::Fleet> = std::sync::Arc::new(LivePermissions {
+        permissions: rt.app.permissions.clone(),
+        bus: std::sync::Arc::new(rt.app.bus.clone()),
+    });
     // The relay HTTP bridge answers `ChatOp::Http` by calling this machine's own
     // `rally serve`. Its URL and password come from the live service registration
     // (authoritative) or, failing that, the saved service config.

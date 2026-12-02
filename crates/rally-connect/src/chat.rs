@@ -27,6 +27,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -45,6 +46,7 @@ use crate::config::ConnectConfig;
 use crate::crypto::Keypair;
 use crate::http::{HttpBridge, HttpReply, forward_local};
 use crate::protocol::{Device, Frame, ONLINE_WINDOW_MS, now_ms};
+use rally_schema::event::Envelope;
 
 /// Default wait for a reply, used by the CLI when `--timeout` is absent.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -86,6 +88,35 @@ pub enum ChatOp {
     /// This machine's sessions plus whatever is waiting on them, so one client can show the fleet.
     #[serde(rename = "chat.fleet")]
     Fleet { limit: Option<usize> },
+    /// Watch this machine's fleet: the caller holds the watch open and is answered with a fresh
+    /// [`ChatOp::Fleet`] snapshot on every change the rail draws.
+    ///
+    /// A `Fleet` request can only see the state at the moment it is sampled, so a client polling it
+    /// always lags a change by up to one poll interval — and a change that comes and goes between
+    /// two polls is never seen at all. The watch is what makes a transition visible as it happens.
+    ///
+    /// The answer to the request itself is the **current snapshot**: a watch doubles as the first
+    /// poll, so a caller that opens one needs no separate `Fleet` round trip. Every later snapshot
+    /// is delivered to `requester` as an unsolicited `chat.response` carrying the *same* `stream_id`
+    /// (see [`fleet_watch`]), which is how the caller ties a push to the watch it opened and orders
+    /// it against its replies.
+    ///
+    /// `cursor` is the streaming contract `chat.http` already uses: it names how many snapshots the
+    /// caller has already applied, and is what makes a re-opened watch (new request id, same
+    /// `stream_id`) resume where the last one stopped instead of replaying. It is echoed back on
+    /// every frame; a watch that is not a resume starts at `0` and the first frame carries `0`.
+    #[serde(rename = "chat.fleetWatch")]
+    FleetWatch {
+        /// The stream the requester reads.
+        stream_id: String,
+        /// Bytes of this stream the requester already has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<u64>,
+        /// Stop this watch and release its task. The requester's client went away, or it is
+        /// switching away from this machine; without it the watch would sit until it idled out.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        close: bool,
+    },
     /// Answer a permission request that is waiting on the machine that owns it.
     #[serde(rename = "chat.reply")]
     Reply { session: String, request: String, decision: Decision, message: Option<String> },
@@ -178,6 +209,12 @@ impl std::fmt::Debug for ChatOp {
             ChatOp::List { limit } => f.debug_struct("List").field("limit", limit).finish(),
             ChatOp::Read { session } => f.debug_struct("Read").field("session", session).finish(),
             ChatOp::Fleet { limit } => f.debug_struct("Fleet").field("limit", limit).finish(),
+            ChatOp::FleetWatch { stream_id, cursor, close } => f
+                .debug_struct("FleetWatch")
+                .field("stream_id", stream_id)
+                .field("cursor", cursor)
+                .field("close", close)
+                .finish(),
             ChatOp::Reply { session, request, decision, message } => f
                 .debug_struct("Reply")
                 .field("session", session)
@@ -290,7 +327,25 @@ pub trait Fleet: Send + Sync {
         decision: Decision,
         message: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+    /// Observe this machine's store for `requester`: every session event the app commits, from the
+    /// moment of the call.
+    ///
+    /// This is the seam [`ChatOp::FleetWatch`] is built on. One channel rather than one hook per
+    /// transition, because the app already has a single point where session changes happen
+    /// (`rally_core::bus::Bus`); [`rail_event`] is the filter that decides which of them the rail
+    /// cares about, so an implementation forwards everything and decides nothing.
+    ///
+    /// `None` means "this app cannot observe its store", and a watch then answers with the current
+    /// snapshot and never pushes — the degraded shape of an older peer, so a caller is never left
+    /// waiting on a frame that cannot come.
+    ///
+    /// The requester is named because one `rally serve` answers every device in its account: an
+    /// implementation may keep one subscription per device, or ignore it when it serves one.
+    fn watch(&self, _requester: &str) -> Option<tokio::sync::broadcast::Receiver<Arc<Envelope>>> {
+        None
+    }
 }
+
 
 impl ChatFrame {
     pub fn id(&self) -> &str {
@@ -523,65 +578,38 @@ pub async fn answer_as(
             let fleet = fleet.ok_or("this machine cannot report its fleet")?;
             // Same bound as `List`, so a fleet refresh cannot ask for more than a session list.
             let take = limit.unwrap_or(DEFAULT_FLEET_LIMIT).clamp(1, MAX_SESSIONS) as i64;
-            // The rail lists chats, and a chat is a root session: a subagent's session belongs to
-            // its parent's transcript, not to the machine's list. Filtering here — in the query,
-            // not after the fact — matters because the limit is applied to the rows: with 47 of
-            // the newest 50 being children, a post-filter would return three roots out of a
-            // machine that has hundreds.
-            let query = SessionListQuery { parent_id: Some(ParentFilter::Root), ..Default::default() };
-            let rows = rally_backend::store::list_sessions(db, &query, Some(take))
-                .map_err(|e| format!("listing sessions: {e}"))?;
-            // One snapshot for every session, so two sessions can never disagree about a request.
-            let pending = fleet.pending();
-            let sessions: Vec<Value> = rows
-                .iter()
-                .map(|s| {
-                    let waiting: Vec<Value> = pending
-                        .iter()
-                        .filter(|p| p.session == s.id)
-                        .map(|p| {
-                            json!({
-                                "id": p.id,
-                                "action": p.action,
-                                "resources": p.resources,
-                                "agent": p.agent,
-                            })
-                        })
-                        .collect();
-                    json!({
-                        "id": s.id,
-                        "parentID": s.parent_id,
-                        "title": s.title,
-                        "model": s.model.as_ref().map(|m| json!({ "providerID": m.provider_id, "id": m.id })),
-                        "cost": s.cost,
-                        "tokens": {
-                            "input": s.tokens.input,
-                            "output": s.tokens.output,
-                            "reasoning": s.tokens.reasoning,
-                            "cache": { "read": s.tokens.cache.read, "write": s.tokens.cache.write },
-                        },
-                        "time": {
-                            "created": s.time.created,
-                            "updated": s.time.updated,
-                            // Absent means "never ran" / "never finished"; 0 keeps the field a
-                            // number so a client can compare it without null checks.
-                            "busy": s.time.busy.unwrap_or(0),
-                            "idle": s.time.idle.unwrap_or(0),
-                            // When the user last read this chat. Without it a client can only see
-                            // that a turn finished, never whether it was read — and a remote chat
-                            // would stay "unread" forever. 0 means "never viewed", the same
-                            // number-not-null convention as `idle`.
-                            "viewed": s.time.viewed.unwrap_or(0),
-                        },
-                        "outcome": s.outcome,
-                        "directory": s.location.directory,
-                        // Never omitted: a client must tell "nothing waits" from "old peer".
-                        "pending": waiting,
-                    })
-                })
-                .collect();
+            let sessions = sessions_snapshot(db, fleet, take)?;
             Ok(json!({
                 "machine": { "id": machine.id, "name": machine.name },
+                "sessions": sessions,
+            }))
+        }
+        ChatOp::FleetWatch { stream_id, cursor, close } => {
+            let fleet = fleet.ok_or("this machine cannot report its fleet")?;
+            // A driver that cannot be named still gets the snapshot below, but nothing is held
+            // open for it — a watch needs an address to push to.
+            let owner = requester.unwrap_or("");
+            // A close names the stream and nothing else: the driver is done with it, so the task
+            // holding it and the traffic it would push both stop now.
+            if *close {
+                crate::fleet_watch::close(owner, stream_id);
+                return Ok(json!({ "ok": true, "stream": stream_id }));
+            }
+            // The snapshot is read here so the reply is a correct `chat.fleet` answer even when
+            // nothing else can be done. The pushes are started by the transport, not here: it is
+            // the layer that holds this machine's identity, keypair and the way to send a frame,
+            // and a reply must be on the wire before the first push arrives.
+            let take = DEFAULT_FLEET_LIMIT as i64;
+            let sessions = sessions_snapshot(db, fleet, take)?;
+            // `cursor` is `chat.http`'s streaming contract: how much of this stream the requester
+            // already has. Nothing is replayed, so a re-opened watch continues the numbering and a
+            // client can tell its frames from those of the watch it replaced. The reply *is* the
+            // frame at `cursor`; the first push is `cursor + 1`.
+            let from = cursor.unwrap_or(0);
+            Ok(json!({
+                "machine": { "id": machine.id, "name": machine.name },
+                "stream": stream_id,
+                "cursor": from,
                 "sessions": sessions,
             }))
         }
@@ -657,11 +685,115 @@ pub async fn answer_as(
     }
 }
 
+/// The sessions array of a fleet snapshot: this machine's chats, each with what waits on it.
+///
+/// Shared by [`ChatOp::Fleet`] and [`ChatOp::FleetWatch`] — the watch answers with the same shape a
+/// poll does, so a client merges a pushed snapshot through the code it already has and the two can
+/// never drift into disagreeing about what a chat is.
+pub(crate) fn sessions_snapshot(db: &Database, fleet: &dyn Fleet, take: i64) -> std::result::Result<Vec<Value>, String> {
+    // The rail lists chats, and a chat is a root session: a subagent's session belongs to
+    // its parent's transcript, not to the machine's list. Filtering here — in the query,
+    // not after the fact — matters because the limit is applied to the rows: with 47 of
+    // the newest 50 being children, a post-filter would return three roots out of a
+    // machine that has hundreds.
+    let query = SessionListQuery { parent_id: Some(ParentFilter::Root), ..Default::default() };
+    let rows = rally_backend::store::list_sessions(db, &query, Some(take))
+        .map_err(|e| format!("listing sessions: {e}"))?;
+    // One snapshot for every session, so two sessions can never disagree about a request.
+    let pending = fleet.pending();
+    let sessions: Vec<Value> = rows
+        .iter()
+        .map(|s| {
+            let waiting: Vec<Value> = pending
+                .iter()
+                .filter(|p| p.session == s.id)
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "action": p.action,
+                        "resources": p.resources,
+                        "agent": p.agent,
+                    })
+                })
+                .collect();
+            json!({
+                "id": s.id,
+                "parentID": s.parent_id,
+                "title": s.title,
+                "model": s.model.as_ref().map(|m| json!({ "providerID": m.provider_id, "id": m.id })),
+                "cost": s.cost,
+                "tokens": {
+                    "input": s.tokens.input,
+                    "output": s.tokens.output,
+                    "reasoning": s.tokens.reasoning,
+                    "cache": { "read": s.tokens.cache.read, "write": s.tokens.cache.write },
+                },
+                "time": {
+                    "created": s.time.created,
+                    "updated": s.time.updated,
+                    // Absent means "never ran" / "never finished"; 0 keeps the field a
+                    // number so a client can compare it without null checks.
+                    "busy": s.time.busy.unwrap_or(0),
+                    "idle": s.time.idle.unwrap_or(0),
+                    // When the user last read this chat. Without it a client can only see
+                    // that a turn finished, never whether it was read — and a remote chat
+                    // would stay "unread" forever. 0 means "never viewed", the same
+                    // number-not-null convention as `idle`.
+                    "viewed": s.time.viewed.unwrap_or(0),
+                },
+                "outcome": s.outcome,
+                "directory": s.location.directory,
+                // Never omitted: a client must tell "nothing waits" from "old peer".
+                "pending": waiting,
+            })
+        })
+        .collect();
+    Ok(sessions)
+}
+
 fn response(id: String, result: std::result::Result<Value, String>) -> ChatFrame {
     match result {
         Ok(data) => ChatFrame::Response { id, ok: true, data, error: None },
         Err(error) => ChatFrame::Response { id, ok: false, data: Value::Null, error: Some(error) },
     }
+}
+
+/// Whether a committed session event changes anything the fleet rail draws.
+///
+/// A watch re-sends a whole snapshot on every event it accepts, so this is the filter that keeps
+/// the rail cheap and quiet: a turn streams thousands of text, reasoning and tool-input deltas, and
+/// none of them moves a row, a dot or a spinner. The events kept here are exactly the ones the
+/// snapshot's fields are made of — `time.busy`/`time.idle` (a turn starting or ending),
+/// `pending` (a permission queued or gone), `time.viewed` (a chat marked read `unread`), and a
+/// session appearing, being retired, renamed, or arriving with different roots (created, deleted,
+/// archived, unarchived, forked, moved — a move changes `directory`, and a fork creates a root).
+///
+/// Matching on the envelope's `kind` rather than on a decoded [`SessionEvent`]: the bus is a
+/// [`Envelope`] channel for every event, ephemeral ones included, and a kind that is not in this
+/// list is one this filter has decided to ignore. A kind the app adds later is ignored too, which
+/// is the safe direction — an unhandled event costs a missed push that the fallback poll covers,
+/// while guessing wrong costs the rail a wake-up per token.
+///
+/// `session.usage.updated` is deliberately absent: the snapshot carries cost and tokens, but no
+/// row, dot or spinner depends on them, and `StepEnded` already brought the turn's real end.
+pub fn rail_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "session.execution.started"
+            | "session.execution.succeeded"
+            | "session.execution.failed"
+            | "session.execution.interrupted"
+            // A permission is queued and answered outside the event log (it is live state in the
+            // permission registry), so `chat.fleetWatch` is told directly instead (`fleet_watch::note`).
+            | "session.viewed"
+            | "session.created"
+            | "session.deleted"
+            | "session.archived"
+            | "session.unarchived"
+            | "session.renamed"
+            | "session.forked"
+            | "session.moved"
+    )
 }
 
 /// Answer a decrypted request and seal the response back to its sender.
