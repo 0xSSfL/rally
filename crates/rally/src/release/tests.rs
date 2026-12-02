@@ -350,7 +350,7 @@ async fn notify_or_install_by_policy() {
     assert_eq!(inspect(&g, &src).await, Some(Notice { policy: UpdatePolicy::Notify, version: v("0.2.0") }));
     assert_eq!(run(&g, &src, |_| panic!("no install")).await, Some(Outcome::Available("0.2.0".into())));
     assert_eq!(std::fs::read(&exe).unwrap(), b"old");
-    std::fs::write(g.config.join("opencode.json"), r#"{ "autoupdate": "notify" }"#).unwrap();
+    std::fs::write(g.config.join("rally.json"), r#"{ "autoupdate": "notify" }"#).unwrap();
     assert_eq!(run(&g, &src, |_| panic!("no install")).await, Some(Outcome::Available("0.2.0".into())));
 
     // Already current, newer than the latest, or a local build: nothing.
@@ -362,20 +362,20 @@ async fn notify_or_install_by_policy() {
     // Disabled by the environment or by `autoupdate: false`: no lookup at all.
     let _ = std::fs::remove_file(cache_file(&g));
     assert_eq!(inspect(&g, &Source { disabled: true, ..src.clone() }).await, None);
-    std::fs::write(g.config.join("opencode.json"), r#"{ "autoupdate": false }"#).unwrap();
+    std::fs::write(g.config.join("rally.json"), r#"{ "autoupdate": false }"#).unwrap();
     assert_eq!(inspect(&g, &src).await, None);
     assert_eq!(gh.hits(&gh.latest_path()), hits);
 
     // `autoupdate: true` installs.
     #[cfg(unix)]
     {
-        std::fs::write(g.config.join("opencode.json"), r#"{ "autoupdate": true }"#).unwrap();
+        std::fs::write(g.config.join("rally.json"), r#"{ "autoupdate": true }"#).unwrap();
         let mut announced = None;
         assert_eq!(run(&g, &src, |v| announced = Some(v.to_string())).await, Some(Outcome::Installed("0.2.0".into())));
         assert_eq!(announced.as_deref(), Some("0.2.0"));
         assert_eq!(std::fs::read(&exe).unwrap(), mock_binary("0.2.0+abc1234"));
         // The `update` key wins over `autoupdate`.
-        std::fs::write(g.config.join("opencode.json"), r#"{ "autoupdate": true, "update": "notify" }"#).unwrap();
+        std::fs::write(g.config.join("rally.json"), r#"{ "autoupdate": true, "update": "notify" }"#).unwrap();
         assert_eq!(inspect(&g, &src).await.map(|n| n.policy), Some(UpdatePolicy::Notify));
     }
 }
