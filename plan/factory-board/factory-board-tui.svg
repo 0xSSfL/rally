@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="820" viewBox="0 0 1280 820" xml:space="preserve" font-family="'JetBrainsMono Nerd Font', 'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="14">
+  <!-- terminal background -->
+  <rect width="1280" height="820" fill="#0a0a0a"/>
+
+  <!-- fleet rail -->
+  <rect x="0" y="0" width="240" height="820" fill="#101010"/>
+  <line x1="240" y1="0" x2="240" y2="820" stroke="#1e1e1e" stroke-width="1"/>
+  <g>
+    <text x="14" y="40"><tspan fill="#fab283">●</tspan><tspan fill="#eeeeee" font-weight="bold"> local</tspan></text>
+    <text x="20" y="70"><tspan fill="#fab283">●</tspan><tspan fill="#eeeeee" font-weight="bold"> orchestrator</tspan></text>
+    <text x="28" y="88" font-size="11" fill="#808080">12.4k · $0.42</text>
+    <text x="20" y="114"><tspan fill="#808080">●</tspan><tspan fill="#b5b5b5"> ratelimit</tspan></text>
+    <text x="20" y="140"><tspan fill="#808080">●</tspan><tspan fill="#b5b5b5"> wire</tspan></text>
+    <text x="20" y="166"><tspan fill="#808080">●</tspan><tspan fill="#b5b5b5"> verify</tspan></text>
+    <text x="224" y="70" fill="#fab283">•</text>
+  </g>
+
+  <!-- FACTORY FLOOR header, exactly the view's hint line -->
+  <g>
+    <text x="258" y="40"><tspan fill="#eeeeee" font-weight="bold">FACTORY FLOOR</tspan><tspan fill="#808080">   ctrl+space shift+F · ↑↓ select · enter details · tab panels · r refresh · esc back</tspan></text>
+
+    <!-- selected task row -->
+    <rect x="250" y="52" width="1002" height="26" fill="#161616"/>
+    <text x="258" y="70"><tspan fill="#fab283" font-size="12">▶ </tspan><tspan fill="#eeeeee" font-weight="bold">rate-limiting</tspan><tspan fill="#b5b5b5">  rate limiting on /api/quote</tspan><tspan fill="#808080">  [3 running · 1 idle]  local</tspan></text>
+    <text x="258" y="98" fill="#808080">    branch feat/quoted-rate-l… · /w/proj/.rally-wt/quoted-rate-limiting · diff +142/-8 · claims src/middleware/…</text>
+
+    <!-- panel switch -->
+    <text x="258" y="124" fill="#eeeeee" font-weight="bold">    [Detail]  · Timeline   (tab to switch)</text>
+
+    <!-- Detail panel: team plan, exactly as it is today -->
+    <text x="258" y="152"><tspan fill="#eeeeee" font-weight="bold">    Team plan</tspan><tspan fill="#808080">  (.rally/team.md, read-only)</tspan></text>
+    <text x="258" y="174" fill="#b5b5b5">      - lead: rate limiting on /api/quote</text>
+    <text x="258" y="196" fill="#b5b5b5">      - verify: cargo test -p quoting passes</text>
+
+    <!-- Agents: the flat list becomes the board -->
+    <text x="258" y="224" fill="#eeeeee" font-weight="bold">    Agents</text>
+
+    <!-- Lead card: the task root, tagged on its border -->
+    <rect x="268" y="254" width="982" height="86" fill="#0e0e0e" stroke="#3a3a3a" stroke-width="1"/>
+    <rect x="280" y="246" width="56" height="17" fill="#0a0a0a"/>
+    <text x="288" y="259" font-size="12" fill="#fab283" font-weight="bold">LEAD</text>
+    <text x="282" y="278"><tspan fill="#eeeeee" font-weight="bold">orchestrator</tspan><tspan fill="#808080">  build · claude-sonnet-4-5 ·</tspan><tspan fill="#7fd88f"> running</tspan></text>
+    <text x="282" y="302"><tspan fill="#808080">goal </tspan><tspan fill="#b5b5b5"> rate limiting on /api/quote — stop when cargo test -p quoting passes</tspan></text>
+    <text x="282" y="324"><tspan fill="#808080">last  dispatched verify · 14:32:05</tspan></text>
+
+    <!-- tree -->
+    <line x1="288" y1="340" x2="288" y2="606" stroke="#3a3a3a" stroke-width="1"/>
+    <line x1="288" y1="358" x2="310" y2="358" stroke="#3a3a3a" stroke-width="1"/>
+    <line x1="288" y1="482" x2="310" y2="482" stroke="#3a3a3a" stroke-width="1"/>
+    <line x1="288" y1="606" x2="310" y2="606" stroke="#3a3a3a" stroke-width="1"/>
+
+    <!-- selected child: ratelimit -->
+    <rect x="310" y="358" width="940" height="100" fill="#0e0e0e" stroke="#fab283" stroke-opacity="0.65" stroke-width="1"/>
+    <text x="324" y="380"><tspan fill="#fab283" font-size="12">▶ </tspan><tspan fill="#eeeeee" font-weight="bold">ratelimit</tspan><tspan fill="#808080">  build · claude-sonnet-4-5 ·</tspan><tspan fill="#7fd88f"> running</tspan></text>
+    <text x="324" y="404"><tspan fill="#56b6c2">&gt; write </tspan><tspan fill="#eeeeee">src/middleware/ratelimit.rs</tspan></text>
+    <text x="324" y="426" fill="#4fd6be">+ pub struct RateLimiter { buckets: DashMap&lt;String, Bucket&gt; }</text>
+    <text x="324" y="446"><tspan fill="#7fd88f">●</tspan><tspan fill="#808080"> 14:34:28 · 2.1s · claim src/middleware/ratelimit.rs</tspan></text>
+
+    <!-- child: wire -->
+    <rect x="310" y="482" width="940" height="100" fill="#0e0e0e" stroke="#3a3a3a" stroke-width="1"/>
+    <text x="324" y="504"><tspan fill="#eeeeee" font-weight="bold">wire</tspan><tspan fill="#808080">  build · openai/gpt-5 ·</tspan><tspan fill="#7fd88f"> running</tspan></text>
+    <text x="324" y="528"><tspan fill="#56b6c2">&gt; edit </tspan><tspan fill="#eeeeee">src/routes/quote.rs</tspan></text>
+    <text x="324" y="550" fill="#828bb8">@@ -12,6 +12,9 @@ fn quote() -&gt; Result&lt;Quote&gt; {</text>
+    <text x="324" y="570"><tspan fill="#7fd88f">●</tspan><tspan fill="#808080"> 14:34:31 · 1.8s · claim src/routes/quote.rs</tspan></text>
+
+    <!-- child: verify -->
+    <rect x="310" y="606" width="940" height="88" fill="#0e0e0e" stroke="#3a3a3a" stroke-width="1"/>
+    <text x="324" y="628"><tspan fill="#eeeeee" font-weight="bold">verify</tspan><tspan fill="#808080">  build · claude-sonnet-4-5 ·</tspan><tspan fill="#f5a742"> idle</tspan></text>
+    <text x="324" y="652" fill="#808080"># no tool call in flight · last activity 14:32:05</text>
+    <text x="324" y="674" fill="#808080"># waiting on the shared workspace</text>
+
+    <!-- board controls, the keys the current screen never advertises -->
+    <text x="258" y="716" fill="#808080">    ←→ child · o open · m message · x interrupt · w worktree</text>
+
+    <!-- Claims, exactly where they sit today -->
+    <text x="258" y="744" fill="#eeeeee" font-weight="bold">    Claims</text>
+    <text x="258" y="766" fill="#b5b5b5">      src/middleware/ratelimit.rs — ratelimit (ses_01J8K2…)</text>
+    <text x="258" y="788" fill="#b5b5b5">      src/routes/quote.rs — wire (ses_01J8K4…)</text>
+  </g>
+</svg>
