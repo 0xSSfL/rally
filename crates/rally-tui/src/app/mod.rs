@@ -99,6 +99,11 @@ pub struct TuiOptions {
     /// Every machine's chats for the rail (`tabs.fleet`); `None` keeps the single-machine rail. The
     /// `rally` crate injects it because the TUI must not link the relay transport.
     pub fleet: Option<fleet::FleetSource>,
+    /// The live fleet feed (`plan/control-plane/live-fleet.md`, F3): a watch that pushes every
+    /// machine's snapshot as it changes, instead of [`App::fleet_tick`] polling every few seconds.
+    /// Same injection reason as [`fleet::FleetSource`]. `None` — or a watch that could not be
+    /// opened — leaves polling as the only path, which is exactly how the rail worked before.
+    pub fleet_watch: Option<fleet::FleetWatchSource>,
     /// The fleet rail's environment switch (`App::fleet_switch`): resolves a machine the rail
     /// names to the endpoint the TUI moves to. Same injection reason as [`fleet::FleetSource`].
     pub switch_env: Option<fleet::SwitchHook>,
@@ -376,11 +381,15 @@ pub struct App {
     pub resizing: Option<tabs::Resizing>,
     pub last_handle_click: Option<Instant>,
     pub tab_hits: Vec<(Rect, Option<String>)>,
-    /// The fleet rail's rows that act on `enter`, for the mouse: the row's rect and its position in
-    /// `selectable_rows` — the same list `fleet_move`, `fleet_switch` and the draw pass index into,
-    /// so a click runs exactly what the keyboard would. A remote chat needs this: its id belongs to
-    /// another server, so it has no `tab_hits` entry to navigate to.
-    pub fleet_hits: Vec<(Rect, usize)>,
+    /// The fleet rail's chat rows, for the mouse: the envelope, the row index and that row's chat
+    /// id, all from the frame that drew it. A click writes the row's position into `fleet.selected`
+    /// and runs the same activation `enter` does, so the row clicked is the row opened. The chat id
+    /// is what makes a *stale* target safe: a fleet poll that drops a chat slides its neighbour into
+    /// that position, and a click whose id no longer matches opens nothing instead of the neighbour.
+    /// A remote chat needs this at all because its id belongs to another server, so it has no
+    /// `tab_hits` entry to navigate to. Environment rows deliberately keep no entry here (a click
+    /// on one opens nothing), and neither do headings, spend lines or the empty hint.
+    pub fleet_hits: Vec<(Rect, usize, String)>,
     pub previous_route: Option<Route>,
     pub diff: Option<diffview::DiffViewer>,
     /// The session side panel (`/diff` inside a session) and its requested presentation.
@@ -602,7 +611,7 @@ impl App {
             goal: Default::default(),
             usage_warned: HashSet::new(),
             usage: Default::default(),
-            fleet: fleet::Fleet { hook: opts.fleet.clone(), ..Default::default() },
+            fleet: fleet::Fleet { hook: opts.fleet.clone(), watch: opts.fleet_watch.clone(), ..Default::default() },
             local_models: local_models::LocalCatalog { hook: opts.local_models.clone(), ..Default::default() },
             factory: factory::Factory::default(),
             config,
@@ -897,6 +906,11 @@ impl App {
         self.form_ui = None;
         self.interrupt = 0;
         self.route = route;
+        // A chat just opened is no longer news: drop it from the rail's memory so the next poll
+        // takes its row away, instead of holding a busy-or-unread chat that has now been seen.
+        if let Route::Session(id) = self.route.clone() {
+            self.rail_opened(&id);
+        }
         let key = self.session_id().unwrap_or("").to_string();
         if let Some(d) = self.drafts.remove(&key) {
             self.editor.set(&d);

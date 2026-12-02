@@ -3264,6 +3264,7 @@ dependencies = [
  "rally-ai",
  "rally-backend",
  "rally-core",
+ "rally-schema",
  "rally-server",
  "rally-storage",
  "rand 0.9.5",

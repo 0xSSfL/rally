@@ -19,6 +19,7 @@ fn chat(id: &str, title: &str, machine: Option<&str>, busy: bool, attention: Opt
         cost: 0.0,
         status: TabStatus { attention, busy, unread: None },
         pending,
+        updated: 0,
     }
 }
 

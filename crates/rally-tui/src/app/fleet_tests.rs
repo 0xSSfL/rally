@@ -2,7 +2,7 @@
 //! with its chats, while the centered `ctrl+space e` picker is the switching surface. Also covers
 //! failures that stay contained, the attention dot, the wire contract and the rail's width gate.
 
-use super::fleet::{chat_rows, fleet_rows, fleet_content_width, selectable_rows, parse_fleet_machine, remote_status, Fleet, FleetChat, FleetRow, FleetSnapshot, FleetSource, MachineGroup, LOCAL_MACHINE, FLEET_EMPTY_HINT, FLEET_RAIL_MIN_WIDTH, PendingPermission, RemoteMachine, RemoteSession, SwitchHook};
+use super::fleet::{chat_rows, fleet_rows, fleet_content_width, selectable_rows, parse_fleet_machine, remote_status, Fleet, FleetChat, FleetRow, FleetSnapshot, FleetSource, FleetWatchSource, MachineGroup, LOCAL_MACHINE, FLEET_EMPTY_HINT, FLEET_RAIL_MIN_WIDTH, PendingPermission, RemoteMachine, RemoteSession, SwitchHook};
 use super::tabs::{TabStatus, SESSION_CONTENT_MIN_WIDTH, SESSION_SIDEBAR_MAX_WIDTH, SESSION_SIDEBAR_WIDTH};
 use super::tests::{app, render, session};
 use super::*;
@@ -950,7 +950,11 @@ fn an_unfocused_rail_highlights_the_open_session_after_a_refresh_reorders_chats(
     let rows = fleet_rows(&groups);
     let selectable = selectable_rows(&rows);
     let pos = a.fleet_highlight_pos(&groups, &rows, &selectable).expect("a highlighted row");
-    assert!(a.fleet_hits.iter().any(|(r, n)| r.y == y && *n == pos), "the highlighted row's hit names its position: {:?}", a.fleet_hits);
+    assert!(
+        a.fleet_hits.iter().any(|(r, row, _)| r.y == y && *row == selectable[pos] && matches!(rows[*row], FleetRow::Chat(g, c) if groups[g].chats[c].id == "ses_test")),
+        "the highlighted row's hit names that row and its chat: {:?}",
+        a.fleet_hits
+    );
 
     // The unfocused refresh path re-anchors the cursor to the session actually shown.
     a.sync_fleet_selection_unfocused();
@@ -1246,7 +1250,7 @@ fn a_finished_read_local_chat_with_a_tab_open_is_not_on_the_rail() {
         groups[0].chats.iter().map(|c| &c.id).collect::<Vec<_>>()
     );
     // The predicate itself, independent of how the row was built.
-    let row = FleetChat { id: "ses_test".into(), machine: None, title: "Fix parser bug".into(), model: None, cost: 0.0, status, pending: vec![] };
+    let row = FleetChat { id: "ses_test".into(), machine: None, title: "Fix parser bug".into(), model: None, cost: 0.0, status, pending: vec![] , updated: 0 };
     assert!(!row.is_active(), "busy, attention and unread are the only reasons");
 }
 
@@ -1346,7 +1350,7 @@ fn an_inactive_environment_gets_no_row_and_no_agent_group() {
 #[test]
 fn an_active_environment_with_a_live_chat_keeps_both_rows() {
     // The positive half of the filter: nothing is dropped just because filtering is on.
-    let mut a = seeded();
+    let a = seeded();
     let groups = a.fleet_groups();
     assert_eq!(groups.len(), 3, "all three answer: {groups:?}");
     let rows = fleet_rows(&groups);
@@ -1664,12 +1668,12 @@ fn the_spend_subline_is_under_the_title_and_never_selectable() {
 
     // A chat that spent nothing gets no line at all, even when it names a model: that is the
     // common case (a free model), and it is what keeps the rail one line per chat.
-    let free = FleetChat { id: "ses_free".into(), machine: Some("dev_b".into()), title: "Free chat".into(), model: Some("deepseek-v4.1-flash-free".into()), cost: 0.0, status: TabStatus { busy: true, ..Default::default() }, pending: vec![] };
+    let free = FleetChat { id: "ses_free".into(), machine: Some("dev_b".into()), title: "Free chat".into(), model: Some("deepseek-v4.1-flash-free".into()), cost: 0.0, status: TabStatus { busy: true, ..Default::default() }, pending: vec![] , updated: 0 };
     let groups = vec![MachineGroup { machine: RemoteMachine { id: "dev_b".into(), name: "scraping".into(), online: true, error: None }, chats: vec![free] }];
     assert_eq!(fleet_rows(&groups), vec![FleetRow::Section("environments"), FleetRow::Machine(0), FleetRow::Section("agents"), FleetRow::AgentMachine(0), FleetRow::Chat(0, 0)], "no meta row without a cost");
 
     // A chat that spent money keeps the line even with no model to name.
-    let paid = FleetChat { id: "ses_paid".into(), machine: Some("dev_b".into()), title: "Paid chat".into(), model: None, cost: 1.5, status: TabStatus { busy: true, ..Default::default() }, pending: vec![] };
+    let paid = FleetChat { id: "ses_paid".into(), machine: Some("dev_b".into()), title: "Paid chat".into(), model: None, cost: 1.5, status: TabStatus { busy: true, ..Default::default() }, pending: vec![] , updated: 0 };
     let groups = vec![MachineGroup { machine: RemoteMachine { id: "dev_b".into(), name: "scraping".into(), online: true, error: None }, chats: vec![paid] }];
     let rows = fleet_rows(&groups);
     assert_eq!(rows.last(), Some(&FleetRow::ChatMeta(0, 0)), "the spend still gets its own line: {rows:?}");
@@ -1727,12 +1731,13 @@ fn a_chat_with_no_spend_line_is_still_reachable_by_keys_and_click() {
     }
     assert_eq!(seen, vec!["ses_test".to_string(), "ses_r1".to_string()], "every chat is reachable by the arrow keys");
 
-    // Clicks: one target per selectable row, and the chat drawn on a row is the one acted on.
+    // Clicks: one target per *chat* row, and the chat drawn on a row is the one acted on. An
+    // environment row is a place you switch to, not a chat you open, so it has no click target.
     let mut a = seeded();
     free_rail(&mut a);
     let lines = rail_lines(&mut a);
-    let selectable = selectable_rows(&fleet_rows(&a.fleet_groups()));
-    assert_eq!(rail_hits(&a).len(), selectable.len(), "one target per selectable row");
+    let chats = chat_rows(&fleet_rows(&a.fleet_groups()));
+    assert_eq!(rail_hits(&a).len(), chats.len(), "one target per chat row");
     let local_y = lines.iter().position(|l| l.contains("Fix parser bug")).expect("the local chat") as u16;
     click_rail(&mut a, local_y);
     assert_eq!(a.route, Route::Session("ses_test".into()), "the local chat opened from its own row");
@@ -2353,9 +2358,26 @@ fn rail_lines(a: &mut App) -> Vec<String> {
     render(a, 120, 30).iter().map(|l| l.chars().take(w).collect()).collect()
 }
 
-/// The rail rows the mouse can act on, as `(y, position in selectable_rows)`.
+/// The rail rows the mouse can act on, as `(y, position in selectable_rows)` — the position
+/// derived from the row the target names, which is the key `fleet_switch` reads.
 fn rail_hits(a: &App) -> Vec<(u16, usize)> {
-    a.fleet_hits.iter().map(|(r, n)| (r.y, *n)).collect()
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    let selectable = selectable_rows(&rows);
+    a.fleet_hits
+        .iter()
+        .map(|(r, row, _)| (r.y, selectable.iter().position(|&x| x == *row).unwrap_or_else(|| panic!("target row {row} is not selectable: {rows:?}"))))
+        .collect()
+}
+
+/// The stale frame's own number for the target drawn on row `y`: its position in the
+/// `selectable_rows` of the frame that registered it, captured before a poll can replace them.
+fn hit_pos(a: &App, y: u16) -> usize {
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    let selectable = selectable_rows(&rows);
+    let (_, row, _) = a.fleet_hits.iter().find(|(r, _, _)| r.y == y).unwrap_or_else(|| panic!("no target on row {y}: {:?}", a.fleet_hits));
+    selectable.iter().position(|&x| x == *row).expect("a target names a selectable row")
 }
 
 /// The y of the rail row drawing `needle`.
@@ -2367,80 +2389,269 @@ fn rail_row(a: &mut App, needle: &str) -> u16 {
         .unwrap_or_else(|| panic!("no rail row draws {needle:?}:\n{}", lines.join("\n"))) as u16
 }
 
-/// A plain left click at the rail's left margin on row `y`.
+/// The y of the first rail row drawing `needle` *and* nothing in `not`, so a title that also
+/// appears in the transcript (an environment's name, say) is never mistaken for a rail row.
+fn rail_row_where(a: &mut App, needle: &str, not: &str) -> u16 {
+    let lines = rail_lines(a);
+    lines
+        .iter()
+        .position(|l| l.contains(needle) && !l.contains(not))
+        .unwrap_or_else(|| panic!("no rail row draws {needle:?}:\n{}", lines.join("\n"))) as u16
+}
+
+/// A left press then release at the rail's left margin on row `y` — what a real click sends.
 fn click_rail(a: &mut App, y: u16) {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    a.on_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 1, row: y, modifiers: KeyModifiers::NONE });
     a.on_mouse(MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), column: 1, row: y, modifiers: KeyModifiers::NONE });
+}
+
+/// Everything a left click on the rail could change, as a comparable snapshot: so "opened
+/// nothing" is proved against the state the click found, rather than against an assumed blank one.
+type ClickEffects = (Route, String, Option<String>, Option<String>, Option<String>, usize, Option<String>);
+
+fn click_effects(a: &App) -> ClickEffects {
+    (a.route.clone(), a.client.base().to_string(), a.fleet.env.clone(), a.fleet.env_id.clone(), a.fleet.restore_open.clone(), a.dialogs.len(), a.toast.as_ref().map(|t| t.message.clone()))
 }
 
 #[test]
 fn clicking_a_remote_rail_chat_switches_to_its_machine_and_opens_it() {
+    // The Phase D bug: a remote row answered no click at all, so the only way to read it was to
+    // switch the environment first and find it again. A click must do what `enter` does.
     let mut a = seeded();
     let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     a.opts.switch_env = Some(switch_hook(Some("secret"), &requested));
     let y = rail_row(&mut a, "Index the crawl");
+    let before = click_effects(&a);
 
     click_rail(&mut a, y);
 
     // One action, exactly like `enter` on that row: the environment moves and the chat is opened.
     assert_eq!(a.client.base(), "http://scraping:4096");
-    assert_eq!(a.fleet.env.as_deref(), Some("scraping"));
+    assert_eq!(a.opts.url, "http://scraping:4096");
+    assert_eq!(a.opts.password.as_deref(), Some("secret"), "the endpoint the hook resolved is the one used");
+    assert_eq!(a.fleet.env.as_deref(), Some("scraping"), "the rail now names the machine clicked");
     assert_eq!(a.fleet.env_id.as_deref(), Some("dev_b"));
-    assert_eq!(requested.lock().unwrap().as_slice(), &["dev_b".to_string()][..]);
+    assert_eq!(requested.lock().unwrap().as_slice(), &["dev_b".to_string()][..], "asked its own machine to switch, once");
     assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_r1"), "the clicked chat is the one entered once its list arrives");
     assert!(a.dialogs.is_empty(), "switching is not the read-only fallback");
+    assert!(a.toast.is_none(), "and nothing failed");
+    assert_ne!(click_effects(&a), before, "the click is what changed all of it");
 }
 
 #[test]
 fn clicking_a_remote_rail_chat_never_routes_to_the_foreign_session_id() {
+    // The rule the spec is emphatic about: a remote id belongs to another server. Opening it
+    // locally would draw the wrong session, or nothing — so the switch path is the only one.
     let mut a = seeded();
     let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    a.opts.switch_env = Some(switch_hook(None, &requested));
+    a.opts.switch_env = Some(switch_hook(Some("secret"), &requested));
     let y = rail_row(&mut a, "Ship the release");
 
     click_rail(&mut a, y);
 
-    // A remote id belongs to another server: routing to it here would draw the wrong session, or
-    // nothing. The switch path is the only one allowed.
-    assert_eq!(a.route, Route::Home, "no local session route for a foreign id");
     assert!(!matches!(&a.route, Route::Session(id) if id == "ses_r2" || id == "ses_r1"), "never the remote id: {:?}", a.route);
     assert!(a.store.session("ses_r2").is_none(), "and no session was fabricated for it");
-    assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_r2"));
+    assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_r2"), "the switch carries the chat instead");
+    assert_eq!(a.fleet.env_id.as_deref(), Some("dev_c"), "on the machine that owns it");
+}
+
+#[test]
+fn clicking_a_remote_rail_chat_without_a_switch_hook_says_why() {
+    // A build with no `rally connect` wiring cannot carry us there. The click must not fail
+    // silently (a dead row again, from the user's side) and must not fall back to the foreign id.
+    let mut a = seeded();
+    let y = rail_row(&mut a, "Index the crawl");
+
+    click_rail(&mut a, y);
+
+    assert_eq!(a.route, Route::Home, "no local session route");
+    assert_eq!(a.fleet.restore_open, None, "nothing was entered");
+    let toast = a.toast.as_ref().expect("a click that cannot switch says why");
+    assert!(toast.message.contains("scraping") && toast.message.contains("cannot be reached"), "{}", toast.message);
 }
 
 #[test]
 fn clicking_a_local_rail_chat_still_opens_it() {
+    // No regression: a local row keeps its old path, a session route — and never asks to switch
+    // environments, even though the rail now has a click target for every chat.
     let mut a = seeded();
+    let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    a.opts.switch_env = Some(switch_hook(Some("secret"), &requested));
     let y = rail_row(&mut a, "Fix parser bug");
 
     click_rail(&mut a, y);
 
     assert_eq!(a.route, Route::Session("ses_test".into()), "a local row behaves exactly as before");
+    assert_eq!(a.fleet.env_id, None, "and stays in the environment it was in");
+    assert!(requested.lock().unwrap().is_empty(), "no environment switch for one of our own chats");
+    assert!(a.toast.is_none());
+}
+
+#[test]
+fn clicking_empty_rail_space_below_the_rows_opens_nothing() {
+    let mut a = seeded();
+    let lines = rail_lines(&mut a);
+    let lowest = rail_hits(&a).into_iter().map(|(y, _)| y).max().expect("chat rows are drawn");
+    let bottom = lines.len() as u16 - 1;
+    assert!(lowest < bottom, "the fixture leaves blank rail space below the rows: {lowest} of {bottom}");
+
+    let before = click_effects(&a);
+    click_rail(&mut a, bottom);
+
+    assert_eq!(click_effects(&a), before, "a click on blank rail space opens nothing");
+}
+
+#[test]
+fn clicking_an_environment_or_heading_row_opens_nothing() {
+    // The other machine is a place, not a chat: a click on its row must not silently switch the
+    // environment (that stays the picker's and `enter`'s job), and a heading is not a row at all.
+    let mut a = seeded();
+    let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    a.opts.switch_env = Some(switch_hook(Some("secret"), &requested));
+    let lines = rail_lines(&mut a);
+    let hit_rows: Vec<u16> = rail_hits(&a).into_iter().map(|(y, _)| y).collect();
+
+    // Both headings and every environment row, which the rail draws but a click must ignore.
+    // Matched with the transcript's text excluded: Home names `scraping` there too.
+    let mut targets: Vec<(&str, u16)> = vec![
+        ("environments", rail_row_where(&mut a, "environments", "Read-only")),
+        ("agents", rail_row_where(&mut a, "agents", "Read-only")),
+        ("scraping", rail_row_where(&mut a, "scraping", "Read-only")),
+        ("build box", rail_row_where(&mut a, "build box", "Read-only")),
+    ];
+    // The spend subline under a chat is context for it, never a row of its own.
+    targets.push(("the spend line", lines.iter().position(|l| l.contains("$0.12")).expect("the spend subline") as u16));
+
+    for (label, y) in targets {
+        assert!(!hit_rows.contains(&y), "the {label} row must not be a click target: {hit_rows:?}");
+        let before = click_effects(&a);
+        click_rail(&mut a, y);
+        assert_eq!(click_effects(&a), before, "a click on the {label} row opened or switched something");
+    }
+    // The chat is still reachable — one click on it — but only from its own row, not by way of a
+    // click landing on the machine header above it.
+    let child = rail_row_where(&mut a, "Index the crawl", "Read-only");
+    let before = click_effects(&a);
+    click_rail(&mut a, child);
+    assert_ne!(click_effects(&a), before, "the chat row itself is still a target");
+}
+
+#[test]
+fn one_chat_click_target_per_chat_row_and_no_others() {
+    // Targets are exactly the chat rows, or none of the guarantees above hold together. (Adding a
+    // non-target row elsewhere on the rail cannot silently make the count agree.)
+    let mut a = seeded();
+    let _ = rail_lines(&mut a);
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    let selectable = selectable_rows(&rows);
+    let chats: Vec<usize> = chat_rows(&rows);
+    let hits = rail_hits(&a);
+    assert_eq!(hits.len(), chats.len(), "one target per chat row, and only chats: {hits:?}");
+    for &(_, n) in &hits {
+        assert!(chats.contains(&selectable[n]), "target {n} names {:?}, which is not a chat", rows[selectable[n]]);
+    }
+}
+
+#[test]
+fn a_stale_click_index_after_a_fleet_poll_opens_nothing() {
+    // A frame drew the rail, then a fleet poll replaced it before the user released the button.
+    // The press must not open *some* chat: neither the last row (the old clamping) nor whichever
+    // chat now happens to sit at the stale position (the old bug — `fleet.selected = n` while
+    // `row = selectable[n]` named a different row).
+    let mut a = seeded();
+    let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    a.opts.switch_env = Some(switch_hook(None, &requested));
+    // The frame: a target on a remote chat, near the end of the rail.
+    let y = rail_row(&mut a, "Ship the release");
+    let stale = hit_pos(&a, y);
+
+    // A poll lands: the busy remote machine goes away, so the rows it carried — including the one
+    // clicked — are gone, and every position after it now names a different row.
+    let local = snapshot().machines[0].clone();
+    a.fleet.snapshot = Some(FleetSnapshot { local_id: Some("dev_local".into()), machines: vec![local] });
+    let after = selectable_rows(&fleet_rows(&a.fleet_groups()));
+    assert!(stale >= after.len(), "the stale position is past the end of the shorter rail: {stale} of {}", after.len());
+
+    let before = click_effects(&a);
+    click_rail(&mut a, y);
+
+    assert_eq!(click_effects(&a), before, "a stale target opens nothing");
+    assert!(requested.lock().unwrap().is_empty(), "and switches no environment");
+}
+
+/// The fixture with more than one chat under a remote machine, so a poll can drop one and shift
+/// the rows the rail draws *below* it (as well as the selectable positions).
+fn seeded_two_remote_chats() -> App {
+    let mut a = seeded();
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![
+            machine("dev_b", "scraping", vec![remote("ses_r1", "Index the crawl", vec![]), remote("ses_r3", "Sweep the index", vec![])]),
+            machine("dev_c", "build box", vec![remote("ses_r2", "Ship the release", vec![])]),
+        ],
+    });
+    a
+}
+
+#[test]
+fn a_stale_click_index_that_now_names_a_different_row_opens_nothing() {
+    // The subtler half of the stale-target bug. The rail shrank, but the position the click names
+    // still exists and now holds a different row — the chat *below* the one clicked slid up into
+    // it. Opening whatever sits there is the wrong-row bug (and it was silent: the old code set
+    // `fleet.selected = n` while acting on a row derived separately). The click is a no-op instead.
+    let mut a = seeded_two_remote_chats();
+    let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    a.opts.switch_env = Some(switch_hook(None, &requested));
+    let y = rail_row(&mut a, "Index the crawl");
+    let stale = hit_pos(&a, y);
+    let clicked = id_of(&a, "Index the crawl");
+
+    // The next poll reports the clicked chat finished and read: it leaves the rail, and the chat
+    // under it (`Sweep the index`) moves into the position the click names.
+    let mut scraping = machine("dev_b", "scraping", vec![remote("ses_r1", "Index the crawl", vec![]), remote("ses_r3", "Sweep the index", vec![])]);
+    scraping.1[0].session.time = SessionTime { updated: 2, idle: Some(2), viewed: Some(2), ..Default::default() };
+    let build = machine("dev_c", "build box", vec![remote("ses_r2", "Ship the release", vec![])]);
+    a.fleet.snapshot = Some(FleetSnapshot { local_id: Some("dev_local".into()), machines: vec![scraping, build] });
+
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    let selectable = selectable_rows(&rows);
+    let now = selectable.get(stale).copied().expect("the stale position still exists");
+    let FleetRow::Chat(g, c) = rows[now] else { panic!("the fixture needs a chat at the stale position: {:?}", rows[now]) };
+    assert_eq!(groups[g].chats[c].id, "ses_r3", "the stale position now names the chat below the one clicked");
+    assert_ne!(groups[g].chats[c].id, clicked);
+
+    let before = click_effects(&a);
+    let cursor_before = a.fleet.selected;
+    click_rail(&mut a, y);
+    assert_eq!(click_effects(&a), before, "an ambiguous stale target opens nothing");
+    assert!(requested.lock().unwrap().is_empty(), "and switches no environment");
+    assert_eq!(a.fleet.selected, cursor_before, "nor does the cursor move to the neighbour, which would prime `enter` on it");
 }
 
 #[test]
 fn a_click_on_a_rail_row_names_the_chat_drawn_on_it() {
     // The off-by-one guard. Every hit carries a position in `selectable_rows`; if the draw pass and
     // that index ever disagreed, a click would act on the neighbouring chat. Check the mapping for
-    // every row, then click several rows (headings and meta lines above them) and confirm the chat
-    // that was drawn there is the one chosen.
+    // every target, then click several rows (headings and meta lines above them) and confirm the
+    // chat that was drawn there is the one chosen.
     let mut a = seeded();
+    let lines = rail_lines(&mut a);
     let groups = a.fleet_groups();
     let rows = fleet_rows(&groups);
     let selectable = selectable_rows(&rows);
-    let lines = rail_lines(&mut a);
     let hits = rail_hits(&a);
-    assert_eq!(hits.len(), selectable.len(), "one target per selectable row: {hits:?}");
+    assert!(!hits.is_empty(), "chat rows are drawn");
     for &(y, n) in &hits {
-        let expected = match rows[selectable[n]] {
-            FleetRow::Chat(g, c) => groups[g].chats[c].title.clone(),
-            FleetRow::Machine(g) => groups[g].machine.name.clone(),
-            other => panic!("{other:?} is not selectable, so it must have no hit target"),
+        let FleetRow::Chat(g, c) = rows[selectable[n]] else {
+            panic!("target {n} names {:?}, which is not a chat", rows[selectable[n]]);
         };
+        let expected = &groups[g].chats[c].title;
         assert!(
-            lines[y as usize].contains(&expected),
-            "hit {n} names {:?} but row {y} draws {:?}:\n{}",
-            expected,
+            lines[y as usize].contains(expected.as_str()),
+            "hit {n} names {expected:?} but row {y} draws {:?}:\n{}",
             lines[y as usize],
             lines.join("\n")
         );
@@ -2458,12 +2669,12 @@ fn a_click_on_a_rail_row_names_the_chat_drawn_on_it() {
         let y = rail_row(&mut a, title);
         // Which row did the draw pass register on the line that draws `title`, and which chat does
         // that position in `selectable_rows` name? If the two ever drifted, this is the neighbour.
-        let n = a.fleet_hits.iter().find(|(r, _)| r.y == y).map(|(_, n)| *n).unwrap_or_else(|| panic!("no target on {title}'s row"));
+        let n = hit_pos(&a, y);
         let groups = a.fleet_groups();
         let rows = fleet_rows(&groups);
         let named = match rows[selectable_rows(&rows)[n]] {
             FleetRow::Chat(g, c) => groups[g].chats[c].title.clone(),
-            other => panic!("the row at y={y} registered {other:?}, which is not selectable"),
+            other => panic!("the row at y={y} registered {other:?}, which is not a chat"),
         };
         assert_eq!(named, title, "the target on the row drawing {title:?} names that chat, not its neighbour");
 
@@ -2486,25 +2697,6 @@ fn id_of(a: &App, title: &str) -> String {
         .id
         .clone()
 }
-
-#[test]
-fn a_rail_row_that_cannot_be_selected_gets_no_hit_target() {
-    let mut a = seeded();
-    let lines = rail_lines(&mut a);
-    let hit_rows: Vec<u16> = rail_hits(&a).into_iter().map(|(y, _)| y).collect();
-    // The two headings are drawn but never selections, so they are not click targets either.
-    for label in ["environments", "agents"] {
-        let y = lines.iter().position(|l| l.contains(label)).expect("a section heading") as u16;
-        assert!(!hit_rows.contains(&y), "the {label} heading must not be a target: {hit_rows:?}");
-    }
-    // The spend subline under a chat is context for it, never a row of its own.
-    let meta = lines.iter().position(|l| l.contains("$0.12")).expect("the spend subline") as u16;
-    assert!(!hit_rows.contains(&meta), "the spend subline must not be a target: {hit_rows:?}");
-    // And nothing else crept in: the targets are exactly the selectable rows.
-    let selectable = selectable_rows(&fleet_rows(&a.fleet_groups()));
-    assert_eq!(hit_rows.len(), selectable.len(), "{hit_rows:?}");
-}
-
 
 // ---- remote factory floor (F4 data half) -------------------------------------------------------
 
@@ -2872,4 +3064,568 @@ fn a_redacted_marker_never_leaks_its_original_text_into_the_floor() {
     assert!(!joined.contains(secret), "the secret must not reach the buffer: {joined}");
     assert!(!joined.contains("sk-live-abcdef"), "the secret value must not reach the buffer: {joined}");
     assert!(joined.contains("<redacted>") || joined.contains("[redacted]") || joined.contains("…"), "redaction must be visible: {joined}");
+}
+
+// ---- F1: the rail remembers what it has drawn ---------------------------------
+
+/// A fleet whose source answers with `sessions` — one machine, `scraping`. Every poll in these tests
+/// goes through the real `fleet_refresh` path: the hook is the seam the binary fills in with the
+/// relay, so replacing it is the same call the TUI makes with a live machine.
+fn polling_app() -> App {
+    let mut a = seeded();
+    a.fleet.snapshot = None;
+    a.fleet.rail_memory.clear();
+    // The fixture's own session is unread and would ride the rail; these tests are about the machine
+    // under test, so this machine starts with no chats at all.
+    a.store.remove_session("ses_test");
+    a.tabs.clear();
+    a
+}
+
+fn answer_with(a: &mut App, sessions: Vec<RemoteSession>) {
+    let snapshot = FleetSnapshot { local_id: Some("dev_local".into()), machines: vec![machine("dev_b", "scraping", sessions)] };
+    // The outer `move` is required: `FleetSource::new` needs a `'static` closure, and without it the
+    // closure would only borrow `snapshot`, which dies when this function returns.
+    a.fleet.hook = Some(FleetSource::new(move || {
+        let snapshot = snapshot.clone();
+        Box::pin(async move { Ok(snapshot) })
+    }));
+}
+
+/// One poll through `fleet_refresh`, then the callback it queued is applied to the app — exactly what
+/// the event loop does when the fetch comes back.
+async fn poll(a: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::AppMsg>) {
+    a.fleet.loading = false;
+    a.fleet_refresh();
+    let msg = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the fleet fetch answers")
+        .expect("a queued app message");
+    let super::AppMsg::Apply(f) = msg else { panic!("a fleet fetch applies to the app") };
+    f(a);
+    // Drain anything else this refresh queued (a follow-up refresh, a session sync): the app must be
+    // settled before the assertions, or they would read a mid-flight state rather than the poll's.
+    while let Ok(super::AppMsg::Apply(f)) = rx.try_recv() {
+        f(a);
+    }
+    a.fleet.loading = false;
+}
+
+/// Let spawned work queued by a poll land — the endpoint warm-up is a task of its own, so a test
+/// that switches immediately after a poll would otherwise race it and take the cold path.
+async fn settle(a: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::AppMsg>) {
+    for _ in 0..2_000 {
+        if a.fleet.resolving.is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        while let Ok(super::AppMsg::Apply(f)) = rx.try_recv() {
+            f(a);
+        }
+    }
+}
+
+/// The ids drawn in the rail's group `g`.
+fn rail_ids(a: &App, g: usize) -> Vec<String> {
+    a.fleet_groups()[g].chats.iter().map(|c| c.id.clone()).collect()
+}
+
+/// A peer's chat at a point in time, exactly as `chat.fleet` would report it:
+///
+/// - `busy` — the start of the latest execution;
+/// - `idle` — the finish of the latest execution (`None` while the turn is still running);
+/// - `viewed` — the last read.
+///
+/// A turn is *running* while `busy > idle` (or `idle` is `None`), the rule `is_turn_running` applies.
+fn remote_chat_at(id: &str, title: &str, busy: Option<i64>, idle: Option<i64>, viewed: i64) -> RemoteSession {
+    RemoteSession {
+        session: SessionInfo {
+            id: id.into(),
+            title: Some(title.into()),
+            time: SessionTime { created: 1, updated: idle.or(busy).unwrap_or(0), busy, idle, viewed: Some(viewed), ..Default::default() },
+            ..Default::default()
+        },
+        pending: vec![],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chat_that_finishes_stays_for_one_poll_then_leaves() {
+    // The reported flicker, as the exact sequence: busy, finished-and-unread, then read. The rail
+    // holds a chat across the poll where its turn ended, so the row does not vanish on that poll;
+    // the poll after the one that sees it inactive drops it.
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    let chat = |busy: Option<i64>, idle: Option<i64>, viewed: i64| remote_chat_at("ses_r1", "Index the crawl", busy, idle, viewed);
+
+    // 1. busy → drawn.
+    answer_with(&mut a, vec![chat(Some(10), None, 20)]);
+    poll(&mut a, &mut rx).await;
+    assert_eq!(rail_ids(&a, 1), vec!["ses_r1"], "a running chat is drawn");
+
+    // 2. the turn ended, still unread → drawn, and remembered.
+    answer_with(&mut a, vec![chat(Some(10), Some(40), 20)]);
+    poll(&mut a, &mut rx).await;
+    assert_eq!(rail_ids(&a, 1), vec!["ses_r1"], "the poll that ended the turn still draws it");
+    assert!(a.fleet.rail_memory.contains(&("dev_b".into(), "ses_r1".into())), "and remembers it");
+
+    // 3. now read → inactive, but drawn on this one poll and released.
+    answer_with(&mut a, vec![chat(Some(10), Some(40), 99)]);
+    poll(&mut a, &mut rx).await;
+    assert_eq!(rail_ids(&a, 1), vec!["ses_r1"], "the poll where it becomes read still draws it, once");
+    assert!(!a.fleet.rail_memory.contains(&("dev_b".into(), "ses_r1".into())), "and releases it: {:?}", a.fleet.rail_memory);
+
+    // 4. inactive and no longer held → gone.
+    answer_with(&mut a, vec![chat(Some(10), Some(40), 99)]);
+    poll(&mut a, &mut rx).await;
+    assert!(rail_ids(&a, 1).is_empty(), "the poll after leaves it off the rail: {:?}", rail_ids(&a, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_a_remembered_remote_chat_removes_it_on_the_next_poll() {
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    // Busy, then finished and unread: the state that used to vanish, and the state you can open.
+    answer_with(&mut a, vec![remote_chat_at("ses_r1", "Index the crawl", Some(10), None, 20)]);
+    poll(&mut a, &mut rx).await;
+    answer_with(&mut a, vec![remote_chat_at("ses_r1", "Index the crawl", Some(10), Some(40), 20)]);
+    poll(&mut a, &mut rx).await;
+    assert!(a.fleet.rail_memory.contains(&("dev_b".into(), "ses_r1".into())), "held across the poll that ended it");
+
+    // Opening it clears it immediately, without waiting for the peer to report it read.
+    a.rail_opened_remote("dev_b", "ses_r1");
+    assert!(!a.fleet.rail_memory.iter().any(|(_, id)| id == "ses_r1"), "opening it releases it: {:?}", a.fleet.rail_memory);
+    answer_with(&mut a, vec![remote_chat_at("ses_r1", "Index the crawl", Some(10), Some(40), 20)]);
+    poll(&mut a, &mut rx).await;
+    assert!(rail_ids(&a, 1).is_empty(), "the next poll has no row for it: {:?}", rail_ids(&a, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clicking_a_remembered_remote_chat_row_removes_it_on_the_next_poll() {
+    // The same rule through the real open path: the rail's `enter` on a remote chat (what a click
+    // does too) runs `open_rail_chat`, which must clear the memory entry.
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    a.opts.switch_env = Some(switch_hook(Some("secret"), &requested));
+    answer_with(&mut a, vec![remote_chat_at("ses_r1", "Index the crawl", Some(10), Some(40), 20)]);
+    poll(&mut a, &mut rx).await;
+    assert!(a.fleet.rail_memory.contains(&("dev_b".into(), "ses_r1".into())), "drawn while unread");
+    // The row is on screen for a while before it is clicked, so the poll's warm-up has landed: the
+    // switch then reuses that endpoint instead of resolving the same machine a second time.
+    settle(&mut a, &mut rx).await;
+
+    a.fleet.focus = true;
+    select_chat(&mut a, "ses_r1");
+    a.fleet_switch();
+    assert_eq!(requested.lock().unwrap().as_slice(), &["dev_b".to_string()][..], "it switched to the chat's machine");
+    assert!(!a.fleet.rail_memory.iter().any(|(_, id)| id == "ses_r1"), "and released its row: {:?}", a.fleet.rail_memory);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offline_machine_drops_its_rows_even_when_they_are_remembered() {
+    // Memory decides which chats of a shown machine stay, never which machines are shown.
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    answer_with(&mut a, vec![remote_chat_at("ses_r1", "Index the crawl", Some(10), Some(40), 20)]);
+    poll(&mut a, &mut rx).await;
+    assert_eq!(rail_ids(&a, 1), vec!["ses_r1"], "drawn while unread");
+    a.fleet.rail_memory.insert(("dev_b".into(), "ses_r1".into()));
+
+    // The snapshot now reports the machine offline, with no sessions.
+    a.fleet.hook = Some(FleetSource::new(|| {
+        Box::pin(async { Ok(FleetSnapshot { local_id: Some("dev_local".into()), machines: vec![failed("dev_b", "scraping", "offline")] }) })
+    }));
+    poll(&mut a, &mut rx).await;
+    assert!(a.fleet_groups().iter().all(|g| g.machine.name != "scraping"), "an unreachable machine is not on the rail: {:?}", a.fleet_groups());
+    assert!(!a.fleet.rail_memory.contains(&("dev_b".into(), "ses_r1".into())), "and its chats are pruned with it: {:?}", a.fleet.rail_memory);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_disappears_is_pruned_from_the_rail_memory() {
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    answer_with(&mut a, vec![remote_chat_at("ses_gone", "Deleted later", Some(10), Some(40), 20)]);
+    poll(&mut a, &mut rx).await;
+    assert!(a.fleet.rail_memory.contains(&("dev_b".into(), "ses_gone".into())), "{:?}", a.fleet.rail_memory);
+
+    // The peer's session list no longer has it.
+    answer_with(&mut a, vec![]);
+    poll(&mut a, &mut rx).await;
+    assert!(!a.fleet.rail_memory.contains(&("dev_b".into(), "ses_gone".into())), "a vanished session is pruned: {:?}", a.fleet.rail_memory);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_chat_whose_turn_ended_stays_for_one_poll_then_leaves() {
+    // The same hold on this machine's own chats: the header is always shown, so a finished chat must
+    // not vanish the moment the store stops reporting it active either.
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    a.fleet.snapshot = None;
+    make_local(&mut a, "ses_test", "Fix parser bug", 20, true);
+    poll(&mut a, &mut rx).await;
+    assert_eq!(rail_ids(&a, 0), vec!["ses_test"], "drawn while its turn runs");
+
+    // The turn ends and the store does not yet know it was read.
+    a.store.active.clear();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 20, idle: Some(19), viewed: Some(0), ..Default::default() },
+        ..Default::default()
+    });
+    poll(&mut a, &mut rx).await;
+    assert_eq!(rail_ids(&a, 0), vec!["ses_test"], "held on the poll that ended it, still unread");
+
+    // The user reads it: `viewed` catches `idle` up, and the row is drawn this once more.
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 20, idle: Some(19), viewed: Some(19), ..Default::default() },
+        ..Default::default()
+    });
+    poll(&mut a, &mut rx).await;
+    assert_eq!(rail_ids(&a, 0), vec!["ses_test"], "the poll that read it still draws it once");
+
+    poll(&mut a, &mut rx).await;
+    assert!(rail_ids(&a, 0).is_empty(), "and dropped on the poll after: {:?}", rail_ids(&a, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_a_local_chat_through_navigate_removes_it_on_the_next_poll() {
+    // `navigate` is the one route every open goes through, so it carries the hook that clears a row.
+    // The chat opened here has *finished* (unread, not busy): a running chat keeps its row — that is
+    // what lets `ctrl+tab` find it — so a running fixture could never be released by opening it.
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    a.fleet.snapshot = None;
+    make_local(&mut a, "ses_test", "Fix parser bug", 20, true);
+    poll(&mut a, &mut rx).await;
+    assert_eq!(rail_ids(&a, 0), vec!["ses_test"], "drawn while its turn runs");
+
+    // The turn ends, unread: the state a row is held for and the state the user can open.
+    a.store.active.clear();
+    a.store.remember(SessionInfo {
+        id: "ses_test".into(),
+        title: Some("Fix parser bug".into()),
+        time: SessionTime { updated: 20, idle: Some(19), viewed: Some(0), ..Default::default() },
+        ..Default::default()
+    });
+    poll(&mut a, &mut rx).await;
+    assert_eq!(rail_ids(&a, 0), vec!["ses_test"], "held after the turn ended, unread");
+
+    a.navigate(Route::Session("ses_test".into()));
+    assert!(a.fleet.rail_memory.is_empty(), "opening it releases it: {:?}", a.fleet.rail_memory);
+    poll(&mut a, &mut rx).await;
+    assert!(rail_ids(&a, 0).is_empty(), "the poll after has no row for it: {:?}", rail_ids(&a, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_that_grows_the_rail_does_not_move_the_cursor() {
+    // The cursor is the user's while the rail owns the keyboard: a poll may only clamp it, never move
+    // it to another row just because chats came or went.
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    a.fleet.focus = true;
+    answer_with(&mut a, vec![remote_chat_at("ses_r1", "One", Some(10), None, 20)]);
+    poll(&mut a, &mut rx).await;
+    select_chat(&mut a, "ses_r1");
+    let on_r1 = a.fleet.selected;
+
+    answer_with(&mut a, vec![remote_chat_at("ses_r2", "Two", Some(10), None, 20), remote_chat_at("ses_r1", "One", Some(10), None, 20)]);
+    poll(&mut a, &mut rx).await;
+    assert_eq!(cursor_chat(&a).as_deref(), Some("ses_r1"), "the cursor stayed on the chat the user left it on, not on the new first row");
+    assert_ne!(a.fleet.selected, 0, "and it did not jump to the top");
+    assert!(on_r1 > 0, "the fixture put it on a chat, not on row zero");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_that_drops_a_remembered_chat_clamps_the_cursor_and_does_not_reset_it() {
+    // The rail shrinks when a remembered chat leaves. The cursor must stay on a real row — clamped to
+    // the last one — and never fall back to 0, which would silently re-point `enter` at the first
+    // environment.
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    a.fleet.focus = true;
+    // Three chats so there is a middle and a last: the cursor is put on the last one.
+    answer_with(&mut a, vec![
+        remote_chat_at("ses_a", "A", Some(10), None, 20),
+        remote_chat_at("ses_b", "B", Some(10), None, 20),
+        remote_chat_at("ses_c", "C", Some(10), Some(40), 20),
+    ]);
+    poll(&mut a, &mut rx).await;
+    select_chat(&mut a, "ses_c");
+    let last = a.fleet.selected;
+    assert!(last > 0, "the cursor is on `ses_c`, not on row zero");
+
+    // `ses_c` is read (its turn was over already), so it leaves; the first two go on running.
+    answer_with(&mut a, vec![
+        remote_chat_at("ses_a", "A", Some(10), None, 20),
+        remote_chat_at("ses_b", "B", Some(10), None, 20),
+        remote_chat_at("ses_c", "C", Some(10), Some(40), 99),
+    ]);
+    poll(&mut a, &mut rx).await;
+    assert_eq!(rail_ids(&a, 1), vec!["ses_a", "ses_b", "ses_c"], "the poll that read it still draws it once");
+    let after_one = a.fleet.selected;
+
+    answer_with(&mut a, vec![
+        remote_chat_at("ses_a", "A", Some(10), None, 20),
+        remote_chat_at("ses_b", "B", Some(10), None, 20),
+        remote_chat_at("ses_c", "C", Some(10), Some(40), 99),
+    ]);
+    poll(&mut a, &mut rx).await;
+    assert_eq!(rail_ids(&a, 1), vec!["ses_a", "ses_b"], "and the poll after drops it");
+    assert!(a.fleet.selected < selectable_rows(&fleet_rows(&a.fleet_groups())).len(), "the cursor is a real row");
+    assert_eq!(a.fleet.selected, after_one.saturating_sub(1), "clamped by exactly the one row that left");
+    assert_eq!(cursor_chat(&a).as_deref(), Some("ses_b"), "it landed on the chat below the one that left");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unfocused_poll_follows_the_open_session_without_moving_a_focused_cursor() {
+    // Unfocused, the cursor follows the chat on screen — that is the documented behaviour the poll
+    // keeps. Focused, it is the user's and nothing but a clamp applies.
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    a.fleet.snapshot = None;
+    make_local(&mut a, "ses_open", "Open chat", 20, true);
+    let open_row = a.fleet.selected;
+    answer_with(&mut a, vec![remote_chat_at("ses_r1", "Later", Some(30), None, 30)]);
+    poll(&mut a, &mut rx).await;
+    // The newer remote chat sorts above this machine's group only within its own section; the open
+    // local chat keeps the cursor.
+    assert_eq!(a.fleet.selected, open_row, "unfocused, the cursor stays on the open chat");
+}
+
+
+// ---- F3: the live watch, with the poll as fallback -------------------------------------------
+//
+// `plan/control-plane/live-fleet.md` A3. These drive the injected source directly: the transport is
+// the `rally` crate's, so what belongs to the TUI is that a frame moves the rail, that a source that
+// cannot open one leaves polling in charge, and that a closed watch is re-opened.
+
+/// A watch source whose frames the test pushes by hand, and which counts how often it was opened.
+fn manual_watch() -> (FleetWatchSource, std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<dyn Fn(FleetSnapshot) + Send + Sync>>>>) {
+    let sinks: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<dyn Fn(FleetSnapshot) + Send + Sync>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keep = sinks.clone();
+    let source = FleetWatchSource::new(move |on_frame| {
+        keep.lock().unwrap().push(std::sync::Arc::from(on_frame));
+        Some(Box::new(()) as super::fleet::WatchHandle)
+    });
+    (source, sinks)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_frame_updates_the_rail_without_a_poll() {
+    // The whole point of A: a peer's change reaches the rail with no `fleet_refresh` at all.
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    let (source, sinks) = manual_watch();
+    a.fleet.watch = Some(source);
+    a.fleet.snapshot = None;
+    a.ensure_fleet_watch();
+    assert!(a.fleet.watching(), "the watch is open");
+    assert_eq!(sinks.lock().unwrap().len(), 1, "and it was opened once");
+
+    // The peer pushes a snapshot — no `fleet_refresh`, no `hook.fetch`.
+    let push = sinks.lock().unwrap()[0].clone();
+    push(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![machine("dev_b", "scraping", vec![remote_chat_at("ses_live", "Pushed", Some(10), None, 20)])],
+    });
+    // The frame is applied through the same queued message a poll's answer uses.
+    while let Ok(super::AppMsg::Apply(f)) = rx.try_recv() {
+        f(&mut a);
+    }
+    assert_eq!(rail_ids(&a, 1), vec!["ses_live"], "the row arrived from the frame: {:?}", rail_ids(&a, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_that_cannot_open_a_watch_leaves_polling_in_charge() {
+    // An older peer, or no relay this instant: the poll must keep the rail correct rather than the
+    // rail waiting on a stream that will never come.
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    a.fleet.watch = Some(FleetWatchSource::new(|_| None));
+    a.fleet.snapshot = None;
+    a.ensure_fleet_watch();
+    assert!(!a.fleet.watching(), "nothing was opened");
+
+    answer_with(&mut a, vec![remote_chat_at("ses_poll", "Polled", Some(10), None, 20)]);
+    poll(&mut a, &mut rx).await;
+    assert_eq!(rail_ids(&a, 1), vec!["ses_poll"], "the poll still draws the rail");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_a_watch_twice_does_not_open_a_second_one() {
+    // `ensure_fleet_watch` is called from app start, after a switch and after a poll: it has to be
+    // idempotent, or every call would leak a stream on the peer.
+    let mut a = polling_app();
+    let (source, sinks) = manual_watch();
+    a.fleet.watch = Some(source);
+    a.ensure_fleet_watch();
+    a.ensure_fleet_watch();
+    a.ensure_fleet_watch();
+    assert_eq!(sinks.lock().unwrap().len(), 1, "opened exactly once");
+}
+
+// ---- F4: the endpoint cache, filled before the switch -----------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switch_uses_the_endpoint_the_poll_already_resolved() {
+    // B1: the resolve happens when the snapshot arrives, so `enter` costs no round trip. The count is
+    // the proof — one resolve for the poll, none for the switch.
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    a.opts.switch_env = Some(switch_hook(Some("secret"), &requested));
+
+    answer_with(&mut a, vec![remote_chat_at("ses_r1", "Index the crawl", Some(10), None, 20)]);
+    poll(&mut a, &mut rx).await;
+    settle(&mut a, &mut rx).await;
+    assert!(a.fleet.endpoints.contains_key("dev_b"), "the poll cached the machine's endpoint: {:?}", a.fleet.endpoints.keys().collect::<Vec<_>>());
+    assert_eq!(requested.lock().unwrap().as_slice(), &["dev_b".to_string()][..], "the poll warmed exactly one endpoint");
+
+    // The switch reuses it: no second entry in `requested`.
+    let groups = a.fleet_groups();
+    let rows = fleet_rows(&groups);
+    let selectable = selectable_rows(&rows);
+    let row = *selectable
+        .iter()
+        .find(|&&r| matches!(rows[r], FleetRow::Chat(g, c) if groups[g].chats[c].id == "ses_r1"))
+        .expect("the chat has a row");
+    a.fleet_activate(&groups, &rows, row);
+    assert_eq!(requested.lock().unwrap().as_slice(), &["dev_b".to_string()][..], "the switch resolved nothing again");
+    assert_eq!(a.client.base(), "http://scraping:4096", "and still moved to the machine");
+}
+
+#[test]
+fn a_cached_endpoint_expires_so_a_stale_password_is_never_used() {
+    let mut a = seeded();
+    let mut fleet = Fleet {
+        endpoints: Default::default(),
+        ..Default::default()
+    };
+    fleet.endpoints.insert(
+        "dev_b".into(),
+        super::fleet::CachedEndpoint {
+            endpoint: crate::api::Endpoint { url: "http://old:4096".into(), password: Some("stale".into()) },
+            resolved: std::time::Instant::now() - super::fleet::ENDPOINT_TTL - std::time::Duration::from_secs(1),
+        },
+    );
+    assert!(fleet.warm_endpoint("dev_b").is_none(), "an entry past its TTL is not handed out");
+    assert!(fleet.endpoints.is_empty(), "and it is dropped rather than kept around");
+    let _ = &mut a;
+}
+
+// ---- F5: a transcript fetched before the chat is entered --------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entering_a_prewarmed_chat_shows_its_transcript_at_once() {
+    // B2: the open must render rows on the first frame, from the page read ahead of time, instead of
+    // starting empty and filling in. `seed_prewarmed` is what `apply_switch` calls for that.
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    a.opts.switch_env = Some(switch_hook(Some("secret"), &Default::default()));
+    answer_with(&mut a, vec![remote_chat_at("ses_r1", "Index the crawl", Some(10), None, 20)]);
+    poll(&mut a, &mut rx).await;
+
+    // The page the prewarm read, as `messages_refs` would have returned it.
+    let page: crate::api::types::Page<serde_json::Value> = serde_json::from_value(json!({
+        "data": [{ "id": "msg_1", "type": "user", "text": "index the crawl", "time": { "created": 5 } }],
+        "cursor": { "next": null }
+    }))
+    .expect("a page");
+
+    a.fleet.env_id = Some("dev_b".into());
+    a.fleet.prewarmed.insert(
+        ("dev_b".into(), "ses_r1".into()),
+        super::fleet::PrewarmedPage {
+            endpoint: crate::api::Endpoint { url: "http://scraping:4096".into(), password: None },
+            page,
+            fetched: std::time::Instant::now(),
+        },
+    );
+    a.seed_prewarmed("ses_r1");
+    assert_eq!(a.store.messages("ses_r1").len(), 1, "the transcript is already in the store");
+    assert!(a.fleet.prewarmed.is_empty(), "and the page is consumed, so a second visit re-reads");
+}
+
+#[test]
+fn a_prewarm_for_another_machine_is_discarded_on_a_switch() {
+    // B3: a page read for a machine we are not entering is not evidence of anything on the one we
+    // are, so it is dropped rather than risked on the open.
+    let mut a = seeded();
+    let page: crate::api::types::Page<serde_json::Value> =
+        serde_json::from_value(json!({ "data": [], "cursor": { "next": null } })).expect("a page");
+    for machine in ["dev_b", "dev_c"] {
+        a.fleet.prewarmed.insert(
+            (machine.into(), "ses_1".into()),
+            super::fleet::PrewarmedPage {
+                endpoint: crate::api::Endpoint { url: format!("http://{machine}:4096"), password: None },
+                page: page.clone(),
+                fetched: std::time::Instant::now(),
+            },
+        );
+    }
+    a.fleet.prewarming.insert(("dev_c".into(), "ses_1".into()));
+    a.clear_prewarmed_except("dev_b");
+    assert_eq!(a.fleet.prewarmed.keys().cloned().collect::<Vec<_>>(), vec![("dev_b".to_string(), "ses_1".to_string())], "only the machine being entered survives");
+    assert!(a.fleet.prewarming.is_empty(), "and an in-flight read for the machine we left is not left marked");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_for_one_machine_leaves_the_other_machines_on_the_rail() {
+    // A watch is held per machine, so a push names exactly one. Applying it wholesale would take
+    // every machine that did not push this instant off the rail — one peer's change blanking the
+    // rest of the fleet. A frame is merged; a poll, which answers for the whole fleet, replaces.
+    let mut a = polling_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    a.tx = tx;
+    let (source, sinks) = manual_watch();
+    a.fleet.watch = Some(source);
+
+    // Two machines, from a poll.
+    a.fleet.snapshot = Some(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![
+            machine("dev_b", "scraping", vec![remote_chat_at("ses_r1", "Index the crawl", Some(10), None, 20)]),
+            machine("dev_c", "build box", vec![remote_chat_at("ses_r2", "Ship the release", Some(10), None, 20)]),
+        ],
+    });
+    a.fleet.rail_memory = a.rail_memory_for(a.fleet.snapshot.as_ref());
+    assert_eq!(rail_ids(&a, 1).len() + rail_ids(&a, 2).len(), 2, "both machines' chats are drawn");
+
+    // `scraping` pushes: its chat finished.
+    a.ensure_fleet_watch();
+    let push = sinks.lock().unwrap()[0].clone();
+    push(FleetSnapshot {
+        local_id: Some("dev_local".into()),
+        machines: vec![machine("dev_b", "scraping", vec![remote_chat_at("ses_r1", "Index the crawl", Some(10), Some(40), 20)])],
+    });
+    while let Ok(super::AppMsg::Apply(f)) = rx.try_recv() {
+        f(&mut a);
+    }
+
+    let groups = a.fleet_groups();
+    assert!(groups.iter().any(|g| g.machine.name == "build box"), "the machine that did not push is still on the rail: {:?}", groups.iter().map(|g| &g.machine.name).collect::<Vec<_>>());
+    let build = groups.iter().find(|g| g.machine.name == "build box").expect("build box");
+    assert_eq!(build.chats.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), vec!["ses_r2"], "with its own chat");
+    let scraping = groups.iter().find(|g| g.machine.name == "scraping").expect("scraping");
+    assert_eq!(scraping.chats[0].status.unread, Some("activity"), "and the pushed machine shows what it pushed");
 }

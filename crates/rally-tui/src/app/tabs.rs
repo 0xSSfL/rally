@@ -1,6 +1,7 @@
 //! Session tabs: horizontal strip, vertical rail (normal + compact), tab context menu and rail
 //! resizing (`src/component/session-tabs.tsx`, `src/context/session-tabs-model.ts`).
 
+use super::fleet::{FleetRow, FLEET_RAIL_MIN_WIDTH, fleet_content_width, fleet_rows, selectable_rows};
 use super::{App, Route, Toast};
 use crate::api::types::SessionInfo;
 use crate::theme::{Rgba, Theme, tint};
@@ -145,8 +146,8 @@ impl App {
         if groups.is_empty() {
             return None;
         }
-        let rows = super::fleet::fleet_rows(&groups);
-        let natural = super::fleet::fleet_content_width(&groups, &rows).max(super::fleet::FLEET_RAIL_MIN_WIDTH);
+        let rows = fleet_rows(&groups);
+        let natural = fleet_content_width(&groups, &rows).max(FLEET_RAIL_MIN_WIDTH);
         Some(clamp_rail(natural, self.size.0))
     }
 
@@ -747,19 +748,44 @@ impl App {
         }
         let hit = self.tab_hits.iter().find(|(r, _)| inside(r)).cloned();
         let Some((rect, id)) = hit else {
-            // Nothing with a tab id under the pointer. A fleet rail row that has none — a remote
-            // chat, whose id belongs to another server, or an environment — is still a row `enter`
-            // acts on, so a left click takes the same path: move the rail's cursor to it and run
-            // `fleet_switch`, which switches the environment *and* opens the chat in one action.
-            // Never `Route::Session`: a remote id would show the wrong session, or nothing.
+            // Nothing with a tab id under the pointer. A remote chat, whose id belongs to another
+            // server and so has no `tab_hits` entry, is still a row `enter` acts on, so a left
+            // click takes the same path — move the rail's cursor to it and run `fleet_switch`,
+            // which switches the environment *and* opens the chat in one action. Never
+            // `Route::Session`: a remote id would show the wrong session, or nothing.
             //
-            // Only the left button is consumed; a wheel or a right click over the rail keeps
-            // whatever it did before.
-            let Some(n) = self.fleet_hits.iter().find(|(r, _)| inside(r)).map(|(_, n)| *n) else { return false };
+            // Only the left button is consumed, and only when a rail target is actually under it;
+            // anywhere else — a wheel, a right click, or the transcript, which has no entry here —
+            // returns `false` untouched so the drag-select below handles it as before.
+            let target = self.fleet_hits.iter().find(|(r, _, _)| inside(r)).cloned();
+            let Some((_, row, id)) = target else { return false };
             match kind {
                 MouseEventKind::Up(MouseButton::Left) => {
-                    self.fleet.selected = n;
-                    self.fleet_switch();
+                    // The target comes from the frame that drew the rail, and a fleet poll may have
+                    // landed since. Resolve it to **one** row index and use that row for both the
+                    // cursor and the action, so the row clicked is the row opened and the row the
+                    // next `enter` acts on. A target that can no longer be resolved opens nothing:
+                    // a wrong row chosen silently is worse than a no-op.
+                    let groups = self.fleet_groups();
+                    let rows = fleet_rows(&groups);
+                    let selectable = selectable_rows(&rows);
+                    // `enter` moved between the two frames too: re-derive where this row sits now,
+                    // so the cursor and the activation are the same row (`fleet_switch` reads
+                    // `selectable[fleet.selected]`).
+                    let Some(pos) = selectable.iter().position(|&r| r == row) else {
+                        self.fleet_hits.clear();
+                        return true;
+                    };
+                    // The id records which chat was drawn there: if the rail no longer has it at
+                    // this position (it dropped off and its neighbour slid up), the click is
+                    // ambiguous and does nothing — clicking the neighbour silently is the bug.
+                    let still_the_same = matches!(rows[row], FleetRow::Chat(g, c) if groups[g].chats[c].id == id);
+                    if !still_the_same {
+                        self.fleet_hits.clear();
+                        return true;
+                    }
+                    self.fleet.selected = pos;
+                    self.fleet_activate(&groups, &rows, row);
                 }
                 // Swallowed so a press on a rail row does not start a transcript selection
                 // underneath it; the action itself happens on release, like a tab.

@@ -22,17 +22,25 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 /// The local machine's header. Every other machine is named by its relay device name.
 pub const LOCAL_MACHINE: &str = "this machine";
 /// Dialog purpose of the centered environment picker (`ctrl+space e`).
 pub const ENV_PICKER_PURPOSE: &str = "env";
-/// How often the fleet is polled while the rail is on screen. The relay round trip per machine is
-/// the cost; a finished turn on another machine is worth knowing about within a few seconds, and
-/// `remote_alerts` only compares consecutive snapshots, so this is what makes remote notifications
-/// fire at all.
+/// How often the fleet is polled while the rail is on screen — the **fallback**, not the mechanism.
+///
+/// A [`FleetWatchSource`] is the live path (`plan/control-plane/live-fleet.md`, F3): each machine
+/// pushes a fresh snapshot on every change the rail draws, so a finished turn shows up as it
+/// happens instead of on the next tick. Polling still runs, for two reasons that are both real: a
+/// watch can drop (a peer restart, the relay losing the frame stream, an idle timeout) and nothing
+/// would tell the rail again, and a peer too old to know `chat.fleetWatch` answers with an error
+/// and never opens one. In both cases polling is what keeps the rail correct, so it is kept and
+/// simply never has to be the thing that makes it correct within a few seconds.
+///
+/// `remote_alerts` only compares consecutive snapshots, so whichever path delivers one is what
+/// makes remote notifications fire at all.
 pub const FLEET_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 /// The narrowest the auto-sized rail goes: a quiet fleet still needs room for a status dot and a
 /// readable title, so the content width is raised to this before it is clamped.
@@ -102,6 +110,43 @@ impl std::fmt::Debug for FleetSource {
     }
 }
 
+/// An open watch: whatever the `rally` crate is doing to keep it fed, dropped to stop it.
+///
+/// The TUI never sees the relay transport, so it cannot close a watch itself — it drops the handle
+/// and the binary's `Drop` sends the `close` frame. `None` from a [`WatchFn`] means this machine
+/// cannot watch (no runtime, no relay, nothing online), which leaves polling as the only path,
+/// exactly as before this phase existed.
+pub type WatchHandle = Box<dyn std::any::Any + Send>;
+
+/// What a [`FleetWatchSource`] runs to open a watch: hand it the callback every pushed snapshot
+/// goes through, get back the handle that keeps the watch alive.
+pub type WatchFn = Arc<dyn Fn(Box<dyn Fn(FleetSnapshot) + Send + Sync>) -> Option<WatchHandle> + Send + Sync>;
+
+/// The live fleet feed, injected by the `rally` crate exactly like [`FleetSource`] — the TUI must
+/// not link the relay transport. Each pushed [`FleetSnapshot`] is merged through the same
+/// [`App::apply_fleet_snapshot`] a poll uses, so the two paths cannot drift into disagreeing about
+/// what the rail holds. `None` keeps polling only.
+#[derive(Clone)]
+pub struct FleetWatchSource(pub WatchFn);
+
+impl FleetWatchSource {
+    pub fn new(f: impl Fn(Box<dyn Fn(FleetSnapshot) + Send + Sync>) -> Option<WatchHandle> + Send + Sync + 'static) -> FleetWatchSource {
+        FleetWatchSource(Arc::new(f))
+    }
+
+    /// Open the watch. The callback is invoked for every frame until the returned handle is
+    /// dropped; it is called from the transport's own task, never on the UI thread.
+    pub fn open(&self, on_frame: Box<dyn Fn(FleetSnapshot) + Send + Sync>) -> Option<WatchHandle> {
+        (self.0)(on_frame)
+    }
+}
+
+impl std::fmt::Debug for FleetWatchSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FleetWatchSource")
+    }
+}
+
 /// Injected by the `rally` crate (`TuiOptions::switch_env`): resolve one machine the fleet rail
 /// names to the endpoint the TUI should switch to. The TUI cannot read the machine table
 /// (`rally-connect`'s relay transport is not linked into it) or build SSH tunnels, so the
@@ -125,6 +170,66 @@ impl std::fmt::Debug for SwitchHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SwitchHook")
     }
+}
+
+/// How long a resolved endpoint is trusted before it is fetched again. This is deliberately
+/// short: `switch_env_hook` hands out a **loopback relay proxy** URL (`rally_connect::http::start`),
+/// reusing one listener per device for the life of the process, and the device-side credential
+/// behind it can go stale when the relay restarts (its token map is in memory). Re-resolving is
+/// cheap — the proxy is cached on that side, so a miss costs one machine-table read — while using
+/// a dead one costs a failed switch. Prefer the shorter lifetime.
+pub const ENDPOINT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One machine's endpoint, resolved ahead of a switch and kept warm in [`Fleet::endpoints`].
+///
+/// The endpoint is what `apply_switch` needs to repoint the client; the `Instant` is when it was
+/// resolved, so a stale entry is discarded rather than used (a switch onto a dead endpoint is worse
+/// than one that pays a resolve).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedEndpoint {
+    pub endpoint: crate::api::Endpoint,
+    pub resolved: std::time::Instant,
+}
+
+impl CachedEndpoint {
+    /// Resolved at `resolved`, still inside [`ENDPOINT_TTL`]? A machine id with a cached endpoint
+    /// that is not fresh is a miss: the caller drops it and takes the cold path.
+    pub fn fresh(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.resolved) < ENDPOINT_TTL
+    }
+}
+
+/// A machine id whose endpoint is being resolved right now, and since when. Stored beside the cache
+/// so a poll every few seconds cannot start a second resolve for the same machine before the first
+/// answered; the timestamp bounds a resolve that never reports, so it cannot pin a machine forever.
+type Resolving = HashMap<String, std::time::Instant>;
+
+/// How many prewarmed transcript pages are kept at once (`plan/control-plane/live-fleet.md`, F5).
+///
+/// A prewarm is a guess about which chat is entered next; the rail cursor and `ctrl+tab`'s lookahead
+/// only ever need one per machine, so a handful covers a fleet and a long walk leaves the oldest
+/// behind. Past this many the least recently fetched entry is dropped — bounded so a rail session
+/// left open cannot grow the map without limit.
+pub const PREWARM_CAP: usize = 8;
+
+/// The first page of one remote chat's transcript, fetched before the chat is entered so the switch
+/// renders rows at once instead of opening empty and filling in.
+///
+/// It is keyed by `(machine id, session id)` and holds the *raw* newest page exactly as the
+/// transcript store reads it (`Client::messages_refs`), so seeding the store is the same
+/// `apply_messages` the store's own fetch uses — one shape, not a second transcript format.
+///
+/// `endpoint` is the endpoint it was read from — kept for diagnostics and for a test to assert the
+/// read went to the machine the chat belongs to. Validity at consumption is decided by the machine
+/// key (see [`App::take_prewarmed`]), not by the endpoint: the same machine re-resolved to a new
+/// tunnel port is still the same server, and its transcript is still that server's.
+#[derive(Clone, Debug)]
+pub struct PrewarmedPage {
+    pub endpoint: crate::api::Endpoint,
+    /// Newest-first, exactly the page `messages_refs(id, .., None)` returned.
+    pub page: crate::api::types::Page<serde_json::Value>,
+    /// When it was fetched, so the cap drops the oldest first.
+    pub fetched: std::time::Instant,
 }
 
 /// Injected by the `rally` crate (`TuiOptions::turn`): tell the machine being driven to use the
@@ -477,9 +582,22 @@ impl App {
 }
 
 /// Fleet state: the source, the last snapshot, and the rail's keyboard cursor.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct Fleet {
     pub hook: Option<FleetSource>,
+    /// The live feed (`plan/control-plane/live-fleet.md`, F3), when the `rally` crate injected one.
+    pub watch: Option<FleetWatchSource>,
+    /// The watch that is currently open, if any. Holding it is what keeps the peer pushing: it is
+    /// dropped (and so closed) when the source goes away or the fleet is switched, and the next
+    /// frame-driven `App::ensure_fleet_watch` opens a fresh one.
+    ///
+    /// `Clone` on [`Fleet`] must not duplicate this, hence the manual [`std::fmt::Debug`] and the
+    /// `Clone` impl below — a cloned `Fleet` is a snapshot of the state, never a second owner of a
+    /// live stream.
+    pub live: Option<Arc<Mutex<Option<WatchHandle>>>>,
+    /// When the live feed was last asked to open. A source that cannot open one is retried on the
+    /// poll's cadence, not on every tick of the UI loop.
+    pub watch_retry: Option<std::time::Instant>,
     pub snapshot: Option<FleetSnapshot>,
     /// The last fetch's own failure (no relay configured, the device list unreachable). Per-machine
     /// failures live in the snapshot instead.
@@ -515,6 +633,52 @@ pub struct Fleet {
     /// it, so tabs, the open chat, scroll positions and drafts survive the move — while a tab id
     /// from another server can never be restored onto the one you are on.
     pub workspaces: HashMap<String, Workspace>,
+    /// Chats currently held on the rail, keyed by `(machine id, session id)`. A chat present here
+    /// stays drawn after its turn ends, until it is read or opened here.
+    ///
+    /// The machine is the rail group's machine id — an empty string for the connected environment,
+    /// which is a real key and cannot collide with a relay device id (those are never empty).
+    /// It is *not* the environment name: after a switch the same machine answers under a new
+    /// header, and a session of its own must stay the one the user was shown.
+    pub rail_memory: HashSet<(String, String)>,
+    /// Chats drawn on the *previous* poll that are no longer active, kept for exactly one more poll.
+    ///
+    /// This is the hold that stops the flicker, and it is a second set rather than a longer-lived
+    /// [`Fleet::rail_memory`] because the two mean different things: `rail_memory` is what is live
+    /// now, `rail_grace` is what was live a moment ago and must not blink out. A chat in here is
+    /// drawn once more and then released — the set is recomputed every poll as `active_last \ active_now`,
+    /// so an entry slides out on the very next one. Entries are pruned with `rail_memory`.
+    pub rail_grace: HashSet<(String, String)>,
+    /// Chats the user opened here, keyed by `(machine id, session id)` → the `updated` they had when
+    /// it happened. Such a chat is **not news** any more, so the rail stops drawing it at once and
+    /// keeps it off even while the peer still reports it unread — a peer whose `viewed` has not
+    /// caught up yet, or a local store that has not, is the race this exists for.
+    ///
+    /// Keyed by `updated` so a *new* turn is news again: the moment the session changes, the old
+    /// entry no longer matches and the chat can come back. Pruned with the sessions themselves.
+    pub rail_dismissed: HashMap<(String, String), i64>,
+    /// Endpoints resolved **ahead of a switch**, keyed by machine id. Filled when a fleet snapshot
+    /// arrives, so `apply_switch` repoints to something already resolved instead of minting one on
+    /// the way in. Entries older than [`ENDPOINT_TTL`] are discarded, never used.
+    ///
+    /// Only the *connected* environment's own device is excluded from warming (it is the server we
+    /// are already on), and only machines the snapshot reported as reachable are warmed — a peer
+    /// that could not be read is a muted row, and resolving it would only cost a round trip.
+    pub endpoints: HashMap<String, CachedEndpoint>,
+    /// Machine ids with a resolve in flight, and when it started, so a poll that arrives before the
+    /// first answer does not start a second one for the same machine.
+    pub resolving: Resolving,
+    /// First transcript pages fetched **ahead of entering** a remote chat, keyed by
+    /// `(machine id, session id)` (`plan/control-plane/live-fleet.md`, F5 / B2).
+    ///
+    /// Filled when the rail cursor lands on a remote chat and, for `ctrl+tab`, for the chat the next
+    /// press would open. Consumed once by the open it was fetched for — a second visit re-reads — and
+    /// dropped wholesale by `apply_switch`, because a page for a machine the client has left must
+    /// never be shown on the one it landed on.
+    pub prewarmed: HashMap<(String, String), PrewarmedPage>,
+    /// `(machine id, session id)` whose prewarm read is in flight, so a cursor that rests on a row
+    /// (or a repeat `ctrl+tab` lookahead) does not start the same read again before it answers.
+    pub prewarming: HashSet<(String, String)>,
 }
 
 /// What one environment's workspace remembers across a switch: the tabs open there, which chat was
@@ -537,7 +701,85 @@ pub struct Workspace {
     pub drafts: HashMap<String, crate::state::PromptInfo>,
 }
 
+impl Clone for Fleet {
+    /// A clone is a snapshot of the rail's state — the same snapshot pipe, the same fields — but it
+    /// owns **no** live watch. Sharing the handle would make two `Fleet`s close one stream between
+    /// them; a fresh `live` slot lets whoever uses the clone open its own.
+    fn clone(&self) -> Fleet {
+        Fleet {
+            hook: self.hook.clone(),
+            watch: self.watch.clone(),
+            live: None,
+            watch_retry: self.watch_retry,
+            snapshot: self.snapshot.clone(),
+            error: self.error.clone(),
+            loading: self.loading,
+            remote_factory: self.remote_factory.clone(),
+            selected: self.selected,
+            focus: self.focus,
+            scroll: self.scroll,
+            env: self.env.clone(),
+            env_id: self.env_id.clone(),
+            polled: self.polled,
+            restore_open: self.restore_open.clone(),
+            workspaces: self.workspaces.clone(),
+            rail_memory: self.rail_memory.clone(),
+            rail_grace: self.rail_grace.clone(),
+            rail_dismissed: self.rail_dismissed.clone(),
+            endpoints: self.endpoints.clone(),
+            resolving: self.resolving.clone(),
+            prewarmed: self.prewarmed.clone(),
+            prewarming: self.prewarming.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Fleet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fleet")
+            .field("hook", &self.hook)
+            .field("watch", &self.watch)
+            .field("watching", &self.watching())
+            .field("watch_retry", &self.watch_retry)
+            .field("snapshot", &self.snapshot)
+            .field("error", &self.error)
+            .field("loading", &self.loading)
+            .field("selected", &self.selected)
+            .field("focus", &self.focus)
+            .field("env", &self.env)
+            .field("env_id", &self.env_id)
+            .field("polled", &self.polled)
+            .field("restore_open", &self.restore_open)
+            .field("rail_memory", &self.rail_memory)
+            .field("rail_grace", &self.rail_grace)
+            .field("rail_dismissed", &self.rail_dismissed)
+            .field("endpoints", &self.endpoints)
+            .field("resolving", &self.resolving)
+            .field("prewarmed", &self.prewarmed)
+            .field("prewarming", &self.prewarming)
+            .finish()
+    }
+}
+
 impl Fleet {
+    /// Whether a watch is open right now — what the fallback poll and the tests read.
+    pub fn watching(&self) -> bool {
+        self.live.as_ref().is_some_and(|slot| slot.lock().is_ok_and(|held| held.is_some()))
+    }
+
+    /// Close the open watch, if any. Dropping the handle is the close: the `rally` crate's handle
+    /// sends `close: true` for every stream it opened. Polling carries the rail until the next
+    /// [`App::ensure_fleet_watch`].
+    pub fn close_watch(&mut self) {
+        // Forgotten too, so the re-open after a switch is not held back by the tick's own cadence.
+        self.watch_retry = None;
+        if let Some(slot) = self.live.take()
+            && let Ok(mut held) = slot.lock()
+        {
+            held.take();
+        }
+    }
+
     /// Is this snapshot machine the environment we are connected to? The first rail group already
     /// names that environment and holds the connected server's chats, so the snapshot entry must
     /// be skipped — otherwise one machine gets two headers after a switch.
@@ -560,6 +802,263 @@ impl Fleet {
             .as_ref()
             .and_then(|s| s.local_id.as_ref())
             .is_some_and(|id| !id.is_empty() && machine.id == *id)
+    }
+
+    /// The cached endpoint for `id`, if one was resolved and is still inside [`ENDPOINT_TTL`].
+    /// A stale entry is dropped on the way out, so the next snapshot re-resolves it — a cache that
+    /// keeps returning a dead endpoint is worse than no cache.
+    pub fn warm_endpoint(&mut self, id: &str) -> Option<crate::api::Endpoint> {
+        let now = std::time::Instant::now();
+        match self.endpoints.get(id) {
+            Some(c) if c.fresh(now) => Some(c.endpoint.clone()),
+            Some(_) => {
+                self.endpoints.remove(id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Drop cache entries no snapshot can justify: a machine that is gone from the fleet, one that
+    /// has gone offline or unreadable, and one whose entry has aged past [`ENDPOINT_TTL`]. Called
+    /// with every snapshot, so the cache can only ever hold machines the rail is still drawing.
+    ///
+    /// The connected environment's own device is exempt from the *offline* rule — the server we are
+    /// talking to is `error: None` by construction — and it is simply not warmed at all.
+    pub fn retain_endpoints(&mut self, snapshot: &FleetSnapshot) {
+        let now = std::time::Instant::now();
+        let reachable: HashSet<&str> = snapshot
+            .machines
+            .iter()
+            .filter(|(m, _)| m.online && m.error.is_none() && !m.id.is_empty())
+            .map(|(m, _)| m.id.as_str())
+            .collect();
+        self.endpoints.retain(|id, c| reachable.contains(id.as_str()) && c.fresh(now));
+        // A resolve that never reports (no runtime, a hook that panicked) would stop that machine
+        // ever being warmed again. Bound the marker by time rather than by a poll, so a stuck one
+        // costs a re-resolve, not a permanently cold switch.
+        self.resolving.retain(|id, started| reachable.contains(id.as_str()) && now.saturating_duration_since(*started) < ENDPOINT_TTL);
+    }
+}
+
+impl App {
+    /// Resolve endpoints for the machines a snapshot names **in the background**, so a switch does
+    /// not pay a round trip on the way in.
+    ///
+    /// This is the warm half of B1 (`plan/control-plane/live-fleet.md`): the fleet already visits
+    /// every machine on each poll, so the resolve a switch needs has usually happened by the time
+    /// the user presses `enter`. Nothing here runs on the UI thread — the resolve happens inside a
+    /// spawned task, and only the finished endpoint is applied, through the same channel every
+    /// other async result uses.
+    ///
+    /// Skipped, on purpose:
+    /// - the machine we are connected to (the server we are already on needs no switch);
+    /// - a machine already warmed and still fresh;
+    /// - a machine with a resolve in flight (a poll every few seconds would multiply them);
+    /// - a machine the snapshot reported as unreachable — a muted row is not a place to enter.
+    pub(super) fn warm_endpoints(&mut self, snapshot: &FleetSnapshot) {
+        self.fleet.retain_endpoints(snapshot);
+        let Some(hook) = self.opts.switch_env.clone() else { return };
+        // No runtime (tests, headless construction): a resolve would never run, so nothing is
+        // marked in flight and `apply_switch` keeps taking the cold path.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let targets: Vec<RemoteMachine> = snapshot
+            .machines
+            .iter()
+            .map(|(m, _)| m.clone())
+            .filter(|m| {
+                !m.id.is_empty()
+                    && m.online
+                    && m.error.is_none()
+                    && !self.fleet.is_current_env(m)
+                    && !self.fleet.resolving.contains_key(&m.id)
+                    && !self.fleet.endpoints.get(&m.id).is_some_and(|c| c.fresh(now))
+            })
+            .collect();
+        for machine in targets {
+            let id = machine.id.clone();
+            self.fleet.resolving.insert(id.clone(), now);
+            let hook = hook.clone();
+            self.spawn(
+                async move { hook.resolve(&machine) },
+                move |app, r| {
+                    app.fleet.resolving.remove(&id);
+                    let Ok(Some(endpoint)) = r else {
+                        // Not a success: nothing is cached, so the next snapshot tries again and a
+                        // switch for this machine takes the cold path exactly as it always did.
+                        return;
+                    };
+                    app.fleet.endpoints.insert(id.clone(), CachedEndpoint { endpoint, resolved: std::time::Instant::now() });
+                    // NOTE: the *connection* half of B1 (a warm HTTP pool) is NOT done here — it
+                    // needs a seam on `crate::api::Client`, which this task does not own
+                    // (`crates/rally-tui/src/api/`). The endpoint cache alone is the shippable part
+                    // of this phase; see the report.
+                },
+            );
+        }
+    }
+
+    // ---- F5: transcript prewarm (`plan/control-plane/live-fleet.md`, B2) ------------------------
+    //
+    // `apply_switch` repoints the client, restores the workspace and then opens the chat, whose
+    // transcript starts empty and fills from the peer — that fill is the wait after a switch. A
+    // prewarm fetches the newest page *before* the chat is entered, with a **private** client of its
+    // own (see [`App::prewarm_chat`]), so entering can render rows at once.
+    //
+    // Read-only and side-effect-free by construction: the private client owns its own `Conn`, so a
+    // prewarm never moves the shared one, never touches `set_endpoint`, and never runs on the UI
+    // thread (the fetch is a spawned task, and only the finished page is applied through the same
+    // channel every other async result uses).
+
+    /// The rail cursor has come to rest on a row: prewarm it when it is another machine's chat.
+    ///
+    /// Called from [`App::fleet_move`], [`App::fleet_cycle`]'s post-open lookahead and
+    /// [`App::sync_fleet_selection_unfocused`]; each is free to call it every time the cursor moves,
+    /// because it is a no-op for a local chat, for a row with no machine, and for one already
+    /// fetched or already being fetched.
+    pub(super) fn prewarm_selected_row(&mut self) {
+        let groups = self.fleet_groups();
+        let rows = fleet_rows(&groups);
+        let selectable = selectable_rows(&rows);
+        let Some(&row) = selectable.get(self.fleet.selected) else { return };
+        if let FleetRow::Chat(g, c) = rows[row] {
+            self.prewarm_rail_row(&groups, g, c);
+        }
+    }
+
+    /// Prewarm one rail row, by its indices into `groups`.
+    pub(super) fn prewarm_rail_row(&mut self, groups: &[MachineGroup], g: usize, c: usize) {
+        let Some(chat) = groups.get(g).and_then(|grp| grp.chats.get(c)) else { return };
+        let Some(machine_id) = chat.machine.as_deref() else { return }; // this machine's own: no read
+        let machine = groups[g].machine.clone();
+        self.prewarm_chat(machine_id, &machine, &chat.id);
+    }
+
+    /// Prewarm the chat a `ctrl+tab` press in `direction` would open next, so a second press lands on
+    /// a transcript already fetched. `groups` are the rail's current groups (taken before the open
+    /// reorders them), and `delta` is the same step `fleet_cycle` just took. The cursor it steps
+    /// from is resolved exactly as `fleet_cycle` resolves it, against the chats it walks.
+    pub(super) fn prewarm_fleet_lookahead(&mut self, groups: &[MachineGroup], delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        let rows = fleet_rows(groups);
+        let chats: Vec<(usize, usize)> = chat_rows(&rows)
+            .into_iter()
+            .filter_map(|i| match rows[i] {
+                FleetRow::Chat(g, c) => Some((g, c)),
+                _ => None,
+            })
+            .collect();
+        if chats.is_empty() {
+            return;
+        }
+        let open = self.session_id().map(|s| self.store.root(s));
+        let at = open.and_then(|id| chats.iter().position(|&(g, c)| groups[g].chats[c].id == id));
+        let n = chats.len() as isize;
+        let next = match at {
+            Some(i) => (i as isize + delta).rem_euclid(n),
+            None if delta < 0 => n - 1,
+            None => 0,
+        };
+        let (g, c) = chats[next as usize];
+        self.prewarm_rail_row(groups, g, c);
+    }
+
+    /// Fetch the first page of `session` on `machine` into [`Fleet::prewarmed`], unless it is already
+    /// there or already in flight.
+    ///
+    /// The read uses a **short-lived client minted for that machine** ([`crate::api::Client::new`]),
+    /// not the app's shared client: `Client::set_endpoint` moves every clone of the shared `Conn`,
+    /// so reading through it would move the whole app to the peer and undo the switch it was meant
+    /// to speed up. This is the same construction `gather_remote_factory` uses for its per-machine
+    /// reads.
+    ///
+    /// The endpoint is taken from the F4 cache when it is fresh, and resolved through the switch hook
+    /// otherwise — the same two-step `apply_switch` uses, so a prewarm never reaches a machine a
+    /// switch would treat as cold or unreachable. An endpoint that cannot be resolved is **not** an
+    /// error to show: the chat still opens the ordinary way, starting empty, exactly as before.
+    pub(super) fn prewarm_chat(&mut self, machine_id: &str, machine: &RemoteMachine, session: &str) {
+        if machine_id.is_empty() || session.is_empty() {
+            return;
+        }
+        // The connected environment's own machine is already the server we are on; its transcripts
+        // are read normally and there is nothing to prewarm ahead of a switch that never happens.
+        if self.fleet.is_current_env(machine) {
+            return;
+        }
+        let key = (machine_id.to_string(), session.to_string());
+        if self.fleet.prewarmed.contains_key(&key) || self.fleet.prewarming.contains(&key) {
+            return;
+        }
+        // No runtime (tests, headless construction): a fetch would never run, so nothing is marked
+        // in flight and the chat opens exactly as it always did.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let Some(hook) = self.opts.switch_env.clone() else { return };
+        let known = self.fleet.warm_endpoint(machine_id);
+        self.fleet.prewarming.insert(key.clone());
+        let machine = machine.clone();
+        self.spawn(
+            async move {
+                let endpoint = match known {
+                    Some(endpoint) => endpoint,
+                    None => match hook.resolve(&machine)? {
+                        Some(endpoint) => endpoint,
+                        None => anyhow::bail!("{machine_name} is not reachable", machine_name = machine.name),
+                    },
+                };
+                // A private client: it owns its own `Conn`, so reading here cannot move the app's
+                // shared one the way `Client::set_endpoint` would.
+                let client = crate::api::Client::new(&endpoint.url, endpoint.password.as_deref(), "");
+                let page = client.messages_refs(&machine.id, 100, None).await?;
+                Ok((endpoint, page))
+            },
+            move |app, r| {
+                app.fleet.prewarming.remove(&key);
+                let Ok((endpoint, page)) = r else {
+                    // A failed prewarm is not news: the chat opens the ordinary way, reading its
+                    // transcript as it always has. Nothing is cached, so a later look returns.
+                    return;
+                };
+                // Stored under the machine it was read for. A page that arrives after the client
+                // moved to another machine is simply never taken (its machine id no longer matches
+                // the one this app is on), so it is never drawn rather than needing dropping here.
+                if app.fleet.prewarmed.len() >= PREWARM_CAP
+                    && let Some(oldest) = app.fleet.prewarmed.iter().min_by_key(|(_, p)| p.fetched).map(|(k, _)| k.clone())
+                {
+                    app.fleet.prewarmed.remove(&oldest);
+                }
+                app.fleet.prewarmed.insert(key, PrewarmedPage { endpoint, page, fetched: std::time::Instant::now() });
+            },
+        );
+    }
+
+    /// Take the prewarmed page for `session` on `machine_id`, removing it so the next open re-reads.
+    /// `None` when there is no entry (consumed already, never fetched, or the fetch failed).
+    ///
+    /// **What makes a page stale is the machine, not the client's generation.** The caller always
+    /// passes the machine this app is on now ([`Fleet::env_id`]), and a switch keeps only the entry
+    /// for the machine being entered ([`App::clear_prewarmed_except`]) — so an entry that is still
+    /// here was read for the server whose session id this is. Gating on the generation would be
+    /// wrong: a prewarm for the chat you are entering is read *before* the switch, and the switch
+    /// bumps the generation by design, which is precisely the page this open wants.
+    pub(super) fn take_prewarmed(&mut self, machine_id: &str, session: &str) -> Option<PrewarmedPage> {
+        let key = (machine_id.to_string(), session.to_string());
+        self.fleet.prewarmed.remove(&key)
+    }
+
+    /// Drop prewarmed pages for machines other than `keep` (the one a switch is entering). A page for
+    /// a machine we are not moving to is stale for this open, but the page for the machine being
+    /// entered is precisely what `seed_prewarmed` will consume. In-flight markers are narrowed the
+    /// same way, since a read for another machine should not keep that key "busy" after a move.
+    pub(super) fn clear_prewarmed_except(&mut self, keep: &str) {
+        self.fleet.prewarmed.retain(|(machine, _), _| machine == keep);
+        self.fleet.prewarming.retain(|(machine, _)| machine == keep);
     }
 }
 
@@ -584,6 +1083,10 @@ pub struct FleetChat {
     pub cost: f64,
     pub status: TabStatus,
     pub pending: Vec<PendingPermission>,
+    /// The session's own `time.updated`, carried so a row can be identified by *which* turn it is
+    /// showing rather than only by its id. [`Fleet::rail_dismissed`] keys on it: opening a chat
+    /// dismisses the turn that was on screen, not the chat forever.
+    pub updated: i64,
 }
 
 impl FleetChat {
@@ -923,7 +1426,7 @@ impl App {
     /// `tabs.fleet` with a source injected. The terminal width is checked separately by
     /// [`App::fleet_rail`], so the source can be fetched before the first frame.
     pub fn fleet_enabled(&self) -> bool {
-        self.config.tabs_fleet() && self.fleet.hook.is_some()
+        self.config.tabs_fleet() && (self.fleet.hook.is_some() || self.fleet.watch.is_some())
     }
 
     /// The rail is the fleet list: enabled and wide enough for it beside a readable transcript.
@@ -1026,20 +1529,87 @@ impl App {
     /// snapshot with its chats. Seeing the other machines' agents while working locally is the
     /// whole point of the rail; `ctrl+space e` opens the picker as the switching surface.
     ///
-    /// This is the *live board*, so only active chats survive ([`FleetChat::is_active`]): a chat
-    /// that finished and was read, or never ran, is history and does not belong on the rail. An
-    /// open tab does not keep it there — the rail is not a tab list. The filter lives here rather
-    /// than in [`App::fleet_groups_from`] because that merge also feeds `remote_alerts`, which has
-    /// to see a chat the moment it finishes — including the poll where it stops being active.
+    /// This is the *live board*. A chat belongs on it while it is active ([`FleetChat::is_active`])
+    /// or while [`Fleet::rail_memory`] remembers it — a chat that was drawn stays until the user
+    /// reads or opens it, instead of vanishing the moment its turn ends and the next poll recomputes
+    /// `busy`. Everything else is history and does not belong on the rail; an open tab does not keep
+    /// it there, because the rail is not a tab list, and the memory is not a tab list either — it is
+    /// written only on a refresh, from chats that really were drawn.
+    ///
+    /// A machine that is not reachable drops all of its rows ([`MachineGroup::is_active`]), memory or
+    /// not: memory decides which chats of a shown machine stay, never which machines are shown.
+    ///
+    /// The filter lives here rather than in [`App::fleet_groups_from`] because that merge also feeds
+    /// `remote_alerts`, which has to see a chat the moment it finishes — including the poll where it
+    /// stops being active.
     pub fn fleet_groups(&self) -> Vec<MachineGroup> {
-        self.fleet_groups_from(self.fleet.snapshot.as_ref())
+        self.rail_groups(self.fleet.snapshot.as_ref())
+    }
+
+    /// [`App::fleet_groups`] against an explicit snapshot — the same filtering, so a caller holding
+    /// a snapshot of its own sees exactly what the rail would draw for it.
+    pub(super) fn rail_groups(&self, snapshot: Option<&FleetSnapshot>) -> Vec<MachineGroup> {
+        self.rail_groups_with(snapshot, &self.rail_memory_with_grace())
+    }
+
+    /// What the rail draws beyond the chats that are active right now: the live set plus the
+    /// one-poll grace that keeps a row from blinking out as it changes state.
+    pub(super) fn rail_memory_with_grace(&self) -> HashSet<(String, String)> {
+        let mut memory = self.fleet.rail_memory.clone();
+        memory.extend(self.fleet.rail_grace.iter().cloned());
+        memory
+    }
+
+    /// The rail's groups for `snapshot`, keeping the chats `memory` holds in addition to the active
+    /// ones — and no longer counting a chat's *completion* as news once the user has opened it.
+    ///
+    /// Opening a chat says one thing: I have seen this turn finish. It does not say the chat stopped
+    /// working, so `busy` and a waiting permission still keep their row — `ctrl+tab` has to keep
+    /// finding a chat that is still running underneath you. Only the `unread` half of being active
+    /// is dropped, and only for the turn the user saw ([`FleetChat::updated`]), which is what stops
+    /// a just-opened row from flashing back while the peer's `viewed` catches up.
+    pub(super) fn rail_groups_with(&self, snapshot: Option<&FleetSnapshot>, memory: &HashSet<(String, String)>) -> Vec<MachineGroup> {
+        self.fleet_groups_from(snapshot)
             .into_iter()
             .filter(MachineGroup::is_active)
             .map(|mut g| {
-                g.chats.retain(FleetChat::is_active);
+                let machine = g.machine.id.clone();
+                let dismissed = &self.fleet.rail_dismissed;
+                let key_of = |c: &FleetChat| (machine.clone(), c.id.clone());
+                g.chats.retain(|c| {
+                    let key = key_of(c);
+                    let seen = dismissed.get(&key).is_some_and(|&seen| seen == c.updated);
+                    let still_working = c.status.busy || c.status.attention.is_some();
+                    let unread = c.status.unread.is_some() && !seen;
+                    // A chat the user has opened stops being news for *that* turn, so neither its
+                    // unread flag nor the memory that was holding it may draw the row back.
+                    still_working || unread || (!seen && memory.contains(&key))
+                });
                 g
             })
             .collect()
+    }
+
+    /// The live set for `snapshot`: every chat that is active *now* — busy, unread, or waiting on a
+    /// permission.
+    ///
+    /// Nothing is visible until the caller stores it, so a poll can work out what the rail will
+    /// hold before committing. This is only the live half; the hold that keeps a just-changed row
+    /// from blinking out is [`Fleet::rail_grace`], computed beside it as the difference from the
+    /// previous poll's set. Pruned with the snapshot by construction: a chat not in `snapshot` is
+    /// never inserted, and a machine that went offline has no group at all.
+    pub(super) fn rail_memory_for(&self, snapshot: Option<&FleetSnapshot>) -> HashSet<(String, String)> {
+        let mut next: HashSet<(String, String)> = HashSet::new();
+        for group in self.fleet_groups_from(snapshot) {
+            let machine = group.machine.id.clone();
+            for chat in &group.chats {
+                // Drawn this poll because it is active: held.
+                if chat.is_active() {
+                    next.insert((machine.clone(), chat.id.clone()));
+                }
+            }
+        }
+        next
     }
 
     /// Every chat the rail *would* show before the active filter: the raw machine-centric merge
@@ -1111,6 +1681,7 @@ impl App {
             cost: s.map(|s| s.cost).unwrap_or(0.0),
             status,
             pending: Vec::new(),
+            updated: s.map(|s| s.time.updated).unwrap_or(0),
         }
     }
 
@@ -1121,6 +1692,15 @@ impl App {
     pub fn fleet_tick(&mut self) {
         if !self.fleet_enabled() {
             return;
+        }
+        // The live feed is kept open here rather than only at startup: a watch that dropped (a
+        // peer restart, an idle close, a relay blink) is re-opened on the next tick, and the poll
+        // below keeps the rail correct in the meantime. A source that kept failing is only retried
+        // every `FLEET_POLL`, not on every frame, so a rail with no relay does not re-attempt the
+        // whole thing on each tick of the UI loop.
+        if self.fleet.watch_retry.map_or(true, |t| t.elapsed() >= FLEET_POLL) {
+            self.fleet.watch_retry = Some(std::time::Instant::now());
+            self.ensure_fleet_watch();
         }
         if self.fleet.polled.is_some_and(|t| t.elapsed() < FLEET_POLL) {
             return;
@@ -1133,7 +1713,12 @@ impl App {
         self.fleet_refresh();
     }
 
-    /// Fetch the fleet again (`fleet.refresh`, and once at startup).
+    /// Fetch the fleet again (`fleet.refresh`, and once at startup). The fallback path: a live
+    /// watch delivers the same snapshots sooner, through [`App::apply_fleet_snapshot`].
+    ///
+    /// The live feed is deliberately *not* touched here. It is opened by [`App::fleet_tick`] and
+    /// re-opened after a switch, so a caller that refreshes — including a test with a runtime and
+    /// no relay — still does exactly what it did before this phase existed.
     pub fn fleet_refresh(&mut self) {
         let Some(hook) = self.fleet.hook.clone() else { return };
         if self.fleet.loading {
@@ -1149,34 +1734,234 @@ impl App {
         self.spawn(hook.fetch(), |app, r| {
             app.fleet.loading = false;
             match r {
-                Ok(snapshot) => {
-                    // Alerts only on a transition, and only from a second poll: on the first load
-                    // every chat is new, so nothing would have a previous state to compare with.
-                    // A machine that joins or drops out needs no special case — its chats have no
-                    // counterpart in `prev`, so they read as new/closed and stay silent.
-                    if let Some(prev) = &app.fleet.snapshot
-                        && app.config.remote_notifications()
-                    {
-                        let old = app.fleet_groups_from(Some(prev));
-                        let new = app.fleet_groups_from(Some(&snapshot));
-                        for a in remote_alerts(&old, &new) {
-                            // A remote alert lives on another machine, so it is never the session on
-                            // screen here: `None` says "cannot tell" and notifies.
-                            crate::attention::notify(app, a.kind, &format!("{} · {}", a.machine, a.chat), None, Some("rally"));
-                        }
-                    }
-                    app.fleet.snapshot = Some(snapshot);
-                    app.fleet.error = None;
-                    // A poll can reorder the chats under the cursor. Follow the open session while
-                    // the rail does not own the keyboard; while it does, the cursor stays the
-                    // user's to move.
-                    app.sync_fleet_selection_unfocused();
-                }
+                Ok(snapshot) => app.apply_fleet_snapshot(snapshot),
                 Err(e) => app.fleet.error = Some(crate::api::error_message(&e)),
             }
             app.dirty = true;
         });
         self.dirty = true;
+    }
+
+    /// Merge one fleet snapshot into the rail. **The** path a snapshot takes, whether it came from
+    /// the fallback poll or from a pushed watch frame (`plan/control-plane/live-fleet.md`, F3): the
+    /// two ways of learning the same thing must not disagree about what the rail holds.
+    ///
+    /// **`partial`** says the snapshot carries only the machines it heard from — which is what a
+    /// watch frame is: the driver holds one watch per machine, so a push names exactly one. A
+    /// partial snapshot is merged into the current one instead of replacing it; replacing would take
+    /// every machine that did not push this instant off the rail, so one peer's change would blank
+    /// the others. A poll always answers for the whole fleet and is therefore not partial.
+    ///
+    /// Everything a poll used to do with its answer lives here, unchanged:
+    /// - the transition alerts, compared against the snapshot this one replaces;
+    /// - the rail memory, carried forward so a chat that just finished keeps its row;
+    /// - the endpoint warm-up for the machines the snapshot names;
+    /// - the cursor re-anchor, so a row leaving does not strand the selection.
+    ///
+    /// It deliberately does **not** touch [`Fleet::polled`]: a frame must not change when the
+    /// fallback poll fires, or a watch would silently become the only path — which is the one
+    /// thing F3 says it must not be.
+    pub(super) fn apply_fleet_snapshot(&mut self, snapshot: FleetSnapshot) {
+        self.merge_fleet_snapshot(snapshot, false)
+    }
+
+    /// A watch frame: one machine's current state, merged into the rest of the fleet.
+    pub(super) fn apply_fleet_frame(&mut self, snapshot: FleetSnapshot) {
+        self.merge_fleet_snapshot(snapshot, true)
+    }
+
+    fn merge_fleet_snapshot(&mut self, snapshot: FleetSnapshot, partial: bool) {
+        let snapshot = if partial { self.merge_partial(snapshot) } else { snapshot };
+        // Alerts only on a transition, and only from a second snapshot: on the first load every
+        // chat is new, so nothing would have a previous state to compare with. A machine that
+        // joins or drops out needs no special case — its chats have no counterpart in `prev`, so
+        // they read as new/closed and stay silent.
+        if let Some(prev) = &self.fleet.snapshot
+            && self.config.remote_notifications()
+        {
+            let old = self.fleet_groups_from(Some(prev));
+            let new = self.fleet_groups_from(Some(&snapshot));
+            for a in remote_alerts(&old, &new) {
+                // A remote alert lives on another machine, so it is never the session on screen
+                // here: `None` says "cannot tell" and notifies.
+                crate::attention::notify(self, a.kind, &format!("{} · {}", a.machine, a.chat), None, Some("rally"));
+            }
+        }
+        // Which chat the rail is pointing at right now, named by identity, before the snapshot
+        // moves: the cursor is kept on that row across the poll.
+        let was_on = self.highlighted_chat_identity();
+        // The memory this poll leaves, and the grace beside it.
+        //
+        // `next` is what is active *now*; `grace` is the part of what was active last poll that is
+        // no longer, so it is drawn exactly one more time. Together they are the whole flicker fix:
+        // a chat that turns from busy to finished-and-unread, or from unread to read, left
+        // `rail_memory` the moment it changed — and `grace` is what keeps its row from blinking out
+        // on that poll. The poll after starts from `next`, so the entry is gone by then.
+        let next = self.rail_memory_for(Some(&snapshot));
+        let grace: HashSet<(String, String)> = self
+            .fleet
+            .rail_memory
+            .iter()
+            .filter(|k| !next.contains(*k))
+            .cloned()
+            .collect();
+        self.fleet.snapshot = Some(snapshot);
+        self.fleet.rail_memory = next;
+        self.fleet.rail_grace = grace;
+        self.fleet.error = None;
+        // Both the grace and the dismissed set are keyed by chats of this snapshot, so they are
+        // pruned to it: a session a peer deleted, or a machine that went offline, must not keep an
+        // entry here for the life of the process. A dismissed entry whose `updated` no longer
+        // matches is inert by construction — the next turn is news again — so pruning it here only
+        // keeps the map from growing.
+        let present: HashSet<(String, String)> = self
+            .fleet
+            .snapshot
+            .as_ref()
+            .map(|s| {
+                self.fleet_groups_from(Some(s))
+                    .into_iter()
+                    .flat_map(|g| {
+                        let machine = g.machine.id.clone();
+                        g.chats.into_iter().map(move |c| (machine.clone(), c.id))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.fleet.rail_grace.retain(|k| present.contains(k));
+        self.fleet.rail_dismissed.retain(|k, _| present.contains(k));
+        // Resolve this snapshot's machines ahead of a switch (B1): the endpoint `enter` needs is
+        // fetched now, in the background, not paid for on the way in.
+        if let Some(snapshot) = self.fleet.snapshot.clone() {
+            self.warm_endpoints(&snapshot);
+        }
+        // Follow the open session while the rail does not own the keyboard; while it does, the
+        // cursor stays the user's to move. A snapshot can reorder the chats under the cursor, so
+        // this runs against the groups this snapshot actually draws, grace included.
+        let groups = self.rail_groups(self.fleet.snapshot.as_ref());
+        self.reanchor_or_clamp(&groups, was_on);
+        self.dirty = true;
+    }
+
+    /// A partial snapshot merged into the one the rail holds: the machines it names are replaced,
+    /// every other machine is left exactly as it was.
+    ///
+    /// A machine that a push reports as gone (offline, or an error) is **kept**, as an unreadable
+    /// row: `parse_fleet_machine` always reports `online: true` for a machine that answered, so the
+    /// only thing a frame can say about another machine is nothing at all.
+    fn merge_partial(&self, incoming: FleetSnapshot) -> FleetSnapshot {
+        let mut merged = self.fleet.snapshot.clone().unwrap_or_default();
+        if incoming.local_id.is_some() {
+            merged.local_id = incoming.local_id;
+        }
+        for (machine, sessions) in incoming.machines {
+            match merged.machines.iter_mut().find(|(m, _)| m.id == machine.id) {
+                Some(slot) => *slot = (machine, sessions),
+                None => merged.machines.push((machine, sessions)),
+            }
+        }
+        merged
+    }
+
+    /// Make sure the live feed is open — the F3 watch, or nothing when no watch source was
+    /// injected (a build, a test, or a machine with no relay).
+    ///
+    /// Idempotent on purpose: it is cheap to call and is called from several places that all only
+    /// care that *a* watch is running — app start, after a switch, and after a poll reported a
+    /// peer the watch has not covered. The handle is shared through [`Fleet::live`] so the
+    /// transport-side callback (which runs on the tokio runtime, not the UI thread) can mark the
+    /// slot dead when its stream ends.
+    pub(super) fn ensure_fleet_watch(&mut self) {
+        let Some(src) = self.fleet.watch.clone() else { return };
+        // No runtime or no source: polling is the whole path, exactly as before F3.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if self.fleet.watching() {
+            return;
+        }
+        let slot: Arc<Mutex<Option<WatchHandle>>> = Arc::new(Mutex::new(None));
+        let tx = self.tx.clone();
+        // Frames arrive on the transport's task, so they are not applied here: each one is turned
+        // into the same queued application a poll's result uses, and the UI thread merges it. That
+        // keeps every write to the rail on one thread, and keeps a frame that lands while the
+        // user is typing from borrowing `App` underneath them.
+        // A frame carries one machine, so it is merged rather than applied wholesale: a watch is
+        // held per machine, and letting one peer's push replace the snapshot would blank the rail
+        // for every other machine that did not happen to push in the same instant.
+        let on_frame: Box<dyn Fn(FleetSnapshot) + Send + Sync> = Box::new(move |snapshot| {
+            let _ = tx.send(super::AppMsg::Apply(Box::new(move |app| app.apply_fleet_frame(snapshot))));
+        });
+        // No watch could be opened (nothing online, no relay this instant) leaves `live` empty, so
+        // polling covers the rail and the next `ensure_fleet_watch` tries again.
+        let handle = match src.open(on_frame) {
+            Some(handle) => handle,
+            None => return,
+        };
+        // The lock guard must be gone before `slot` is moved into `live`: it borrows `slot`.
+        match slot.lock() {
+            Ok(mut held) => *held = Some(handle),
+            Err(_) => return,
+        }
+        self.fleet.live = Some(slot);
+    }
+
+    /// After a poll has replaced the snapshot and its memory: keep the rail's cursor honest against
+    /// the groups this poll will actually draw.
+    ///
+    /// The cursor is only ever *clamped* here, never reset — a chat leaving the rail must leave the
+    /// cursor on a real row, not send it back to the top. It is clamped in both cases because
+    /// `selected` indexes `selectable_rows` and the rail may have shrunk under it.
+    ///
+    /// The cursor is *moved* to the open session only while the rail does not own the keyboard; while
+    /// it does, the cursor is the user's, so only the clamp applies.
+    /// `was_on` is the `(machine id, chat id)` the rail was highlighting before this poll replaced
+    /// the snapshot: the cursor keeps that row rather than re-finding it by id.
+    pub(super) fn reanchor_or_clamp(&mut self, groups: &[MachineGroup], was_on: Option<(String, String)>) {
+        let rows = fleet_rows(groups);
+        let selectable = selectable_rows(&rows);
+        let clamped = if selectable.is_empty() { 0 } else { self.fleet.selected.min(selectable.len() - 1) };
+        if clamped != self.fleet.selected {
+            self.fleet.selected = clamped;
+            self.dirty = true;
+        }
+        // Keep the cursor on the row it was on. Rows above it may have appeared (a chat that just
+        // became active), so its *index* moves even though the user did nothing — and holding the
+        // index instead would silently re-point `enter` at a different chat. That is not the rail
+        // stealing the cursor; it is the cursor staying put while the list moves under it, which is
+        // why it applies whether or not the rail owns the keyboard.
+        let was_on_pos = was_on.as_ref().and_then(|(machine, chat)| {
+            selectable.iter().position(|&r| match rows[r] {
+                FleetRow::Chat(g, c) => groups[g].machine.id == *machine && groups[g].chats[c].id == *chat,
+                _ => false,
+            })
+        });
+        if let Some(pos) = was_on_pos
+            && pos != self.fleet.selected
+        {
+            self.fleet.selected = pos;
+            self.dirty = true;
+        }
+        // With the keyboard on the rail the cursor is the user's, so it is not *re-pointed* at the
+        // open session — only kept on the row it already named, above.
+        if self.fleet.focus {
+            return;
+        }
+        // Not focused: the highlight follows the open session when that session has a row. The row
+        // is matched by identity (machine and id) because two rows can share an id.
+        let open = self.session_id().map(|s| self.store.root(s));
+        let pos = open.as_deref().and_then(|id| {
+            selectable.iter().position(|&r| match rows[r] {
+                FleetRow::Chat(g, c) => groups[g].chats[c].id == id,
+                _ => false,
+            })
+        });
+        if let Some(pos) = pos
+            && pos != self.fleet.selected
+        {
+            self.fleet.selected = pos;
+            self.dirty = true;
+        }
     }
 
     /// Keep the rail's cursor on the active session. `ctrl+tab`, `ctrl+1…9` and the rail's own
@@ -1234,6 +2019,21 @@ impl App {
         Some(on_rail.unwrap_or(cursor))
     }
 
+    /// The `(machine id, chat id)` the rail is pointing at, from the groups as they stand now.
+    ///
+    /// Read *before* a poll replaces the snapshot, so the cursor can be kept on the same row rather
+    /// than re-found by id — which two rows can share.
+    pub(super) fn highlighted_chat_identity(&self) -> Option<(String, String)> {
+        let groups = self.fleet_groups();
+        let rows = fleet_rows(&groups);
+        let selectable = selectable_rows(&rows);
+        let row = *selectable.get(self.fleet_highlight_pos(&groups, &rows, &selectable)?)?;
+        match rows[row] {
+            FleetRow::Chat(g, c) => Some((groups[g].machine.id.clone(), groups[g].chats[c].id.clone())),
+            _ => None,
+        }
+    }
+
     /// The id of the chat the rail highlights, when that row is a chat. Named by id rather than by
     /// index so callers (and tests) cannot mistake a position for a session after the list moves.
     #[cfg(test)]
@@ -1253,6 +2053,9 @@ impl App {
     pub(super) fn sync_fleet_selection_unfocused(&mut self) {
         if !self.fleet.focus {
             self.sync_fleet_selection();
+            // The highlight now rests on some row; when it is another machine's chat, that is the
+            // chat the rail is pointing at, so prewarm it (B2).
+            self.prewarm_selected_row();
         }
     }
 
@@ -1268,6 +2071,13 @@ impl App {
         let cur = self.fleet.selected.min(selectable.len() - 1) as isize;
         self.fleet.selected = (cur + delta).clamp(0, selectable.len() as isize - 1) as usize;
         self.dirty = true;
+        // B2: the chat the cursor just landed on is the one `enter` would open — fetch its first
+        // page now, so entering it renders rows at once instead of opening empty.
+        if let Some(&row) = selectable.get(self.fleet.selected)
+            && let FleetRow::Chat(g, c) = rows[row]
+        {
+            self.prewarm_rail_row(&groups, g, c);
+        }
     }
 
     /// A local chat: open it as a session route. (`App::fleet_switch` is the `enter` path; this is
@@ -1287,21 +2097,78 @@ impl App {
         self.dirty = true;
     }
 
-    /// The rail's `enter`: switch this TUI to the selected environment, or open a chat. An    /// environment row switches even with no chats beneath it; a remote machine's chat switches to
+    /// The user opened a live chat: it leaves the rail at once, because a row that was there for
+    /// being busy or unread has now been seen. It is cleared here rather than by a status rule:
+    /// opening a chat is the user's action, and on this machine `viewed` may not catch up before the
+    /// next poll (a replay, a test, a slow server).
+    ///
+    /// Two things are removed, because the rail draws from both: the live set (`rail_memory`) and
+    /// the one-poll grace (`rail_grace`). Clearing only one would leave the row on screen for the
+    /// poll it was just released from. The chat is also recorded in [`Fleet::rail_dismissed`], so a
+    /// poll that still reports it unread — the peer has not caught up — cannot raise the row again.
+    ///
+    /// Called from `navigate`, which is the one route every open goes through (`ctrl+tab`, the
+    /// rail's `enter`, a click, the session list, a restored workspace). A chat of another machine
+    /// opens through a switch rather than a route, so [`App::open_rail_chat`] clears it directly.
+    pub(super) fn rail_opened(&mut self, id: &str) {
+        let root = self.store.root(id);
+        let updated = self.store.session(&root).map(|s| s.time.updated).unwrap_or(0);
+        let key = (String::new(), root);
+        let cleared = self.rail_cleared(&key);
+        self.fleet.rail_dismissed.insert(key, updated);
+        if cleared {
+            self.dirty = true;
+        }
+    }
+
+    /// Forget a chat on another machine once it has been opened there. Keyed by the machine id the
+    /// rail's group carries, so it names the same entry `rail_memory_for` wrote.
+    pub(super) fn rail_opened_remote(&mut self, machine: &str, id: &str) {
+        let key = (machine.to_string(), id.to_string());
+        let updated = self
+            .fleet
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.machines.iter().find(|(m, _)| m.id == machine))
+            .and_then(|(_, sessions)| sessions.iter().find(|rs| rs.session.id == id))
+            .map(|rs| rs.session.time.updated)
+            .unwrap_or(0);
+        let cleared = self.rail_cleared(&key);
+        self.fleet.rail_dismissed.insert(key, updated);
+        if cleared {
+            self.dirty = true;
+        }
+    }
+
+    /// Take `key` off every set the rail draws from. Says whether it was on one, so the caller can
+    /// mark the screen dirty only when something really left.
+    fn rail_cleared(&mut self, key: &(String, String)) -> bool {
+        let live = self.fleet.rail_memory.remove(key);
+        let grace = self.fleet.rail_grace.remove(key);
+        live || grace
+    }
+
+    /// The rail's `enter`: switch this TUI to the selected environment, or open a chat. An
+    /// environment row switches even with no chats beneath it; a remote machine's chat switches to
     /// that machine first (phase C will send to it); a local chat opens as a session.
     pub fn fleet_switch(&mut self) {
         let groups = self.fleet_groups();
         let rows = fleet_rows(&groups);
         let selectable = selectable_rows(&rows);
         let Some(&row) = selectable.get(self.fleet.selected) else { return };
+        self.fleet_activate(&groups, &rows, row);
+    }
+
+    /// Act on one rail row, by row index into `rows`: what `enter` does, and therefore what a
+    /// click does too. Split out of [`App::fleet_switch`] so the mouse cannot invent a second
+    /// path of its own — a click writes the row's position into `fleet.selected` and calls this,
+    /// which is exactly the keyboard's sequence. A chat switches to its machine and opens there
+    /// when it lives on another one, and opens as a session when it is this machine's (that check
+    /// lives in [`App::open_rail_chat`], the same owner `ctrl+tab` uses).
+    pub(super) fn fleet_activate(&mut self, groups: &[MachineGroup], rows: &[FleetRow], row: usize) {
         match rows[row] {
             FleetRow::Chat(g, c) => {
-                let chat = groups[g].chats[c].clone();
-                if chat.machine.is_some() {
-                    self.apply_switch(&groups[g].machine, Some(&chat));
-                } else {
-                    self.fleet_open();
-                }
+                self.open_rail_chat(groups, g, c);
             }
             FleetRow::Machine(g) => {
                 // The environment we are already on has nothing to switch to; `apply_switch`
@@ -1350,6 +2217,9 @@ impl App {
             self.toast(Toast::new("warning", format!("{} cannot be reached from here", machine.name)));
             return false;
         }
+        // Opened, so it stops being news: the next poll takes the row away instead of holding a chat
+        // that has now been seen. The id belongs to that machine, so it is cleared by machine id.
+        self.rail_opened_remote(&machine.id, &chat.id);
         self.apply_switch(&machine, Some(&chat));
         true
     }
@@ -1403,6 +2273,11 @@ impl App {
             None => 0,
         };
         let (g, c) = chats[next as usize];
+        // B2: the target was computed synchronously, so the *next* one in this direction is known
+        // too — fetch it now, while the user is still arriving at this one, so a second `ctrl+tab`
+        // lands on a transcript already fetched. The groups are the rail as it was before the open
+        // reorders it, which is exactly what the next press will step through.
+        self.prewarm_fleet_lookahead(&groups, delta);
         self.open_rail_chat(&groups, g, c)
     }
 
@@ -1628,9 +2503,31 @@ impl App {
         self.views.retain(|id, _| here(id));
         self.drafts.retain(|id, _| here(id));
         if let Some(id) = remembered.filter(|id| here(id)) {
+            // B2: seed the transcript from the page prewarmed for the chat about to be shown, so it
+            // renders rows at once instead of opening empty and filling in. `apply_messages` marks
+            // the session's messages loaded, which is what tells `navigate`'s `sync_session` below
+            // not to re-fetch — the prewarm replaces the first read rather than preceding it. A
+            // chat with no prewarmed page (a first visit, a failed fetch) simply falls through to
+            // the ordinary read.
+            self.seed_prewarmed(&id);
             self.navigate(Route::Session(id));
         }
         self.sync_fleet_selection_unfocused();
+        self.dirty = true;
+    }
+
+    /// Seed one session's transcript from its prewarmed first page, when a page is held for the
+    /// machine this app is on now.
+    ///
+    /// This only fills the store — it never routes. The caller opens the session the normal way, and
+    /// the session id still had to be confirmed against *this* server by the caller's `here` check
+    /// first; a prewarm is a read, and a foreign id is never a route.
+    pub(super) fn seed_prewarmed(&mut self, id: &str) {
+        let Some(machine_id) = self.fleet.env_id.clone() else { return };
+        let Some(prewarmed) = self.take_prewarmed(&machine_id, id) else { return };
+        let msgs: Vec<crate::api::types::Message> =
+            prewarmed.page.data.into_iter().filter_map(crate::api::types::Message::from_value).collect();
+        self.store.apply_messages(id, msgs, prewarmed.page.cursor.next);
         self.dirty = true;
     }
 
@@ -1679,11 +2576,25 @@ impl App {
             }
             return;
         };
-        match hook.resolve(machine) {
+        // The warm half of a switch (B1): an endpoint resolved when this machine's fleet snapshot
+        // arrived is already in hand, so entering it costs no relay round trip. Miss or stale entry
+        // → the cold resolve below, exactly as before.
+        let resolved = match self.fleet.warm_endpoint(&machine.id) {
+            Some(endpoint) => Ok(Some(endpoint)),
+            None => hook.resolve(machine),
+        };
+        match resolved {
             Ok(Some(endpoint)) => {
                 self.client.set_endpoint(&endpoint);
                 self.opts.url = endpoint.url;
                 self.opts.password = endpoint.password;
+                // B2: every prewarm was fetched for a machine we are leaving (or a server this
+                // client no longer talks to). A page read from there is not evidence of anything on
+                // the machine we just entered, so it is dropped here rather than risked on the open
+                // below — except the page for the machine being entered, which `seed_prewarmed`
+                // consumes. A read still in flight is discarded at consumption: it is keyed to the
+                // machine it was read for, and only that machine's entry survives this call.
+                self.clear_prewarmed_except(&machine.id);
                 // The rail's first header names where the app is now, so a switch does not leave
                 // the vague "this machine" label pointing at a server that is somewhere else.
                 // Remember the id too: the snapshot keeps listing our own device as remote, and
@@ -1714,6 +2625,10 @@ impl App {
 
                 // The snapshot was taken on the old machine: refresh it so the group for the
                 // machine we just left (the row that takes us back) shows its current chats.
+                // The watch goes with it: its streams were opened while the fleet was read from
+                // the other side of the switch, so it is closed and re-opened here rather than
+                // trusted to have survived a move of the whole client.
+                self.fleet.close_watch();
                 self.fleet_refresh();
 
                 // The launch directory is this machine's, but every later request — a new chat,
@@ -1877,11 +2792,17 @@ impl App {
             if y >= area.bottom() {
                 break;
             }
-            // Every row the cursor can land on is clickable, remote chats included: the click runs
-            // `fleet_switch`, which is exactly what `enter` does. Only drawn rows are registered —
-            // a scrolled-away row must not answer a click on the blank cell it would have used.
-            if let Some(pos) = pos_of_row[i] {
-                self.fleet_hits.push((Rect::new(area.x, y, w, 1), pos));
+            // Every chat row is clickable, remote chats included: the click runs the same
+            // activation `enter` does ([`App::fleet_switch`] -> [`App::fleet_activate`]). Only
+            // drawn rows are registered — a scrolled-away row must not answer a click on the
+            // blank cell it would have used. Environment rows, headings, spend lines and the
+            // empty-state hint get no target: a click on them opens nothing. The chat id is
+            // recorded with the row so a click landing on a frame the fleet has since replaced can
+            // tell that its target moved (see `fleet_hits`).
+            if let Some(_pos) = pos_of_row[i]
+                && let FleetRow::Chat(g, c) = rows[i]
+            {
+                self.fleet_hits.push((Rect::new(area.x, y, w, 1), i, groups[g].chats[c].id.clone()));
             }
             match *row {
                 FleetRow::Machine(g) => {
@@ -2055,5 +2976,6 @@ fn remote_chat(machine: &RemoteMachine, rs: &RemoteSession) -> FleetChat {
         cost: rs.session.cost,
         status: remote_status(rs),
         pending: rs.pending.clone(),
+        updated: rs.session.time.updated,
     }
 }

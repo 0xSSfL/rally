@@ -22,6 +22,9 @@ pub mod config;
 pub mod crypto;
 pub mod environment;
 pub mod fleet;
+/// The peer side of `chat.fleetWatch` (`plan/control-plane/live-fleet.md`, F2): holds the watches a
+/// driver opened and pushes a fresh snapshot to each on every change the rail draws.
+pub mod fleet_watch;
 pub mod http;
 pub mod identity;
 pub mod machines;

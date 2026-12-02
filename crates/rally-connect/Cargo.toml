@@ -32,6 +32,10 @@ indexmap.workspace = true
 # so naming them adds no build work; naming them is what lets the responder reach them.
 rally-ai = { path = "../rally-ai" }
 rally-core = { path = "../rally-core" }
+# `chat.fleetWatch` observes the serving machine's own event bus, whose events are
+# `rally-schema` envelopes. Already in this crate's graph through `rally-core`; naming it is what
+# lets `fleet_watch` subscribe and forward a frame per change.
+rally-schema = { path = "../rally-schema" }
 
 [features]
 default = ["relay"]
