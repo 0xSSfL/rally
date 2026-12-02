@@ -10,23 +10,40 @@ use crate::host::{JobRecovery, ToolHost};
 use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
 use crate::util::js;
 
-pub const DESCRIPTION: &str = "Spawns an agent in a child session to work on the specified task.\nSubagents always run in the background: the call returns immediately with a sessionID, and you receive a `<subagent>` message each time the child goes idle, including after later work.\nKeep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.\nNew child sessions start with fresh context unless `context` is \"fork\", which seeds the parent's completed turns into the child; either way, include all relevant context and instructions when you don't pass a sessionID.\nPass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.";
+pub const DESCRIPTION: &str = "Spawns an agent in a child session to work on the specified task.\nSubagents always run in the background: the call returns immediately with a sessionID, and you receive a `<subagent>` message each time the child goes idle, including after later work.\nKeep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.\nNew child sessions start with fresh context unless `context` is set; \"fork\" copies the parent's completed turns into the child, \"seed\" points at them instead (the child stores a pointer and its history is prefixed at load, so a large parent is not duplicated). Either way, include all relevant context and instructions when you don't pass a sessionID.\nPass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.";
+
+/// The triage rule (`assets/prompt/subagent/triage.txt`): judge solo vs team before spawning.
+pub const PROMPT_TRIAGE: &str = include_str!("../../../../assets/prompt/subagent/triage.txt");
+/// The staffing rule (`assets/prompt/subagent/staffing.txt`): staff from the ladder, never above the parent.
+pub const PROMPT_STAFFING: &str = include_str!("../../../../assets/prompt/subagent/staffing.txt");
+
+/// The reviewer staffing rule, stated once and reused by the tests.
+pub const REVIEWER_RULE: &str = "A `reviewer` child is staffed from a model in a different provider when one is available, else the strongest allowed model; it never reviews work on the model that wrote it.";
 
 /// Description after the session hook (`Available subagents:` list, sorted by id).
+///
+/// The triage rule is always present — whether a team is warranted does not depend on which agents
+/// happen to be spawnable. The staffing rule rides with the list, because staffing is only a decision
+/// when there is something to staff from.
 pub fn description(subagents: Option<&[crate::tool::SubagentSummary]>) -> String {
-    let Some(list) = subagents.filter(|l| !l.is_empty()) else { return DESCRIPTION.into() };
-    let mut sorted = list.to_vec();
-    sorted.sort_by(|a, b| js::locale_compare(&a.id, &b.id));
-    let mut lines = vec![DESCRIPTION.to_string(), String::new(), "Available subagents:".into()];
-    for agent in sorted {
-        lines.push(format!(
-            "- {}: {}",
-            agent.id,
-            agent.description.unwrap_or_else(|| "This subagent should only be called when explicitly requested.".into())
-        ));
+    let mut lines = vec![DESCRIPTION.to_string(), String::new(), PROMPT_TRIAGE.trim_end().into()];
+    if let Some(list) = subagents.filter(|l| !l.is_empty()) {
+        let mut sorted = list.to_vec();
+        sorted.sort_by(|a, b| js::locale_compare(&a.id, &b.id));
+        lines.push(String::new());
+        lines.push("Available subagents:".into());
+        for agent in sorted {
+            lines.push(format!(
+                "- {}: {}",
+                agent.id,
+                agent.description.unwrap_or_else(|| "This subagent should only be called when explicitly requested.".into())
+            ));
+        }
+        lines.push(String::new());
+        lines.push(REVIEWER_RULE.into());
+        lines.push(String::new());
+        lines.push(PROMPT_STAFFING.trim_end().into());
     }
-    lines.push(String::new());
-    lines.push("A `reviewer` child is staffed from a model in a different provider when one is available, else the strongest allowed model; it never reviews work on the model that wrote it.".into());
     lines.join("\n")
 }
 
@@ -76,6 +93,9 @@ enum Context {
     Fresh,
     /// The parent's completed turns, then the prompt.
     Fork,
+    /// A pointer to the parent's completed turns (Phase A′): the child stores `metadata.seed` and
+    /// `history::load` prepends the prefix, so the turns are never copied into the child's store.
+    Seed,
 }
 
 /// Where a new child runs. `Shared` (the default) is today's behaviour: the Lead's directory.
@@ -121,7 +141,10 @@ fn valid_task(s: &str) -> bool {
 static TASK_LOCKS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
     std::sync::LazyLock::new(Default::default);
 
-async fn with_task_lock(key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+/// The one keyed mutex namespace for team-wide state. Phase D takes it per task worktree; the shared
+/// task board (Phase E) takes it per root, because every row of one board is read-then-written and a
+/// CAS is only a CAS if nothing interleaves between the read and the write.
+pub(crate) async fn with_task_lock(key: &str) -> tokio::sync::OwnedMutexGuard<()> {
     let lock = TASK_LOCKS.lock().entry(key.to_string()).or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))).clone();
     lock.lock_owned().await
 }
@@ -548,6 +571,8 @@ enum Plan {
     Fresh,
     /// New child, seeded with the parent's completed turns.
     Fork,
+    /// New child, seeded by a pointer to the parent's turns rather than a copy (Phase A′).
+    Seed,
     /// Existing child: its prompt as written, whatever `context` says.
     FollowUp,
 }
@@ -556,6 +581,7 @@ fn plan(context: Context, existing: bool) -> Plan {
     match (context, existing) {
         (_, true) => Plan::FollowUp,
         (Context::Fork, false) => Plan::Fork,
+        (Context::Seed, false) => Plan::Seed,
         (Context::Fresh, false) => Plan::Fresh,
     }
 }
@@ -756,7 +782,7 @@ impl Tool for SubagentTool {
                     .await
                     .map_err(|m| ToolError::with_cause("Failed to read the parent transcript", ErrorCause::Error(m)))?,
             ),
-            Plan::Fresh | Plan::FollowUp => None,
+            Plan::Fresh | Plan::Seed | Plan::FollowUp => None,
         };
         let model = match &existing {
             Some(_) => None,
@@ -814,10 +840,18 @@ impl Tool for SubagentTool {
         } else {
             let backend: &dyn Backend = match plan {
                 Plan::Fork => &IN_PROCESS_FORK,
-                Plan::Fresh | Plan::FollowUp => &IN_PROCESS,
+                Plan::Fresh | Plan::Seed | Plan::FollowUp => &IN_PROCESS,
             };
             backend.dispatch(&ctx, dispatch).await?
         };
+        // Phase A′: the seed is a pointer, written once the child exists. A host that cannot write it
+        // leaves the child fresh — a shorter context, never a failed spawn, because the child still
+        // has its own brief. Nothing is copied, so the child's store holds only its own turns.
+        if plan == Plan::Seed {
+            if let Err(error) = host.session_set_seed(&child.id, &ctx.session_id).await {
+                tracing::warn!(%error, child = %child.id, "could not record the subagent's seed pointer");
+            }
+        }
         // The name is stored, not merely returned: it is the handle a later control call addresses this child
         // by, and it rides on `session.created` as `metadata.agentName`. A metadata write that fails is not
         // worth aborting a spawn that already exists — the child works, it is only harder to address.
@@ -891,14 +925,33 @@ mod tests {
             SubagentSummary { id: "review".into(), description: Some("Reviews code".into()) },
             SubagentSummary { id: "explore".into(), description: None },
         ];
-        assert_eq!(
-            description(Some(&list)),
-            format!("{DESCRIPTION}\n\nAvailable subagents:\n- explore: This subagent should only be called when explicitly requested.\n- review: Reviews code\n\nA `reviewer` child is staffed from a model in a different provider when one is available, else the strongest allowed model; it never reviews work on the model that wrote it.")
-        );
-        assert_eq!(description(Some(&[])), DESCRIPTION);
-        // The staffing rule rides with the list; it is an instruction, never model selection here.
-        let out = description(Some(&list));
-        assert!(out.contains("A `reviewer` child is staffed from a model in a different provider when one is available, else the strongest allowed model; it never reviews work on the model that wrote it."), "{out}");
+        let with_list = description(Some(&list));
+        let without = description(None);
+        let empty = description(Some(&[]));
+
+        // The triage rule is unconditional: whether a team is warranted does not depend on the list.
+        assert!(without.contains(PROMPT_TRIAGE.trim_end()), "{without}");
+        assert!(empty.contains(PROMPT_TRIAGE.trim_end()), "{empty}");
+        // The staffing rule only rides with a list: with nothing spawnable there is nothing to staff.
+        assert!(!without.contains(PROMPT_STAFFING.trim_end()), "{without}");
+        assert!(with_list.contains(PROMPT_STAFFING.trim_end()), "{with_list}");
+
+        // The list is sorted, the reviewer rule stays, and staffing comes after the list it staffs.
+        let listed = with_list.find("Available subagents:").expect("the list");
+        let explored = with_list.find("- explore: This subagent should only be called when explicitly requested.").expect("explore");
+        let reviewed = with_list.find("- review: Reviews code").expect("review");
+        assert!(listed < explored && explored < reviewed, "{with_list}");
+        assert!(with_list.contains(REVIEWER_RULE), "{with_list}");
+        let staffing = with_list.find(PROMPT_STAFFING.trim_end()).expect("staffing");
+        assert!(reviewed < staffing, "staffing must follow the list it staffs: {with_list}");
+
+        // No paragraph is separated by more than one blank line, whichever assets are involved.
+        for out in [&without, &empty, &with_list] {
+            assert!(!out.contains("\n\n\n"), "double blank line in: {out}");
+        }
+        // With no list there is nothing to list, and the description is still not empty.
+        assert!(!empty.contains("Available subagents:"), "{empty}");
+        assert!(empty.starts_with(DESCRIPTION), "{empty}");
     }
 
     #[test]
@@ -983,6 +1036,9 @@ mod tests {
         // `context` omitted and `context: "fresh"` both take the fresh path and produce the old string.
         assert_eq!(plan(Context::default(), false), Plan::Fresh);
         assert_eq!(plan(Context::Fresh, false), Plan::Fresh);
+        // A′'s seed is a third plan, and a follow-up still overrides every one of them.
+        assert_eq!(plan(Context::Seed, false), Plan::Seed);
+        assert_eq!(plan(Context::Seed, true), Plan::FollowUp);
         assert_eq!(subagent_backend::seed_text(&Seed::Fresh, "Do the thing", false), FRESH);
         assert_eq!(subagent_backend::fresh("Do the thing"), FRESH);
         // No transcript is read at all, so an empty one is the same string.
@@ -1124,7 +1180,7 @@ mod tests {
     fn schema_declares_context() {
         let (input, _) = crate::tool::schema_json(include_str!("../../schemas/subagent.json"));
         let context = &input["properties"]["context"];
-        assert_eq!(context["enum"], json!(["fresh", "fork"]));
+        assert_eq!(context["enum"], json!(["fresh", "fork", "seed"]));
         assert_eq!(context["default"], json!("fresh"));
         // Optional: adding it must not change the required set.
         assert_eq!(input["required"], json!(["agent", "description", "prompt"]));
@@ -1206,6 +1262,10 @@ mod tests {
         ladder_err: Option<String>,
         /// Every prompt `session_prompt` received, in order.
         prompts: std::sync::Mutex<Vec<String>>,
+        /// `(child, parent)` of every `session_set_seed` call (Phase A′).
+        seeds: std::sync::Mutex<Vec<(String, String)>>,
+        /// When set, `session_set_seed` fails, so the "a pointer is best effort" path is exercised.
+        seeds_fail: bool,
     }
 
     fn session(id: &str) -> Result<SessionSummary, String> {
@@ -1251,6 +1311,14 @@ mod tests {
 
         async fn session_prompt(&self, _session_id: &str, text: &str, _resume: Option<bool>) -> Result<(), String> {
             self.prompts.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+
+        async fn session_set_seed(&self, session_id: &str, parent_id: &str) -> Result<(), String> {
+            if self.seeds_fail {
+                return Err("no kv".into());
+            }
+            self.seeds.lock().unwrap().push((session_id.to_string(), parent_id.to_string()));
             Ok(())
         }
 
@@ -1565,6 +1633,32 @@ mod tests {
                 "\n\n{LADDER_BRIEF_INTRO}\n- p/small — $0.5/2 per M tok — lookup\n- p/mid — $3/12 per M tok — bounded"
             )
         );
+    }
+
+    /// A′: `context: "seed"` writes a pointer and never reads the transcript, so a large parent
+    /// costs one metadata row instead of a second copy of its turns.
+    #[tokio::test]
+    async fn a_seeded_child_records_a_pointer_and_copies_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost::default());
+        let input = json!({"agent": "general", "description": "do a thing", "prompt": "the task", "context": "seed"});
+        SubagentTool.execute(input, guard_context(dir.path(), host.clone())).await.unwrap();
+
+        assert_eq!(host.seeds.lock().unwrap().clone(), vec![("ses_child".to_string(), "ses_test".to_string())]);
+        let prompts = host.prompts.lock().unwrap().clone();
+        assert_eq!(prompts, vec![subagent_backend::fresh("the task")], "the child's first message is just its brief");
+    }
+
+    /// The pointer is best effort: a host that cannot store it leaves a working, fresh child rather
+    /// than failing a spawn that already exists.
+    #[tokio::test]
+    async fn a_seed_pointer_that_cannot_be_written_still_spawns() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost { seeds_fail: true, ..Default::default() });
+        let input = json!({"agent": "general", "description": "do a thing", "prompt": "the task", "context": "seed"});
+        let out = SubagentTool.execute(input, guard_context(dir.path(), host.clone())).await;
+        assert!(out.is_ok(), "{:?}", out.err().map(|e| e.message));
+        assert_eq!(*host.created.lock().unwrap(), 1);
     }
 }
 

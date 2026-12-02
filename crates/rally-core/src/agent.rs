@@ -10,6 +10,9 @@ pub const DEFAULT_ID: &str = "build";
 pub const PROMPT_EXPLORE: &str = include_str!("../../../assets/prompt/agent/explore.txt");
 pub const PROMPT_TITLE: &str = include_str!("../../../assets/prompt/agent/title.txt");
 pub const PROMPT_SUMMARY: &str = include_str!("../../../assets/prompt/agent/summary.txt");
+/// The independent verifier's brief (`assets/prompt/subagent/reviewer.txt`, Phase F3). Its final
+/// JSON is parsed by [`crate::reviewer`].
+pub const PROMPT_REVIEWER: &str = include_str!("../../../assets/prompt/subagent/reviewer.txt");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -181,6 +184,30 @@ impl Agents {
                 rule("external_directory", "*", Allow),
             ]);
         });
+        a.update("reviewer", |i| {
+            i.name = "Reviewer".into();
+            i.description = Some("Independent verifier for a finished task: reads the diff and the files around it, may run the tests, and reports only blocking issues. It never edits, so it cannot repair what it finds. Staff it on a model from a different provider than the one that wrote the code.".into());
+            i.system = Some(PROMPT_REVIEWER.into());
+            i.mode = Mode::Subagent;
+            // Evidence, not repair: read and run, never write. `*` deny first, so any tool added later
+            // is refused until it is listed here on purpose.
+            i.permissions.extend([
+                rule("*", "*", Deny),
+                rule("read", "*", Allow),
+                rule("read", "*.env", Ask),
+                rule("read", "*.env.*", Ask),
+                rule("read", "*.env.example", Allow),
+                rule("grep", "*", Allow),
+                rule("glob", "*", Allow),
+                rule("shell", "*", Allow),
+                rule("edit", "*", Deny),
+                rule("write", "*", Deny),
+                rule("patch", "*", Deny),
+                rule("subagent", "*", Deny),
+                rule("question", "*", Deny),
+                rule("external_directory", "*", Allow),
+            ]);
+        });
         a.update("compaction", |i| {
             i.name = "Compaction".into();
             i.mode = Mode::Primary;
@@ -317,8 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_mode_uses_agent_instructions() {
-        let plan = Agents::builtin().items.get("plan").cloned().unwrap();
+    fn plan_mode_uses_agent_instructions() {        let plan = Agents::builtin().items.get("plan").cloned().unwrap();
         let instructions = plan.instructions.expect("plan has instructions");
         assert!(instructions.active().contains("You are in Plan mode"));
         assert!(instructions.active().contains(&plan_dir().display().to_string()));
@@ -331,5 +357,39 @@ mod tests {
         let instr = AgentInstructions::Selected { selected: "Plan rules".into(), unselected: "Left Plan".into() };
         assert_eq!(instr.active(), "Plan rules");
         assert_eq!(instr.inactive(), "Left Plan");
+    }
+
+    /// F3's reviewer has to exist as a real agent: `runner::select` errors with `agent_not_found`
+    /// when a child names one that is not in the set, so the verdict plumbing was unreachable
+    /// without this.
+    #[test]
+    fn the_reviewer_agent_exists_and_cannot_edit() {
+        use Effect::*;
+        let agents = Agents::builtin();
+        let reviewer = agents.items.get("reviewer").expect("a builtin reviewer");
+        assert_eq!(reviewer.mode, Mode::Subagent);
+        assert!(!reviewer.selectable(), "a reviewer is staffed, never picked as the chat's agent");
+        assert!(reviewer.system.as_deref().is_some_and(|s| s.contains("\"verdict\":\"approve\"")), "its brief states the JSON verdict");
+        // Evidence, not repair.
+        for (action, effect) in [("edit", Deny), ("write", Deny), ("patch", Deny), ("read", Allow), ("shell", Allow)] {
+            assert_eq!(crate::permission::evaluate(action, "anything", &reviewer.permissions).effect, effect, "{action}");
+        }
+        // It cannot staff anyone, so a reviewer cannot recurse into a second opinion.
+        assert_eq!(crate::permission::evaluate("subagent", "explore", &reviewer.permissions).effect, Deny);
+        // The response to `.env` matches every other agent: ask, never silently read.
+        assert_eq!(crate::permission::evaluate("read", "deploy.env", &reviewer.permissions).effect, Ask);
+    }
+
+    /// The triage and staffing assets are loaded by `rally-tools`; reviewer.txt by this crate. All
+    /// three end with a newline, and a blank-line-only asset would read as an empty rule.
+    #[test]
+    fn reviewer_brief_is_not_empty() {
+        assert!(PROMPT_REVIEWER.trim().len() > 200, "the reviewer brief is a real brief");
+        // It has to state the verdict shape it expects, since `crate::reviewer::parse` reads exactly that.
+        assert!(PROMPT_REVIEWER.contains("\"verdict\":\"approve\""), "{PROMPT_REVIEWER}");
+        assert!(PROMPT_REVIEWER.contains("\"verdict\":\"block\""), "{PROMPT_REVIEWER}");
+        // And it has to forbid editing: the agent's permission rules say the same, and a brief that
+        // invited a fix would leave the reviewer trying a tool it cannot use.
+        assert!(PROMPT_REVIEWER.contains("You may not edit"), "{PROMPT_REVIEWER}");
     }
 }

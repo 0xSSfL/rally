@@ -224,6 +224,24 @@ reporting an expired claim as held), and `list_agents` reports each child's clai
 task child's completion notice adds `Task branch`, `Claimed paths` and `Diffstat` lines computed at
 delivery time, so the Lead merges one branch per task and rally still never merges on its own.
 
+Phase E adds the shared task board, `crates/rally-tools/src/tools/team.rs` —
+`team_task_create` / `list` / `get` / `update`, stored under `team:<root>:task:<n>` in kv. It exists
+for work a written file cannot carry safely: `.rally/team.md` is a committed artifact edited by one
+agent, whereas a board row can be updated by two writers without either losing the other. Every
+mutation presents the `revision` it read and a stale value is refused with
+`TEAM_TASK_STALE_REVISION` instead of overwriting; `dependsOn` blocks a claim until its rows are
+`complete` (`TEAM_TASK_BLOCKED`); only the holder may release or complete a row
+(`TEAM_TASK_OWNED`); ids are never recycled, so a stale id is detectably stale. Advertised only to a
+task root. `writeScopes` is stored but not enforced — the Phase D claim path is what enforces a path.
+
+`subagent` takes `context: "fresh" | "fork" | "seed"`. `fork` renders the parent's completed turns
+into the child's first message (a copy). `seed` reaches the same turns without copying them: the
+child stores `metadata.seed = {from, seq}` and `history::load` prepends that prefix, so the child's
+store holds only its own turns. The prefix is a snapshot — a parent turn written after the spawn is
+not inherited — and a compaction at the head of the child's own history retires it, since the
+summary already covers those turns. A broken pointer (missing parent, malformed metadata, a
+self-reference) degrades to a fresh child rather than failing the turn.
+
 ## Sessions and storage
 
 - One SQLite database per machine: `~/.local/share/rally/rally.db`.

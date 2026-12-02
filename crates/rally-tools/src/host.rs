@@ -401,6 +401,13 @@ pub trait ToolHost: Send + Sync {
         Err(unsupported("sessions"))
     }
 
+    /// Record that this child's context is seeded from `parent_id`'s completed turns up to now
+    /// (Phase A′, `context: "seed"`). The child stores a pointer, not a copy: `history::load`
+    /// prepends the prefix. The default records nothing, so the child is simply fresh.
+    async fn session_set_seed(&self, _session_id: &str, _parent_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     async fn session_create(
         &self,
         _parent_id: &str,
@@ -603,7 +610,7 @@ pub trait ToolHost: Send + Sync {
     }
 
     /// Store a `(root session, task)` worktree record. The first claimant wins because the tool
-    /// holds a per-key mutex; the host's kv `set` is the durable write.
+    /// holds a per-task mutex (`with_task_lock`); the host's kv `set` is the durable write.
     async fn task_worktree_set(&self, _root_session_id: &str, _task: &str, _record: Value) -> Result<(), String> {
         Ok(())
     }
@@ -623,6 +630,24 @@ pub trait ToolHost: Send + Sync {
 
     async fn claim_remove(&self, _root_session_id: &str, _path: &str) -> Result<(), String> {
         Ok(())
+    }
+
+    // ---------------------------------------------------------------- team task board (Phase E)
+    /// Read one board row under `team:<rootSessionID>:task:<id>`. The default reports no row, so a
+    /// host without kv serves an empty board rather than failing every call.
+    async fn team_task_get(&self, _root_session_id: &str, _id: u64) -> Result<Option<Value>, String> {
+        Ok(None)
+    }
+
+    /// Store a board row. The tool takes the same keyed mutex Phase D uses (one per board root), so a
+    /// revision read then written is not interleaved with another update of the same row.
+    async fn team_task_set(&self, _root_session_id: &str, _id: u64, _record: Value) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Every board row under `team:<rootSessionID>:`.
+    async fn team_task_scan(&self, _root_session_id: &str) -> Result<Vec<(String, Value)>, String> {
+        Ok(Vec::new())
     }
 
     // ---------------------------------------------------------------- worktrees
