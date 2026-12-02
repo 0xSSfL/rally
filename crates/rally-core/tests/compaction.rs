@@ -816,7 +816,7 @@ async fn compacts_against_mock_provider() {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
     std::fs::write(
-        project.join("opencode.json"),
+        project.join("rally.json"),
         json!({
             "model": "mock/m1",
             "providers": {"mock": {
@@ -980,7 +980,7 @@ async fn compacts_against_mock_provider() {
 
     // Automatic compaction off: overflow skips too.
     std::fs::write(
-        project.join("opencode.json"),
+        project.join("rally.json"),
         json!({
             "model": "mock/m1",
             "compaction": {"auto": false},

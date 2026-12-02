@@ -60,7 +60,7 @@ async fn generates_and_records_only_its_usage() {
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     std::fs::write(
-        project.join("opencode.json"),
+        project.join("rally.json"),
         json!({
             "model": "mock/m1",
             "providers": {"mock": {

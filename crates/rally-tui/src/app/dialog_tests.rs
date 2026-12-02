@@ -265,7 +265,7 @@ fn select_rows_and_footer_line_up_at_the_list_inset() {
     assert_eq!(col(theme, "●"), 22, "{theme:?}");
     assert_eq!(col(theme, "Theme"), 24);
     // Footers end at the row padding (x + w - 4).
-    assert_eq!(col(theme, "opencode") + "opencode".len(), 76, "{theme:?}");
+    assert_eq!(col(theme, "rally") + "rally".len(), 76, "{theme:?}");
     assert_eq!(col(row(&lines, "Color mode"), "Color mode"), 24);
     // Hints read label first, not bold.
     let hint = row(&lines, "change ←/→");

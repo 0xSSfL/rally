@@ -167,7 +167,7 @@ async fn generate_reports_typed_model_errors() {
     let root_path = rally_util::fs::canonicalize(root.path()).unwrap();
     let g = global(&root_path);
     std::fs::write(
-        g.config.join("opencode.json"),
+        g.config.join("rally.json"),
         json!({ "providers": { "custom": { "name": "Custom", "package": "@ai-sdk/openai-compatible",
             "settings": { "baseURL": "http://127.0.0.1:9/v1", "apiKey": "k" }, "models": { "m": { "name": "M" }, "v": { "name": "V", "type": "video" } } } } })
         .to_string(),

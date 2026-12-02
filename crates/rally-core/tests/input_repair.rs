@@ -117,7 +117,7 @@ async fn repairs_tool_input_unless_removed() {
         std::fs::write(project.join("a.txt"), "one\ntwo\nthree\n").unwrap();
         *file.lock() = project.join("a.txt").display().to_string();
         std::fs::write(
-            project.join("opencode.json"),
+            project.join("rally.json"),
             json!({
                 "model": "mock/m1",
                 "plugins": plugins,

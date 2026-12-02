@@ -14,7 +14,7 @@ use tower::ServiceExt;
 
 fn write_config(dir: &std::path::Path, value: Value) {
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(dir.join("opencode.json"), value.to_string()).unwrap();
+    std::fs::write(dir.join("rally.json"), value.to_string()).unwrap();
 }
 
 /// A request with extra headers; `(status, headers, body)`.

@@ -87,7 +87,7 @@ async fn a_rate_limited_model_is_remembered_and_skipped_next_turn() {
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
     std::fs::write(
-        project.join("opencode.json"),
+        project.join("rally.json"),
         json!({
             "model": "mock/m1",
             "providers": {"mock": {

@@ -224,8 +224,8 @@ pub fn notify(app: &mut App, kind: &str, message: &str, session: Option<&str>, t
     // The alert decision, made once, by `decide`: the popup and the sound both read its result, so
     // there is no path where one fires and the other does not.
     let channels = decide(app.focused, viewing, child, notifications, sound, app.config.viewing_alerts());
-    if channels.popup && !desktop(title.unwrap_or("OpenCode"), message, kind) {
-        let seq = notification_sequence(title.unwrap_or("OpenCode"), message);
+    if channels.popup && !desktop(title.unwrap_or("Rally"), message, kind) {
+        let seq = notification_sequence(title.unwrap_or("Rally"), message);
         use std::io::Write;
         let _ = std::io::stdout().write_all(seq.as_bytes());
         let _ = std::io::stdout().flush();

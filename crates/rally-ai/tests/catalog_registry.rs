@@ -295,7 +295,7 @@ fn attribution_headers_per_plugin() {
     assert_eq!(headers_of(&provider("kilo", oc, Some("https://api.kilo.ai/api/gateway"), &[])), r#"{"HTTP-Referer":"https://opencode.ai/","X-Title":"opencode"}"#);
     assert_eq!(
         headers_of(&provider("nvidia", oc, Some("https://integrate.api.nvidia.com/v1"), &[("Existing", "value")])),
-        r#"{"Existing":"value","HTTP-Referer":"https://opencode.ai/","X-Title":"opencode","X-BILLING-INVOKE-ORIGIN":"OpenCode"}"#
+        r#"{"Existing":"value","HTTP-Referer":"https://opencode.ai/","X-Title":"opencode","X-BILLING-INVOKE-ORIGIN":"Rally"}"#
     );
     assert_eq!(
         headers_of(&provider("nvidia", oc, Some("https://integrate.api.nvidia.com/v1"), &[("X-BILLING-INVOKE-ORIGIN", "CustomOrigin")])),

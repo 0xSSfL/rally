@@ -192,9 +192,9 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
-    std::fs::write(project.join("opencode.json"), config(port, None)).unwrap();
+    std::fs::write(project.join("rally.json"), config(port, None)).unwrap();
     std::fs::write(
-        asking.join("opencode.json"),
+        asking.join("rally.json"),
         config(port, Some(json!([{"action": "shell", "resource": "*", "effect": "ask"}]))),
     )
     .unwrap();

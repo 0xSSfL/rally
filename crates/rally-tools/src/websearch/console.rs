@@ -42,9 +42,9 @@ impl ConsoleProvider {
 
 /// `normalizeServer`: origin + pathname without trailing slashes; HTTP(S) only.
 pub fn normalize_server(input: &str) -> Result<String, String> {
-    let url = url::Url::parse(input).map_err(|_| "Invalid OpenCode server URL: Invalid URL".to_string())?;
+    let url = url::Url::parse(input).map_err(|_| "Invalid Rally server URL: Invalid URL".to_string())?;
     if url.scheme() != "http" && url.scheme() != "https" {
-        return Err("Invalid OpenCode server URL: expected HTTP(S)".into());
+        return Err("Invalid Rally server URL: expected HTTP(S)".into());
     }
     Ok(format!("{}{}", url.origin().ascii_serialization(), url.path().trim_end_matches('/')))
 }
@@ -61,7 +61,7 @@ pub fn rewrite_legacy_server(server: &str) -> String {
 #[async_trait]
 impl SearchProvider for ConsoleProvider {
     fn info(&self) -> ProviderInfo {
-        ProviderInfo { id: self.provider_id.clone(), name: "OpenCode Web Search".into() }
+        ProviderInfo { id: self.provider_id.clone(), name: "Rally Web Search".into() }
     }
 
     async fn execute(&self, query: &str) -> Result<Vec<SearchResult>, ProviderError> {
@@ -88,11 +88,11 @@ impl SearchProvider for ConsoleProvider {
         };
         let response = match tokio::time::timeout(TIMEOUT, run).await {
             Ok(result) => result?,
-            Err(_) => return Err(ProviderError::new("OpenCode web search request timed out")),
+            Err(_) => return Err(ProviderError::new("Rally web search request timed out")),
         };
         if response.provider_id != self.provider_id {
             return Err(ProviderError::new(format!(
-                "OpenCode web search returned provider {} instead of {}",
+                "Rally web search returned provider {} instead of {}",
                 response.provider_id, self.provider_id
             )));
         }

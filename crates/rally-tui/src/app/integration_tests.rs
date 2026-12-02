@@ -461,7 +461,7 @@ fn the_sidebar_offers_the_getting_started_card_until_something_connects() {
     let y = lines.iter().position(|l| l.contains("Getting started")).unwrap_or_else(|| panic!("{joined}"));
     let trimmed: Vec<String> = lines[y..y + 10].iter().map(|l| l.split("  ").filter(|p| !p.trim().is_empty()).last().unwrap_or("").trim().to_string()).collect();
     assert!(lines[y].trim_end().ends_with("⬖ Getting started                ✕"), "{joined}");
-    assert_eq!(trimmed[2..4], ["OpenCode includes free models so", "you can start immediately."], "{joined}");
+    assert_eq!(trimmed[2..4], ["Rally includes free models so", "you can start immediately."], "{joined}");
     assert_eq!(trimmed[5..8], ["Connect from 75+ providers to", "use other models, including", "Claude, GPT, Gemini etc"], "{joined}");
     assert!(lines[y + 9].trim_end().ends_with("Connect provider        /connect"), "{joined}");
     // Under 22 rows, or once dismissed, it is gone.

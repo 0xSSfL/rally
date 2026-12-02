@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 /// First-time sign-in registers a user-owned client; OpenAI returns its issued client ID on the callback.
 pub const REGISTRATION_CLIENT_ID: &str = "dynamic_agent_client";
-pub const AGENT_NAME: &str = "OpenCode";
+pub const AGENT_NAME: &str = "Rally";
 pub const ISSUER: &str = "https://auth.openai.com";
 pub const RESOURCE: &str = "https://api.openai.com/v1";
 pub const TOKEN_SHARING_SCOPE: &str = "chatgpt.tokens.use.direct";

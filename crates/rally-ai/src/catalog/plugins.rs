@@ -47,7 +47,7 @@ pub fn attribution_headers(provider: &ProviderInfo, configured: &HashSet<String>
         let origin = existing
             .as_ref()
             .and_then(|h| h.get("X-BILLING-INVOKE-ORIGIN").cloned())
-            .unwrap_or_else(|| "OpenCode".to_string());
+            .unwrap_or_else(|| "Rally".to_string());
         result = Some(spread(existing.as_ref(), &[REFERER, TITLE, ("X-BILLING-INVOKE-ORIGIN", origin.as_str())]));
     }
     if package == "@opencode/ai/providers/openrouter" {

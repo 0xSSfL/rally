@@ -169,7 +169,7 @@ async fn harness() -> H {
         "agent": {"helper": {"mode": "subagent"}},
         "mcp": {"servers": {"ci": {"type": "remote", "url": server.url, "oauth": false}}},
     });
-    std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
+    std::fs::write(dir.join("rally.json"), config.to_string()).unwrap();
     let (app, engine, automations, prompter) = process(&root, rally_storage::Database::memory().unwrap());
     let session = app
         .sessions

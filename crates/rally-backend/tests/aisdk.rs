@@ -150,7 +150,7 @@ async fn setup(plugins: Value, model: &str, turns: Vec<Turn>) -> Setup {
     std::fs::write(cwd.join("hello.txt"), "hello from the file\n").unwrap();
     let provider = format!("aisdk:file://{}/index.js", fixture("aisdk-provider"));
     std::fs::write(
-        cwd.join("opencode.json"),
+        cwd.join("rally.json"),
         json!({
             "model": model,
             "plugins": plugins,

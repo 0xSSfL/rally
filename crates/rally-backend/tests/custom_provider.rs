@@ -1,6 +1,6 @@
 //! A provider declared in rally's own global config becomes a connectable integration, and connecting
 //! it stores a credential the catalog then resolves. This is the path a custom OpenAI-compatible
-//! provider (for example `100milionseek`) takes: rally reads `<config>/opencode.json`, never
+//! provider (for example `100milionseek`) takes: rally reads `<config>/rally.json`, never
 //! opencode's own directory.
 
 mod common;
@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use serde_json::{Value, json};
 
-/// Write `<config>/opencode.json` with one custom provider.
+/// Write `<config>/rally.json` with one custom provider.
 fn write_provider_config(h: &Harness) {
     let config = h.app.global.config.clone();
     std::fs::create_dir_all(&config).unwrap();
@@ -24,7 +24,7 @@ fn write_provider_config(h: &Harness) {
             }
         }
     });
-    std::fs::write(config.join("opencode.json"), serde_json::to_string_pretty(&text).unwrap()).unwrap();
+    std::fs::write(config.join("rally.json"), serde_json::to_string_pretty(&text).unwrap()).unwrap();
 }
 
 fn ids(list: &[Value]) -> Vec<String> {

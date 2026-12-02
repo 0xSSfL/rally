@@ -201,7 +201,7 @@ async fn setup(model: &str) -> Setup {
     let cwd = root_path.join("work");
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::write(cwd.join("hello.txt"), "hello from the file\n").unwrap();
-    std::fs::write(cwd.join("opencode.json"), json!({ "model": model }).to_string()).unwrap();
+    std::fs::write(cwd.join("rally.json"), json!({ "model": model }).to_string()).unwrap();
     let db = rally_storage::Database::memory().unwrap();
     let app = rally_core::app::App::new(global(&root_path), db, "1.2.3");
     // Never GitHub: the account lookup goes to the mock (which answers 404 or 405).

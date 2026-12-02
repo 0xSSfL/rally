@@ -183,7 +183,7 @@ fn exact_authorize_urls() {
     let pkce = pkce::Pkce { verifier: "v".into(), challenge: "CHAL".into() };
     assert_eq!(
         flows::chatgpt::authorize_url("https://auth.openai.com", "http://127.0.0.1:5555/auth/callback", &pkce, "ST", "NO", None, "urn:uuid:1"),
-        "https://auth.openai.com/api/accounts/authorize?client_id=dynamic_agent_client&agent_name_hint=OpenCode&ext_agent_host_id=urn%3Auuid%3A1&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A5555%2Fauth%2Fcallback&scope=openid+profile+email+offline_access+resource.invoke+chatgpt.tokens.use.direct&resource=https%3A%2F%2Fapi.openai.com%2Fv1&state=ST&nonce=NO&code_challenge_method=S256&code_challenge=CHAL"
+        "https://auth.openai.com/api/accounts/authorize?client_id=dynamic_agent_client&agent_name_hint=Rally&ext_agent_host_id=urn%3Auuid%3A1&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A5555%2Fauth%2Fcallback&scope=openid+profile+email+offline_access+resource.invoke+chatgpt.tokens.use.direct&resource=https%3A%2F%2Fapi.openai.com%2Fv1&state=ST&nonce=NO&code_challenge_method=S256&code_challenge=CHAL"
     );
     assert_eq!(
         flows::chatgpt::authorize_url("https://auth.openai.com", "r", &pkce, "ST", "NO", Some("app_saved"), "h"),
@@ -212,14 +212,14 @@ fn exact_authorize_urls() {
 fn callback_pages() {
     let success = page::success(&page::CallbackPageOptions::provider("ChatGPT"));
     assert!(success.starts_with("<!doctype html>"));
-    assert!(success.contains("<title>Authorization successful · OpenCode</title>"));
-    assert!(success.contains("OpenCode is now connected to ChatGPT."));
+    assert!(success.contains("<title>Authorization successful · Rally</title>"));
+    assert!(success.contains("Rally is now connected to ChatGPT."));
     assert!(success.contains("setTimeout(function(){try{window.close()}catch(e){}},2500)"));
     assert!(success.contains(r#"<pre class="detail" id="rally-detail" hidden></pre>"#));
     assert!(success.contains("--rally-bg: #f8f8f8;"));
     let error = page::error("bad <code>", &page::CallbackPageOptions::default());
-    assert!(error.contains("<title>Authorization failed · OpenCode</title>"));
-    assert!(error.contains("OpenCode couldn&#39;t complete authorization.") || error.contains("OpenCode couldn't complete authorization."));
+    assert!(error.contains("<title>Authorization failed · Rally</title>"));
+    assert!(error.contains("Rally couldn&#39;t complete authorization.") || error.contains("Rally couldn't complete authorization."));
     assert!(error.contains(r#"<pre class="detail" id="rally-detail">bad &lt;code&gt;</pre>"#));
     let bootstrap = page::bootstrap("/auth/token", Some("DigitalOcean"));
     assert!(bootstrap.contains("var PROVIDER=\"DigitalOcean\";\nvar TOKEN_URL=new URL(\"/auth/token\",window.location.origin).href;"));
@@ -258,7 +258,7 @@ async fn chatgpt_token_sharing_loopback_flow() {
     assert_eq!(result.mode(), AttemptMode::Auto);
     assert_eq!(result.instructions, "Complete authorization in your browser. This window will close automatically.");
     let url = result.url.clone();
-    assert!(url.starts_with(&format!("{}/api/accounts/authorize?client_id=dynamic_agent_client&agent_name_hint=OpenCode&ext_agent_host_id=urn%3Auuid%3A", server.base)));
+    assert!(url.starts_with(&format!("{}/api/accounts/authorize?client_id=dynamic_agent_client&agent_name_hint=Rally&ext_agent_host_id=urn%3Auuid%3A", server.base)));
     assert_eq!(keys(&url), ["client_id", "agent_name_hint", "ext_agent_host_id", "response_type", "redirect_uri", "scope", "resource", "state", "nonce", "code_challenge_method", "code_challenge"]);
     let host_id = param(&url, "ext_agent_host_id");
     assert_eq!(storage.get("chatgpt-agent-host-id").await.unwrap(), Some(json!(host_id)));
@@ -278,7 +278,7 @@ async fn chatgpt_token_sharing_loopback_flow() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    assert!(response.text().await.unwrap().contains("OpenCode is now connected to ChatGPT."));
+    assert!(response.text().await.unwrap().contains("Rally is now connected to ChatGPT."));
     let value = finish.await.unwrap().unwrap();
     assert_eq!(value.method_id, "chatgpt-token-sharing");
     assert_eq!(value.access, "at");
@@ -628,7 +628,7 @@ async fn gitlab_pkce_flow() {
     assert_eq!(response.status(), 404);
     let response = client().get(format!("http://127.0.0.1:{port}/callback?code=good&state={state}")).send().await.unwrap();
     assert_eq!(response.status(), 200);
-    assert!(response.text().await.unwrap().contains("OpenCode is now connected to GitLab."));
+    assert!(response.text().await.unwrap().contains("Rally is now connected to GitLab."));
     let value = finish.await.unwrap().unwrap();
     assert_eq!(value.method_id, "pkce");
     assert_eq!(

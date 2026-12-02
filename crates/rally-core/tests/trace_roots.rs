@@ -126,7 +126,7 @@ async fn each_drain_is_a_trace_root() {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
     std::fs::write(
-        project.join("opencode.json"),
+        project.join("rally.json"),
         json!({
             "model": "mock/m1",
             "providers": {"mock": {

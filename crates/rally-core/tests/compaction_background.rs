@@ -201,7 +201,7 @@ fn write_config(dir: &std::path::Path, port: u16, extra: Value) {
     for (k, v) in extra.as_object().unwrap() {
         config[k] = v.clone();
     }
-    std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
+    std::fs::write(dir.join("rally.json"), config.to_string()).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

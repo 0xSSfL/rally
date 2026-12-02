@@ -527,5 +527,5 @@ fn the_docs_command_opens_the_docs() {
     let mut a = app();
     super::commands::TEST_OPENED.with(|o| o.borrow_mut().clear());
     a.run_command("docs.open", None);
-    assert_eq!(super::commands::TEST_OPENED.with(|o| o.borrow().clone()), ["https://opencode.ai/docs"]);
+    assert_eq!(super::commands::TEST_OPENED.with(|o| o.borrow().clone()), ["https://github.com/0xSSfL/rally#documentation"]);
 }

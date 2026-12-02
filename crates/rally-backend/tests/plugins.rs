@@ -206,7 +206,7 @@ async fn setup_with(plugins: Value, turns: Vec<Turn>, extra: Value) -> Setup {
     for (key, value) in extra.as_object().cloned().unwrap_or_default() {
         config[key] = value;
     }
-    std::fs::write(cwd.join("opencode.json"), config.to_string()).unwrap();
+    std::fs::write(cwd.join("rally.json"), config.to_string()).unwrap();
     let db = rally_storage::Database::memory().unwrap();
     let app = rally_core::app::App::new(global(&root_path), db, "1.2.3");
     let services = rally_core::services::default_services(&app);
@@ -675,7 +675,7 @@ async fn catalog_integration_websearch_and_codemode_tools() {
     // (upstream `Integration` and `WebSearch` are location nodes): another location has neither.
     let other = rally_util::fs::canonicalize(s.h.root.path()).unwrap().join("other");
     std::fs::create_dir_all(&other).unwrap();
-    std::fs::write(other.join("opencode.json"), "{}").unwrap();
+    std::fs::write(other.join("rally.json"), "{}").unwrap();
     let other = other.display().to_string();
     let at = Some(other.as_str());
     let r = s.h.req_in(at, "GET", "/api/integration/fixture-integration", None).await;
@@ -803,7 +803,7 @@ async fn successive_live_plugin_changes() {
         return;
     }
     let s = setup(json!([]), vec![]).await;
-    let path = s.h.cwd.join("opencode.json");
+    let path = s.h.cwd.join("rally.json");
     // Let the config watcher start.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let within = Duration::from_secs(10);

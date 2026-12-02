@@ -77,7 +77,7 @@ async fn prompt_runs_tool_then_answers() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     std::fs::write(
-        project.join("opencode.json"),
+        project.join("rally.json"),
         serde_json::json!({
             "model": "mock/m1",
             "providers": {"mock": {

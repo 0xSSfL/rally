@@ -209,7 +209,7 @@ impl rally_tools::websearch::WebSearchStore for NoStore {
 
 fn write_config(dir: &Path, config: Value) {
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
+    std::fs::write(dir.join("rally.json"), config.to_string()).unwrap();
 }
 
 /// `enabledEntries`, with the `helper` subagent and the hidden `internal` one of `configureAgent`.

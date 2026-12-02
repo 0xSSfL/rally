@@ -637,8 +637,8 @@ fn tavily_decode() {
 fn console_normalizes_server() {
     assert_eq!(normalize_server("https://opencode.ai/console/").unwrap(), "https://opencode.ai/console");
     assert_eq!(normalize_server("http://localhost:3000").unwrap(), "http://localhost:3000");
-    assert_eq!(normalize_server("ftp://x").unwrap_err(), "Invalid OpenCode server URL: expected HTTP(S)");
-    assert_eq!(normalize_server("nope").unwrap_err(), "Invalid OpenCode server URL: Invalid URL");
+    assert_eq!(normalize_server("ftp://x").unwrap_err(), "Invalid Rally server URL: expected HTTP(S)");
+    assert_eq!(normalize_server("nope").unwrap_err(), "Invalid Rally server URL: Invalid URL");
 }
 
 #[test]
@@ -931,7 +931,7 @@ async fn console_provider_request_and_mismatch() {
         })
     });
     let provider = ConsoleProvider::new("exa", credential.clone());
-    assert_eq!(provider.info().name, "OpenCode Web Search");
+    assert_eq!(provider.info().name, "Rally Web Search");
     let results = provider.execute("q").await.unwrap();
     assert_eq!(results, vec![SearchResult { url: "https://a".into(), published: Some(5), ..Default::default() }]);
     {
@@ -944,7 +944,7 @@ async fn console_provider_request_and_mismatch() {
     let other = ConsoleProvider::new("parallel", credential);
     assert_eq!(
         other.execute("q").await.unwrap_err().message,
-        "OpenCode web search returned provider exa instead of parallel"
+        "Rally web search returned provider exa instead of parallel"
     );
     let missing: ConsoleCredentialFn =
         Arc::new(|| Box::pin(async { Err("OpenCode Console is not connected".to_string()) }));

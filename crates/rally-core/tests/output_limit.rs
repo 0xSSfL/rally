@@ -111,7 +111,7 @@ impl Harness {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
         std::fs::write(
-            project.join("opencode.json"),
+            project.join("rally.json"),
             json!({
                 "model": "mock/m1",
                 "small_model": "mock/m1",

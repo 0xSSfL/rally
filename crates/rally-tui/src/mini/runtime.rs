@@ -465,7 +465,7 @@ impl Runtime {
         }
         let text = match title {
             Some(t) if !crate::util::locale::is_default_title(t) => crate::util::locale::session_terminal_title(t),
-            _ => "OpenCode".into(),
+            _ => "Rally".into(),
         };
         let text = crate::util::locale::terminal_title_text(&text);
         let _ = write!(std::io::stdout(), "\x1b]0;{text}\x07");

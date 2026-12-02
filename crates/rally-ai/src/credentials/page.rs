@@ -21,8 +21,8 @@ impl<'a> CallbackPageOptions<'a> {
 
 pub fn success(options: &CallbackPageOptions<'_>) -> String {
     let message = match options.provider {
-        Some(provider) => format!("OpenCode is now connected to {}.", escape_html(provider)),
-        None => "OpenCode is now authorized.".to_string(),
+        Some(provider) => format!("Rally is now connected to {}.", escape_html(provider)),
+        None => "Rally is now authorized.".to_string(),
     };
     render_document(
         "Authorization successful",
@@ -33,8 +33,8 @@ pub fn success(options: &CallbackPageOptions<'_>) -> String {
 
 pub fn error(detail: &str, options: &CallbackPageOptions<'_>) -> String {
     let message = match options.provider {
-        Some(provider) => format!("OpenCode couldn't finish connecting to {}.", escape_html(provider)),
-        None => "OpenCode couldn't complete authorization.".to_string(),
+        Some(provider) => format!("Rally couldn't finish connecting to {}.", escape_html(provider)),
+        None => "Rally couldn't complete authorization.".to_string(),
     };
     render_document(
         "Authorization failed",
@@ -43,7 +43,7 @@ pub fn error(detail: &str, options: &CallbackPageOptions<'_>) -> String {
             "Authorization failed",
             &message,
             Some(detail),
-            "Close this window and try again from OpenCode.",
+            "Close this window and try again from Rally.",
         ),
         None,
     )
@@ -100,7 +100,7 @@ fn render_document(title: &str, body: &str, script: Option<String>) -> String {
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="robots" content="noindex" />
-    <title>{title} · OpenCode</title>
+    <title>{title} · Rally</title>
     <style>{styles}</style>
   </head>
   <body>
@@ -125,8 +125,8 @@ fn bootstrap_script(token_path: &str, provider: Option<&str>) -> String {
 
 const BOOTSTRAP_BODY: &str = r##"(function(){
   var card=document.getElementById("rally-card"),headline=document.getElementById("rally-headline"),message=document.getElementById("rally-message"),detail=document.getElementById("rally-detail"),footnote=document.getElementById("rally-footnote");
-  function fail(text){card.dataset.status="error";headline.textContent="Authorization failed";message.textContent=PROVIDER?("OpenCode couldn't finish connecting to "+PROVIDER+"."):"OpenCode couldn't complete authorization.";if(text){detail.textContent=text;detail.hidden=false}footnote.textContent="Close this window and try again from OpenCode."}
-  function ok(){card.dataset.status="success";headline.textContent="Authorization successful";message.textContent=PROVIDER?("OpenCode is now connected to "+PROVIDER+"."):"OpenCode is now authorized.";detail.hidden=true;footnote.textContent="You can close this window.";setTimeout(function(){try{window.close()}catch(e){}},2500)}
+  function fail(text){card.dataset.status="error";headline.textContent="Authorization failed";message.textContent=PROVIDER?("Rally couldn't finish connecting to "+PROVIDER+"."):"Rally couldn't complete authorization.";if(text){detail.textContent=text;detail.hidden=false}footnote.textContent="Close this window and try again from Rally."}
+  function ok(){card.dataset.status="success";headline.textContent="Authorization successful";message.textContent=PROVIDER?("Rally is now connected to "+PROVIDER+"."):"Rally is now authorized.";detail.hidden=true;footnote.textContent="You can close this window.";setTimeout(function(){try{window.close()}catch(e){}},2500)}
   try{
     var hash=new URLSearchParams((window.location.hash||"").slice(1));
     var search=new URLSearchParams(window.location.search||"");
@@ -198,6 +198,7 @@ const STYLES_TEMPLATE: &str = r##"
 
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; }
+  .wordmark { display: inline-block; font: 600 24px/1 var(--font, system-ui, sans-serif); letter-spacing: -0.02em; color: var(--rally-icon-base, currentColor); }
   body {
     min-height: 100vh;
     display: grid;
@@ -258,24 +259,7 @@ const STYLES_TEMPLATE: &str = r##"
 static STYLES: Lazy<String> =
     Lazy::new(|| STYLES_TEMPLATE.replace("{LIGHT}", LIGHT_VARS).replace("{DARK}", DARK_VARS));
 
-const WORDMARK: &str = r##"<svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 234 42" fill="none" aria-label="OpenCode" role="img">
-        <path d="M18 30H6V18H18V30Z" fill="var(--rally-icon-weak)" />
-        <path d="M18 12H6V30H18V12ZM24 36H0V6H24V36Z" fill="var(--rally-icon-base)" />
-        <path d="M48 30H36V18H48V30Z" fill="var(--rally-icon-weak)" />
-        <path d="M36 30H48V12H36V30ZM54 36H36V42H30V6H54V36Z" fill="var(--rally-icon-base)" />
-        <path d="M84 24V30H66V24H84Z" fill="var(--rally-icon-weak)" />
-        <path d="M84 24H66V30H84V36H60V6H84V24ZM66 18H78V12H66V18Z" fill="var(--rally-icon-base)" />
-        <path d="M108 36H96V18H108V36Z" fill="var(--rally-icon-weak)" />
-        <path d="M108 12H96V36H90V6H108V12ZM114 36H108V12H114V36Z" fill="var(--rally-icon-base)" />
-        <path d="M144 30H126V18H144V30Z" fill="var(--rally-icon-weak)" />
-        <path d="M144 12H126V30H144V36H120V6H144V12Z" fill="var(--rally-icon-strong)" />
-        <path d="M168 30H156V18H168V30Z" fill="var(--rally-icon-weak)" />
-        <path d="M168 12H156V30H168V12ZM174 36H150V6H174V36Z" fill="var(--rally-icon-strong)" />
-        <path d="M198 30H186V18H198V30Z" fill="var(--rally-icon-weak)" />
-        <path d="M198 12H186V30H198V12ZM204 36H180V6H198V0H204V36Z" fill="var(--rally-icon-strong)" />
-        <path d="M234 24V30H216V24H234Z" fill="var(--rally-icon-weak)" />
-        <path d="M216 12V18H228V12H216ZM234 24H216V30H234V36H210V6H234V24Z" fill="var(--rally-icon-strong)" />
-      </svg>"##;
+const WORDMARK: &str = r##"<span class="wordmark" role="img" aria-label="Rally">Rally</span>"##;
 
 const ICON_CHECK: &str = r##"<svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="m8.5 12.5 2.4 2.4 4.6-5.4" /></svg>"##;
 

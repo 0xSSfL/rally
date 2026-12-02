@@ -42,7 +42,7 @@ async fn todowrite_is_absent_unless_experimental_todo_is_enabled() {
         if let Some(experimental) = experimental {
             config["experimental"] = experimental;
         }
-        std::fs::write(project.join("opencode.json"), config.to_string()).unwrap();
+        std::fs::write(project.join("rally.json"), config.to_string()).unwrap();
         let location = engine.location(&project.display().to_string()).await.unwrap();
         let mcp = engine.mcp(&location).await;
         let registry = engine.base_registry(&location, &mcp).await;

@@ -1413,7 +1413,7 @@ async fn prompt_images_are_normalized() {
     use base64::Engine;
     let h = harness();
     // `media.image` limits from the location config.
-    std::fs::write(h.cwd.join("opencode.json"), r#"{"media": {"image": {"max_width": 50, "max_height": 50}}}"#).unwrap();
+    std::fs::write(h.cwd.join("rally.json"), r#"{"media": {"image": {"max_width": 50, "max_height": 50}}}"#).unwrap();
     let id = h.session().await;
     let img = image::RgbImage::from_fn(200, 100, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]));
     let mut png = Vec::new();

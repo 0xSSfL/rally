@@ -48,7 +48,7 @@ async fn reloads_announce_only_changed_domains() {
     let root_path = rally_util::fs::canonicalize(root.path()).unwrap();
     let project = root_path.join("project");
     std::fs::create_dir_all(&project).unwrap();
-    let config = project.join("opencode.json");
+    let config = project.join("rally.json");
     std::fs::write(&config, r#"{"$schema": "https://opencode.ai/config.json"}"#).unwrap();
     let db = rally_storage::Database::memory().unwrap();
     let app = rally_core::app::App::new(global(&root_path), db, "1.2.3");
@@ -138,7 +138,7 @@ async fn mcp_servers_start_before_the_boot_burst() {
             "local": { "type": "local", "command": ["sleep", "5"] },
         } },
     });
-    std::fs::write(project.join("opencode.json"), config.to_string()).unwrap();
+    std::fs::write(project.join("rally.json"), config.to_string()).unwrap();
     let db = rally_storage::Database::memory().unwrap();
     let app = rally_core::app::App::new(global(&root_path), db, "1.2.3");
     let runner = rally_core::runner::Engine::new(app.clone(), &rally_core::services::default_services(&app));
