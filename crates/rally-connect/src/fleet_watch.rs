@@ -152,6 +152,17 @@ fn current(key: &(String, String, String)) -> bool {
     WATCHES.lock().unwrap().iter().any(|w| &w.requester == &key.0 && &w.stream == &key.1 && &w.slot == &key.2)
 }
 
+/// How often a watch that has heard nothing checks that it is still wanted.
+///
+/// `IDLE_TIMEOUT` bounds a watch whose *driver* vanished; this bounds one the driver actively
+/// closed or replaced. Without it a closed watch would keep the task and the peer's CPU until the
+/// 24 h idle timeout, because closing only removes the registry entry and nothing else ever wakes
+/// the task — it is parked on `receiver.recv()`, which the app's bus will not close.
+///
+/// One shared clock read per second per watched machine, which is nothing against that machine's
+/// own poll traffic.
+const LIVENESS_CHECK: Duration = Duration::from_secs(1);
+
 async fn run(
     db: Database,
     fleet: Arc<dyn Fleet>,
@@ -164,15 +175,28 @@ async fn run(
     loop {
         let wake = tokio::time::timeout(IDLE_TIMEOUT, async {
             loop {
-                match receiver.recv().await {
-                    Ok(env) if rail_event(&env.kind) => return Wake::Changed,
-                    Ok(_) => continue,
-                    // Frames were dropped: the snapshot is complete, so send one anyway.
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                // Also stop when this watch stopped being the current one — closed by its driver,
+                // or replaced by a re-open. Checked here as a timeout so the wait still returns as
+                // soon as a real event arrives.
+                let received = tokio::time::timeout(LIVENESS_CHECK, receiver.recv()).await;
+                let env = match received {
+                    Ok(Ok(env)) => env,
+                    Ok(Err(broadcast::error::RecvError::Lagged(n))) => {
+                        // Frames were dropped: a snapshot is complete, so send one anyway.
                         tracing::debug!(dropped = n, "fleet watch lagged; sending a snapshot");
                         return Wake::Changed;
                     }
-                    Err(broadcast::error::RecvError::Closed) => return Wake::Closed,
+                    Ok(Err(broadcast::error::RecvError::Closed)) => return Wake::Closed,
+                    Err(_) => {
+                        // Nothing to push. Is this watch still wanted?
+                        if !current(&key) {
+                            return Wake::Closed;
+                        }
+                        continue;
+                    }
+                };
+                if rail_event(&env.kind) {
+                    return Wake::Changed;
                 }
             }
         })
@@ -422,6 +446,35 @@ mod tests {
         fleet.emit("session.execution.started");
         wait_for(&collected, 1).await;
         assert_eq!(collected.frames()[0].0, 1);
+    }
+
+    #[tokio::test]
+    async fn a_closed_watch_stops_its_task_instead_of_waiting_out_the_idle_timeout() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // Closing removes the registry entry, but the task is parked on the bus, which the app will
+        // not close — so without a liveness check it sits there for `IDLE_TIMEOUT` (24 h) holding a
+        // snapshot path and a CPU wakeup per watched machine. The observable is the task's own
+        // subscription: `broadcast::Sender::receiver_count` drops exactly when the task returns.
+        // Counted against a baseline because `WATCHES` is process-wide — another test's watch may
+        // still be subscribed to its own bus, but not to this one.
+        let before = watching();
+        let (collected, fleet, _db) = drive("s-closed").await;
+        assert_eq!(watching(), before + 1, "this test opened exactly one watch");
+        assert_eq!(fleet.tx.receiver_count(), 1, "and it holds the only subscription on this bus");
+
+        assert!(close("dev_alice", "s-closed"));
+        // A push would not free it (the loop breaks *before* sending, so frames stay empty either
+        // way), and idling gets it nowhere; the liveness check is the only way the task can learn it
+        // is not wanted.
+        for _ in 0..100 {
+            if fleet.tx.receiver_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(fleet.tx.receiver_count(), 0, "the closed watch's task exited");
+        assert_eq!(watching(), before, "and the registry is clean");
+        assert!(collected.frames().is_empty(), "it pushed nothing after closing");
     }
 
     #[tokio::test]
