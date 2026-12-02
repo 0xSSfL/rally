@@ -269,6 +269,20 @@ fn fleet_hook() -> rally_tui::FleetSource {
     })
 }
 
+/// How long a watch may go without a push before it is re-opened.
+///
+/// A watch is silent whenever its machine has nothing new to say, which is the usual state — so
+/// silence cannot by itself mean "dead". It *can* mean "stale", and from the driver's side the two
+/// are indistinguishable: a peer that restarted came back with no knowledge of the watch, and a
+/// peer that reaped the watch itself sends nothing at all. Both leave the rail on the fallback poll
+/// for the rest of the session if nothing is done, which is exactly the bug this guards against.
+///
+/// So a watch that has said nothing for this long is re-opened. Re-opening one that was still live
+/// is harmless: the peer replaces the watch on that stream (`fleet_watch::start` is built for it)
+/// and the reply is a fresh snapshot. The cost is one relay round trip per idle machine per
+/// interval — for a handful of machines, far cheaper than a silently stale rail.
+const REWATCH_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The fleet rail's live feed (`plan/control-plane/live-fleet.md`, F3): hold one
 /// `chat.fleetWatch` open per machine and hand the rail each machine's snapshot as it changes,
 /// instead of letting it learn a turn ended on its next 5-second poll.
@@ -289,6 +303,75 @@ fn fleet_hook() -> rally_tui::FleetSource {
 ///
 /// The reply to `chat.fleetWatch` **is** the current snapshot (the peer's contract), so a watch also
 /// serves as that machine's first read and the rail fills in at startup without a poll.
+///
+/// A watch that goes quiet is re-opened rather than kept: see [`next_action`] for why, and
+/// [`REWATCH_AFTER`] for how long quiet is too long.
+
+/// The longest a re-opening is delayed, however many times one machine has failed to open.
+const REWATCH_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Whether a watch that has been silent for `silent_for` is due to be re-opened.
+///
+/// Silence is the only signal there is. A peer that restarted came back with no knowledge of the
+/// watch, and a peer that reaped it sends nothing at all — both are indistinguishable from an idle
+/// peer that simply has nothing new to say. So silence past [`REWATCH_AFTER`] re-opens, which is
+/// harmless when the watch was still live (the peer replaces it, and the reply is a fresh snapshot)
+/// and necessary when it was not.
+fn rewatch_due(silent_for: std::time::Duration) -> bool {
+    silent_for >= REWATCH_AFTER
+}
+
+/// The delay before re-opening a machine whose last open attempt failed `failures` times.
+///
+/// A machine that answers the relay but never pushes — no `rally serve`, say — fails every attempt.
+/// Without this it would cost a relay round trip on every pass of the loop.
+fn backoff(failures: u32) -> std::time::Duration {
+    let secs = 5u64.saturating_mul(u64::from(failures.max(1)));
+    std::time::Duration::from_secs(secs).min(REWATCH_MAX_BACKOFF)
+}
+
+/// What to do about one machine on this pass of the loop.
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    /// A watch is held and is still recent — leave it alone.
+    Keep,
+    /// A watch was held and has gone quiet: close it and open a fresh one.
+    Reopen,
+    /// No watch is held: open one.
+    Open,
+    /// The last open attempt failed and its backoff has not run out — try again next pass.
+    Wait,
+}
+
+/// Decide what this pass should do about one machine.
+///
+/// `watch` is how long the watch held for the machine has been silent, `failure` is the failure
+/// count and how long ago the last attempt was. Pulled out of the loop and expressed over plain
+/// values because the bug this fixes was structural — a quiet watch was kept, and its presence was
+/// what made the loop skip the re-open — and that is much easier to pin down here than through a
+/// relay.
+///
+/// The ordering is the point: a held watch is judged *before* the failure backoff. Keeping a quiet
+/// watch and waiting out a backoff at the same time is what made a restarted peer unrecoverable.
+fn next_action(watch: Option<std::time::Duration>, failure: Option<(u32, std::time::Duration)>) -> Action {
+    match watch {
+        // A watch is held. It is either still fresh, or it went quiet and must be replaced.
+        Some(silent_for) => {
+            if rewatch_due(silent_for) {
+                Action::Reopen
+            } else {
+                Action::Keep
+            }
+        }
+        // Nothing held. A recent failure means the machine is up enough to be listed but has not
+        // answered an open, so waiting is cheaper than another round trip.
+        None => match failure {
+            Some((failures, since)) if since < backoff(failures) => Action::Wait,
+            _ => Action::Open,
+        },
+    }
+}
+
 fn fleet_watch_hook() -> rally_tui::FleetWatchSource {
     use rally_connect::chat::{ChatFrame, ChatOp, POLL_INTERVAL};
     use rally_connect::config::ConnectConfig;
@@ -305,10 +388,6 @@ fn fleet_watch_hook() -> rally_tui::FleetWatchSource {
     /// How long one watch request may wait for its reply. Longer than a poll's 8 s: this is the one
     /// answer that opens the stream, and a peer that is slow to start is still worth watching.
     const OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-    /// How long a watch on a machine the relay no longer lists is kept before it is forgotten. Long
-    /// enough for a laptop to wake up and resume pushing; short enough that a machine removed for
-    /// good does not hold a slot for the life of the process.
-    const SILENT_WATCH: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
     /// One machine's watch, as the loop holds it.
     struct Watch {
@@ -318,8 +397,26 @@ fn fleet_watch_hook() -> rally_tui::FleetWatchSource {
         /// The account group that can read frames from `device`, holding the token and keypair the
         /// peer sealed its pushes to. Resolved once, when the watch opens.
         account: rally_connect::config::AccountState,
-        /// When this watch was last heard from.
+        /// When this watch was last heard from — the last push it delivered.
+        ///
+        /// A watch is silent whenever its machine has nothing new to say, which is the usual state,
+        /// so silence cannot by itself mean "dead". But it can mean "stale": the peer restarted and
+        /// came back with no knowledge of the watch, or it reaped the watch on its own. Neither is
+        /// visible from here, and the peer sends nothing when it forgets a stream — so a watch that
+        /// has said nothing for [`REWATCH_AFTER`] is re-opened rather than left to the fallback
+        /// poll for the rest of the session.
         heard: std::time::Instant,
+    }
+
+    /// A machine whose last attempt to open a watch failed.
+    ///
+    /// Separate from [`Watch`] because the two answer different questions: `Watch` is "what is
+    /// pushing to me", this is "what could not be reached". A machine that answers the relay but is
+    /// not running `rally serve` fails every attempt, so `count` grows and the delay with it.
+    struct Failure {
+        count: u32,
+        /// When the failed attempt was made, so the backoff is measured from it.
+        at: std::time::Instant,
     }
 
     /// Close every watch this loop opened, when the TUI drops the handle.
@@ -369,6 +466,10 @@ fn fleet_watch_hook() -> rally_tui::FleetWatchSource {
         let closes = CloseWatches { config: config.clone(), streams: streams.clone() };
         handle.spawn(async move {
             let mut watches: Vec<Watch> = Vec::new();
+            // Machines whose last open attempt failed, and how many times in a row. A peer that
+            // answers the relay but never pushes fails every attempt; the count is what makes the
+            // retry slow down instead of costing a round trip on every pass.
+            let mut failures: std::collections::HashMap<String, Failure> = std::collections::HashMap::new();
             loop {
                 // Every peer, tagged with the account group that can address it. The group is what
                 // a push's ciphertext is sealed to, so it is resolved here rather than guessed — a
@@ -380,6 +481,9 @@ fn fleet_watch_hook() -> rally_tui::FleetWatchSource {
                     peers.extend(devices.into_iter().map(|d| (state.clone(), d)));
                 }
                 let now = rally_connect::now_ms();
+                // Every device the relay listed, online or not — the set the tail prunes against,
+                // so state for a machine that still exists is never dropped.
+                let known: Vec<String> = peers.iter().map(|(_, d)| d.id.clone()).collect();
                 let online: Vec<(rally_connect::config::AccountState, Device)> = peers
                     .into_iter()
                     .filter(|(_, d)| now.saturating_sub(d.last_seen) <= rally_connect::ONLINE_WINDOW_MS)
@@ -389,9 +493,37 @@ fn fleet_watch_hook() -> rally_tui::FleetWatchSource {
                 // a time: each is a relay round trip, and a fleet is a handful of machines, so the
                 // only cost is a few seconds at startup and nothing afterwards.
                 for (account, device) in &online {
-                    if watches.iter().any(|w| w.device.id == device.id) {
-                        continue;
+                    let held = watches.iter().position(|w| w.device.id == device.id);
+                    let failure = failures.get(&device.id).map(|f| (f.count, f.at.elapsed()));
+                    let watch = held.map(|i| watches[i].heard.elapsed());
+                    match next_action(watch, failure) {
+                        Action::Keep => continue,
+                        Action::Wait => continue,
+                        Action::Reopen => {
+                            // `Reopen` is only returned for a held watch, so this cannot miss —
+                            // but a background loop should not be able to panic on a bookkeeping
+                            // slip, so a miss just opens a fresh watch without closing one.
+                            if let Some(i) = held {
+                                let old = watches.remove(i);
+                                let op = ChatOp::FleetWatch { stream_id: old.stream.clone(), cursor: None, close: true };
+                                let old_id = old.device.id.clone();
+                                let old_name = old.device.name.clone();
+                                // Best effort: the peer may be gone, which is exactly why this is
+                                // happening. Re-opening is what closes the stream the peer holds.
+                                let close_config = config.clone();
+                                let closer = old.device.id.clone();
+                                tokio::spawn(async move {
+                                    let _ = rally_connect::chat::request(&close_config, &closer, op, std::time::Duration::from_secs(5)).await;
+                                });
+                                if let Ok(mut held) = streams.lock() {
+                                    held.retain(|(watched, _)| watched != &old_id);
+                                }
+                                tracing::debug!(machine = %old_name, "fleet watch: quiet, re-opening");
+                            }
+                        }
+                        Action::Open => {}
                     }
+                    let count = failure.map_or(0, |(count, _)| count);
                     let account = account.clone();
                     let stream = format!("fleet-{}-{:08x}", rally_connect::now_ms(), rand::random::<u32>());
                     let op = ChatOp::FleetWatch { stream_id: stream.clone(), cursor: None, close: false };
@@ -405,16 +537,22 @@ fn fleet_watch_hook() -> rally_tui::FleetWatchSource {
                                 }
                                 Err(e) => tracing::debug!(machine = %device.name, error = %e, "fleet watch: bad first snapshot"),
                             }
-                            watches.push(Watch { device: device.clone(), stream: stream.clone(), account, heard: std::time::Instant::now() });
+                            let opened = std::time::Instant::now();
+                            watches.push(Watch { device: device.clone(), stream: stream.clone(), account, heard: opened });
+                            failures.remove(&device.id);
                             if let Ok(mut held) = streams.lock() {
+                                held.retain(|(watched, _)| watched != &device.id);
                                 held.push((device.id.clone(), stream));
                             }
                         }
                         // An older peer answers with an error; a relay that is down fails the same
-                        // way. Either leaves the machine to the fallback poll, and the next pass of
-                        // this loop tries again — which is how a peer that was merely waking up
-                        // comes back to pushing on its own.
-                        Err(e) => tracing::debug!(machine = %device.name, error = %e, "fleet watch: not opened"),
+                        // way. Either leaves the machine to the fallback poll, and this loop tries
+                        // again once the backoff has run out — which is how a peer that was merely
+                        // waking up comes back to pushing on its own.
+                        Err(e) => {
+                            failures.insert(device.id.clone(), Failure { count: count.saturating_add(1), at: std::time::Instant::now() });
+                            tracing::debug!(machine = %device.name, error = %e, "fleet watch: not opened");
+                        }
                     }
                 }
 
@@ -474,10 +612,13 @@ fn fleet_watch_hook() -> rally_tui::FleetWatchSource {
                     }
                 }
 
-                // A machine that went offline keeps its watch for a while — it may just be asleep,
-                // and the peer reaps an idle stream itself. Only a machine gone from the relay for
-                // longer than `SILENT_WATCH` is forgotten, so the list cannot grow without bound.
-                watches.retain(|w| online.iter().any(|(_, d)| d.id == w.device.id) || w.heard.elapsed() < SILENT_WATCH);
+                // Whether a watch is held at all. Nothing here drops a watch for being quiet: the
+                // pass above replaces it, and replacing it is what closes the peer's stream. A watch
+                // dropped here instead would lose the stream id and leave an orphan on the peer.
+                watches.retain(|w| known.contains(&w.device.id));
+                // Counters for machines no longer in the fleet are dropped, so a device removed for
+                // good does not keep state for the life of the process.
+                failures.retain(|id, _| known.contains(id));
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
         });
@@ -1552,6 +1693,58 @@ mod tests {
         p.insert("workspace".to_string(), "work".to_string());
         assert_eq!(interpolate("/api/session/{sessionID}", &p).unwrap(), "/api/session/ses%2Fa?workspace=work");
         assert!(interpolate("/x/{missing}", &p).unwrap_err().to_string().contains("Missing path parameter: missing"));
+    }
+
+    /// A watch that has said nothing is suspect: the peer may have restarted, or reaped the watch
+    /// itself. These are the timing rules that decide when it is re-opened, kept pure so they can
+    /// be tested without a relay or a clock.
+    #[test]
+    fn a_silent_watch_is_reopened_but_not_before_it_has_had_time_to_speak() {
+        // A healthy idle peer pushes nothing, so silence under the threshold must never cost a
+        // round trip — otherwise every idle machine would be re-opened on every pass.
+        assert!(!rewatch_due(std::time::Duration::from_secs(29)));
+        assert!(!rewatch_due(std::time::Duration::from_millis(0)));
+        assert!(rewatch_due(REWATCH_AFTER));
+        assert!(rewatch_due(std::time::Duration::from_secs(600)));
+    }
+
+    /// A machine that answers the relay but never pushes fails to open, over and over. Its retries
+    /// must slow down instead of costing a relay round trip every pass.
+    #[test]
+    fn a_machine_that_keeps_failing_is_retried_on_a_growing_delay() {
+        assert_eq!(backoff(0), std::time::Duration::from_secs(5));
+        assert_eq!(backoff(1), std::time::Duration::from_secs(5));
+        assert_eq!(backoff(4), std::time::Duration::from_secs(20));
+        // Capped, so a machine gone for good is still probed now and then rather than never again.
+        assert_eq!(backoff(1000), REWATCH_MAX_BACKOFF);
+        assert_eq!(backoff(u32::MAX), REWATCH_MAX_BACKOFF);
+    }
+
+    /// The bug this whole change exists for: a peer restarts, the driver's watch on it dies, and
+    /// every later pass *skipped the re-open* because it saw a watch for that device id. A held
+    /// watch that has gone quiet must be replaced, and that decision must not be gated behind the
+    /// failure backoff — the two are independent.
+    #[test]
+    fn a_quiet_watch_is_reopened_even_though_a_watch_is_still_held() {
+        // Fresh watch: leave it alone.
+        assert_eq!(next_action(Some(std::time::Duration::from_secs(1)), None), Action::Keep);
+        // The peer restarted: the watch is still in the list, and it must be replaced.
+        assert_eq!(next_action(Some(REWATCH_AFTER), None), Action::Reopen);
+        assert_eq!(next_action(Some(std::time::Duration::from_secs(3600)), None), Action::Reopen);
+        // Still a re-open even while a stale failure is on the books: holding a quiet watch is not
+        // a reason to wait.
+        assert_eq!(next_action(Some(REWATCH_AFTER), Some((9, std::time::Duration::from_secs(0)))), Action::Reopen);
+    }
+
+    /// Nothing held: open, unless a recent attempt failed and its backoff has not run out — a
+    /// machine listed by the relay but not running `rally serve` must not cost a round trip a pass.
+    #[test]
+    fn an_unwatched_machine_opens_unless_a_recent_failure_says_wait() {
+        assert_eq!(next_action(None, None), Action::Open);
+        assert_eq!(next_action(None, Some((1, std::time::Duration::from_secs(0)))), Action::Wait);
+        // The first backoff is 5 s.
+        assert_eq!(next_action(None, Some((1, std::time::Duration::from_secs(4)))), Action::Wait);
+        assert_eq!(next_action(None, Some((1, std::time::Duration::from_secs(5)))), Action::Open);
     }
 
     #[test]
