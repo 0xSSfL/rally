@@ -361,7 +361,7 @@ async fn text_turns_continue_the_same_process() {
     assert_eq!(
         init["appendSystemPrompt"],
         json!(
-            "<runtime_info>You are running in OpenCode through the Claude Code harness. Mention this only when asked.</runtime_info>\n\n# Agent role (from OpenCode)\nBe brief.\n\nProject rules"
+            "<runtime_info>You are running in Rally through the Claude Code harness. Mention this only when asked.</runtime_info>\n\n# Agent role (from Rally)\nBe brief.\n\nProject rules"
         )
     );
     assert_eq!(init["systemPromptSnapshot"], json!(false));

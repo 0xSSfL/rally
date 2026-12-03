@@ -94,7 +94,7 @@ fn start_mock() -> (u16, Arc<Mutex<Vec<&'static str>>>) {
 
 fn write_config(env: &common::Env, provider_port: u16) {
     std::fs::write(
-        env.path("work/opencode.json"),
+        env.path("work/rally.json"),
         json!({
             "model": "mock/m1",
             "providers": {"mock": {

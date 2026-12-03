@@ -23,10 +23,10 @@ pub fn build(global: &Global) -> anyhow::Result<Runtime> {
 }
 
 /// Bind the HTTP API for the runtime (marks it ready). `rally_backend::start` adopts an inherited
-/// `OPENCODE_PTY_HANDOFF` at boot; the returned engine serves
+/// `RALLY_PTY_HANDOFF` at boot; the returned engine serves
 /// `POST /api/experimental/persistent-pty/handoff` (`Engine::prepare_pty_handoff`), which the
 /// client side of `service stop/restart`/version replacement calls before terminating this process
-/// and then passes to the replacement contender through `OPENCODE_PTY_HANDOFF` (`service.rs`).
+/// and then passes to the replacement contender through `RALLY_PTY_HANDOFF` (`service.rs`).
 pub async fn serve(rt: &Runtime, opts: rally_server::ServerOptions) -> anyhow::Result<(rally_server::RunningServer, std::sync::Arc<rally_backend::Engine>)> {
     rally_backend::start(rt.app.clone(), Some(rt.runner.clone()), opts).await
 }

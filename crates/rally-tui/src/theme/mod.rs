@@ -55,9 +55,9 @@ pub const BUILTIN_V1: &[(&str, &str)] = builtin!(
 );
 
 /// The V2 default theme (`assets/v2/opencode.json`).
-pub const OPENCODE_V2: &str = include_str!("../../../../assets/themes/v2/opencode.json");
+pub const OPENCODE_V2: &str = include_str!("../../../../assets/themes/v2/rally.json");
 
-pub const DEFAULT_THEME: &str = "opencode";
+pub const DEFAULT_THEME: &str = "rally";
 
 /// Terminal palette as reported by OSC 4/10/11 queries.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -650,7 +650,7 @@ mod tests {
     fn paste_chip_text_follows_the_mode() {
         let luminance = |c: Rgba| 0.299 * c.r as f64 + 0.587 * c.g as f64 + 0.114 * c.b as f64;
         let mut m = ThemeManager::new(None, Mode::Dark, None);
-        for name in ["opencode", "tokyonight", "github"] {
+        for name in ["rally", "tokyonight", "github"] {
             for mode in m.modes_of(name) {
                 let doc = m.document(name).unwrap();
                 let t = resolve::resolve_document(&doc, mode).unwrap();

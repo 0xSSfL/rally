@@ -75,8 +75,8 @@ async fn warms_a_session_through_the_runtime() {
         unsafe { std::env::set_var(k, root.join(v)) };
     }
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        std::env::set_var("OPENCODE_TEST_HOME", root.join("home"));
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_TEST_HOME", root.join("home"));
     }
 
     let requests: Requests = Arc::default();
@@ -96,7 +96,7 @@ async fn warms_a_session_through_the_runtime() {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     // A window long enough for a loaded machine to send a ping; the test stops warming itself by deleting the session.
     std::fs::write(
-        project.join("opencode.json"),
+        project.join("rally.json"),
         json!({
             "model": "mock/m1",
             "warming": {"prompt": PROMPT, "interval": "1 second", "duration": "10 minutes"},

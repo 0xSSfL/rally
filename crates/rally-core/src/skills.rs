@@ -12,13 +12,13 @@ use rally_config::sources::{Skill, SkillSource};
 use crate::location::Location;
 use crate::skill_discovery::{McpSkill, mcp_skill_ids};
 
-const OPENCODE_CONTENT: &str = include_str!("../../../assets/skill/opencode.md");
+const RALLY_CONTENT: &str = include_str!("../../../assets/skill/rally.md");
 const REPORT_CONTENT: &str = include_str!("../../../assets/skill/report.md");
 /// `BrowserSkill.info.content` (plugin-browser/src/skill.ts), its operation list included.
 const BROWSER_CONTENT: &str = include_str!("../../../assets/skill/browser.md");
 const BROWSER_DESCRIPTION: &str = "Use the in-app browser: open and read pages, click and fill forms, take screenshots, check console and network logs, and profile performance and memory. Load it before your first browser tool call.";
-pub const OPENCODE_DESCRIPTION: &str = "Use this skill for any question about OpenCode itself, including how OpenCode works, using or configuring it, migrating from V1 to V2, troubleshooting it, developing plugins or integrations, using the OpenCode SDK, clients, server, or API, and contributing to the OpenCode codebase. Also use it for OpenCode agents, commands, skills, tools, permissions, MCP servers, providers, models, themes, keybinds, formatters, the CLI, TUI, desktop app, and web app.";
-const REPORT_DESCRIPTION: &str = "Use when the user wants to report an opencode issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI.";
+pub const RALLY_DESCRIPTION: &str = "Use this skill for any question about rally itself — how it works, configuring it, its CLI, TUI, HTTP API, agents, commands, skills, tools, permissions, MCP servers, providers and models, sessions and storage, plugins, the background service, and the fleet/Connect features — and for contributing to the rally codebase.";
+const REPORT_DESCRIPTION: &str = "Use when the user wants to report a rally issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI.";
 
 fn os_type() -> &'static str {
     match std::env::consts::OS {
@@ -61,7 +61,7 @@ fn report_content(version: &str, channel: &str, plugins: &[String]) -> String {
         String::new(),
         "These values were captured when the built-in report skill was registered. Verify them before publishing.".into(),
         String::new(),
-        format!("- opencode version: {version}"),
+        format!("- rally version: {version}"),
         format!("- install/channel: {channel}"),
         format!(
             "- OS: {} {} ({} {}{})",
@@ -102,7 +102,7 @@ pub fn configured_plugins(location: &Location) -> Vec<String> {
 pub fn builtin_with(version: &str, plugins: &[String]) -> Vec<Skill> {
     let mut out: Vec<Skill> = Vec::new();
     for (id, name, description, path, content) in [
-        ("opencode", "OpenCode", OPENCODE_DESCRIPTION, "skill://opencode/SKILL.md", OPENCODE_CONTENT.to_string()),
+        ("rally", "Rally", RALLY_DESCRIPTION, "skill://rally/SKILL.md", RALLY_CONTENT.to_string()),
         ("report", "Report", REPORT_DESCRIPTION, "skill://report/SKILL.md", report_content(version, rally_util::version::CHANNEL, plugins)),
     ] {
         out.push(Skill { id: id.into(), name: name.into(), description: Some(description.into()), autoinvoke: None, path: PathBuf::from(path), content, files: Vec::new() });

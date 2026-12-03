@@ -48,18 +48,14 @@ pub async fn list(global: &Global) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-/// `resolveConfigPath(dir)`: rally's own `rally.json[c]` come first; `opencode.json[c]` and
-/// `.opencode/` are read-only compatibility fallbacks. Never writes to an opencode file.
+/// `resolveConfigPath(dir)`: rally owns `rally.json[c]` and reads no other tool's config file,
+/// matching [`rally_config::discovery`]. Never writes to a foreign file.
 pub fn resolve_config_path(dir: &Path) -> PathBuf {
     let candidates = [
         dir.join("rally.json"),
         dir.join("rally.jsonc"),
-        dir.join("opencode.json"),
-        dir.join("opencode.jsonc"),
         dir.join(".opencode").join("rally.json"),
         dir.join(".opencode").join("rally.jsonc"),
-        dir.join(".opencode").join("opencode.json"),
-        dir.join(".opencode").join("opencode.jsonc"),
     ];
     candidates.iter().find(|c| c.is_file()).cloned().unwrap_or_else(|| candidates[0].clone())
 }

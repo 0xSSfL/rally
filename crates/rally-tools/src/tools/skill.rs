@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(directory, "skill://review");
         assert_eq!(output, to_model_output(&skill, &["skill://review/references/a.md".into(), "skill://review/references/b.md".into()]));
         assert!(output.contains("Base directory for this skill: skill://review\n"));
-        let builtin = SkillInfo { files: vec![], path: "skill://opencode/SKILL.md".into(), id: "opencode".into(), ..skill };
+        let builtin = SkillInfo { files: vec![], path: "skill://rally/SKILL.md".into(), id: "rally".into(), ..skill };
         assert!(prepare(&builtin).1.ends_with("<skill_files>\n</skill_files>\n</skill_content>"));
     }
 

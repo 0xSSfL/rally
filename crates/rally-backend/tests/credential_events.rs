@@ -124,7 +124,7 @@ async fn credential_creation_announces_at_the_global_config_location_too() {
 async fn account_changes_reload_web_search_only_when_its_list_changes() {
     let h = harness();
     std::fs::write(
-        h.cwd.join("opencode.json"),
+        h.cwd.join("rally.json"),
         json!({ "policies": [{ "action": "integration.use", "resource": "exa#org_1", "effect": "deny" }] }).to_string(),
     )
     .unwrap();

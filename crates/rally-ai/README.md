@@ -1,6 +1,6 @@
 # rally-ai
 
-`rally-ai` is the Rust port of opencode v2's provider-neutral LLM client (`packages/ai`). It also includes the
+`rally-ai` is the Rust port of upstream v2's provider-neutral LLM client (`packages/ai`). It also includes the
 provider, catalog and credential parts of `packages/core`. The spec is `docs/spec/05-ai-providers.md`.
 
 It covers:
@@ -38,7 +38,7 @@ resolved.context_limit(); resolved.output_limit(); resolved.cost(); resolved.cap
 
 // 3. Stream.
 let request = LLMRequest::new(resolved.language_model.clone())
-    .system("You are opencode.")
+    .system("You are rally.")
     .message(Message::user_text("hello"));
 let mut stream = Client::new().stream(request, CancellationToken::new()).await?;   // Err = HTTP/compile failure
 while let Some(event) = stream.next().await {
@@ -285,7 +285,7 @@ every session-facing lookup and lists them only through `available_models_of(typ
   encrypted reasoning by default).
 - Google Interactions failures read their `errors[]` messages and classify by the first coded error.
 
-opencode 2.2.5 changes (`tests/wire_2_2_5.rs`):
+upstream 2.2.5 changes (`tests/wire_2_2_5.rs`):
 - **Reasoning replay** (#60498): unsigned reasoning is never demoted to text. Anthropic Messages sends it as
   `thinking` with `signature: ""` where signatures are not required (now also `qwen*` and `minimax-*` models and the
   MiniMax Messages route; Meta Messages requires them again) and drops it otherwise; Bedrock drops it; Mistral drops
@@ -299,7 +299,7 @@ opencode 2.2.5 changes (`tests/wire_2_2_5.rs`):
 `RALLY_BUN_PATH` are set: every recorded response of the corpus decodes to the same events as upstream's route, and a
 set of requests with the new options compiles to the same URL, body text and headers.
 
-opencode 2.2.6-2.2.7 changes (`tests/wire_2_2_7.rs`):
+upstream 2.2.6-2.2.7 changes (`tests/wire_2_2_7.rs`):
 - **GitHub Copilot on the native routes**: OpenAI Chat parses `delta.reasoning_opaque` (the latest one is kept as
   `reasoningOpaque` reasoning metadata and replayed as `reasoning_opaque`), reads a top-level `usage.reasoning_tokens`
   and counts it into the output when the total says so (Copilot's Gemini); Open Responses items adopt the id already

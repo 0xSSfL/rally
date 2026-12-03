@@ -96,7 +96,7 @@ fn acp_initialize_new_session_prompt_and_eof() {
     let env = common::Env::new();
     let port = mock_provider();
     std::fs::write(
-        env.path("work/opencode.json"),
+        env.path("work/rally.json"),
         json!({"model": "mock/m1", "providers": {"mock": {"name": "Mock", "package": "@opencode/ai/providers/openai-compatible",
             "settings": {"baseURL": format!("http://127.0.0.1:{port}/v1"), "apiKey": "k"},
             "models": {"m1": {"name": "Mock One", "limit": {"context": 100000, "output": 4096}}}}}})
@@ -287,7 +287,7 @@ impl Client {
             "settings": {"baseURL": format!("http://127.0.0.1:{port}/v1"), "apiKey": "k"},
             "models": {"m1": {"name": "Mock One", "limit": {"context": 100000, "output": 4096}}}}}});
         config.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        std::fs::write(env.path("work/opencode.json"), config.to_string()).unwrap();
+        std::fs::write(env.path("work/rally.json"), config.to_string()).unwrap();
         let mut child = env.command(&["acp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let stdin = std::sync::Arc::new(std::sync::Mutex::new(child.stdin.take()));
         let stdout = BufReader::new(child.stdout.take().unwrap());

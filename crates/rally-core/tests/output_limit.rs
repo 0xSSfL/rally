@@ -87,8 +87,8 @@ impl Harness {
             unsafe { std::env::set_var(k, root.join(v)) };
         }
         unsafe {
-            std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-            std::env::set_var("OPENCODE_TEST_HOME", root.join("home"));
+            std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+            std::env::set_var("RALLY_TEST_HOME", root.join("home"));
         }
         let script: Arc<Mutex<VecDeque<Vec<Value>>>> = Arc::default();
         let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
@@ -111,7 +111,7 @@ impl Harness {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
         std::fs::write(
-            project.join("opencode.json"),
+            project.join("rally.json"),
             json!({
                 "model": "mock/m1",
                 "small_model": "mock/m1",

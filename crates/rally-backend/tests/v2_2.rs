@@ -162,12 +162,12 @@ async fn decision_question_names_must_be_unique() {
 /// `generate.test.ts`: refs to unknown models are 404s, refs to another type's model 422s.
 #[tokio::test]
 async fn generate_reports_typed_model_errors() {
-    unsafe { std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
     let root = tempfile::tempdir().unwrap();
     let root_path = rally_util::fs::canonicalize(root.path()).unwrap();
     let g = global(&root_path);
     std::fs::write(
-        g.config.join("opencode.json"),
+        g.config.join("rally.json"),
         json!({ "providers": { "custom": { "name": "Custom", "package": "@ai-sdk/openai-compatible",
             "settings": { "baseURL": "http://127.0.0.1:9/v1", "apiKey": "k" }, "models": { "m": { "name": "M" }, "v": { "name": "V", "type": "video" } } } } })
         .to_string(),

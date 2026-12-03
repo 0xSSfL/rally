@@ -73,8 +73,8 @@ async fn each_drain_is_a_trace_root() {
         unsafe { std::env::set_var(k, root.join(v)) };
     }
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        std::env::set_var("OPENCODE_TEST_HOME", root.join("home"));
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_TEST_HOME", root.join("home"));
     }
 
     let seen = Arc::new(parking_lot::Mutex::new(Vec::<Seen>::new()));
@@ -126,7 +126,7 @@ async fn each_drain_is_a_trace_root() {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
     std::fs::write(
-        project.join("opencode.json"),
+        project.join("rally.json"),
         json!({
             "model": "mock/m1",
             "providers": {"mock": {

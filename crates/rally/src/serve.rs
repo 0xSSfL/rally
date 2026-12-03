@@ -208,10 +208,10 @@ async fn wait_for_signal() {
 }
 
 pub async fn run(global: &Global, opts: Options) -> anyhow::Result<i32> {
-    // `OPENCODE_PTY_HANDOFF` (published by the client that stopped the previous service) is
+    // `RALLY_PTY_HANDOFF` (published by the client that stopped the previous service) is
     // consumed at boot by the backend (`rally_persistent_pty::handoff::take_from_env()`); here it is
     // only validated so an unusable ticket is dropped with upstream's warning.
-    if let Ok(handoff) = std::env::var("OPENCODE_PTY_HANDOFF") {
+    if let Some(handoff) = rally_util::variable::env_var("PTY_HANDOFF") {
         let valid = serde_json::from_str::<serde_json::Value>(&handoff).ok().is_some_and(|v| {
             v.get("directory").is_some_and(|x| x.is_string())
                 && v.get("instanceID").is_some_and(|x| x.is_string())
@@ -219,7 +219,7 @@ pub async fn run(global: &Global, opts: Options) -> anyhow::Result<i32> {
                 && v.get("expiresAt").is_some_and(|x| x.is_number())
         });
         if !valid {
-            unsafe { std::env::remove_var("OPENCODE_PTY_HANDOFF") };
+            rally_persistent_pty::handoff::remove_from_env();
             tracing::warn!("Ignoring invalid PTY restart handoff; persistent terminals will start fresh");
         }
     }
@@ -249,6 +249,9 @@ async fn run_plain(
     let environment = crate::connection::env_password();
     if mode == Mode::Stdio {
         unsafe {
+            std::env::remove_var("RALLY_PASSWORD");
+            std::env::remove_var("RALLY_SERVER_PASSWORD");
+            // The upstream names too: a shell started from this server inherits the environment.
             std::env::remove_var("OPENCODE_PASSWORD");
             std::env::remove_var("OPENCODE_SERVER_PASSWORD");
         }

@@ -158,7 +158,7 @@ fn process(root: &Path, db: rally_storage::Database) -> (Arc<App>, Arc<Engine>, 
 }
 
 async fn harness() -> H {
-    unsafe { std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
     let server = modern::serve_http(Options { events: true, event_pages: Some(vec![types()]), ..Default::default() }).await;
     let tmp = tempfile::tempdir().unwrap();
     let root = rally_util::fs::canonicalize(tmp.path()).unwrap();
@@ -169,7 +169,7 @@ async fn harness() -> H {
         "agent": {"helper": {"mode": "subagent"}},
         "mcp": {"servers": {"ci": {"type": "remote", "url": server.url, "oauth": false}}},
     });
-    std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
+    std::fs::write(dir.join("rally.json"), config.to_string()).unwrap();
     let (app, engine, automations, prompter) = process(&root, rally_storage::Database::memory().unwrap());
     let session = app
         .sessions

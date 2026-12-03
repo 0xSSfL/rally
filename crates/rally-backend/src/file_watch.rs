@@ -77,7 +77,7 @@ fn remove(locations: &mut Locations, key: &str, file: &Path, id: Option<u64>) ->
 }
 
 impl FileWatch {
-    /// Disabled by `OPENCODE_FILEWATCHER_DISABLE` / `OPENCODE_DISABLE_FILEWATCHER`.
+    /// Disabled by `RALLY_FILEWATCHER_DISABLE` / `RALLY_DISABLE_FILEWATCHER`.
     pub fn new(bus: Bus) -> Self {
         Self::with_enabled(bus, !rally_config::discovery::filewatcher_disabled())
     }

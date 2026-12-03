@@ -1443,7 +1443,7 @@ impl App {
         let gap = text_w.saturating_sub(title.len() + 1);
         out.push(row(vec![Seg::new(title, bold(fg(t.text.base))), pad(gap), seg("✕", fg(t.text.muted))], true).on_click(Some(crate::ui::text::Click::Custom("onboarding:dismiss".into()))));
         out.push(row(vec![], false));
-        for note in ["OpenCode includes free models so you can start immediately.", "Connect from 75+ providers to use other models, including Claude, GPT, Gemini etc"] {
+        for note in ["Rally includes free models so you can start immediately.", "Connect from 75+ providers to use other models, including Claude, GPT, Gemini etc"] {
             for l in wrap(&[seg(note, fg(t.text.muted))], text_w, Wrap::Word) {
                 out.push(row(l, false));
             }

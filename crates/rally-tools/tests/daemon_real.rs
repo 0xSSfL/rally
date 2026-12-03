@@ -1,5 +1,5 @@
 //! Shell commands on the real `opencode-pty` daemon, on every platform (ignored by default: needs the binary,
-//! from `OPENCODE_PTY_BIN` or downloaded from npm). A command runs in the daemon with the invocation's environment,
+//! from `RALLY_PTY_BIN` or downloaded from npm). A command runs in the daemon with the invocation's environment,
 //! a stop ends it with the signal the daemon sent, and a second server takes a running command back through the
 //! restart handoff and sees it finish.
 //!
@@ -17,7 +17,7 @@ use rally_tools::shell::daemon::Placement;
 use rally_tools::shell::service::ShellService;
 
 async fn binary() -> String {
-    if let Ok(path) = std::env::var("OPENCODE_PTY_BIN") {
+    if let Some(path) = rally_util::variable::env_var("PTY_BIN") {
         return path;
     }
     let bin = std::env::temp_dir().join("rally-persistent-pty-test-bin");

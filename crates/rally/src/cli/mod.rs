@@ -310,7 +310,7 @@ pub fn emit(root: &Cmd, outcome: &Outcome) -> i32 {
         }
         Outcome::Version => {
             match crate::BUILD {
-                Some(build) => println!("{} (opencode {})", help::version(root.name, build, c), rally_util::version::VERSION),
+                Some(build) => println!("{} (upstream {})", help::version(root.name, build, c), rally_util::version::VERSION),
                 None => println!("{}", help::version(root.name, rally_util::version::VERSION, c)),
             }
             0

@@ -1,6 +1,6 @@
 # rally-server
 
-The opencode v2 HTTP API server, wire-compatible with `assets/openapi.json` (OpenAPI 3.1,
+The upstream v2 HTTP API server, wire-compatible with `assets/openapi.json` (OpenAPI 3.1,
 173 operations, 518 component schemas; v2.3.1's document) so the upstream TypeScript client/SDK/TUI and the Rust
 TUI work unchanged. Behaviour follows `docs/spec/06-http-api.md`.
 
@@ -21,7 +21,7 @@ let server = serve(Arc::new(MyEngine::new()) as Arc<dyn Backend>, ServerOptions 
     password: Some(pw),             // None/empty: unauthenticated mode
     cors: vec![],                   // extra allowed origins (`--cors`)
     version: "2.3.1".into(),        // /api/info version ("unknown" if empty)
-    tmp_dir: "/tmp/opencode".into(),// /api/info paths.tmp
+    tmp_dir: "/tmp/rally".into(),   // /api/info paths.tmp
     cwd: None,                      // default location (process cwd)
     web_ui: None,                   // Some(WebUiSource): SPA on non-API paths (see "Web UI")
     ready: false,                   // start in "starting" state

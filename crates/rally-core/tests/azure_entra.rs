@@ -41,8 +41,8 @@ fn setup() -> Env {
     let home = tempfile::tempdir().unwrap();
     // SAFETY: every test of this binary sets the same values.
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        std::env::set_var("OPENCODE_TEST_HOME", home.path());
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_TEST_HOME", home.path());
         for name in ["AZURE_API_KEY", "AZURE_COGNITIVE_SERVICES_API_KEY"] {
             std::env::remove_var(name);
         }

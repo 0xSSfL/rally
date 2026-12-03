@@ -1,7 +1,7 @@
 # rally-tui
 
-A ratatui 0.29 + crossterm 0.28 terminal UI for the opencode v2 port. It is a client
-of the opencode HTTP API and nothing else: it uses `/api/*` REST calls and the SSE
+A ratatui 0.29 + crossterm 0.28 terminal UI for the upstream v2 port. It is a client
+of the upstream HTTP API and nothing else: it uses `/api/*` REST calls and the SSE
 event stream `GET /api/event`. Spec: `docs/spec/07-tui.md`.
 
 ## Public API
@@ -71,7 +71,7 @@ pub struct MiniOptions {
 }
 ```
 
-`run_mini` is `rally mini`, a port of upstream's `opencode mini` (`packages/tui/src/mini/` plus
+`run_mini` is `rally mini`, a port of upstream's `mini` (`packages/tui/src/mini/` plus
 `packages/cli/src/mini.ts` and `mini-host.ts`). It lives in its own module tree, `src/mini/`, with
 one file per upstream module (`footer`, `prompt`, `panels`, `blocker`, `scrollback`, `split`,
 `transport`, `subagents`, `splash`, `tool`, `structured`, `markdown`, `fuzzysort`, ...), and shares

@@ -48,8 +48,8 @@ async fn a_rate_limited_model_is_remembered_and_skipped_next_turn() {
         unsafe { std::env::set_var(k, root.join(v)) };
     }
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        std::env::set_var("OPENCODE_TEST_HOME", root.join("home"));
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_TEST_HOME", root.join("home"));
     }
 
     let hits = Arc::new(Hits::default());
@@ -87,7 +87,7 @@ async fn a_rate_limited_model_is_remembered_and_skipped_next_turn() {
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
     std::fs::write(
-        project.join("opencode.json"),
+        project.join("rally.json"),
         json!({
             "model": "mock/m1",
             "providers": {"mock": {

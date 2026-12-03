@@ -22,7 +22,7 @@ pub struct CliConfig {
     pub file: PathBuf,
     pub config_dir: PathBuf,
     pub state_dir: PathBuf,
-    /// Decoded `OPENCODE_CLI_CONFIG_CONTENT` (read once at construction).
+    /// Decoded `RALLY_CLI_CONFIG_CONTENT` (read once at construction).
     pub content: Option<Value>,
 }
 
@@ -31,7 +31,7 @@ pub fn path(config_dir: &Path) -> PathBuf {
     config_dir.join("cli.json")
 }
 
-/// Decode inline content (`OPENCODE_CLI_CONFIG_CONTENT`); invalid → `None`.
+/// Decode inline content (`RALLY_CLI_CONFIG_CONTENT`); invalid → `None`.
 pub fn decode_content(text: &str) -> Option<Value> {
     decode(&Value::Object(parse_record(text)?))
 }
@@ -99,9 +99,9 @@ pub fn changes(before: Option<&Value>, after: Option<&Value>, path: &[String]) -
 }
 
 impl CliConfig {
-    /// Construct from the global directories; reads `OPENCODE_CLI_CONFIG_CONTENT` once.
+    /// Construct from the global directories; reads `RALLY_CLI_CONFIG_CONTENT` once.
     pub fn new(config_dir: impl Into<PathBuf>, state_dir: impl Into<PathBuf>) -> CliConfig {
-        let content = std::env::var("OPENCODE_CLI_CONFIG_CONTENT").ok().filter(|s| !s.is_empty());
+        let content = rally_util::variable::env_var("CLI_CONFIG_CONTENT");
         CliConfig::with_content(config_dir, state_dir, content.as_deref())
     }
 

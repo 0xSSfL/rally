@@ -396,7 +396,7 @@ mod tests {
             ("root Composer SVG", "AppIcon.icon/Assets/logo.svg", Some("AppIcon.icon/icon.json")),
             ("app Composer PNG", "app/AppIcon.icon/Assets/logo.png", Some("app/AppIcon.icon/icon.json")),
             ("assets Composer SVG", "assets/AppIcon.icon/Assets/logo.svg", Some("assets/AppIcon.icon/icon.json")),
-            ("direct-child Xcode catalog", "OpenCode/Assets.xcassets/AppIcon.appiconset/icon128.svg", None),
+            ("direct-child Xcode catalog", "Rally/Assets.xcassets/AppIcon.appiconset/icon128.svg", None),
             ("Windows nearest usable size", "resources/windows/icon-96.png", None),
             ("Scrawl oversized flat icon", "site/public/icon.svg", None),
         ];

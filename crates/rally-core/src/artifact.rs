@@ -24,7 +24,7 @@ pub mod tools;
 pub const LOCAL: &str = "local";
 const LOCAL_NAME: &str = "Local";
 const LOCAL_PROMPT: &str =
-    "Artifacts are served as HTML by this OpenCode server. Only people who can reach this server can open them.";
+    "Artifacts are served as HTML by this rally server. Only people who can reach this server can open them.";
 const ITEM_PREFIX: &str = "artifact:item:";
 
 /// The transform domain plugin providers register in.
@@ -891,7 +891,7 @@ mod tests {
         });
         assert_eq!(
             create_description(&providers),
-            "Publish a new artifact to the default artifact provider or a named override.\nDefault provider (local [static]): Artifacts are served as HTML by this OpenCode server. Only people who can reach this server can open them.\nOther active providers (pass provider to override): pages [static, server-code]."
+            "Publish a new artifact to the default artifact provider or a named override.\nDefault provider (local [static]): Artifacts are served as HTML by this rally server. Only people who can reach this server can open them.\nOther active providers (pass provider to override): pages [static, server-code]."
         );
         providers.selection = Some("pages".into());
         assert!(create_description(&providers).contains("Default provider (pages [static, server-code]): Pages prompt."));

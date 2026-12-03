@@ -1809,7 +1809,7 @@ pub struct Experimental {
     /// Deprecated: ignored because Code Mode always runs on the VM.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codemode_vm: Option<bool>,
-    /// Turn every feature flag on regardless of the build channel, like `OPENCODE_FLAGS=all`, except opt-in-only
+    /// Turn every feature flag on regardless of the build channel, like `RALLY_FLAGS=all`, except opt-in-only
     /// flags (see [`crate::flag`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub all_flags: Option<bool>,

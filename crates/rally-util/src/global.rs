@@ -64,7 +64,7 @@ impl Global {
         let state = env_nonempty("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local").join("state")).join(APP);
         let tmp = std::env::temp_dir().join(APP);
         Global {
-            home: std::env::var_os("OPENCODE_TEST_HOME").map(PathBuf::from).unwrap_or(home),
+            home: crate::variable::env_var("TEST_HOME").map(PathBuf::from).unwrap_or(home),
             bin: cache.join("bin"),
             log: data.join("log"),
             repos: data.join("repos"),

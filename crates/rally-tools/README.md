@@ -1,6 +1,6 @@
 # rally-tools
 
-The built-in tools of the opencode v2 Rust port (`packages/core/src/tool/**` upstream), plus
+The built-in tools of the upstream v2 Rust port (`packages/core/src/tool/**` upstream), plus
 the registry that builds a request's tool list. Spec: `docs/spec/04-tools.md`.
 
 Core (`rally-core`) owns sessions, permissions, jobs, MCP and config. It reaches the tools through

@@ -1,6 +1,6 @@
 # rally-codemode
 
-Rust port of opencode's `@opencode/codemode` (upstream `packages/codemode`, plus the model-facing glue from
+Rust port of upstream's `@opencode/codemode` (upstream `packages/codemode`, plus the model-facing glue from
 `packages/core/src/codemode`): a confined, tree-walking interpreter for a JavaScript subset that lets a model script
 host tools from a single `execute` tool call.
 

@@ -1,7 +1,7 @@
 //! Live reload of the TUI config (`ConfigProvider`'s `safeWatch` in `config/index.tsx`): when
 //! `cli.json` changes on disk, its settings apply at once (keybinds, theme, everything read from
-//! the config). Checked about once a second; `OPENCODE_FILEWATCHER_DISABLE` (or
-//! `OPENCODE_DISABLE_FILEWATCHER`) turns it off.
+//! the config). Checked about once a second; `RALLY_FILEWATCHER_DISABLE` (or
+//! `RALLY_DISABLE_FILEWATCHER`) turns it off.
 
 use super::App;
 use crate::config::Config;
@@ -18,7 +18,9 @@ pub struct ConfigWatch {
 }
 
 fn disabled() -> bool {
-    let v = std::env::var("OPENCODE_FILEWATCHER_DISABLE").or_else(|_| std::env::var("OPENCODE_DISABLE_FILEWATCHER")).unwrap_or_default();
+    let v = rally_util::variable::env_var("FILEWATCHER_DISABLE")
+        .or_else(|| rally_util::variable::env_var("DISABLE_FILEWATCHER"))
+        .unwrap_or_default();
     v == "1" || v.eq_ignore_ascii_case("true")
 }
 

@@ -19,7 +19,7 @@ everything else:
   `~/.local/share/rally/`, `~/.local/state/rally/`, `~/.cache/rally/`
   (`crates/rally-util/src/global.rs`, `APP = "rally"`).
 - rally **never** opens, migrates or writes another tool's data: not
-  opencode's database, not `~/.config/opencode/`, not `~/.local/share/opencode/`.
+  upstream's database, not `~/.config/opencode/`, not `~/.local/share/opencode/`.
   If a feature needs another tool's history, it is an explicit, opt-in,
   read-only import — never a shared file.
 - Reading another tool's *config* to seed providers is likewise opt-in and
@@ -36,10 +36,14 @@ the version line and HTTP headers. They are compatibility surfaces, not a
 licence to touch upstream's storage. rally's own database is `rally.db`, in
 rally's own data directory.
 
+Those surfaces are code, not copy. Apart from them, rally's own documentation
+and user-facing text say **upstream** for the tool rally is compatible with and
+**rally** for itself — never another tool's brand.
+
 ## Rule: the product shape
 
 rally is its own agent over many providers, and every one of these must keep
-working: opencode / opencode-go (Zen, including the free models), the opencode
+working: opencode / opencode-go (Zen, including the free models), the OpenCode
 console sign-in, ChatGPT/Codex, Claude, models.dev's long tail, local runtimes,
 and user-declared OpenAI-compatible endpoints. The user switches models per
 session, and one model can dispatch another provider's model as a subagent.
@@ -124,7 +128,7 @@ One tree, one cache, no environment variable.
 Keep `TMPDIR` **outside** your home directory. Config discovery walks up from
 the project directory to the filesystem root, so a temp directory under `$HOME`
 makes your real `~/.opencode` a discovered ancestor and breaks the tests that
-assert on the discovered set (and would mean touching real opencode data).
+assert on the discovered set (and would mean touching real upstream data).
 
 Tests run the binary with an isolated `HOME`, `XDG_*` and a plain system
 `SHELL` (`crates/rally/tests/common/mod.rs`), so a `SHELL` that resolves its

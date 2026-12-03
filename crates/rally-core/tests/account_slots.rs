@@ -93,7 +93,7 @@ async fn no_credential_ever_has_more_than_five_requests_in_flight() {
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
     std::fs::write(
-        project.join("opencode.json"),
+        project.join("rally.json"),
         json!({
             "model": "hms/m1",
             "providers": {"hms": {

@@ -44,10 +44,11 @@ impl Standalone {
         let mut cmd = std::process::Command::new(&exe);
         cmd.args(["serve", "--stdio", "--port", "0"])
             .current_dir(global_cwd)
-            .env("OPENCODE_PASSWORD", &password)
+            // Internal: handed to rally's own `serve` child, read through the same helper.
+            .env("RALLY_PASSWORD", &password)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if std::env::var("OPENCODE_PRINT_LOGS").as_deref() == Ok("1") { Stdio::inherit() } else { Stdio::null() });
+            .stderr(if rally_util::variable::env_var("PRINT_LOGS").as_deref() == Some("1") { Stdio::inherit() } else { Stdio::null() });
         let mut child = cmd.spawn()?;
         let label: Vec<u16> = format!("child {} running: {exe} serve --stdio --port 0", child.id()).encode_utf16().take(200).collect();
         let label = String::from_utf16_lossy(&label);
@@ -147,12 +148,13 @@ pub fn startup_dir() -> std::path::PathBuf {
 
 /// `Env.password`
 pub fn env_password() -> Option<String> {
-    std::env::var("OPENCODE_PASSWORD").ok().or_else(|| std::env::var("OPENCODE_SERVER_PASSWORD").ok())
+    rally_util::variable::env_var("PASSWORD").or_else(|| rally_util::variable::env_var("SERVER_PASSWORD"))
 }
 
 /// `Env.session()`: the process environment minus the server passwords.
 pub fn session_env() -> indexmap::IndexMap<String, String> {
-    std::env::vars().filter(|(k, _)| k != "OPENCODE_PASSWORD" && k != "OPENCODE_SERVER_PASSWORD").collect()
+    let passwords = ["RALLY_PASSWORD", "RALLY_SERVER_PASSWORD", "OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"];
+    std::env::vars().filter(|(k, _)| !passwords.contains(&k.as_str())).collect()
 }
 
 pub async fn resolve(global: &Global, args: Args<'_>) -> anyhow::Result<Resolved> {
@@ -169,7 +171,7 @@ pub async fn resolve(global: &Global, args: Args<'_>) -> anyhow::Result<Resolved
         let info = client.call("server.info", Req::new().timeout(Duration::from_secs(5))).await.map_err(|e| {
             if e.tag() == Some("UnauthorizedError") {
                 if endpoint.password.is_none() {
-                    anyhow::anyhow!("Server at {} requires a password; set OPENCODE_PASSWORD", endpoint.url)
+                    anyhow::anyhow!("Server at {} requires a password; set RALLY_PASSWORD", endpoint.url)
                 } else {
                     anyhow::anyhow!("Server at {} rejected the password", endpoint.url)
                 }

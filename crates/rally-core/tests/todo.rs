@@ -13,9 +13,9 @@ async fn todowrite_is_absent_unless_experimental_todo_is_enabled() {
         unsafe { std::env::set_var(k, root.path().join(v)) };
     }
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        std::env::set_var("OPENCODE_DISABLE_FILEWATCHER", "1");
-        std::env::set_var("OPENCODE_TEST_HOME", root.path().join("home"));
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_DISABLE_FILEWATCHER", "1");
+        std::env::set_var("RALLY_TEST_HOME", root.path().join("home"));
     }
     let global = rally_util::Global::acquire().unwrap();
     let db = rally_storage::Database::open(&global.database("latest"), &global.data).unwrap();
@@ -42,7 +42,7 @@ async fn todowrite_is_absent_unless_experimental_todo_is_enabled() {
         if let Some(experimental) = experimental {
             config["experimental"] = experimental;
         }
-        std::fs::write(project.join("opencode.json"), config.to_string()).unwrap();
+        std::fs::write(project.join("rally.json"), config.to_string()).unwrap();
         let location = engine.location(&project.display().to_string()).await.unwrap();
         let mcp = engine.mcp(&location).await;
         let registry = engine.base_registry(&location, &mcp).await;

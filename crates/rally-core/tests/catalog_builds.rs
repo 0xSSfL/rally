@@ -27,9 +27,9 @@ async fn catalog_is_built_once_per_location_without_copilot() {
     let home = tempfile::tempdir().unwrap();
     // SAFETY: this test binary runs only this test.
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        std::env::set_var("OPENCODE_TEST_HOME", home.path());
-        for name in ["GITHUB_TOKEN", "OPENCODE_API_KEY"] {
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_TEST_HOME", home.path());
+        for name in ["GITHUB_TOKEN", "RALLY_API_KEY", "OPENCODE_API_KEY"] {
             std::env::remove_var(name);
         }
     }

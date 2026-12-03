@@ -1,19 +1,20 @@
 # rally
 
-**rally is a fast terminal AI coding agent written in Rust.** It is a rewrite of
-[opencode](https://github.com/anomalyco/opencode) v2's CLI, TUI, HTTP API and agent loop, and it starts faster and
-uses far less memory.
+**rally is a fast terminal AI coding agent written in Rust**, with its own CLI, TUI, HTTP API and agent
+loop, and it starts faster and uses far less memory than the reference implementation it is measured
+against.
 
 - **Its own identity:** the binary is `rally`, the logo is rally's block logo, and config/data live under the XDG
   `rally` folders (`~/.config/rally/`, `~/.local/share/rally/`, ...). Providers and models live in
-  `~/.config/rally/rally.json`; `opencode.json[c]` is only a read-only fallback. Other upstream-compatible surfaces
-  such as `.opencode/`, `OPENCODE_*` variables, HTTP headers and plugin package names are kept on purpose.
-- **Up to date:** it tracks opencode **2.3.1** (tag `v2.3.1`, commit `c769de8`) and is compared against it side by
+  `~/.config/rally/rally.json`; an upstream-format config is accepted as a read-only fallback. A few
+  upstream-compatible surfaces (project config directory, environment variables, HTTP headers, plugin package
+  names) are kept on purpose so existing configs and scripts keep working.
+- **Up to date:** it tracks upstream **2.3.1** (tag `v2.3.1`, commit `c769de8`) and is compared against it side by
   side ([how](docs/COMPATIBILITY.md#how-it-is-compared)).
 - **One self-contained binary:** TUI, server and web UI. It upgrades itself from its own releases with `rally upgrade`.
 
 > [!NOTE]
-> Because rally uses its own data folder, it does not migrate or modify an installed opencode's sessions or
+> Because rally uses its own data folder, it does not migrate or modify another agent's sessions or
 > credentials. To keep test data isolated, use the [sandbox](docs/USAGE.md#try-it-safely).
 
 ## Install
@@ -103,11 +104,11 @@ them (the account key that decides whether two machines see each other), the
 
 ## Speed and size
 
-Linux x86_64, the official opencode 2.2.7 release binary and an rally release build (mimalloc and whole-program
+Linux x86_64, the official upstream 2.2.7 release binary and an rally release build (mimalloc and whole-program
 optimisation, after v0.3.4), the same mock model and isolated folders; medians of 9 runs (5 server starts), measured
 2026-11-17:
 
-| Measure | opencode 2.2.7 | rally |
+| Measure | upstream 2.2.7 | rally |
 |---|---:|---:|
 | `run` with one tool call | 1.92 s | **0.73 s** |
 | Server ready after start | 284 ms | **50 ms** |
@@ -124,7 +125,7 @@ optimisation, after v0.3.4), the same mock model and isolated folders; medians o
 | ⛔ **Not yet** | TUI plugins, speech and video models, image previews in the terminal, a few other experimental features |
 | ✨ **Different on purpose** | A working status line in the TUI, `rally upgrade` from rally's own releases, `rally --version` shows rally's own version |
 
-274 of 280 side-by-side scenarios produce identical output against opencode 2.3.1; the other six differ only by
+274 of 280 side-by-side scenarios produce identical output against upstream 2.3.1; the other six differ only by
 the renames, the test build's file name, two upstream timing races and the order of instantly failing tool calls. Details: **[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)**.
 
 CI runs the whole test suite on macOS, Windows and Linux ARM on every push to main; the side-by-side comparison with

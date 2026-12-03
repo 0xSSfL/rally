@@ -1,7 +1,7 @@
 //! The models.dev background refresh (upstream `ModelsDev.layer` and the models.dev plugin): a
 //! refreshed catalog publishes `models-dev.refreshed` server-wide, every loaded location reloads its
 //! integrations and providers, and the next catalog read is rebuilt from the new data. The catalog
-//! comes from a local server (`OPENCODE_MODELS_URL`), never from models.dev.
+//! comes from a local server (`RALLY_MODELS_URL`), never from models.dev.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,8 +42,8 @@ async fn refresh_publishes_globally_and_rebuilds_catalogs() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     // SAFETY: this test binary has a single test, set up before any thread reads the environment.
     unsafe {
-        std::env::remove_var("OPENCODE_DISABLE_MODELS_FETCH");
-        std::env::set_var("OPENCODE_MODELS_URL", &url);
+        std::env::remove_var("RALLY_DISABLE_MODELS_FETCH");
+        std::env::set_var("RALLY_MODELS_URL", &url);
     }
 
     let root = tempfile::tempdir().unwrap();

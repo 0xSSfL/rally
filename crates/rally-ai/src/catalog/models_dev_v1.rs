@@ -1,5 +1,5 @@
-//! models.dev v1 catalogs (`/api.json`), still accepted from `OPENCODE_MODELS_PATH` and custom
-//! `OPENCODE_MODELS_URL` mirrors (`packages/core/src/models-dev/v1.ts`). They are converted to the v2
+//! models.dev v1 catalogs (`/api.json`), still accepted from `RALLY_MODELS_PATH` and custom
+//! `RALLY_MODELS_URL` mirrors (`packages/core/src/models-dev/v1.ts`). They are converted to the v2
 //! shape, then decoded like any v2 catalog. v1 can't say everything v2 does (one API per model, broad
 //! modality kinds), so a converted catalog behaves as v1 did.
 

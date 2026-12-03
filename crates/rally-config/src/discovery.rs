@@ -5,15 +5,13 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
-/// Config file names, primary first. Rally owns `rally.json`; the upstream `opencode.json` /
-/// `opencode.jsonc` names are kept as read-only compatibility fallbacks so existing
-/// upstream-format configs can still be loaded. Rally never writes to those fallback files.
-pub const NAMES: [&str; 4] = ["rally.json", "rally.jsonc", "opencode.json", "opencode.jsonc"];
+/// Config file names, primary first. Rally owns `rally.json` and reads no other tool's config
+/// file: the upstream `opencode.json` / `opencode.jsonc` names are deliberately not discovered.
+pub const NAMES: [&str; 2] = ["rally.json", "rally.jsonc"];
 
-/// Document load order: lowest priority first (the folds let the last document win). This is
-/// the reverse of [`NAMES`] within each family so a rally file always outranks an opencode one,
-/// while `.jsonc` still outranks `.json` as upstream does.
-pub const LOAD_ORDER: [&str; 4] = ["opencode.json", "opencode.jsonc", "rally.json", "rally.jsonc"];
+/// Document load order: lowest priority first (the folds let the last document win). The reverse
+/// of [`NAMES`] within the family, so `.jsonc` outranks `.json` as upstream does.
+pub const LOAD_ORDER: [&str; 2] = ["rally.json", "rally.jsonc"];
 
 /// The one config file rally writes to. Never write to the opencode compatibility fallbacks.
 pub const WRITE_NAME: &str = "rally.json";
@@ -42,9 +40,9 @@ pub struct Options {
     pub system: System,
     /// `Some(false)` skips `~/.claude` and project `.claude` dirs.
     pub claude: Option<bool>,
-    /// Explicit config file (`OPENCODE_CONFIG`), resolved against the process cwd.
+    /// Explicit config file (`RALLY_CONFIG`), resolved against the process cwd.
     pub file: Option<String>,
-    /// Inline JSONC (`OPENCODE_CONFIG_CONTENT`).
+    /// Inline JSONC (`RALLY_CONFIG_CONTENT`).
     pub content: Option<String>,
 }
 
@@ -55,32 +53,32 @@ fn truthy(v: Option<String>) -> bool {
 impl Options {
     /// Server-process wiring from the environment (`server-process.ts:121-130`).
     pub fn from_env() -> Options {
-        let project_disable = std::env::var("OPENCODE_CONFIG_PROJECT_DISABLE")
-            .ok()
-            .or_else(|| std::env::var("OPENCODE_DISABLE_PROJECT_CONFIG").ok());
+        let project_disable = rally_util::variable::env_var("CONFIG_PROJECT_DISABLE")
+            .or_else(|| rally_util::variable::env_var("DISABLE_PROJECT_CONFIG"));
         Options {
             project: Some(!truthy(project_disable)),
             global: None,
             system: System::Platform,
             // .claude is only read for skills, so both flags gate the same roots.
             claude: Some(!claude_disabled()),
-            file: std::env::var("OPENCODE_CONFIG").ok(),
-            content: std::env::var("OPENCODE_CONFIG_CONTENT").ok(),
+            file: rally_util::variable::env_var("CONFIG"),
+            content: rally_util::variable::env_var("CONFIG_CONTENT"),
         }
     }
 }
 
 /// `instructions.claude` (`server-process.ts`, 2.3.1 #64474/#64533): CLAUDE.md stands in where no AGENTS.md exists,
-/// and `~/.claude/CLAUDE.md` for a missing global AGENTS.md, unless `OPENCODE_DISABLE_CLAUDE_CODE` or
-/// `OPENCODE_DISABLE_CLAUDE_CODE_PROMPT` is truthy.
+/// and `~/.claude/CLAUDE.md` for a missing global AGENTS.md, unless `RALLY_DISABLE_CLAUDE_CODE` or
+/// `RALLY_DISABLE_CLAUDE_CODE_PROMPT` is truthy.
 pub fn instructions_claude() -> bool {
-    !(truthy(std::env::var("OPENCODE_DISABLE_CLAUDE_CODE").ok()) || truthy(std::env::var("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT").ok()))
+    !(truthy(rally_util::variable::env_var("DISABLE_CLAUDE_CODE"))
+        || truthy(rally_util::variable::env_var("DISABLE_CLAUDE_CODE_PROMPT")))
 }
 
-/// `OPENCODE_DISABLE_CLAUDE_CODE` or `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS` truthy.
+/// `RALLY_DISABLE_CLAUDE_CODE` or `RALLY_DISABLE_CLAUDE_CODE_SKILLS` truthy.
 pub fn claude_disabled() -> bool {
-    truthy(std::env::var("OPENCODE_DISABLE_CLAUDE_CODE").ok())
-        || truthy(std::env::var("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS").ok())
+    truthy(rally_util::variable::env_var("DISABLE_CLAUDE_CODE"))
+        || truthy(rally_util::variable::env_var("DISABLE_CLAUDE_CODE_SKILLS"))
 }
 
 /// Platform system configuration directory (`/Library/Application Support/opencode`,
@@ -125,12 +123,11 @@ pub fn strip_preference_metadata(json: &str) -> String {
     }
 }
 
-/// `OPENCODE_FILEWATCHER_DISABLE` / `OPENCODE_DISABLE_FILEWATCHER` truthy → watcher disabled.
+/// `RALLY_FILEWATCHER_DISABLE` / `RALLY_DISABLE_FILEWATCHER` truthy → watcher disabled.
 pub fn filewatcher_disabled() -> bool {
     truthy(
-        std::env::var("OPENCODE_FILEWATCHER_DISABLE")
-            .ok()
-            .or_else(|| std::env::var("OPENCODE_DISABLE_FILEWATCHER").ok()),
+        rally_util::variable::env_var("FILEWATCHER_DISABLE")
+            .or_else(|| rally_util::variable::env_var("DISABLE_FILEWATCHER")),
     )
 }
 
@@ -231,7 +228,7 @@ fn dedupe(items: Vec<PathBuf>) -> Vec<PathBuf> {
 ///
 /// * `global_config` — global config dir `G` (rally's own; `OPENCODE_CONFIG_DIR` is ignored, see
 ///   `rally_util::Global`);
-/// * `home` — `Global.home` (honors `OPENCODE_TEST_HOME`);
+/// * `home` — `Global.home` (honors `RALLY_TEST_HOME`);
 /// * `directory` — the location's working directory `D`.
 pub fn discover(global_config: &Path, home: &Path, directory: &Path, options: &Options) -> Sources {
     let system = match &options.system {

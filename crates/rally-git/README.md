@@ -1,6 +1,6 @@
 # rally-git
 
-Git operations for the opencode Rust port. A port of upstream `packages/core/src/git.ts`,
+Git operations for the upstream Rust port. A port of upstream `packages/core/src/git.ts`,
 `snapshot.ts`, `repository.ts`, `repository-cache.ts`, `file-retention.ts`, the git strategy of
 `worktree.ts` (`worktree/{git,directory}.ts`, `util/slug.ts`), `vcs/patch.ts`, the git VCS
 provider `plugin/vcs/git.ts` (with the provider-independent parts of `vcs.ts`), and the Mercurial
@@ -79,7 +79,7 @@ snapshots.pack().await                             // capture also runs this in 
 snapshots.configure(enabled)                       // State editor `configure`
 ```
 
-`data` is `Global.data` (`<XDG_DATA_HOME>/opencode`). The store lives at
+`data` is `Global.data` (`<XDG_DATA_HOME>/rally`). The store lives at
 `<data>/snapshot/<projectID>/<sha1(realpath(worktree))>`. The store repository is discovered and
 created lazily, once, in its own task. Its result is cached, including failure, so a cancelled
 caller cannot poison it.

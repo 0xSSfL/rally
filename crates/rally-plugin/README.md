@@ -1,6 +1,6 @@
 # rally-plugin: server plugins and the AI SDK bridge in a Bun sidecar
 
-Runs upstream opencode v2 **server plugins**, written against the public `@opencode/plugin` API in
+Runs upstream v2 **server plugins**, written against the public `@opencode/plugin` API in
 Promise or Effect style, unchanged (phase 1). They run in a Bun sidecar that rally starts only when a
 location's config needs a package or local plugin. The sidecar talks JSON-RPC to the Rust server
 over stdio.
@@ -499,7 +499,7 @@ Plugin hooks see `{model, package, options, sdk?}` / `{model, sdk, options, lang
   npm through `opencode.provider.dynamic` like any other AI SDK package.
 - SDK creation options are `{name, ...nativeSettings(settings), headers, body}` and per-request provider options
   are `nativeSettings(settings)` minus `accessToken`, `apiKey`, `authToken`, `baseURL` and `fetch` (2.2), where
-  `nativeSettings` drops the settings OpenCode reads itself (`timeout`, `headerTimeout`, `chunkTimeout`,
+  `nativeSettings` drops the settings upstream reads itself (`timeout`, `headerTimeout`, `chunkTimeout`,
   `compaction`, `cache`, `transport`, `encoding`).
 - npm install failures read `Failed to install <spec>: <bun output>` in the initialization detail
   (upstream: the npm/arborist error message).

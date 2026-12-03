@@ -1,5 +1,5 @@
 //! End-to-end test against the real `opencode-pty` daemon (ignored by default: needs the
-//! binary, downloaded from npm unless `OPENCODE_PTY_BIN` is set).
+//! binary, downloaded from npm unless `RALLY_PTY_BIN` is set).
 //!
 //! Run: `cargo test -p rally-persistent-pty --test real_daemon -- --ignored --nocapture`
 
@@ -22,7 +22,7 @@ fn global(root: &std::path::Path) -> rally_util::Global {
 }
 
 async fn binary(root: &std::path::Path) -> String {
-    if let Ok(path) = std::env::var("OPENCODE_PTY_BIN") {
+    if let Some(path) = rally_util::variable::env_var("PTY_BIN") {
         return path;
     }
     // Share one download across runs.

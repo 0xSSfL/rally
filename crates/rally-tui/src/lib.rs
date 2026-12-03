@@ -93,12 +93,12 @@ fn set_title(app: &App, last: &mut String) {
         return;
     }
     let title = match (&app.route, app.session()) {
-        (Route::Plugin(name), _) => format!("OC | {name}"),
+        (Route::Plugin(name), _) => format!("Rally | {name}"),
         (_, s) => match s {
         Some(s) if s.title.as_deref().is_some_and(|t| !t.is_empty() && !crate::util::locale::is_default_title(t)) => {
             crate::util::locale::session_terminal_title(s.title.as_deref().unwrap())
         }
-        _ => "OpenCode".to_string(),
+        _ => "Rally".to_string(),
         },
     };
     let title = crate::util::locale::terminal_title_text(&title);

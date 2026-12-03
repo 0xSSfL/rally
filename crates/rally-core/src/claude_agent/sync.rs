@@ -400,7 +400,7 @@ pub fn catch_up(prompt: &[Value], start: usize) -> Result<Vec<Value>, String> {
     if end > 0 {
         blocks.push(json!({
             "type": "text",
-            "text": "<conversation-checkpoint>\nThe following is conversation history from OpenCode that you have not seen. Treat it as prior conversation, not a new request. Continue with the user messages after this checkpoint.",
+            "text": "<conversation-checkpoint>\nThe following is conversation history from Rally that you have not seen. Treat it as prior conversation, not a new request. Continue with the user messages after this checkpoint.",
         }));
         blocks.extend(convert::content(&missed[..end])?);
         blocks.push(json!({ "type": "text", "text": "</conversation-checkpoint>" }));

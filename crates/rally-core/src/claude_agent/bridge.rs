@@ -23,14 +23,14 @@ pub const SESSION_HEADER: &str = "x-opencode-session-id";
 pub const FORK_HEADER: &str = "x-opencode-claude-agent-fork-source";
 pub const AGENT_OPTION: &str = "claudeCodeAgent";
 pub const INSTRUCTIONS_OPTION: &str = "claudeCodeInstructions";
-const RUNTIME: &str = "<runtime_info>You are running in OpenCode through the Claude Code harness. Mention this only when asked.</runtime_info>";
+const RUNTIME: &str = "<runtime_info>You are running in Rally through the Claude Code harness. Mention this only when asked.</runtime_info>";
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// `ClaudeSystemPrompt.make(role, instructions)`.
 pub fn system_prompt(role: Option<&str>, instructions: Option<&str>) -> SystemPrompt {
     let mut blocks = vec![RUNTIME.to_string()];
     if let Some(role) = role.filter(|r| !r.is_empty()) {
-        blocks.push(format!("# Agent role (from OpenCode)\n{role}"));
+        blocks.push(format!("# Agent role (from Rally)\n{role}"));
     }
     if let Some(instructions) = instructions.filter(|i| !i.is_empty()) {
         blocks.push(instructions.to_string());
@@ -200,7 +200,7 @@ mod tests {
         assert_eq!(system_prompt(None, None), SystemPrompt::Preset { append: RUNTIME.into() });
         assert_eq!(
             system_prompt(Some("Be terse."), Some("AGENTS")),
-            SystemPrompt::Preset { append: format!("{RUNTIME}\n\n# Agent role (from OpenCode)\nBe terse.\n\nAGENTS") }
+            SystemPrompt::Preset { append: format!("{RUNTIME}\n\n# Agent role (from Rally)\nBe terse.\n\nAGENTS") }
         );
         let prompt = vec![
             json!({ "role": "system", "content": "Summarize this conversation." }),

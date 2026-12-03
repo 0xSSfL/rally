@@ -20,8 +20,8 @@ impl CallbackPageOptions {
 
 pub fn success(options: &CallbackPageOptions) -> String {
     let message = match &options.provider {
-        Some(provider) => format!("OpenCode is now connected to {}.", escape_html(provider)),
-        None => "OpenCode is now authorized.".to_string(),
+        Some(provider) => format!("Rally is now connected to {}.", escape_html(provider)),
+        None => "Rally is now authorized.".to_string(),
     };
     render_document(
         "Authorization successful",
@@ -32,8 +32,8 @@ pub fn success(options: &CallbackPageOptions) -> String {
 
 pub fn error(detail: &str, options: &CallbackPageOptions) -> String {
     let message = match &options.provider {
-        Some(provider) => format!("OpenCode couldn't finish connecting to {}.", escape_html(provider)),
-        None => "OpenCode couldn't complete authorization.".to_string(),
+        Some(provider) => format!("Rally couldn't finish connecting to {}.", escape_html(provider)),
+        None => "Rally couldn't complete authorization.".to_string(),
     };
     render_document(
         "Authorization failed",
@@ -42,7 +42,7 @@ pub fn error(detail: &str, options: &CallbackPageOptions) -> String {
             "Authorization failed",
             &message,
             Some(detail),
-            "Close this window and try again from OpenCode.",
+            "Close this window and try again from Rally.",
         ),
         None,
     )
@@ -73,7 +73,7 @@ fn render_card(status: &str, headline: &str, message: &str, detail: Option<&str>
 fn render_document(title: &str, body: &str, script: Option<&str>) -> String {
     let script = script.map(|s| format!("\n    <script>{s}</script>")).unwrap_or_default();
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"utf-8\" />\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"robots\" content=\"noindex\" />\n    <title>{title} · OpenCode</title>\n    <style>{styles}</style>\n  </head>\n  <body>\n    {body}{script}\n  </body>\n</html>",
+        "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"utf-8\" />\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"robots\" content=\"noindex\" />\n    <title>{title} · Rally</title>\n    <style>{styles}</style>\n  </head>\n  <body>\n    {body}{script}\n  </body>\n</html>",
         title = escape_html(title),
         styles = styles(),
     )
@@ -133,6 +133,7 @@ fn styles() -> String {
 
   * {{ box-sizing: border-box; }}
   html, body {{ margin: 0; height: 100%; }}
+  .wordmark {{ display: inline-block; font: 600 24px/1 var(--rally-font-sans); letter-spacing: -0.02em; color: var(--rally-icon-base, currentColor); }}
   body {{
     min-height: 100vh;
     display: grid;
@@ -192,24 +193,7 @@ fn styles() -> String {
     )
 }
 
-const WORDMARK: &str = r#"<svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 234 42" fill="none" aria-label="OpenCode" role="img">
-        <path d="M18 30H6V18H18V30Z" fill="var(--rally-icon-weak)" />
-        <path d="M18 12H6V30H18V12ZM24 36H0V6H24V36Z" fill="var(--rally-icon-base)" />
-        <path d="M48 30H36V18H48V30Z" fill="var(--rally-icon-weak)" />
-        <path d="M36 30H48V12H36V30ZM54 36H36V42H30V6H54V36Z" fill="var(--rally-icon-base)" />
-        <path d="M84 24V30H66V24H84Z" fill="var(--rally-icon-weak)" />
-        <path d="M84 24H66V30H84V36H60V6H84V24ZM66 18H78V12H66V18Z" fill="var(--rally-icon-base)" />
-        <path d="M108 36H96V18H108V36Z" fill="var(--rally-icon-weak)" />
-        <path d="M108 12H96V36H90V6H108V12ZM114 36H108V12H114V36Z" fill="var(--rally-icon-base)" />
-        <path d="M144 30H126V18H144V30Z" fill="var(--rally-icon-weak)" />
-        <path d="M144 12H126V30H144V36H120V6H144V12Z" fill="var(--rally-icon-strong)" />
-        <path d="M168 30H156V18H168V30Z" fill="var(--rally-icon-weak)" />
-        <path d="M168 12H156V30H168V12ZM174 36H150V6H174V36Z" fill="var(--rally-icon-strong)" />
-        <path d="M198 30H186V18H198V30Z" fill="var(--rally-icon-weak)" />
-        <path d="M198 12H186V30H198V12ZM204 36H180V6H198V0H204V36Z" fill="var(--rally-icon-strong)" />
-        <path d="M234 24V30H216V24H234Z" fill="var(--rally-icon-weak)" />
-        <path d="M216 12V18H228V12H216ZM234 24H216V30H234V36H210V6H234V24Z" fill="var(--rally-icon-strong)" />
-      </svg>"#;
+const WORDMARK: &str = r##"<span class="wordmark" role="img" aria-label="Rally">Rally</span>"##;
 
 const ICON_CHECK: &str = r#"<svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="m8.5 12.5 2.4 2.4 4.6-5.4" /></svg>"#;
 
@@ -225,8 +209,8 @@ mod tests {
     fn success_page() {
         let html = success(&CallbackPageOptions::provider("My <Server>"));
         assert!(html.starts_with("<!doctype html>\n<html lang=\"en\">"));
-        assert!(html.contains("<title>Authorization successful · OpenCode</title>"));
-        assert!(html.contains("OpenCode is now connected to My &lt;Server&gt;."));
+        assert!(html.contains("<title>Authorization successful · Rally</title>"));
+        assert!(html.contains("Rally is now connected to My &lt;Server&gt;."));
         assert!(html.contains("You can close this window."));
         assert!(html.contains("<pre class=\"detail\" id=\"rally-detail\" hidden></pre>"));
         assert!(html.ends_with("<script>setTimeout(function(){try{window.close()}catch(e){}},2500)</script>\n  </body>\n</html>"));
@@ -235,11 +219,11 @@ mod tests {
     #[test]
     fn error_page() {
         let html = error("OAuth state mismatch", &CallbackPageOptions::provider("srv"));
-        assert!(html.contains("<title>Authorization failed · OpenCode</title>"));
-        assert!(html.contains("OpenCode couldn&#39;t finish connecting to srv.") == false);
-        assert!(html.contains("OpenCode couldn't finish connecting to srv."));
+        assert!(html.contains("<title>Authorization failed · Rally</title>"));
+        assert!(html.contains("Rally couldn&#39;t finish connecting to srv.") == false);
+        assert!(html.contains("Rally couldn't finish connecting to srv."));
         assert!(html.contains("<pre class=\"detail\" id=\"rally-detail\">OAuth state mismatch</pre>"));
-        assert!(html.contains("Close this window and try again from OpenCode."));
+        assert!(html.contains("Close this window and try again from Rally."));
         assert!(!html.contains("<script>"));
         assert!(html.contains("<style>\n  :root { color-scheme: light dark;\n    --rally-bg: #f8f8f8;"));
     }

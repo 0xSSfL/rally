@@ -33,11 +33,9 @@ impl RealIo {
     }
 }
 
-/// `process.env.OPENCODE_CLAUDE_PATH || which("claude") || undefined`.
+/// `process.env.RALLY_CLAUDE_PATH || which("claude") || undefined`.
 pub fn which() -> Option<String> {
-    if let Ok(path) = std::env::var("OPENCODE_CLAUDE_PATH")
-        && !path.is_empty()
-    {
+    if let Some(path) = rally_util::variable::env_var("CLAUDE_PATH") {
         return Some(path);
     }
     which::which("claude").ok().map(|p| p.to_string_lossy().into_owned())

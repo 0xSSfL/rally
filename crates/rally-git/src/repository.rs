@@ -195,7 +195,7 @@ fn host_like(input: &str) -> bool {
 }
 
 fn github_remote(pathname: &str) -> String {
-    let base = std::env::var("OPENCODE_REPO_CLONE_GITHUB_BASE_URL").ok().filter(|v| !v.is_empty());
+    let base = rally_util::variable::env_var("REPO_CLONE_GITHUB_BASE_URL");
     let Some(base) = base else { return format!("https://github.com/{pathname}.git") };
     let base = if base.ends_with('/') { base } else { format!("{base}/") };
     url::Url::parse(&base)

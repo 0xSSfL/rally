@@ -779,8 +779,8 @@ async fn compacts_against_mock_provider() {
         unsafe { std::env::set_var(k, root.join(v)) };
     }
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        std::env::set_var("OPENCODE_TEST_HOME", root.join("home"));
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_TEST_HOME", root.join("home"));
     }
 
     // mode 0: template summary; 1: ignore the template once, then comply after the nudge; 2: never comply.
@@ -816,7 +816,7 @@ async fn compacts_against_mock_provider() {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
     std::fs::write(
-        project.join("opencode.json"),
+        project.join("rally.json"),
         json!({
             "model": "mock/m1",
             "providers": {"mock": {
@@ -980,7 +980,7 @@ async fn compacts_against_mock_provider() {
 
     // Automatic compaction off: overflow skips too.
     std::fs::write(
-        project.join("opencode.json"),
+        project.join("rally.json"),
         json!({
             "model": "mock/m1",
             "compaction": {"auto": false},

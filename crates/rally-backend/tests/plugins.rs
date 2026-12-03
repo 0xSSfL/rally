@@ -188,7 +188,7 @@ async fn setup(plugins: Value, turns: Vec<Turn>) -> Setup {
 async fn setup_with(plugins: Value, turns: Vec<Turn>, extra: Value) -> Setup {
     let mock = mock(turns).await;
     // SAFETY: tests only ever set this to the same value.
-    unsafe { std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
     let root = tempfile::tempdir().unwrap();
     let root_path = rally_util::fs::canonicalize(root.path()).unwrap();
     let cwd = root_path.join("work");
@@ -206,7 +206,7 @@ async fn setup_with(plugins: Value, turns: Vec<Turn>, extra: Value) -> Setup {
     for (key, value) in extra.as_object().cloned().unwrap_or_default() {
         config[key] = value;
     }
-    std::fs::write(cwd.join("opencode.json"), config.to_string()).unwrap();
+    std::fs::write(cwd.join("rally.json"), config.to_string()).unwrap();
     let db = rally_storage::Database::memory().unwrap();
     let app = rally_core::app::App::new(global(&root_path), db, "1.2.3");
     let services = rally_core::services::default_services(&app);
@@ -457,7 +457,7 @@ async fn effect_plugin_agents_skills_and_rejecting_hook() {
     // The browser skill follows the plugins' skills (`opencode.browser` is a `post` plugin).
     let skills = s.h.get("/api/skill").await.json();
     let ids: Vec<&str> = skills["data"].as_array().unwrap().iter().map(|k| k["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["opencode", "report", "fixture-skill", "browser"], "{skills}");
+    assert_eq!(ids, ["rally", "report", "fixture-skill", "browser"], "{skills}");
     let browser = &skills["data"][3];
     assert_eq!(browser["name"], "Browser");
     assert_eq!(browser["path"], "skill://browser/SKILL.md");
@@ -675,7 +675,7 @@ async fn catalog_integration_websearch_and_codemode_tools() {
     // (upstream `Integration` and `WebSearch` are location nodes): another location has neither.
     let other = rally_util::fs::canonicalize(s.h.root.path()).unwrap().join("other");
     std::fs::create_dir_all(&other).unwrap();
-    std::fs::write(other.join("opencode.json"), "{}").unwrap();
+    std::fs::write(other.join("rally.json"), "{}").unwrap();
     let other = other.display().to_string();
     let at = Some(other.as_str());
     let r = s.h.req_in(at, "GET", "/api/integration/fixture-integration", None).await;
@@ -803,7 +803,7 @@ async fn successive_live_plugin_changes() {
         return;
     }
     let s = setup(json!([]), vec![]).await;
-    let path = s.h.cwd.join("opencode.json");
+    let path = s.h.cwd.join("rally.json");
     // Let the config watcher start.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let within = Duration::from_secs(10);

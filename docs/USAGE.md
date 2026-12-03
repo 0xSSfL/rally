@@ -2,7 +2,7 @@
 
 [← README](../README.md)
 
-rally behaves like opencode 2.2.5, so [opencode's documentation](https://opencode.ai/docs) applies too. This page
+rally behaves like upstream 2.2.5, so [upstream's documentation](https://opencode.ai/docs) applies too. This page
 covers what's specific to rally.
 
 - [Commands](#commands)
@@ -204,7 +204,7 @@ Everything else is optional tuning. The block below shows every key, and each on
   candidate — the same model on another provider ahead of the rest under the default — so multi-provider failover
   needs no chain at all. Writing `policy` only changes that order.
 - **"Available" includes rally's own free models.** The tier ranks every model rally can reach, and that includes the
-  free OpenCode models rally ships: they are enabled even while you are signed out and even when the project declares
+  free Zen models rally ships: they are enabled even while you are signed out and even when the project declares
   no `opencode` provider, so a switch can land on a model you never configured. That is usually free capacity, but it
   is outside your own provider list, and neither `same_model_first` nor `free_first` excludes them — the built-in free
   models rank well under `free_first`. To keep failover inside your own providers, name them in a `chain`.
@@ -553,7 +553,7 @@ running TUI without touching the config file.
 The TUI starts a background server, which keeps running after you quit, as upstream's does. Later `rally` runs and
 web UI tabs connect to it instantly.
 
-- **Address:** port 18107 (28894 on Windows). rally does **not** use upstream's 49374 — a running opencode
+- **Address:** port 18107 (28894 on Windows). rally does **not** use upstream's 49374 — a running upstream
   holds that port, and sharing it made rally fail to start.
 - **Stop it:** `rally service stop`.
 - **Never start it:** `rally service set disabled true`. Every `rally` then behaves like `--standalone`.
@@ -563,7 +563,7 @@ web UI tabs connect to it instantly.
 ## Try it safely
 
 `scripts/rally-sandbox` runs `target/release/rally` with its own config, data, state and cache folders under
-`~/.local/share/rally-sandbox`. It never touches your opencode data:
+`~/.local/share/rally-sandbox`. It never touches your upstream data:
 
 ```sh
 scripts/rally-sandbox auth login
@@ -607,7 +607,7 @@ or `https:` proxies, with credentials taken from the proxy URL.
 
 ## Downloads on first use
 
-When they're needed, rally downloads these into the opencode cache folder, the same way upstream does:
+When they're needed, rally downloads these into rally's own cache folder, the same way upstream does:
 
 | Download | When |
 |---|---|

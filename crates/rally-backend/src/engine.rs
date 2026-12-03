@@ -185,7 +185,7 @@ impl Engine {
     }
 
     /// The global persistent PTY service. Built once: with the configured options or, by default,
-    /// the restart handoff from `OPENCODE_PTY_HANDOFF`; its `persistent-pty.added/removed` events
+    /// the restart handoff from `RALLY_PTY_HANDOFF`; its `persistent-pty.added/removed` events
     /// are forwarded to the bus.
     pub async fn persistent(&self) -> &rally_persistent_pty::PersistentPty {
         self.persistent

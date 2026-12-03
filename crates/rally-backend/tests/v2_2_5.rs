@@ -8,7 +8,7 @@ use common::*;
 use serde_json::{Value, json};
 
 fn write_config(dir: &std::path::Path, value: Value) {
-    std::fs::write(dir.join("opencode.json"), value.to_string()).unwrap();
+    std::fs::write(dir.join("rally.json"), value.to_string()).unwrap();
 }
 
 fn denied(id: &str) -> Value {

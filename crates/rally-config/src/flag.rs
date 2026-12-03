@@ -1,6 +1,6 @@
 //! Feature flags (`schema/src/config/flag.ts`, `core/src/flag.ts`, 2.3.1): one registry of opt-in features, each
 //! read with [`enabled`]. A flag is on in local and dev builds and off in released ones; `experimental.<key>` in
-//! config and `OPENCODE_FLAGS` override that, and `OPENCODE_FLAGS=all` or `experimental.all_flags: true` turn every
+//! config and `RALLY_FLAGS` override that, and `RALLY_FLAGS=all` or `experimental.all_flags: true` turn every
 //! flag on except the opt-in-only ones ([`OPT_IN_ONLY`]), which must be named and are off on every channel. An
 //! earlier name of a flag ([`ALIASES`]) is still read when the new key is unset.
 
@@ -8,7 +8,7 @@ use indexmap::IndexMap;
 
 use crate::schema::Entry;
 
-/// The `OPENCODE_FLAGS` entry that enables all flags except opt-in-only flags, as in `all,-media_blob`. It is not a
+/// The `RALLY_FLAGS` entry that enables all flags except opt-in-only flags, as in `all,-media_blob`. It is not a
 /// flag key.
 pub const WILDCARD: &str = "all";
 
@@ -36,14 +36,14 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ),
     (
         "full_codemode",
-        "Enable the full Code Mode work in progress. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=full_codemode or experimental.full_codemode: true.",
+        "Enable the full Code Mode work in progress. Off by default in every build, including local and dev; opt in with RALLY_FLAGS=full_codemode or experimental.full_codemode: true.",
     ),
 ];
 
 /// `ConfigFlag.optInOnly`: flags that `all` and `all_flags` skip, off by default on every channel.
 pub const OPT_IN_ONLY: &[&str] = &["full_codemode"];
 
-/// `ConfigFlag.aliases`: earlier names of a flag, still read from `experimental.<name>` and `OPENCODE_FLAGS` when
+/// `ConfigFlag.aliases`: earlier names of a flag, still read from `experimental.<name>` and `RALLY_FLAGS` when
 /// the new key is unset.
 pub const ALIASES: &[(&str, &str)] = &[("schedules", "automations")];
 
@@ -76,7 +76,7 @@ fn on_by_default(channel: &str) -> bool {
     channel == "local" || channel == "dev"
 }
 
-/// `Flag.resolve`: `OPENCODE_FLAGS` (`key` or `-key`, then `all`), then `experimental.<key>` from the
+/// `Flag.resolve`: `RALLY_FLAGS` (`key` or `-key`, then `all`), then `experimental.<key>` from the
 /// highest-priority document that sets `experimental`, then `all_flags: true` from the highest-priority document that
 /// sets `all_flags` (`false` falls through rather than turning flags off), then on for local and dev builds. A flag's
 /// old name counts below its new one at each level; opt-in-only flags skip both wildcards and default to off.
@@ -115,9 +115,9 @@ pub fn resolve(entries: &[Entry], channel: &str, overrides: Option<&str>) -> Ind
         .collect()
 }
 
-/// `Flag.enabled(key)` with this build's channel and the process's `OPENCODE_FLAGS`.
+/// `Flag.enabled(key)` with this build's channel and the process's `RALLY_FLAGS`.
 pub fn enabled(entries: &[Entry], key: &str) -> bool {
-    let overrides = std::env::var("OPENCODE_FLAGS").ok();
+    let overrides = rally_util::variable::env_var("FLAGS");
     resolve(entries, rally_util::version::CHANNEL, overrides.as_deref()).get(key).is_some_and(|s| s.enabled)
 }
 

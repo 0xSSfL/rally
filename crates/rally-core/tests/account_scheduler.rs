@@ -107,7 +107,7 @@ async fn a_429_on_one_key_moves_the_turn_to_another_key_of_the_same_model() {
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
     std::fs::write(
-        project.join("opencode.json"),
+        project.join("rally.json"),
         json!({
             "model": "hms/m1",
             "providers": {"hms": {

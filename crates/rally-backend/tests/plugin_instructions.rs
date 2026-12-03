@@ -86,7 +86,7 @@ async fn mock(text: &'static str) -> (u16, Arc<Mutex<Vec<Value>>>) {
 
 async fn setup(port: u16) -> Harness {
     // SAFETY: tests only ever set this to the same value.
-    unsafe { std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
     let root = tempfile::tempdir().unwrap();
     let root_path = rally_util::fs::canonicalize(root.path()).unwrap();
     let cwd = root_path.join("work");
@@ -101,12 +101,12 @@ async fn setup(port: u16) -> Harness {
             "models": {"m1": {"name": "Mock One", "limit": {"context": 100000, "output": 4096}}}
         }}
     });
-    std::fs::write(cwd.join("opencode.json"), config.to_string()).unwrap();
+    std::fs::write(cwd.join("rally.json"), config.to_string()).unwrap();
     // `experimental.generate.text` uses the base (global) configuration.
     std::fs::create_dir_all(root_path.join("config")).unwrap();
     let mut global_config = config.clone();
     global_config.as_object_mut().unwrap().remove("plugins");
-    std::fs::write(root_path.join("config").join("opencode.json"), global_config.to_string()).unwrap();
+    std::fs::write(root_path.join("config").join("rally.json"), global_config.to_string()).unwrap();
     let db = rally_storage::Database::memory().unwrap();
     let app = rally_core::app::App::new(global(&root_path), db, "1.2.3");
     let services = rally_core::services::default_services(&app);

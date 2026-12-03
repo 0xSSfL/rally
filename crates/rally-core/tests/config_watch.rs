@@ -13,10 +13,10 @@ async fn config_change_reloads_location() {
         unsafe { std::env::set_var(k, root.join(v)) };
     }
     unsafe {
-        std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        std::env::set_var("OPENCODE_TEST_HOME", root.join("home"));
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_TEST_HOME", root.join("home"));
     }
-    std::fs::write(project.join("opencode.json"), r#"{"shell": "bash"}"#).unwrap();
+    std::fs::write(project.join("rally.json"), r#"{"shell": "bash"}"#).unwrap();
 
     let global = rally_util::Global::acquire().unwrap();
     let db = rally_storage::Database::open(&global.database("latest"), &global.data).unwrap();
@@ -28,7 +28,7 @@ async fn config_change_reloads_location() {
     // Let the watcher settle before writing.
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    std::fs::write(project.join("opencode.json"), r#"{"shell": "zsh"}"#).unwrap();
+    std::fs::write(project.join("rally.json"), r#"{"shell": "zsh"}"#).unwrap();
     let event = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let event = rx.recv().await.unwrap();

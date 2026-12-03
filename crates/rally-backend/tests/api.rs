@@ -220,7 +220,7 @@ async fn prompt_attachments_and_skills() {
     let r = h
         .post(
             &format!("/api/session/{id}/prompt"),
-            json!({"text": "see", "files": [{"uri": uri}], "skills": [{"id": "opencode"}], "resume": false}),
+            json!({"text": "see", "files": [{"uri": uri}], "skills": [{"id": "rally"}], "resume": false}),
         )
         .await;
     assert_eq!(r.status, 200, "{:?}", String::from_utf8_lossy(&r.body));
@@ -228,8 +228,8 @@ async fn prompt_attachments_and_skills() {
     assert_eq!(payload["files"][0]["mime"], "text/plain");
     assert_eq!(payload["files"][0]["name"], "a.txt");
     assert_eq!(payload["files"][0]["data"], json!(base64_encode(b"line2")));
-    assert_eq!(payload["skills"][0]["name"], "OpenCode");
-    assert!(payload["skills"][0]["text"].as_str().unwrap().starts_with("<skill_content name=\"OpenCode\">"));
+    assert_eq!(payload["skills"][0]["name"], "Rally");
+    assert!(payload["skills"][0]["text"].as_str().unwrap().starts_with("<skill_content name=\"Rally\">"));
 
     let r = h.post(&format!("/api/session/{id}/prompt"), json!({"text": "x", "files": [{"uri": "http://x/y"}]})).await;
     assert_eq!(r.status, 400);
@@ -255,7 +255,7 @@ async fn skills_and_commands() {
     let h = harness();
     let skills = h.get("/api/skill").await.json();
     let ids: Vec<&str> = skills["data"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
-    assert_eq!(&ids[..2], &["opencode", "report"]);
+    assert_eq!(&ids[..2], &["rally", "report"]);
     // `opencode.browser` lists its skill (plugin-browser/src/skill.ts) and denies it to every agent.
     assert_eq!(ids.last(), Some(&"browser"));
     let browser = skills["data"].as_array().unwrap().last().unwrap();
@@ -288,7 +288,7 @@ async fn skills_and_commands() {
     assert!(text.contains("\nextra\n"), "{text}");
     assert!(!text.contains("$ARGUMENTS"));
 
-    let r = h.post(&format!("/api/experimental/session/{id}/skill"), json!({"id": "opencode", "resume": false})).await;
+    let r = h.post(&format!("/api/experimental/session/{id}/skill"), json!({"id": "rally", "resume": false})).await;
     assert_eq!(r.status, 204);
     let r = h.post(&format!("/api/experimental/session/{id}/skill"), json!({"id": "nope"})).await;
     assert_eq!(r.status, 404);
@@ -1246,7 +1246,7 @@ async fn persistent_pty_without_daemon() {
     assert!(tag == "PtyNotFoundError" || tag == "ServiceUnavailableError");
 }
 
-/// Needs the real `opencode-pty` daemon (`OPENCODE_PTY_BIN` or a download):
+/// Needs the real `opencode-pty` daemon (`RALLY_PTY_BIN` or a download):
 /// `cargo test -p rally-backend --test api -- --ignored persistent_pty_real_daemon`.
 #[tokio::test]
 #[ignore]
@@ -1413,7 +1413,7 @@ async fn prompt_images_are_normalized() {
     use base64::Engine;
     let h = harness();
     // `media.image` limits from the location config.
-    std::fs::write(h.cwd.join("opencode.json"), r#"{"media": {"image": {"max_width": 50, "max_height": 50}}}"#).unwrap();
+    std::fs::write(h.cwd.join("rally.json"), r#"{"media": {"image": {"max_width": 50, "max_height": 50}}}"#).unwrap();
     let id = h.session().await;
     let img = image::RgbImage::from_fn(200, 100, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]));
     let mut png = Vec::new();

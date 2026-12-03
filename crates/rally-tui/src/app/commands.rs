@@ -50,7 +50,7 @@ impl Cmd {
 pub fn settings() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>, Vec<&'static str>, Value)> {
     let onoff = || (vec![json!(false), json!(true)], vec!["off", "on"]);
     let mut v = Vec::new();
-    v.push(("Appearance", "Theme", "theme.name", vec![], vec![], json!("opencode")));
+    v.push(("Appearance", "Theme", "theme.name", vec![], vec![], json!("rally")));
     v.push(("Appearance", "Color mode", "theme.mode", vec![json!("system"), json!("dark"), json!("light")], vec![], json!("system")));
     let (a, b) = onoff();
     v.push(("Appearance", "Animations", "animations", a, b, json!(false)));
@@ -566,7 +566,7 @@ impl App {
                 self.open_dialog(d);
             }
             "docs.open" => {
-                open_url("https://opencode.ai/docs");
+                open_url("https://github.com/0xSSfL/rally#documentation");
                 self.dialogs.clear();
             }
             "app.exit" => self.quit = true,

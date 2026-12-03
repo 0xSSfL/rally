@@ -1,6 +1,6 @@
 # rally (CLI binary)
 
-`rally` is the Rust port of upstream `packages/cli` (opencode v2, `@opencode/cli` 2.3.1), built as if
+`rally` is the Rust port of upstream `packages/cli` (upstream v2, `@opencode/cli` 2.3.1), built as if
 upstream's `OPENCODE_CLI_NAME` build constant were `rally`. Spec: `docs/spec/01-cli-config-service.md`
 §0–§5, §7–§16. Build/test: `cargo build -p rally`, `cargo test -p rally`.
 
@@ -17,7 +17,7 @@ ACP `Run \`rally auth login\`` / terminal-auth `command: "rally"`). Self-spawnin
 rally owns its provider/model config (`~/.config/rally/rally.json[c]`); `opencode.json[c]` is only a
 read-only fallback and is never written. Its own database is `rally.db` and its own log is
 `rally.log`, both in its own data directory. Everything else that makes rally interchangeable with
-opencode keeps the upstream value: XDG `…/opencode/` directories, `.opencode/` discovery,
+upstream keeps the upstream value: XDG `…/opencode/` directories, `.opencode/` discovery,
 `OPENCODE_*` env vars, service registration/config files
 (`service*.json`) and port, lock
 files, the HTTP API and `x-opencode-*` headers, Basic-auth username `opencode`, ACP protocol ids

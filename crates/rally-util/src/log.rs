@@ -1,5 +1,5 @@
 //! Logging (`util/src/observability/logging.ts`): logfmt-like lines appended to a shared file,
-//! mirrored to stderr when `OPENCODE_PRINT_LOGS=1`, trimmed in place above 50 MiB.
+//! mirrored to stderr when `RALLY_PRINT_LOGS=1`, trimmed in place above 50 MiB.
 
 use std::fmt::Write as _;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -79,7 +79,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for LogfmtLayer {
         }
         line.push_str(&self.annotations);
         line.push('\n');
-        if std::env::var("OPENCODE_PRINT_LOGS").as_deref() == Ok("1") {
+        if crate::variable::env_var("PRINT_LOGS").as_deref() == Some("1") {
             let _ = std::io::stderr().write_all(line.as_bytes());
         }
         if let Ok(mut sink) = self.sink.lock() {
@@ -120,7 +120,7 @@ pub fn init(file: &Path, role: &str, level: Option<&str>) {
     let handle = std::fs::OpenOptions::new().create(true).append(true).open(file).ok();
     let filter = level
         .and_then(parse_level)
-        .or_else(|| std::env::var("OPENCODE_LOG_LEVEL").ok().as_deref().and_then(parse_level))
+        .or_else(|| crate::variable::env_var("LOG_LEVEL").and_then(|v| parse_level(&v)))
         .unwrap_or(tracing::level_filters::LevelFilter::INFO);
     let layer = LogfmtLayer {
         run,

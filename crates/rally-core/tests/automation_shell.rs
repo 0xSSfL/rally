@@ -142,7 +142,7 @@ fn harness() -> H {
     let root = rally_util::fs::canonicalize(tmp.path()).unwrap();
     let directory = root.join("enabled");
     std::fs::create_dir_all(&directory).unwrap();
-    std::fs::write(directory.join("opencode.json"), json!({"experimental": {"automations": true}}).to_string()).unwrap();
+    std::fs::write(directory.join("rally.json"), json!({"experimental": {"automations": true}}).to_string()).unwrap();
     let db = rally_storage::Database::memory().unwrap();
     let app = App::new(global(&root.join("g")), db, "2.3.1");
     let services = rally_tools::tools::Services {

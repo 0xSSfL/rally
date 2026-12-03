@@ -83,9 +83,9 @@ pub fn file_url(directory: &Path) -> String {
     Url::from_file_path(directory).map(|u| u.to_string()).unwrap_or_else(|_| format!("file://{}", directory.display()))
 }
 
-/// The opencode host's home (`Global.Path.home`): `OPENCODE_TEST_HOME`, else `os.homedir()`.
+/// The host's home (`Global.Path.home`): `RALLY_TEST_HOME`, else `os.homedir()`.
 fn host_home() -> PathBuf {
-    std::env::var_os("OPENCODE_TEST_HOME").map(PathBuf::from).unwrap_or_else(rally_util::global::os_home)
+    rally_util::variable::env_var("TEST_HOME").map(PathBuf::from).unwrap_or_else(rally_util::global::os_home)
 }
 
 /// `McpStdio.resolveCwd` (`FileAccess.resolvePath`): a local server's configured `cwd` against the workspace

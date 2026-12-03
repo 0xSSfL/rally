@@ -63,7 +63,7 @@ impl rally_tools::websearch::WebSearchStore for NoStore {
 }
 
 async fn harness(flag: bool) -> H {
-    unsafe { std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
     let server = modern::serve_http(Options {
         events: true,
         event_pages: Some(vec![vec![json!({
@@ -80,7 +80,7 @@ async fn harness(flag: bool) -> H {
         "experimental": {"mcp_events": flag},
         "mcp": {"servers": {"jobs": {"type": "remote", "url": server.url, "oauth": false, "protocol": "2026-07-28"}}},
     });
-    std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
+    std::fs::write(dir.join("rally.json"), config.to_string()).unwrap();
     let app = App::new(global(&root.join("g")), rally_storage::Database::memory().unwrap(), "2.3.1");
     let services = rally_tools::tools::Services {
         formatter: Arc::new(rally_tools::formatter::Formatter::new()),
