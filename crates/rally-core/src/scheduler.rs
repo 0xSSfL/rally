@@ -550,46 +550,43 @@ impl Schedule {
         self.entries.iter().find(|entry| entry.label == label)
     }
 
-    /// Which credential should serve. `None` when nothing is known (a keyless provider), or when the
-    /// current credential is the only one that can run — the caller keeps it and the slot pool makes
-    /// the request wait. A turn-start `prefer` deliberately unsticks a healthy current key so the
-    /// fleet walks the whole credential pool.
+    /// Which credential should serve. `None` when nothing is known (a keyless provider).
+    ///
+    /// A current key that can still run is always kept: `prefer` is a turn-start hint for a session
+    /// with no usable key of its own, never an override of a healthy one.
     pub fn choose(&self, current: Option<&str>) -> Option<Choice<'_>> {
-        let current = current?;
-        // A turn-start rotation names the key to prefer. When it differs from the one serving,
-        // move there if it is usable: this is the spread that stops a fleet of chats from
-        // converging on one key. If the cursor landed on the current key, staying is the correct
-        // (and cheapest) outcome for this turn.
+        // The key already serving is kept for as long as it can run. Staying is what keeps prompt
+        // caching warm and stops one turn from paying a cold start per step; the rotation `prefer`
+        // below is only a turn-start hint for a session that has no usable key of its own, never an
+        // override of a healthy one. Leaving a key is the exhausted/cooling/no-slot path, below.
+        if let Some(current) = current {
+            if let Some(entry) = self.get(current) {
+                if entry.usable() {
+                    return Some(Choice { entry, sticky: true, why: AccountReason::Sticky });
+                }
+                let why = if !entry.available {
+                    AccountReason::Cooldown
+                } else if !entry.has_slot {
+                    AccountReason::NoSlot
+                } else {
+                    AccountReason::Quota
+                };
+                return self.best(Some(current)).map(|entry| Choice { entry, sticky: false, why });
+            }
+            // The session's label is not one of this integration's credentials any more (removed, or
+            // the provider changed): pick a fresh key below rather than keep an unknown one.
+        }
+        // Nothing to keep — a first turn, or a label that no longer exists. Start on the rotated
+        // preference when it can run, else on the best free key. This is the spread that stops a
+        // fleet of chats from converging on the same key.
         if let Some(prefer) = self.prefer.as_deref() {
             if let Some(entry) = self.get(prefer) {
                 if entry.usable() {
-                    let sticky = prefer == current;
-                    return Some(Choice {
-                        entry,
-                        sticky,
-                        why: if sticky { AccountReason::Sticky } else { AccountReason::Spread },
-                    });
+                    return Some(Choice { entry, sticky: false, why: AccountReason::Spread });
                 }
             }
         }
-        // No preference, or the preferred key cannot run: keep the current key while it has
-        // headroom and a free slot (prompt caching and per-chat continuity).
-        if let Some(entry) = self.get(current) {
-            if entry.usable() {
-                return Some(Choice { entry, sticky: true, why: AccountReason::Sticky });
-            }
-            let why = if !entry.available {
-                AccountReason::Cooldown
-            } else if !entry.has_slot {
-                AccountReason::NoSlot
-            } else {
-                AccountReason::Quota
-            };
-            return self.best(Some(current)).map(|entry| Choice { entry, sticky: false, why });
-        }
-        // The session's label is not one of this integration's credentials any more (removed, or the
-        // provider changed): the best free key is a better answer than an unknown one.
-        self.best(Some(current)).map(|entry| Choice { entry, sticky: false, why: AccountReason::Spread })
+        self.best(current).map(|entry| Choice { entry, sticky: false, why: AccountReason::Spread })
     }
 
     /// The usable entry with the most remaining quota, ties broken by the rotated preference
@@ -945,6 +942,51 @@ mod tests {
 
     fn schedule(entries: Vec<ScheduleEntry>) -> Schedule {
         Schedule::new(entries)
+    }
+
+    #[test]
+    fn a_rotated_preference_never_takes_a_healthy_key_away() {
+        // The bug this pins: `prefer` used to be consulted before the current key, so a session
+        // with a perfectly good key hopped to the cursor's label on every step — one cold start and
+        // one "account scheduler moved" notice per step. A healthy key must win over rotation.
+        let labels: Vec<String> = (1..=5).map(|n| format!("Key {n:02}")).collect();
+        let scheduler = Scheduler::with_pool(SlotPool::new(5));
+        for _ in 0..10 {
+            let prefer = scheduler.next_rotation("100milionseek", &labels).unwrap();
+            let plan = schedule(
+                labels
+                    .iter()
+                    .map(|label| ScheduleEntry::new(label.clone()).with_quota(20_000_000.0, Some(500_000_000.0)))
+                    .collect(),
+            )
+            .with_prefer(Some(prefer));
+            let choice = plan.choose(Some("Key 03")).expect("a choice");
+            assert!(choice.sticky, "a rotated cursor must not move a session off a healthy key");
+            assert_eq!(choice.entry.label, "Key 03");
+            assert_eq!(choice.why, AccountReason::Sticky);
+        }
+    }
+
+    #[test]
+    fn a_rotated_preference_still_picks_the_first_key_of_a_fresh_session() {
+        let labels: Vec<String> = (1..=5).map(|n| format!("Key {n:02}")).collect();
+        let scheduler = Scheduler::with_pool(SlotPool::new(5));
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let prefer = scheduler.next_rotation("100milionseek", &labels).unwrap();
+            let plan = schedule(
+                labels
+                    .iter()
+                    .map(|label| ScheduleEntry::new(label.clone()).with_quota(20_000_000.0, Some(500_000_000.0)))
+                    .collect(),
+            )
+            .with_prefer(Some(prefer));
+            // A fresh session has no serving key yet, so the rotation decides where it starts.
+            let choice = plan.choose(None).expect("a choice");
+            assert!(!choice.sticky);
+            seen.push(choice.entry.label.clone());
+        }
+        assert_eq!(seen, labels, "consecutive fresh sessions still spread across the pool");
     }
 
     #[test]
