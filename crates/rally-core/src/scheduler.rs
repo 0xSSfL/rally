@@ -756,31 +756,23 @@ fn api_key<'a>(credentials: &'a [Credential], integration_id: &str, label: &str)
         })
 }
 
-/// Emit the transcript notice that makes an account move visible. Silent for a sticky choice: a turn
-/// that stays where it is must not narrate anything.
-pub fn notice(
-    bus: &crate::bus::Bus,
-    session_id: &str,
-    from: Option<&str>,
-    to: &str,
-    why: AccountReason,
-) -> anyhow::Result<()> {
+/// Record an account move in the log. **Not** in the transcript: with a pool of rotating credentials
+/// a move happens on nearly every turn, so a synthetic message per move buried the conversation. The
+/// switch itself is unchanged; only its narration went away. Silent for a sticky choice, because a
+/// turn that stays where it is is not a move.
+pub fn log_move(session_id: &str, from: Option<&str>, to: &str, why: AccountReason) {
     if why == AccountReason::Sticky {
-        return Ok(());
+        return;
     }
     let from = from.unwrap_or("the selected key");
-    let mut metadata = rally_schema::types::Metadata::new();
-    metadata.insert(
-        "accountScheduler".into(),
-        serde_json::json!({ "from": from, "to": to, "reason": why.as_str() }),
+    tracing::debug!(
+        sessionID = %session_id,
+        from = %from,
+        to = %to,
+        reason = why.as_str(),
+        "scheduler: account moved because {}",
+        why.because()
     );
-    bus.commit_one(rally_schema::event::SessionEvent::Synthetic {
-        session_id: session_id.into(),
-        text: format!("Account scheduler moved from {from} to {to} because {}.", why.because()),
-        description: Some("account scheduler".into()),
-        metadata: Some(metadata),
-    })?;
-    Ok(())
 }
 
 #[cfg(test)]
