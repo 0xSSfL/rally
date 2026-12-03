@@ -479,6 +479,13 @@ impl App {
 }
 
 impl TranscriptCache {
+    /// A complete cache holding exactly `lines`, for tests that need a transcript taller than the
+    /// screen without building a store of messages. Production code never calls this.
+    #[cfg(test)]
+    pub(crate) fn from_lines(lines: Vec<SLine>) -> TranscriptCache {
+        TranscriptCache { extra: lines, complete: true, sid: "test".into(), ..Default::default() }
+    }
+
     /// Number of transcript lines (valid when [`TranscriptCache::is_complete`]).
     pub fn len(&self) -> usize {
         self.body + self.extra.len()

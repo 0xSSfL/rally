@@ -107,6 +107,7 @@ impl App {
         replace_spinners(buf, spinner);
         self.last_frame = Some(buf.clone());
         self.draw_selection(buf);
+        self.draw_copy_mode_selection(buf);
         self.draw_copy_cursor(buf);
         if let Some((x, y)) = cursor {
             f.set_cursor_position((x, y));
