@@ -1,6 +1,7 @@
 //! The account scheduler end to end: with `router.enabled: false` and `router.account_scheduler: true`,
 //! a turn that 429s on one credential of an integration must move to another credential of the *same*
-//! model — not to another model, and not fail — and the move must be visible in the transcript.
+//! model — not to another model, and not fail. The move itself must happen; it is deliberately not
+//! narrated in the transcript (see the note at the end of the test).
 //!
 //! The quota source is injected, so the test never touches the network for a quota reading. The HTTP
 //! shape of the real probe (`GET {baseURL}/models`, `User-Agent: curl/8.5.0`) is covered by the unit
@@ -195,7 +196,10 @@ async fn a_429_on_one_key_moves_the_turn_to_another_key_of_the_same_model() {
         registry.get(&healthy)
     );
 
-    // The move is visible in the transcript, and it names the reason.
+    // The switch is deliberately silent in the transcript: with ~35 rotating credentials a move
+    // happens on nearly every turn, and one synthetic row per move buried the conversation. The
+    // mechanism is still proven by the assertions above — the active key moved and the failure was
+    // charged to the key that failed. What must not exist any more is the narration.
     let notices: Vec<(Option<String>, String, Value)> = app
         .db
         .session_messages(&session.id)
@@ -208,16 +212,13 @@ async fn a_429_on_one_key_moves_the_turn_to_another_key_of_the_same_model() {
             _ => None,
         })
         .collect();
-    let scheduler_notice = notices
-        .iter()
-        .find(|(description, _, _)| description.as_deref() == Some("account scheduler"))
-        .expect("the account move is announced");
-    assert!(scheduler_notice.1.contains("Key 01"), "{}", scheduler_notice.1);
-    assert!(scheduler_notice.1.contains("Key 02"), "{}", scheduler_notice.1);
-    assert_eq!(scheduler_notice.2["accountScheduler"]["to"], json!("Key 02"));
+    assert!(
+        notices.iter().all(|(description, _, _)| description.as_deref() != Some("account scheduler")),
+        "the account move is no longer announced in the transcript: {notices:?}"
+    );
     assert!(
         notices.iter().all(|(description, _, _)| description.as_deref() != Some("provider router")),
-        "no model failover happened: {notices:?}"
+        "no model failover happened, and a switch is not narrated either: {notices:?}"
     );
 
     std::fs::remove_dir_all(&root).ok();

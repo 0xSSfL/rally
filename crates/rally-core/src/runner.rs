@@ -1355,15 +1355,13 @@ impl Engine {
         };
         let Some(target) = router.schedule_account(current, &arena) else { return Ok(false) };
         let Some(label) = target.credential_label.clone() else { return Ok(false) };
-        // A turn that already announced a switch (the retry loop) does not repeat it per step.
+        // A turn that already logged a switch (the retry loop) does not repeat it per step.
         if !from_previous_steps {
             let why = schedule
                 .choose(current_account.as_deref())
                 .map(|choice| choice.why)
                 .unwrap_or(crate::scheduler::AccountReason::Spread);
-            if let Err(e) = crate::scheduler::notice(&self.app.bus, session_id, current_account.as_deref(), &label, why) {
-                tracing::warn!(sessionID = %session_id, error = %e, "scheduler: could not announce the account switch");
-            }
+            crate::scheduler::log_move(session_id, current_account.as_deref(), &label, why);
         }
         let store = self.models.integrations_for(Some(location_key)).store().clone();
         match router::activate_credential(&*store, &target.provider_id, &label).await {
@@ -1400,7 +1398,7 @@ impl Engine {
 
     /// Hand a failed step to the provider router. Records the failure in the health registry, then
     /// picks the next candidate (chain → account rotation → policy). A switch selects the credential
-    /// by label and publishes a transcript notice; the caller owns the model reload and retry-policy
+    /// by label and records the move in the log; the caller owns the model reload and retry-policy
     /// reset.
     async fn router_failure(
         &self,
@@ -1457,7 +1455,7 @@ impl Engine {
                         Err(e) => tracing::warn!(sessionID = %session_id, label = %label, error = %e, "router: failed to select credential"),
                     }
                 }
-                router::notice(&self.app.bus, session_id, from, &target, reason, error)?;
+                router::log_switch(session_id, from, &target, reason, error);
                 Ok(router::SwitchPlan::Switched)
             }
         }
@@ -1513,9 +1511,7 @@ impl Engine {
             .choose(current_account.as_deref())
             .map(|choice| choice.why)
             .unwrap_or(crate::scheduler::AccountReason::Spread);
-        if let Err(e) = crate::scheduler::notice(&self.app.bus, session_id, current_account.as_deref(), &label, why) {
-            tracing::warn!(sessionID = %session_id, error = %e, "scheduler: could not announce the account switch");
-        }
+        crate::scheduler::log_move(session_id, current_account.as_deref(), &label, why);
         // The same model, a different key: the caller's `Switched` path resets the retry budget and
         // re-runs the step, which is the recovery.
         let _ = error;
@@ -1550,11 +1546,11 @@ impl Engine {
             schedule: None,
         };
         let Some(target) = router.preflight(current, &arena) else { return Ok(false) };
-        // The switch this replaces already ran (`from_previous_steps`): announce only a fresh one,
-        // so a turn does not repeat the same notice on every step.
+        // The switch this replaces already ran (`from_previous_steps`): log only a fresh one,
+        // so a turn does not repeat the same line on every step.
         if !from_previous_steps {
             let skip = SessionError::new("provider.rate-limit", "model is cooling down after a recent failure");
-            router::notice(&self.app.bus, session_id, Some(current), &target, RouterReason::RateLimit, &skip)?;
+            router::log_switch(session_id, Some(current), &target, RouterReason::RateLimit, &skip);
         }
         if let Some(label) = &target.credential_label {
             let store = self.models.integrations_for(Some(location_key)).store().clone();

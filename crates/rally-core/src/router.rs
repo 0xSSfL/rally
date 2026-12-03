@@ -145,7 +145,7 @@ impl Target {
         ModelRef { provider_id: self.provider_id.clone(), id: self.model_id.clone(), variant: None }
     }
 
-    /// What the user sees in the switch notice.
+    /// How a target is named in logs and diagnostic messages.
     pub fn display(&self) -> String {
         match &self.credential_label {
             Some(label) => format!("{}/{} / {}", self.provider_id, label, self.model_id),
@@ -951,23 +951,20 @@ pub async fn activate_credential(store: &dyn CredentialStore, provider_id: &str,
     Ok(true)
 }
 
-/// Emit the transcript notice that makes a switch visible to the user.
-pub fn notice(bus: &Bus, session_id: &str, from: Option<&ModelRef>, to: &Target, reason: Reason, error: &SessionError) -> anyhow::Result<()> {
-    let name = |m: Option<&ModelRef>| m.map(|m| format!("{}/{}", m.provider_id, m.id)).unwrap_or_else(|| "the current model".into());
-    let mut metadata = Metadata::new();
-    metadata.insert("router".into(), serde_json::json!({
-        "from": from.map(|m| format!("{}/{}", m.provider_id, m.id)),
-        "to": to.display(),
-        "reason": reason.as_str(),
-        "error": error.kind,
-    }));
-    bus.commit_one(SessionEvent::Synthetic {
-        session_id: session_id.into(),
-        text: format!("Provider router switched from {} to {} because `{}` ({}).", name(from), to.display(), reason.as_str(), error.kind),
-        description: Some("provider router".into()),
-        metadata: Some(metadata),
-    })?;
-    Ok(())
+/// Record a failover switch in the log. **Not** in the transcript: a pool of rotating credentials
+/// makes the router switch constantly, and a synthetic message per switch buried the conversation.
+/// The switch itself is unchanged; only its narration went away. A configuration problem is still
+/// user-facing — that is [`warn`].
+pub fn log_switch(session_id: &str, from: Option<&ModelRef>, to: &Target, reason: Reason, error: &SessionError) {
+    let from = from.map(|m| format!("{}/{}", m.provider_id, m.id)).unwrap_or_else(|| "the current model".into());
+    tracing::debug!(
+        sessionID = %session_id,
+        from = %from,
+        to = %to.display(),
+        reason = reason.as_str(),
+        error = %error.kind,
+        "router: switched model"
+    );
 }
 
 /// Warn once that the router configuration could not be understood, so a typo in `cli.json` is
