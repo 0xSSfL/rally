@@ -71,6 +71,7 @@ pub mod skills;
 pub mod step;
 pub mod subagent_report;
 pub mod title;
+pub mod team;
 pub mod transfer;
 pub mod triage;
 pub mod turn_config;

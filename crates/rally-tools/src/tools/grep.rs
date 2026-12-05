@@ -86,6 +86,8 @@ impl Tool for GrepTool {
         ToolOptions::direct()
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::ReadOnly }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("grep", DESCRIPTION, include_str!("../../schemas/grep.json"))
     }

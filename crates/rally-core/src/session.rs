@@ -265,11 +265,34 @@ impl Sessions {
 
     /// `Session.archive`: publishes `session.archived` unless the session is already archived.
     pub fn archive(&self, session_id: &str) -> Result<(), SessionError> {
+        let gate = self.locks.team_gate();
+        let _gate = gate.lock();
         let s = self.get(session_id)?;
         if s.time.archived.is_some() {
             return Ok(());
         }
-        self.bus.commit_one(SessionEvent::Archived { session_id: session_id.into() })?;
+        let memberships = crate::team::open_memberships(&self.bus.db(), session_id)?;
+        let mut memberships = memberships;
+        memberships.sort_by(|a, b| a.root.cmp(&b.root).then(a.id.cmp(&b.id)));
+        let mut _fences = Vec::with_capacity(memberships.len());
+        for state in memberships {
+            let fence = self.locks.team_fence(&state.root, &state.id);
+            let guard = fence.try_write_owned().map_err(|_| {
+                SessionError::Other(anyhow::anyhow!(
+                    "TEAM_WRITE_IN_PROGRESS: wait for the active filesystem mutation before archiving this session"
+                ))
+            })?;
+            _fences.push(guard);
+        }
+        let mut cleanup = None;
+        self.bus.commit_with(vec![SessionEvent::Archived { session_id: session_id.into() }.into()], |c, _, _| {
+            cleanup = Some(crate::team::close_for_session(c, session_id)
+                .map_err(crate::team::sql_error)?);
+            Ok(())
+        })?;
+        if let Some(cleanup) = cleanup {
+            crate::team::publish_board_updates(&self.bus, &cleanup.board_updates);
+        }
         Ok(())
     }
 

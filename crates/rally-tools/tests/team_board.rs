@@ -33,6 +33,7 @@ fn session(id: &str, parent: Option<&str>) -> SessionSummary {
 struct BoardHost {
     sessions: Mutex<HashMap<String, SessionSummary>>,
     rows: Mutex<HashMap<String, Value>>,
+    board_revision: Mutex<u64>,
 }
 
 impl BoardHost {
@@ -45,7 +46,7 @@ impl BoardHost {
         ] {
             sessions.insert(s.id.clone(), s);
         }
-        Self { sessions: Mutex::new(sessions), rows: Mutex::new(HashMap::new()) }
+        Self { sessions: Mutex::new(sessions), rows: Mutex::new(HashMap::new()), board_revision: Mutex::new(0) }
     }
 }
 
@@ -63,9 +64,14 @@ impl ToolHost for BoardHost {
         Ok(self.rows.lock().get(&format!("team:{root}:task:{id}")).cloned())
     }
 
-    async fn team_task_set(&self, root: &str, id: u64, record: Value) -> Result<(), String> {
+    async fn team_task_set(&self, root: &str, id: u64, record: Value) -> Result<rally_tools::host::TeamTaskMutation, String> {
         self.rows.lock().insert(format!("team:{root}:task:{id}"), record);
-        Ok(())
+        let mut revision = self.board_revision.lock();
+        *revision += 1;
+        Ok(rally_tools::host::TeamTaskMutation {
+            task: self.rows.lock().get(&format!("team:{root}:task:{id}")).cloned().unwrap(),
+            board_revision: *revision,
+        })
     }
 
     async fn team_task_scan(&self, root: &str) -> Result<Vec<(String, Value)>, String> {
@@ -122,6 +128,7 @@ async fn a_created_task_is_pending_unowned_and_at_revision_zero() {
     assert_eq!(task["status"], json!("pending"));
     assert_eq!(task["owner"], json!(null));
     assert_eq!(task["revision"], json!(0));
+    assert_eq!(*host.board_revision.lock(), 1);
 }
 
 #[tokio::test]
@@ -136,6 +143,7 @@ async fn a_stale_revision_is_refused_so_two_writers_do_not_lose_each_other() {
         .await
         .unwrap();
     assert_eq!(output(&first)["task"]["revision"], json!(1));
+    assert_eq!(output(&first)["boardRevision"], json!(2));
 
     // The second write still presents 0, so it is refused rather than clobbering `details`.
     let stale = team::UpdateTool
@@ -151,6 +159,7 @@ async fn a_stale_revision_is_refused_so_two_writers_do_not_lose_each_other() {
         .await
         .unwrap();
     assert_eq!(output(&retry)["task"]["details"], json!("from b"));
+    assert_eq!(output(&retry)["boardRevision"], json!(3));
 }
 
 #[tokio::test]

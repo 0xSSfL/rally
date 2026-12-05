@@ -48,11 +48,31 @@ pub enum Scope {
 }
 
 #[derive(Clone, Default)]
-pub struct Locks(Arc<parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>);
+pub struct Locks {
+    inbox: Arc<parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    team_gate: Arc<parking_lot::Mutex<()>>,
+    team_fences: Arc<parking_lot::Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>>,
+}
 
 impl Locks {
     pub fn get(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.0.lock().entry(key.to_string()).or_default().clone()
+        self.inbox.lock().entry(key.to_string()).or_default().clone()
+    }
+
+    /// Serialize team admission, closure and the post-commit wake edge. This short synchronous
+    /// gate prevents a close from slipping between an admission commit and its coordinator wake.
+    pub fn team_gate(&self) -> Arc<parking_lot::Mutex<()>> {
+        self.team_gate.clone()
+    }
+
+    /// Per-generation read/write fence. A scoped filesystem mutation holds a read guard for its
+    /// entire write; mutations that can revoke eligibility take the owned write guard first.
+    pub fn team_fence(&self, root: &str, generation: &str) -> Arc<tokio::sync::RwLock<()>> {
+        self.team_fences
+            .lock()
+            .entry(format!("{root}:{generation}"))
+            .or_default()
+            .clone()
     }
 }
 
@@ -145,14 +165,26 @@ pub fn has(bus: &Bus, session: &str, scope: Option<Delivery>) -> anyhow::Result<
     Ok(!rows(bus, session, filter)?.is_empty())
 }
 
-fn deliver(bus: &Bus, session: &str, items: &[InboxRow]) -> anyhow::Result<usize> {
+fn deliver(bus: &Bus, locks: &Locks, session: &str, items: &[InboxRow]) -> anyhow::Result<usize> {
+    // Serialize promotion with send/close/cancel. Promotion batches are short; this gate is not
+    // held while waiting for the per-session async lock.
+    let gate = locks.team_gate();
+    let _team_guard = gate.lock();
+    let mut delivered = 0;
     for row in items {
         if row.kind == "compaction" {
             anyhow::bail!("Lifecycle conflict for {}", row.id);
         }
+        if !crate::team::message_authorized(bus.db(), row) {
+            // A shutdown can commit team closure just before the process exits. On restart the
+            // durable row remains, so revalidate provenance at the final promotion boundary.
+            bus.commit_one(SessionEvent::InboxCancelled { session_id: session.into(), inbox_id: row.id.clone() })?;
+            continue;
+        }
         bus.commit_one(SessionEvent::InboxDelivered { session_id: session.into(), inbox_id: row.id.clone() })?;
+        delivered += 1;
     }
-    Ok(items.len())
+    Ok(delivered)
 }
 
 fn until_control(items: Vec<InboxRow>) -> Vec<InboxRow> {
@@ -171,15 +203,15 @@ pub async fn promote(bus: &Bus, locks: &Locks, session: &str, scope: Scope) -> a
         if steers.first().is_some_and(InboxRow::is_control) {
             return Ok(None);
         }
-        return Ok(Some(deliver(bus, session, &until_control(steers))?));
+        return Ok(Some(deliver(bus, locks, session, &until_control(steers))?));
     }
     let Some(queued) = oldest_queued(bus, session)? else { return Ok(Some(0)) };
     if queued.is_control() {
         return Ok(None);
     }
-    let promoted = deliver(bus, session, std::slice::from_ref(&queued))?;
+    let promoted = deliver(bus, locks, session, std::slice::from_ref(&queued))?;
     let arrived = until_control(pending_steers(bus, session)?);
-    Ok(Some(promoted + deliver(bus, session, &arrived)?))
+    Ok(Some(promoted + deliver(bus, locks, session, &arrived)?))
 }
 
 /// Admit an item (`session.inbox.enqueued`).

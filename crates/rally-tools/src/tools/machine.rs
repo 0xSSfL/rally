@@ -60,6 +60,8 @@ impl Tool for MachineListTool {
         ToolOptions { namespace: Some("machine".into()), codemode: true, pinned: true, ..ToolOptions::default() }
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::ReadOnly }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("machine_list", LIST_DESCRIPTION, include_str!("../../schemas/machine_list.json"))
     }

@@ -234,26 +234,39 @@ impl Coordinator {
     }
 
     pub async fn interrupt(&self, key: &str, reason: Option<Reason>, await_settlement: bool) -> bool {
-        let Some(exec) = self.inner.executions.lock().get(key).cloned() else { return false };
-        let interrupted = {
-            let mut g = exec.lock();
-            if g.stopping {
-                false
-            } else if !g.owner_alive {
-                g.pending_wake = None;
-                false
-            } else {
-                g.stopping = true;
-                g.pending_wake = None;
-                g.reason = reason;
-                g.cancel.cancel();
-                true
-            }
-        };
+        let exec = self.inner.executions.lock().get(key).cloned();
+        let interrupted = exec.as_ref().is_some_and(|exec| Self::interrupt_execution(exec, reason));
         if await_settlement {
-            Self::wait(&exec).await;
+            if let Some(exec) = exec {
+                Self::wait(&exec).await;
+            }
         }
         interrupted
+    }
+
+    /// Mark an execution as stopping and clear its coalesced wake without waiting for settlement.
+    ///
+    /// Team closure calls this while holding its admission gate so a peer wake cannot recreate the
+    /// execution after the durable generation has been closed.
+    pub fn interrupt_now(&self, key: &str, reason: Option<Reason>) -> bool {
+        let Some(exec) = self.inner.executions.lock().get(key).cloned() else { return false };
+        Self::interrupt_execution(&exec, reason)
+    }
+
+    fn interrupt_execution(exec: &Exec, reason: Option<Reason>) -> bool {
+        let mut g = exec.lock();
+        if g.stopping {
+            false
+        } else if !g.owner_alive {
+            g.pending_wake = None;
+            false
+        } else {
+            g.stopping = true;
+            g.pending_wake = None;
+            g.reason = reason;
+            g.cancel.cancel();
+            true
+        }
     }
 
     pub async fn await_idle(&self, key: &str) {

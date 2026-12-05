@@ -10,7 +10,7 @@ use crate::host::{JobRecovery, ToolHost};
 use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
 use crate::util::js;
 
-pub const DESCRIPTION: &str = "Spawns an agent in a child session to work on the specified task.\nSubagents always run in the background: the call returns immediately with a sessionID, and you receive a `<subagent>` message each time the child goes idle, including after later work.\nKeep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.\nNew child sessions start with fresh context unless `context` is set; \"fork\" copies the parent's completed turns into the child, \"seed\" points at them instead (the child stores a pointer and its history is prefixed at load, so a large parent is not duplicated). Either way, include all relevant context and instructions when you don't pass a sessionID.\nPass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.";
+pub const DESCRIPTION: &str = "Spawns an agent in a child session to work on the specified task.\nSubagents always run in the background: the call returns immediately with a sessionID, and you receive a `<subagent>` message each time the child goes idle, including after later work.\nFor a bounded collaborative team, open a generation first, create task rows with dependencies/writeScopes, then spawn each worker with that generationID and a distinct task brief. The host admits each child and queues trusted onboarding before its first prompt; never spawn an ordinary worker and enroll it after it starts. The defaults are 8 workers, 64 messages and 16 wakeups per generation. An explicitly admitted reviewer has a separate read/review-only role: no peer messages, task claims, or file writes. `writeScopes` are enforced for direct file tools; shell, arbitrary MCP and unclassified plugin tools are denied during team work unless the host provides an equivalent sandbox.\nKeep work non-overlapping, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on progress.\nNew child sessions start with fresh context unless `context` is set; \"fork\" copies the parent's completed turns into the child, \"seed\" points at them instead (the child stores a pointer and its history is prefixed at load, so a large parent is not duplicated). Either way, include all relevant context and instructions when you don't pass a sessionID.\nPass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.";
 
 /// The triage rule (`assets/prompt/subagent/triage.txt`): judge solo vs team before spawning.
 pub const PROMPT_TRIAGE: &str = include_str!("../../../../assets/prompt/subagent/triage.txt");
@@ -126,6 +126,9 @@ struct Input {
     /// The user's override of the triage guard: set only when the user explicitly asked for a team.
     #[serde(rename = "forceTeam", default)]
     force_team: Option<bool>,
+    /// An open generation whose Lead is atomically admitting this new child before its first turn.
+    #[serde(rename = "generationID", default)]
+    generation_id: Option<String>,
 }
 
 /// A valid task slug: lowercase letter, up to 39 lowercase letters, digits or dashes.
@@ -197,7 +200,12 @@ async fn resolve_workspace(host: &dyn ToolHost, ctx: &ToolContext, input: &Input
     host.task_worktree_set(root, task, record).await.map_err(|m| {
         ToolError::with_cause(format!("Unable to register the task worktree for \"{task}\""), ErrorCause::Error(m))
     })?;
-    write_team_file(&directory, host, ctx, input, task, &branch).await;
+    // A bounded collaboration generation uses the enforced task board as its ownership source.
+    // The legacy shared `.rally/team.md` writer is intentionally skipped: it is an implicit write
+    // outside any task's declared writeScopes.
+    if input.generation_id.is_none() {
+        write_team_file(&directory, host, ctx, input, task, &branch).await;
+    }
     Ok(Placement { directory: Some(directory), task: Some(task.into()) })
 }
 
@@ -678,6 +686,10 @@ impl Tool for SubagentTool {
         ToolOptions::direct()
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability {
+        crate::host::TeamToolCapability::Coordination
+    }
+
     fn definition(&self, ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("subagent", description(ctx.subagents.as_deref()), include_str!("../../schemas/subagent.json"))
     }
@@ -697,6 +709,31 @@ impl Tool for SubagentTool {
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let input: Input = decode(input)?;
         let host = &ctx.host;
+        let team = host.team_session(&ctx.session_id).await.map_err(ToolError::new)?;
+        match &team {
+            Some(team) if team.root_session_id == ctx.session_id && team.role == "lead" => {
+                if input.generation_id.as_deref() != Some(team.generation_id.as_str()) {
+                    return Err(ToolError::new("TEAM_SPAWN_DENIED: pass the active generationID to admit the child before its first turn"));
+                }
+                host.team_tool_authorize(&ctx.session_id, "subagent", crate::host::TeamToolCapability::Coordination)
+                    .await.map_err(|m| ToolError::new(format!("TEAM_TOOL_DENIED: {m}")))?;
+                let members = host.team_members(&team.root_session_id, &team.generation_id, &ctx.session_id)
+                    .await.map_err(|m| ToolError::new(format!("TEAM_SPAWN_DENIED: {m}")))?;
+                if input.session_id.is_none()
+                    && members.iter().filter(|member| member.role == "member").count() >= crate::host::TEAM_MAX_MEMBERS
+                {
+                    return Err(ToolError::new("TEAM_MEMBER_LIMIT: this generation already has 8 admitted workers"));
+                }
+            }
+            Some(_) => return Err(ToolError::new("TEAM_SPAWN_DENIED: only the root Lead may spawn members into this generation")),
+            None if input.generation_id.is_some() => {
+                return Err(ToolError::new("TEAM_SPAWN_DENIED: generationID is stale or this Lead has no open generation"));
+            }
+            None => {
+                host.team_tool_authorize(&ctx.session_id, "subagent", crate::host::TeamToolCapability::OpaqueWrite)
+                    .await.map_err(|m| ToolError::new(format!("TEAM_TOOL_DENIED: {m}")))?;
+            }
+        }
         let parent = host
             .session_get(&ctx.session_id)
             .await
@@ -747,6 +784,13 @@ impl Tool for SubagentTool {
         if let Some(existing) = &existing {
             if existing.parent_id.as_deref() != Some(ctx.session_id.as_str()) {
                 return Err(ToolError::new(format!("Session {} is not a child of the current session", existing.id)));
+            }
+            if let (Some(team), Some(generation_id)) = (&team, input.generation_id.as_deref()) {
+                let members = host.team_members(&team.root_session_id, generation_id, &ctx.session_id)
+                    .await.map_err(|m| ToolError::new(format!("TEAM_SPAWN_DENIED: {m}")))?;
+                if !members.iter().any(|member| member.session_id == existing.id) {
+                    return Err(ToolError::new("TEAM_SPAWN_DENIED: follow-up target is not an admitted member"));
+                }
             }
         }
         // The ceiling counts live sessions across the caller's whole tree. Only a new child grows it: a
@@ -839,6 +883,15 @@ impl Tool for SubagentTool {
             None => prompt_with_team,
         };
         let prompt_ref = prompt_with_team.as_str();
+        let spawn_reservation = if existing.is_none() {
+            Some(host.subagent_spawn_reserve(
+                &ctx.session_id,
+                ctx.config.subagent_max_active.unwrap_or(8),
+                input.generation_id.as_deref(),
+            ).await.map_err(|m| ToolError::new(format!("SUBAGENT_SPAWN_DENIED: {m}")))?)
+        } else {
+            None
+        };
         let dispatch = Dispatch {
             parent_session_id: &ctx.session_id,
             description: &input.description,
@@ -848,17 +901,26 @@ impl Tool for SubagentTool {
             prompt: prompt_ref,
             resume: (!running).then_some(false),
             seed,
+            spawn_reservation: spawn_reservation.as_ref(),
         };
         let child = if let Some(directory) = placement.directory.clone() {
             // A task child is created directly in its worktree. The backend seam still owns the
             // seed text; only the session-create call differs (`session_create_in` vs `session_create`).
             let text = super::subagent_backend::seed_text(&dispatch.seed, prompt_ref, dispatch.existing.is_some());
-            let child = host.session_create_in(&ctx.session_id, &input.description, &input.agent, dispatch.model.clone(), Some(directory.clone()))
-                .await
-                .map_err(|m| ToolError::with_cause(format!("Unable to create the task child in {directory}"), ErrorCause::Error(m)))?;
-            host.session_prompt(&child.id, &text, dispatch.resume).await.map_err(|m| {
-                ToolError::with_cause(format!("Failed to prompt subagent: {}", child.id), ErrorCause::Error(m))
-            })?;
+            let child = match host.session_create_in(&ctx.session_id, &input.description, &input.agent, dispatch.model.clone(), Some(directory.clone()))
+                .await {
+                    Ok(child) => child,
+                    Err(error) => {
+                        if let Some(reservation) = &spawn_reservation {
+                            let _ = host.subagent_spawn_abort(reservation.clone(), None).await;
+                        }
+                        return Err(ToolError::with_cause(
+                            format!("Unable to create the task child in {directory}"),
+                            ErrorCause::Error(error),
+                        ));
+                    }
+                };
+            super::subagent_backend::start_reserved(&ctx, spawn_reservation.as_ref(), &child, &text, dispatch.resume).await?;
             child
         } else {
             let backend: &dyn Backend = match plan {
@@ -901,7 +963,7 @@ impl Tool for SubagentTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{AgentSummary, PermissionError, PermissionRequest, SessionSummary};
+    use crate::host::{AgentSummary, PermissionError, PermissionRequest, SessionSummary, SubagentSpawnReservation};
     use crate::tool::SubagentSummary;
     use crate::tools::subagent_backend;
     use async_trait::async_trait;
@@ -1285,6 +1347,10 @@ mod tests {
         ladder_err: Option<String>,
         /// Every prompt `session_prompt` received, in order.
         prompts: std::sync::Mutex<Vec<String>>,
+        /// Reservation lifecycle, in order.
+        lifecycle: std::sync::Mutex<Vec<String>>,
+        /// When set, initial prompt submission fails to exercise reservation abort.
+        prompt_error: Option<String>,
         /// `(child, parent)` of every `session_set_seed` call (Phase A′).
         seeds: std::sync::Mutex<Vec<(String, String)>>,
         /// When set, `session_set_seed` fails, so the "a pointer is best effort" path is exercised.
@@ -1332,9 +1398,50 @@ mod tests {
             session("ses_child")
         }
 
+        async fn subagent_spawn_reserve(
+            &self,
+            _parent_session_id: &str,
+            _max_active: u64,
+            generation_id: Option<&str>,
+        ) -> Result<SubagentSpawnReservation, String> {
+            self.lifecycle.lock().unwrap().push("reserve".into());
+            Ok(SubagentSpawnReservation { id: "guard-reservation".into(), generation_id: generation_id.map(str::to_string) })
+        }
+
+        async fn subagent_spawn_admit(
+            &self,
+            _reservation: &SubagentSpawnReservation,
+            _child_session_id: &str,
+        ) -> Result<Option<crate::host::TeamMember>, String> {
+            self.lifecycle.lock().unwrap().push("admit".into());
+            Ok(None)
+        }
+
+        async fn subagent_spawn_finish(
+            &self,
+            _reservation: SubagentSpawnReservation,
+            _child_session_id: &str,
+        ) -> Result<(), String> {
+            self.lifecycle.lock().unwrap().push("finish".into());
+            Ok(())
+        }
+
+        async fn subagent_spawn_abort(
+            &self,
+            _reservation: SubagentSpawnReservation,
+            _unstarted_child_session_id: Option<&str>,
+        ) -> Result<(), String> {
+            self.lifecycle.lock().unwrap().push(format!("abort:{}", _unstarted_child_session_id.unwrap_or("none")));
+            Ok(())
+        }
+
         async fn session_prompt(&self, _session_id: &str, text: &str, _resume: Option<bool>) -> Result<(), String> {
             self.prompts.lock().unwrap().push(text.to_string());
-            Ok(())
+            self.lifecycle.lock().unwrap().push("prompt".into());
+            match &self.prompt_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
         }
 
         async fn session_set_seed(&self, session_id: &str, parent_id: &str) -> Result<(), String> {
@@ -1406,6 +1513,34 @@ mod tests {
     /// The same spawn naming a model, so a new child has a resolved model to price a ladder against.
     fn spawn_input_with_model() -> Value {
         json!({"agent": "general", "description": "do a thing", "prompt": "the task", "model": "p/x"})
+    }
+
+    #[tokio::test]
+    async fn reserved_spawn_admits_before_prompt_and_releases_after_prompt_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost::default());
+        SubagentTool.execute(spawn_input(), guard_context(dir.path(), host.clone())).await.unwrap();
+        assert_eq!(
+            host.lifecycle.lock().unwrap().iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["reserve", "admit", "prompt", "finish"],
+            "the slot remains reserved through admission and the first prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_initial_prompt_aborts_the_unstarted_reserved_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost {
+            prompt_error: Some("inbox unavailable".into()),
+            ..Default::default()
+        });
+        let error = SubagentTool.execute(spawn_input(), guard_context(dir.path(), host.clone())).await.unwrap_err();
+        assert!(error.message.contains("Failed to prompt subagent"));
+        assert_eq!(
+            host.lifecycle.lock().unwrap().iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["reserve", "admit", "prompt", "abort:ses_child"],
+            "prompt failure releases the slot and retires the unstarted child"
+        );
     }
 
     /// A first child is delegation, never a team: the guard is not consulted at all.

@@ -78,6 +78,8 @@ impl Tool for QuestionTool {
         ToolOptions::direct()
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::ReadOnly }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("question", DESCRIPTION, include_str!("../../schemas/question.json"))
     }

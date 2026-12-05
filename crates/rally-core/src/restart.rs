@@ -72,11 +72,22 @@ impl Engine {
         let Some(attempts) = attempts else { return Ok(false) };
         if attempts > DEFAULT_MAX_ATTEMPTS {
             let session = id.to_string();
+            let memberships = crate::team::open_memberships(&self.app.db, &session)?;
+            let mut fences = Vec::with_capacity(memberships.len());
+            for state in memberships {
+                let fence = self.app.sessions.locks.team_fence(&state.root, &state.id);
+                fences.push(fence.write_owned().await);
+            }
+            let mut board_updates = Vec::new();
             self.app.bus.commit_with(
                 vec![SessionEvent::ExecutionFailed { session_id: session.clone(), error: SessionError::new("aborted", RESUME_EXHAUSTED) }
                     .into()],
-                |c, _, _| Ok(crate::session::Sessions::release(c, &session)?),
+                |c, _, _| {
+                    board_updates = crate::team::release_task_ownership_for_session(c, &session)?;
+                    Ok(crate::session::Sessions::release(c, &session)?)
+                },
             )?;
+            crate::team::publish_board_updates(&self.app.bus, &board_updates);
             return Ok(false);
         }
         let meta = json!({"notice": "restart"}).as_object().cloned();
@@ -382,6 +393,20 @@ impl Engine {
             self.list_suspended()?.into_iter().chain(children.iter().cloned()).filter(|s| !active.contains(s)).collect();
         let notices = Notices { suspended: Mutex::new(suspended), wakes: Mutex::new(Vec::new()) };
         let result = self.sweep(&pending, &children, &notices).await;
+        // A team message's inbox row and budget commit precede its coordinator wake. If the process
+        // died at that boundary, restore the missing wake from durable, still-authorized rows.
+        {
+            let gate = self.app.sessions.locks.team_gate();
+            let _guard = gate.lock();
+            match crate::team::pending_wake_targets(&self.app.db, &self.app.bus) {
+                Ok(targets) => {
+                    for target in targets {
+                        self.wake_owner(&target);
+                    }
+                }
+                Err(error) => tracing::error!(error = %error, "Failed to recover pending team-message wakes"),
+            }
+        }
         // Deferred wakes go out even when the sweep failed part way.
         let wakes = std::mem::take(&mut *notices.wakes.lock());
         for id in wakes {
