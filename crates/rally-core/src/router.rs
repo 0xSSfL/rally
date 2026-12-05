@@ -270,6 +270,9 @@ pub struct Config {
     /// inside its concurrent-request allowance. Independent of `enabled`: it is its own switch, and
     /// it works whether or not the reactive failover router is armed.
     pub account_scheduler: bool,
+    /// Integration defaults and optional `integration/label` overrides. Local process limits,
+    /// not claims about provider quota or whether keys belong to independent upstream accounts.
+    pub account_limits: std::collections::HashMap<String, crate::scheduler::AccountLimits>,
     /// Base cooldown for a failed candidate, doubled per consecutive failure.
     pub cooldown_ms: f64,
     /// Upper bound for that exponential backoff.
@@ -293,6 +296,7 @@ impl Default for Config {
             policy: Policy::default(),
             rotate_accounts: false,
             account_scheduler: false,
+            account_limits: Default::default(),
             cooldown_ms: DEFAULT_COOLDOWN_MS,
             max_cooldown_ms: DEFAULT_MAX_COOLDOWN_MS,
             policy_error: None,
@@ -335,9 +339,10 @@ impl Config {
         let (policy, policy_error) = decode_policy(object.get("policy"));
         let rotate_accounts = object.get("rotate_accounts").and_then(Value::as_bool).unwrap_or(false);
         let account_scheduler = object.get("account_scheduler").and_then(Value::as_bool).unwrap_or(false);
+        let account_limits = object.get("account_limits").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         let cooldown_ms = milliseconds(object.get("cooldown_ms")).unwrap_or(DEFAULT_COOLDOWN_MS);
         let max_cooldown_ms = milliseconds(object.get("max_cooldown_ms")).unwrap_or(DEFAULT_MAX_COOLDOWN_MS);
-        Config { enabled, chain, on, policy, rotate_accounts, account_scheduler, cooldown_ms, max_cooldown_ms, policy_error }
+        Config { enabled, chain, on, policy, rotate_accounts, account_scheduler, account_limits, cooldown_ms, max_cooldown_ms, policy_error }
     }
 
     /// Load `router` from the global `cli.json` (and `RALLY_CLI_CONFIG_CONTENT`).
@@ -516,11 +521,19 @@ impl Router {
     /// original error message intact — the same discipline [`Router::on_failure`] applies with its
     /// `walked` flag.
     pub fn on_failure_with(&mut self, reason: Reason, arena: &Arena<'_>) -> Switch {
+        self.on_failure_scoped(reason, arena, true)
+    }
+
+    /// A provider-wide failure cannot be recovered by another credential/model on that integration.
+    pub fn on_failure_scoped(&mut self, reason: Reason, arena: &Arena<'_>, credential_scoped: bool) -> Switch {
         if !self.config.triggers(reason) || !self.failed_here.insert(reason) {
             return Switch::No;
         }
         let current = self.effective_current();
         for target in arena.rank(&current, &self.config) {
+            if !credential_scoped && arena.catalog.integration_id(&target.provider_id) == arena.catalog.integration_id(&current.provider_id) {
+                continue;
+            }
             if self.tried.insert(target.key()) {
                 self.current_account = target.credential_label.clone();
                 self.model = Some(target.model_ref());
@@ -547,10 +560,19 @@ impl Router {
         }
         self.set_model(current.clone());
         let current = self.effective_current();
+        if self.config.account_scheduler && arena.current_account.is_none() && arena.selected_label(&current.provider_id).is_some() {
+            // Let admission assign a fresh session first. Cooling the interactive default is not
+            // evidence that the model (or this new session) is unavailable.
+            return None;
+        }
         let account = arena.current_account.map(str::to_string).or_else(|| arena.selected_label(&current.provider_id));
         // Remember it, so a failure of this very model is charged to the same registry key the check
         // just used — a mismatch would make the cooldown invisible to the next turn.
-        self.current_account = account.clone();
+        // The scheduler has not assigned a fresh session yet. The global default may be checked
+        // for model health, but must not become a sticky session assignment by side effect.
+        if !self.config.account_scheduler || arena.current_account.is_some() {
+            self.current_account = account.clone();
+        }
         let key = health::Key::new(current.provider_id.clone(), account, current.id.clone());
         if arena.health.available(&key, arena.now_ms) {
             return None;
@@ -591,11 +613,7 @@ impl Router {
             return None;
         }
         let schedule = arena.schedule?;
-        let current_account = arena
-            .current_account
-            .map(str::to_string)
-            .or_else(|| arena.selected_label(&current.provider_id));
-        let choice = schedule.choose(current_account.as_deref())?;
+        let choice = schedule.choose(arena.current_account)?;
         if choice.sticky {
             // Remember which key is serving, so a failure is charged to the same registry entry.
             self.current_account = Some(choice.entry.label.clone());
@@ -906,6 +924,17 @@ pub fn cooldown_for(config: &Config, retry_after_ms: Option<f64>, failures: u32)
     // the result for every reachable `failures`.
     let exponential = base * 2f64.powi(failures.min(64) as i32);
     exponential.clamp(0.0, max)
+}
+
+/// Only explicit credential/quota evidence warrants trying another key. Generic 429s and
+/// overloaded/unreachable endpoints can share a provider-wide limit: do not multiply traffic
+/// by the number of stored credentials when the scope is unknown.
+pub fn credential_scoped(error: &SessionError) -> bool {
+    if classify_session(error) == Reason::Auth { return true; }
+    if classify_session(error) != Reason::RateLimit { return false; }
+    let message = error.message.to_lowercase();
+    error.kind.contains("quota") || ["quota", "session_limit_reached", "per-key", "per key", "per credential", "rpm"]
+        .iter().any(|needle| message.contains(needle))
 }
 
 /// Record a failed candidate in the registry (via [`health::Health::update`], under the flock).
@@ -1785,11 +1814,56 @@ mod tests {
         let mut config = config(true, &[], &["rate_limit"]);
         config.account_scheduler = true;
         let mut router = Router::new(config);
-        // `selected_label` names `one` (the active credential), which has headroom: it is kept.
-        assert!(router.schedule_account(&ref_of("p", "m1"), &arena).is_none());
-        assert_eq!(router.current_account(), Some("one"));
+        // The global default is not this fresh session's assignment.
+        let target = router.schedule_account(&ref_of("p", "m1"), &arena).expect("fresh assignment");
+        assert_eq!(target.credential_label.as_deref(), Some("two"));
+        assert_eq!(router.current_account(), Some("two"));
+    }
+
+    #[test]
+    fn account_limits_survive_cli_decode_and_have_no_default_rpm() {
+        let input = serde_json::json!({"router": {"account_scheduler": true, "account_limits": {
+            "p": {"rpm": 5, "concurrency": 5},
+            "p/large": {"rpm": 30, "concurrency": 10}
+        }}});
+        let decoded = rally_config::cli::schema::decode(&input).unwrap();
+        let config = Config::from_value(decoded.get("router"));
+        assert_eq!(config.account_limits["p"].rpm.unwrap().get(), 5);
+        assert_eq!(config.account_limits["p/large"].concurrency.unwrap().get(), 10);
+        assert!(crate::scheduler::AccountLimits::default().rpm.is_none());
+        for invalid in [serde_json::json!(0), serde_json::json!(-1), serde_json::json!(1.5)] {
+            assert!(rally_config::cli::schema::decode(&serde_json::json!({
+                "router": {"account_limits": {"p": {"rpm": invalid}}}
+            })).is_none());
+        }
+    }
+
+    #[test]
+    fn preflight_does_not_assign_the_global_default_or_disturb_a_healthy_binding() {
+        let catalog = models(&[("a", &["m1"])]);
+        let accounts = [credential("a", "default", true), credential("a", "session", false)];
+        let mut health = health::Health::default();
+        cooling(&mut health, health::Key::new("a", Some("default".into()), "m1"), 120_000.0);
+        let mut config = config(true, &["a/*/m1"], &["rate_limit"]);
+        config.account_scheduler = true;
+        let mut router = Router::new(config);
+        let arena = Arena {
+            catalog: &catalog, accounts: &accounts, health: &health,
+            now_ms: NOW, current_account: None, schedule: None,
+        };
+        assert!(router.preflight(&ref_of("a", "m1"), &arena).is_none());
+        assert_eq!(router.current_account(), None, "admission owns fresh assignments");
+        let arena = Arena { current_account: Some("session"), ..arena };
+        assert!(router.preflight(&ref_of("a", "m1"), &arena).is_none());
+        assert_eq!(router.current_account(), Some("session"));
+        assert_eq!(router.on_failure_scoped(Reason::Overloaded, &arena, false), Switch::No);
+    }
+
+    #[test]
+    fn unknown_rate_limit_scope_is_not_a_license_to_sweep_keys() {
+        assert!(!credential_scoped(&SessionError::new("provider.rate-limit", "server busy")));
+        assert!(!credential_scoped(&SessionError::new("provider.overloaded", "service overloaded")));
+        assert!(credential_scoped(&SessionError::new("provider.rate-limit", "daily quota reached")));
+        assert!(credential_scoped(&SessionError::new("provider.rate-limit", "session_limit_reached")));
     }
 }
-
-
-

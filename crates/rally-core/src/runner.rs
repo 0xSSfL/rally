@@ -1263,15 +1263,17 @@ impl Engine {
     /// The credential label that is about to serve `model`, recorded on the assistant message as
     /// `metadata.accountLabel`.
     ///
-    /// The router knows the account it selected or switched to. When it does not (an inactive router,
-    /// or a step whose preflight found nothing to do), the provider's selected credential is what will
-    /// be sent, so `accounts_of`'s first label is the serving one — the same fallback
-    /// [`router::Arena::selected_label`] applies, reused rather than re-derived.
-    async fn serving_account(&self, router: &Router, location_key: &str, model: &ModelRef) -> Option<String> {
+    /// Keep accounting aligned with authentication even when both routing switches are off: a
+    /// persisted binding still wins over the interactive default. Only an unbound session uses
+    /// `accounts_of`'s first label, the same fallback as [`router::Arena::selected_label`].
+    async fn serving_account(&self, router: &Router, session_id: &str, location_key: &str, model: &ModelRef) -> Option<String> {
         if let Some(label) = router.current_account() {
             return Some(label.to_string());
         }
         let (catalog, accounts) = self.router_arena(location_key).await?;
+        if let Some(label) = self.models.account_binding(session_id, &catalog.integration_id(&model.provider_id)) {
+            return Some(label);
+        }
         router::accounts_of(&accounts, &catalog.integration_id(&model.provider_id)).into_iter().next()
     }
 
@@ -1295,7 +1297,7 @@ impl Engine {
         let integration = catalog.integration_id(&model.provider_id);
         let labels = router::accounts_of(accounts, &integration);
         // A keyless provider (a local runtime) has nothing to choose between.
-        if labels.len() < 2 {
+        if labels.is_empty() {
             return None;
         }
         let base_url = catalog.provider(&model.provider_id).and_then(|provider| provider.base_url());
@@ -1327,49 +1329,62 @@ impl Engine {
         loaded: &Loaded,
         current: &ModelRef,
         from_previous_steps: bool,
-    ) -> anyhow::Result<bool> {
+        cancel: &CancellationToken,
+    ) -> Result<bool, DrainError> {
         if !router.account_scheduler() {
+            return Ok(false);
+        }
+        if crate::turn_config::turn_credentials(session_id).is_some_and(|c| c.contains_key(&current.provider_id)) {
             return Ok(false);
         }
         let location_key = &loaded.sel.location.key;
         let Some((catalog, accounts)) = self.router_arena(location_key).await else { return Ok(false) };
-        let health = health::Health::load(&self.app.global);
-        let now = health::now_ms();
-        let Some(schedule) = self.account_schedule(router, &catalog, &accounts, &health, current, now) else {
-            return Ok(false);
-        };
-        // Quota ties are the norm on providers where every free key reports the same allowance.
-        // Rotate the preferred label per turn so consecutive chats and subagents walk the whole
-        // credential pool instead of converging on the active/first key.
         let integration = catalog.integration_id(&current.provider_id);
-        let prefer = self.app.scheduler.next_rotation(&integration, &schedule.labels());
-        let schedule = schedule.with_prefer(prefer);
-        let current_account = router.current_account().map(str::to_string);
-        let arena = router::Arena {
-            catalog: &catalog,
-            accounts: &accounts,
-            health: &health,
-            now_ms: now,
-            current_account: current_account.as_deref(),
-            schedule: Some(&schedule),
-        };
-        let Some(target) = router.schedule_account(current, &arena) else { return Ok(false) };
-        let Some(label) = target.credential_label.clone() else { return Ok(false) };
-        // A turn that already logged a switch (the retry loop) does not repeat it per step.
-        if !from_previous_steps {
-            let why = schedule
-                .choose(current_account.as_deref())
-                .map(|choice| choice.why)
-                .unwrap_or(crate::scheduler::AccountReason::Spread);
-            crate::scheduler::log_move(session_id, current_account.as_deref(), &label, why);
+        for label in router::accounts_of(&accounts, &integration) {
+            let limits = router.config().account_limits.get(&format!("{integration}/{label}"))
+                .or_else(|| router.config().account_limits.get(&integration)).copied().unwrap_or_default();
+            self.app.scheduler.pool().configure(&crate::scheduler::SlotKey::new(&integration, label), limits);
         }
-        let store = self.models.integrations_for(Some(location_key)).store().clone();
-        match router::activate_credential(&*store, &target.provider_id, &label).await {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!(sessionID = %session_id, label = %label, "scheduler: no credential with this label"),
-            Err(e) => tracing::warn!(sessionID = %session_id, label = %label, error = %e, "scheduler: failed to select credential"),
+        // A fresh Router is created on each turn. Restore only this session's own binding, never
+        // the integration's active row (which is an interactive default, not a session assignment).
+        let binding = self.models.account_binding(session_id, &integration);
+        router.set_account(binding.as_deref());
+        loop {
+            let health = health::Health::load(&self.app.global);
+            let now = health::now_ms();
+            let Some(schedule) = self.account_schedule(router, &catalog, &accounts, &health, current, now) else {
+                return Ok(false);
+            };
+            let prefer = self.app.scheduler.prefer_session(session_id, &integration, &schedule, router.current_account());
+            let schedule = schedule.with_prefer(prefer);
+            let current_account = router.current_account().map(str::to_string);
+            // Queue instead of sending with a full/exhausted/default key. Rechecks observe external
+            // health changes; cancellation never spends a request.
+            if schedule.choose(current_account.as_deref()).is_none() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(DrainError::Interrupted),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => continue,
+                }
+            }
+            let arena = router::Arena {
+                catalog: &catalog,
+                accounts: &accounts,
+                health: &health,
+                now_ms: now,
+                current_account: current_account.as_deref(),
+                schedule: Some(&schedule),
+            };
+            let Some(target) = router.schedule_account(current, &arena) else { return Ok(false) };
+            let Some(label) = target.credential_label.clone() else { return Ok(false) };
+            if !from_previous_steps {
+                let why = schedule.choose(current_account.as_deref()).map(|choice| choice.why)
+                    .unwrap_or(crate::scheduler::AccountReason::Spread);
+                crate::scheduler::log_move(session_id, current_account.as_deref(), &label, why);
+            }
+            self.models.bind_account(session_id, &integration, &label)?;
+            return Ok(true);
         }
-        Ok(true)
     }
 
     /// The slot to hold for this step's provider request: the credential that will serve it, when the
@@ -1409,6 +1424,16 @@ impl Engine {
         error: &SessionError,
         from: Option<&ModelRef>,
     ) -> anyhow::Result<router::SwitchPlan> {
+        let mut credential_scoped = router::credential_scoped(error);
+        if !credential_scoped && reason == RouterReason::RateLimit && router.account_scheduler() {
+            if let (Some(model), Some(label), Some(catalog)) = (from, router.current_account(), self.app.plugins.catalog(location_key)) {
+                let delay = router::cooldown_for(router.config(), error.retry_after_ms.map(|ms| ms as f64), 0);
+                credential_scoped = self.app.scheduler.pool().ambiguous_rate_limit(
+                    &catalog.integration_id(&model.provider_id), label,
+                    std::time::Duration::from_secs_f64((delay / 1000.0).clamp(0.0, 31_536_000.0)),
+                );
+            }
+        }
         // Remember the failure globally, so every session skips this account until the cooldown
         // expires — including the one that is about to switch away from it. Recording happens before
         // the switch decision so a candidate the router is about to pick already sees it.
@@ -1421,6 +1446,19 @@ impl Engine {
             let cooldown = router::cooldown_for(config, error.retry_after_ms.map(|ms| ms as f64), failures);
             if let Err(e) = router::record_failure(&self.app.global, key, error, cooldown) {
                 tracing::warn!(sessionID = %session_id, error = %e, "router: could not persist the failure");
+            }
+            if router.account_scheduler() {
+                if let Some(catalog) = self.app.plugins.catalog(location_key) {
+                    let integration = catalog.integration_id(&model.provider_id);
+                    let label = if credential_scoped { router.current_account().unwrap_or("*") } else { "*" };
+                    // The health registry caps its persisted exponential cooldown. The admission
+                    // gate additionally honours the full finite Retry-After, even above that cap.
+                    let delay = error.retry_after_ms.map(|v| v as f64).unwrap_or(cooldown).max(cooldown);
+                    self.app.scheduler.pool().cool_down(
+                        crate::scheduler::SlotKey::new(integration, label),
+                        std::time::Duration::from_secs_f64((delay / 1000.0).min(31_536_000.0)),
+                    );
+                }
             }
         }
         let arena_owned = self.router_arena(location_key).await;
@@ -1435,7 +1473,13 @@ impl Engine {
                     current_account: current_account.as_deref(),
                     schedule: None,
                 };
-                router.on_failure_with(reason, &arena)
+                if router.account_scheduler() {
+                    router.on_failure_scoped(reason, &arena, credential_scoped)
+                } else {
+                    // Model routing without the credential pool retains its configured chain,
+                    // including another model on the same provider.
+                    router.on_failure_with(reason, &arena)
+                }
             }
             // No catalog yet: the chain still works, wildcards and the policy tier cannot.
             None => router.on_failure(reason),
@@ -1444,15 +1488,15 @@ impl Engine {
             // The reactive router had nothing to offer. The account scheduler may still have another
             // key of the same integration: with failover off (`router.enabled: false`) that is the
             // whole point — a 429 on one key moves the turn to another key, not to another model.
-            Switch::No => self.schedule_after_failure(router, session_id, location_key, error, from).await,
+            Switch::No => self.schedule_after_failure(router, session_id, location_key, error, from, credential_scoped).await,
+            Switch::Exhausted if router.account_scheduler() => {
+                self.schedule_after_failure(router, session_id, location_key, error, from, credential_scoped).await
+            }
             Switch::Exhausted => Ok(router::SwitchPlan::Exhausted(router.exhausted(error, reason))),
             Switch::To(target) => {
                 if let Some(label) = &target.credential_label {
-                    let store = self.models.integrations_for(Some(location_key)).store().clone();
-                    match router::activate_credential(&*store, &target.provider_id, label).await {
-                        Ok(true) => {}
-                        Ok(false) => tracing::warn!(sessionID = %session_id, label = %label, "router: no credential with this label"),
-                        Err(e) => tracing::warn!(sessionID = %session_id, label = %label, error = %e, "router: failed to select credential"),
+                    if let Some(catalog) = self.app.plugins.catalog(location_key) {
+                        self.models.bind_account(session_id, &catalog.integration_id(&target.provider_id), label)?;
                     }
                 }
                 router::log_switch(session_id, from, &target, reason, error);
@@ -1471,6 +1515,7 @@ impl Engine {
         location_key: &str,
         error: &SessionError,
         from: Option<&ModelRef>,
+        credential_scoped: bool,
     ) -> anyhow::Result<router::SwitchPlan> {
         if !router.account_scheduler() {
             return Ok(router::SwitchPlan::NotHandled);
@@ -1478,6 +1523,11 @@ impl Engine {
         // A failure that is not an availability signal (a content filter, a malformed request) must
         // not move the turn to another key: the key is fine, the request was not.
         if health::State::from_kind(&error.kind).is_none() {
+            return Ok(router::SwitchPlan::NotHandled);
+        }
+        // Another key cannot fix an overloaded/unreachable provider or an unscoped 429. Keep the
+        // normal bounded retry policy and its delay instead of resetting it once for every key.
+        if !credential_scoped {
             return Ok(router::SwitchPlan::NotHandled);
         }
         let Some(model) = from.cloned() else { return Ok(router::SwitchPlan::NotHandled) };
@@ -1488,9 +1538,14 @@ impl Engine {
             return Ok(router::SwitchPlan::NotHandled);
         };
         let integration = catalog.integration_id(&model.provider_id);
-        let prefer = self.app.scheduler.next_rotation(&integration, &schedule.labels());
+        let prefer = self.app.scheduler.prefer_session(session_id, &integration, &schedule, router.current_account());
         let schedule = schedule.with_prefer(prefer);
         let current_account = router.current_account().map(str::to_string);
+        if schedule.choose(current_account.as_deref()).is_none() {
+            // Re-enter admission, which waits cancellably for any key to recover. No HTTP request
+            // is spent and a non-retryable quota error on the last key does not strand the turn.
+            return Ok(router::SwitchPlan::Switched);
+        }
         let arena = router::Arena {
             catalog: &catalog,
             accounts: &accounts,
@@ -1501,12 +1556,7 @@ impl Engine {
         };
         let Some(target) = router.schedule_account(&model, &arena) else { return Ok(router::SwitchPlan::NotHandled) };
         let Some(label) = target.credential_label.clone() else { return Ok(router::SwitchPlan::NotHandled) };
-        let store = self.models.integrations_for(Some(location_key)).store().clone();
-        match router::activate_credential(&*store, &target.provider_id, &label).await {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!(sessionID = %session_id, label = %label, "scheduler: no credential with this label"),
-            Err(e) => tracing::warn!(sessionID = %session_id, label = %label, error = %e, "scheduler: failed to select credential"),
-        }
+        self.models.bind_account(session_id, &integration, &label)?;
         let why = schedule
             .choose(current_account.as_deref())
             .map(|choice| choice.why)
@@ -1536,7 +1586,8 @@ impl Engine {
         let health = health::Health::load(&self.app.global);
         // Copy the label out before the arena borrows it: `preflight` needs `&mut Router`, so the
         // arena cannot hold a borrow of the router at the same time.
-        let current_account = router.current_account().map(str::to_string);
+        let current_account = router.current_account().map(str::to_string)
+            .or_else(|| self.models.account_binding(session_id, &catalog.integration_id(&current.provider_id)));
         let arena = router::Arena {
             catalog: &catalog,
             accounts: &accounts,
@@ -1553,12 +1604,7 @@ impl Engine {
             router::log_switch(session_id, Some(current), &target, RouterReason::RateLimit, &skip);
         }
         if let Some(label) = &target.credential_label {
-            let store = self.models.integrations_for(Some(location_key)).store().clone();
-            match router::activate_credential(&*store, &target.provider_id, label).await {
-                Ok(true) => {}
-                Ok(false) => tracing::warn!(sessionID = %session_id, label = %label, "router: no credential with this label"),
-                Err(e) => tracing::warn!(sessionID = %session_id, label = %label, error = %e, "router: failed to select credential"),
-            }
+            self.models.bind_account(session_id, &catalog.integration_id(&target.provider_id), label)?;
         }
         Ok(true)
     }
@@ -1594,6 +1640,8 @@ impl Engine {
         let session_id = first.sel.session.id.clone();
         let mut assistant = rally_schema::id::message();
         let mut retry = Policy::default();
+        // Switching keys resets per-target retry state, not the whole step's failure budget.
+        let mut provider_failures = 0u32;
         // A switch from an earlier step of this turn (or from a later retry inside this one) is an
         // override on the context load, never a change to the session's persisted model choice.
         let mut initial = match router.model().cloned() {
@@ -1649,7 +1697,7 @@ impl Engine {
             if !scheduled {
                 scheduled = true;
                 let current = router.model().cloned().unwrap_or_else(|| loaded.resolved.model_ref());
-                if self.router_schedule(router, &session_id, &loaded, &current, step > 1).await? {
+                if self.router_schedule(router, &session_id, &loaded, &current, step > 1, &cancel).await? {
                     let mut sel = self.prepare_context(&session_id).await?;
                     if let Some(model) = router.model() {
                         sel.session.model = Some(model.clone());
@@ -1717,7 +1765,7 @@ impl Engine {
             let key = resolved.language_model.route.provider_metadata_key.clone().unwrap_or_else(|| resolved.language_model.provider.clone());
             // Read immediately before the attempt: a switch above changed the account, and the label
             // must be the one that serves THIS step, not the one the turn started with.
-            let account = self.serving_account(router, &location_key, &resolved.model_ref()).await;
+            let account = self.serving_account(router, &session_id, &location_key, &resolved.model_ref()).await;
             let slots = self.step_slots(router, &location_key, &resolved.model_ref(), account.as_deref());
             let outcome = step::attempt(step::Input {
                 bus: self.app.bus.clone(),
@@ -1780,6 +1828,10 @@ impl Engine {
                     return Ok(needs_continuation);
                 }
                 Ok(Outcome::Retry { error, decision, fresh_assistant }) => {
+                    provider_failures += 1;
+                    if provider_failures >= 64 {
+                        return Err(DrainError::Failed(crate::errors::StepFailed(error).into()));
+                    }
                     let reason = router::classify_session(&error);
                     let from = (router.is_active() || router.account_scheduler()).then(|| serving.clone());
                     match self
@@ -1844,6 +1896,10 @@ impl Engine {
                 Ok(Outcome::RecoverFull) => recover_continuation = false,
                 Err(StepError::Interrupted) => return Err(DrainError::Interrupted),
                 Err(StepError::Failed(f)) => {
+                    provider_failures += 1;
+                    if provider_failures >= 64 {
+                        return Err(DrainError::Failed(f.into()));
+                    }
                     // Non-retryable provider failures (bad key, exhausted quota, overload) arrive here
                     // rather than as `Outcome::Retry`; they are the main case the router exists for.
                     let reason = router::classify_session(&f.0);

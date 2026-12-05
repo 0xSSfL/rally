@@ -240,6 +240,12 @@ pub static INFO: LazyLock<Spec> = LazyLock::new(|| {
                 // slots, and keep each key inside its concurrent-request allowance. Its own switch,
                 // independent of `enabled`: it is a pre-emptive mechanism, not a failover.
                 ("account_scheduler", Spec::Bool),
+                // Per integration, or `integration/label` for an individual credential. RPM is
+                // optional and has no provider-independent default.
+                ("account_limits", Spec::Record(Box::new(s(vec![
+                    ("concurrency", Spec::PositiveInt),
+                    ("rpm", Spec::PositiveInt),
+                ])))),
                 // Cooldowns are milliseconds; `0` is valid and means "no cooldown".
                 ("cooldown_ms", Spec::Finite(Some(0.0), None)),
                 ("max_cooldown_ms", Spec::Finite(Some(0.0), None)),

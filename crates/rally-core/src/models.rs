@@ -994,6 +994,42 @@ impl Models {
         integrations.resolve(&connection).await.ok().flatten()
     }
 
+    /// A session's assignment is separate from the integration's interactive default. Store only
+    /// the label in rally's kv; credential material is still resolved/refreshed by the registry.
+    pub fn account_binding(&self, session: &str, integration: &str) -> Option<String> {
+        self.db.kv_get(&account_binding_key(session, integration)).ok().flatten()?.as_str().map(str::to_string)
+    }
+
+    pub fn bind_account(&self, session: &str, integration: &str, label: &str) -> anyhow::Result<()> {
+        self.db.kv_set(&account_binding_key(session, integration), &Value::String(label.to_string()))
+    }
+
+    async fn bound_credential(
+        &self,
+        key: Option<&str>,
+        integration: &str,
+        label: &str,
+    ) -> anyhow::Result<CredentialValue> {
+        let integrations = self.integrations_for(key);
+        let Some(row) = integrations.store().list(integration).await?.into_iter().find(|row| row.label == label) else {
+            // Never silently send with the interactive default after an assigned row disappears.
+            anyhow::bail!("assigned credential no longer exists");
+        };
+        let connection = rally_ai::credentials::integration::ConnectionInfo::Credential {
+            method: match &row.value {
+                CredentialValue::Key { .. } => "key",
+                CredentialValue::Oauth { .. } => "oauth",
+                CredentialValue::External { .. } => "external",
+            }.to_string(),
+            id: row.id,
+            label: row.label,
+            status: None,
+        };
+        let value = integrations.resolve(&connection).await.map_err(|e| anyhow::anyhow!("{e}"))?
+            .ok_or_else(|| anyhow::anyhow!("assigned credential could not be resolved"))?;
+        Ok(value)
+    }
+
     /// Resolution dependencies for location `key` (upstream `ModelResolver` is a location node):
     /// `aisdk:` packages run through the AI SDK bridge in the plugin sidecar.
     pub fn resolve_options(&self, key: Option<&str>) -> catalog::resolve::ResolveOptions {
@@ -1090,7 +1126,10 @@ impl Models {
             .and_then(|supplied| supplied.get(&r.provider_id).cloned());
         let credential = match supplied {
             Some(credential) => Some(credential),
-            None => self.credential(key, catalog, &r.provider_id).await,
+            None => match self.account_binding(session_id, &catalog.integration_id(&r.provider_id)) {
+                Some(label) => Some(self.bound_credential(key, &catalog.integration_id(&r.provider_id), &label).await?),
+                None => self.credential(key, catalog, &r.provider_id).await,
+            },
         };
         // The requested variant stays in the resolved ref (`"default"` included, as a switched session
         // model carries it); `withVariant` treats `"default"` as no overlay.
@@ -1098,4 +1137,9 @@ impl Models {
             .await
             .map_err(|e| ModelError::Resolve(e.to_string()).into())
     }
+}
+
+fn account_binding_key(session: &str, integration: &str) -> String {
+    // JSON encoding keeps provider/session separators unambiguous.
+    format!("credential-binding:{}", serde_json::json!([session, integration]))
 }
