@@ -20,7 +20,7 @@
 //! Nothing here reads or writes another tool's storage: the credential rows come from rally's own
 //! database, through the caller.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -33,8 +33,8 @@ use rally_ai::credentials::{Credential, CredentialValue};
 use crate::health;
 use crate::usage_limits::{Http, ReqwestHttp, Response};
 
-/// Concurrent in-flight requests a single credential may have. The provider's documented limit for
-/// the free tier is five; the sixth request gets `429 session_limit_reached`.
+/// Compatibility concurrency default. `router.account_limits` can override it by integration/key;
+/// this is not an assumption about any provider's requests-per-minute allowance.
 pub const DEFAULT_SLOTS: usize = 5;
 
 /// Default lifetime of a quota reading, in milliseconds.
@@ -90,11 +90,93 @@ pub struct SlotPermit {
 pub struct SlotPool {
     limit: usize,
     slots: Mutex<HashMap<SlotKey, Arc<Semaphore>>>,
+    limits: Mutex<HashMap<SlotKey, AccountLimits>>,
+    starts: Mutex<HashMap<SlotKey, VecDeque<tokio::time::Instant>>>,
+    cooldowns: Mutex<HashMap<SlotKey, tokio::time::Instant>>,
+    ambiguous_limits: Mutex<HashMap<String, (String, tokio::time::Instant)>>,
+}
+
+/// Optional local limits, independent of token quota. Unspecified RPM is unlimited: providers do
+/// not all have a five-requests/minute free tier. Limits apply within this rally process only.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct AccountLimits {
+    pub concurrency: Option<std::num::NonZeroUsize>,
+    pub rpm: Option<std::num::NonZeroUsize>,
 }
 
 impl SlotPool {
     pub fn new(limit: usize) -> Arc<SlotPool> {
-        Arc::new(SlotPool { limit: limit.max(1), slots: Mutex::new(HashMap::new()) })
+        Arc::new(SlotPool {
+            limit: limit.clamp(1, Semaphore::MAX_PERMITS), slots: Mutex::new(HashMap::new()),
+            limits: Mutex::new(HashMap::new()), starts: Mutex::new(HashMap::new()),
+            cooldowns: Mutex::new(HashMap::new()),
+            ambiguous_limits: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Configure before the first request. Live changes replace an idle semaphore only; in-flight
+    /// permits must never become detached from the semaphore enforcing their limit.
+    pub fn configure(&self, key: &SlotKey, mut limits: AccountLimits) {
+        let mut configured = self.limits.lock();
+        let previous = configured.get(key).copied().unwrap_or_default();
+        let old = previous.concurrency.map_or(self.limit, |v| v.get()).min(Semaphore::MAX_PERMITS);
+        let new = limits.concurrency.map_or(self.limit, |v| v.get()).min(Semaphore::MAX_PERMITS);
+        let mut slots = self.slots.lock();
+        if old != new {
+            match slots.get(key) {
+                Some(s) if s.available_permits() != old || Arc::strong_count(s) != 1 => {
+                    limits.concurrency = previous.concurrency;
+                }
+                Some(_) => { slots.remove(key); }
+                None => {}
+            }
+        }
+        configured.insert(key.clone(), limits);
+    }
+
+    fn key_limit(&self, key: &SlotKey) -> usize {
+        self.limits.lock().get(key).and_then(|l| l.concurrency).map_or(self.limit, |v| v.get()).min(Semaphore::MAX_PERMITS)
+    }
+
+    /// Shared across models of the same integration. A provider-wide outage uses label `*`, while
+    /// credential limits cool just the key that failed.
+    pub fn cool_down(&self, key: SlotKey, delay: std::time::Duration) {
+        if let Some(until) = tokio::time::Instant::now().checked_add(delay) {
+            self.cooldowns.lock().entry(key).and_modify(|at| *at = (*at).max(until)).or_insert(until);
+        }
+    }
+
+    /// Stop alternate-key attempts after two distinct keys hit an unknown limit inside its cooldown.
+    /// That is evidence of shared capacity, not a reason to sweep the remaining credentials.
+    /// Already in-flight requests cannot be recalled; explicit per-key limits bypass this heuristic.
+    pub fn ambiguous_rate_limit(&self, integration: &str, label: &str, delay: std::time::Duration) -> bool {
+        let now = tokio::time::Instant::now();
+        let until = now.checked_add(delay.max(std::time::Duration::from_secs(1))).unwrap_or(now);
+        let mut limits = self.ambiguous_limits.lock();
+        let credential_scoped = !limits.get(integration).is_some_and(|(previous, until)| previous != label && *until > now);
+        if credential_scoped {
+            limits.insert(integration.to_string(), (label.to_string(), until));
+        }
+        credential_scoped
+    }
+
+    fn ready_at(&self, key: &SlotKey) -> tokio::time::Instant {
+        let now = tokio::time::Instant::now();
+        let cooldowns = self.cooldowns.lock();
+        let mut ready = cooldowns.get(key).copied().unwrap_or(now)
+            .max(cooldowns.get(&SlotKey::new(&key.integration_id, "*")).copied().unwrap_or(now));
+        drop(cooldowns);
+        if let Some(rpm) = self.limits.lock().get(key).and_then(|l| l.rpm) {
+            let mut starts = self.starts.lock();
+            let starts = starts.entry(key.clone()).or_default();
+            while starts.front().is_some_and(|at| *at + std::time::Duration::from_secs(60) <= now) {
+                starts.pop_front();
+            }
+            if starts.len() >= rpm.get() {
+                if let Some(at) = starts.front() { ready = ready.max(*at + std::time::Duration::from_secs(60)); }
+            }
+        }
+        ready
     }
 
     /// The default pool: [`DEFAULT_SLOTS`] per credential.
@@ -112,13 +194,15 @@ impl SlotPool {
     }
 
     fn semaphore(&self, key: &SlotKey) -> Arc<Semaphore> {
+        let limit = self.key_limit(key);
         let mut slots = self.slots.lock();
-        slots.entry(key.clone()).or_insert_with(|| Arc::new(Semaphore::new(self.limit))).clone()
+        slots.entry(key.clone()).or_insert_with(|| Arc::new(Semaphore::new(limit))).clone()
     }
 
     /// Whether a request could start on this credential right now, without waiting. Used by the
     /// chooser to prefer a key that is free; a `false` here is not a refusal, only a hint.
     pub fn has_free(&self, key: &SlotKey) -> bool {
+        if self.ready_at(key) > tokio::time::Instant::now() { return false; }
         match self.slots.lock().get(key) {
             Some(semaphore) => semaphore.available_permits() > 0,
             None => true,
@@ -127,8 +211,9 @@ impl SlotPool {
 
     /// Requests currently holding a permit for this credential.
     pub fn in_flight(&self, key: &SlotKey) -> usize {
+        let limit = self.key_limit(key);
         match self.slots.lock().get(key) {
-            Some(semaphore) => self.limit.saturating_sub(semaphore.available_permits()),
+            Some(semaphore) => limit.saturating_sub(semaphore.available_permits()),
             None => 0,
         }
     }
@@ -140,21 +225,40 @@ impl SlotPool {
     /// semaphore untouched (tokio's `acquire_owned` is documented cancel-safe), and the returned
     /// guard releases its permit on drop.
     pub async fn acquire(&self, key: &SlotKey, cancel: &CancellationToken) -> Option<SlotPermit> {
-        let semaphore = self.semaphore(key);
-        tokio::select! {
-            // A cancelled turn must not wait for a slot it is never going to use.
-            biased;
-            _ = cancel.cancelled() => None,
-            permit = semaphore.acquire_owned() => permit.ok().map(|permit| SlotPermit { _permit: permit }),
+        loop {
+            let ready = self.ready_at(key);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                _ = tokio::time::sleep_until(ready) => {}
+            }
+            let semaphore = self.semaphore(key);
+            let permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                permit = semaphore.acquire_owned() => permit.ok()?,
+            };
+            // Re-check after acquiring: another request may have spent the last RPM token or
+            // recorded a cooldown while this one was queued on concurrency.
+            if self.ready_at(key) > tokio::time::Instant::now() {
+                drop(permit);
+                continue;
+            }
+            if let Some(rpm) = self.limits.lock().get(key).and_then(|l| l.rpm) {
+                let mut starts = self.starts.lock();
+                let starts = starts.entry(key.clone()).or_default();
+                let now = tokio::time::Instant::now();
+                while starts.front().is_some_and(|at| *at + std::time::Duration::from_secs(60) <= now) { starts.pop_front(); }
+                if starts.len() >= rpm.get() { drop(permit); continue; }
+                starts.push_back(now);
+            }
+            return Some(SlotPermit { _permit: permit });
         }
     }
 
     /// Acquire without a cancellation token, for callers that have none (tests, embedders).
     pub async fn acquire_blocking(&self, key: &SlotKey) -> SlotPermit {
-        let semaphore = self.semaphore(key);
-        // `acquire_owned` only fails when the semaphore is closed, and nothing closes these.
-        let permit = semaphore.acquire_owned().await.expect("the slot semaphore is never closed");
-        SlotPermit { _permit: permit }
+        self.acquire(key, &CancellationToken::new()).await.expect("the slot semaphore is never closed")
     }
 }
 
@@ -426,7 +530,7 @@ pub struct ScheduleEntry {
     pub label: String,
     /// The health registry has no live cooldown for this label on this model.
     pub available: bool,
-    /// The slot pool has a free permit right now.
+    /// Local admission allows a request now (concurrency, RPM and backoff).
     pub has_slot: bool,
     /// `x-quota-remaining`, when it was read recently enough to trust.
     pub remaining: Option<f64>,
@@ -506,7 +610,7 @@ impl AccountReason {
         match self {
             AccountReason::Sticky => "it still has quota headroom and a free slot",
             AccountReason::Quota => "the current key has no quota headroom left for today",
-            AccountReason::NoSlot => "the current key already has its concurrent requests in flight",
+            AccountReason::NoSlot => "the current key has no request capacity (concurrency, RPM or backoff)",
             AccountReason::Cooldown => "the current key is cooling down after a failure",
             AccountReason::Spread => "it has the most remaining quota of the keys that are free",
         }
@@ -646,6 +750,7 @@ pub struct Scheduler {
     /// label — which is `accounts_of`' active key — so a fleet of chats converges on one key.
     /// Advancing a cursor on each turn start spreads those ties across the whole credential pool.
     rotation: Mutex<HashMap<String, u64>>,
+    assignments: Mutex<HashMap<(String, String), String>>,
 }
 
 impl Scheduler {
@@ -660,12 +765,16 @@ impl Scheduler {
             cache: QuotaCache::shared(),
             source: Mutex::new(Arc::new(ModelsEndpointQuota::default())),
             rotation: Mutex::new(HashMap::new()),
+            assignments: Mutex::new(HashMap::new()),
         })
     }
 
     /// A scheduler with an injected quota source (tests: no network).
     pub fn with_source(pool: Arc<SlotPool>, source: Arc<dyn CredentialQuotaSource>) -> Arc<Scheduler> {
-        Arc::new(Scheduler { pool, cache: QuotaCache::shared(), source: Mutex::new(source), rotation: Mutex::new(HashMap::new()) })
+        Arc::new(Scheduler {
+            pool, cache: QuotaCache::shared(), source: Mutex::new(source),
+            rotation: Mutex::new(HashMap::new()), assignments: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn pool(&self) -> Arc<SlotPool> {
@@ -739,6 +848,27 @@ impl Scheduler {
         *cursor = cursor.wrapping_add(1);
         Some(labels[start].clone())
     }
+
+    /// Serialize fresh assignments before any request starts. Without this small reservation,
+    /// simultaneous children all see zero in-flight requests and can choose the same key.
+    pub fn prefer_session(&self, session: &str, integration: &str, schedule: &Schedule, current: Option<&str>) -> Option<String> {
+        let mut assignments = self.assignments.lock();
+        let key = (session.to_string(), integration.to_string());
+        if let Some(current) = current.filter(|label| schedule.get(label).is_some_and(|e| e.usable())) {
+            assignments.insert(key, current.to_string());
+            return Some(current.to_string());
+        }
+        let load = |label: &str| (
+            self.pool.in_flight(&SlotKey::new(integration, label)),
+            assignments.iter().filter(|((_, i), l)| i == integration && l.as_str() == label).count(),
+        );
+        let least = schedule.entries.iter().filter(|e| e.usable()).map(|e| load(&e.label)).min()?;
+        let labels = schedule.entries.iter().filter(|e| e.usable() && load(&e.label) == least)
+            .map(|e| e.label.clone()).collect::<Vec<_>>();
+        let label = self.next_rotation(integration, &labels)?;
+        assignments.insert(key, label.clone());
+        Some(label)
+    }
 }
 
 /// The stored API key of one label, when the credential is a plain key (an OAuth or external
@@ -775,6 +905,87 @@ pub fn log_move(session_id: &str, from: Option<&str>, to: &str, why: AccountReas
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn rpm_is_separate_from_quota_and_wait_is_cancellable() {
+        let pool = SlotPool::new(5);
+        let key = SlotKey::new("p", "one");
+        pool.configure(&key, AccountLimits { concurrency: Some(5.try_into().unwrap()), rpm: Some(1.try_into().unwrap()) });
+        drop(pool.acquire_blocking(&key).await);
+        assert!(!pool.has_free(&key), "finished HTTP still spent this minute's RPM token");
+        let cancel = CancellationToken::new();
+        let waiting = pool.acquire(&key, &cancel);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        tokio::time::advance(std::time::Duration::from_secs(59)).await;
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        cancel.cancel();
+        assert!(waiting.await.is_none());
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert!(pool.has_free(&key));
+        assert!(pool.acquire(&key, &CancellationToken::new()).await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_blocks_only_the_failed_scope_and_is_not_shortened() {
+        let pool = SlotPool::new(1);
+        let a = SlotKey::new("p", "a");
+        let b = SlotKey::new("p", "b");
+        pool.cool_down(a.clone(), std::time::Duration::from_secs(3600));
+        assert!(!pool.has_free(&a));
+        assert!(pool.has_free(&b), "credential-specific limit allows failover");
+        tokio::time::advance(std::time::Duration::from_secs(901)).await;
+        assert!(!pool.has_free(&a), "Retry-After exceeds exponential backoff cap");
+        pool.cool_down(SlotKey::new("p", "*"), std::time::Duration::from_secs(20));
+        assert!(!pool.has_free(&b), "provider overload does not sweep credentials");
+        let cancel = CancellationToken::new();
+        let waiting = pool.acquire(&b, &cancel);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        cancel.cancel();
+        assert!(waiting.await.is_none());
+        tokio::time::advance(std::time::Duration::from_secs(20)).await;
+        assert!(pool.has_free(&b));
+        assert!(!pool.has_free(&a));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ambiguous_limit_allows_one_alternate_then_treats_capacity_as_shared() {
+        let pool = SlotPool::new(5);
+        let delay = std::time::Duration::from_secs(60);
+        assert!(pool.ambiguous_rate_limit("p", "a", delay));
+        assert!(!pool.ambiguous_rate_limit("p", "b", delay));
+        assert!(!pool.ambiguous_rate_limit("p", "c", delay), "do not sweep the remaining keys");
+        assert!(pool.ambiguous_rate_limit("other", "b", delay), "independent integration");
+        tokio::time::advance(delay).await;
+        assert!(pool.ambiguous_rate_limit("p", "b", delay));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn forty_six_fresh_assignments_spread_and_healthy_sessions_stay() {
+        let scheduler = Scheduler::new();
+        let schedule = Schedule::new((1..=46).map(|n| ScheduleEntry::new(format!("Key {n:02}"))).collect());
+        let barrier = Arc::new(tokio::sync::Barrier::new(46));
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut assigned = HashMap::new();
+        for n in 0..46 {
+            let (scheduler, schedule, barrier) = (scheduler.clone(), schedule.clone(), barrier.clone());
+            tasks.spawn(async move {
+                let session = format!("session-{n}");
+                barrier.wait().await;
+                let label = scheduler.prefer_session(&session, "p", &schedule, None).unwrap();
+                (session, label)
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            let (session, label) = result.unwrap();
+            assigned.insert(session, label);
+        }
+        assert_eq!(assigned.values().collect::<HashSet<_>>().len(), 46);
+        for (session, label) in &assigned {
+            assert_eq!(scheduler.prefer_session(session, "p", &schedule, Some(label)).as_ref(), Some(label));
+        }
+    }
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
