@@ -49,6 +49,10 @@ impl Tool for WriteTool {
         ToolOptions { permission: Some("edit".into()), ..ToolOptions::direct() }
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability {
+        crate::host::TeamToolCapability::ScopedWrite
+    }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("write", DESCRIPTION, include_str!("../../schemas/write.json"))
     }
@@ -65,7 +69,9 @@ impl Tool for WriteTool {
         // Serialize the whole read-modify-write against every other mutation of this path.
         let lock = target.absolute.clone();
         let _guard = file_mutation::with_lock(&[lock]).await;
-        ctx.host.claim_check(&ctx.session_id, &target.absolute).await.map_err(|m| {
+        let (canonical, _team_write) = file_access::authorize_team_write(&ctx, &target.absolute)
+            .await.map_err(|m| ToolError::new(format!("TEAM_WRITE_DENIED: {m}")))?;
+        ctx.host.claim_check(&ctx.session_id, &canonical).await.map_err(|m| {
             ToolError::with_cause(leaf.clone(), ErrorCause::Error(m))
         })?;
         let current = match file_mutation::read_text(&target.absolute) {

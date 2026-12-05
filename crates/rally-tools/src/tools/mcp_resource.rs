@@ -40,6 +40,8 @@ impl Tool for ListMcpResources {
         ToolOptions::codemode("opencode")
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::ReadOnly }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("opencode_list_mcp_resources", LIST_DESCRIPTION, include_str!("../../schemas/opencode_list_mcp_resources.json"))
     }
@@ -77,6 +79,8 @@ impl Tool for ReadMcpResource {
     fn options(&self) -> ToolOptions {
         ToolOptions::codemode("opencode")
     }
+
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::ReadOnly }
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("opencode_read_mcp_resource", READ_DESCRIPTION, include_str!("../../schemas/opencode_read_mcp_resource.json"))

@@ -10,7 +10,10 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 use crate::formatter::Formatter;
-use crate::host::{AgentSummary, FormRequest, FormResponse, PermissionError, PermissionRequest, SessionSummary, ToolHost};
+use crate::host::{
+    AgentSummary, FormRequest, FormResponse, PermissionError, PermissionRequest, SessionSummary,
+    SubagentSpawnReservation, TeamMember, ToolHost,
+};
 use crate::registry::{NoHooks, Registry};
 use crate::tool::{DefinitionContext, Tool, ToolConfig, ToolContext, ToolError, ToolErrorKind, ToolResult};
 use crate::tools;
@@ -141,6 +144,42 @@ impl ToolHost for MockHost {
     ) -> Result<SessionSummary, String> {
         self.created.lock().push((parent_id.to_string(), title.to_string(), agent.to_string(), model));
         MockHost::session("ses_child")
+    }
+
+    async fn subagent_spawn_reserve(
+        &self,
+        _parent_session_id: &str,
+        _max_active: u64,
+        generation_id: Option<&str>,
+    ) -> Result<SubagentSpawnReservation, String> {
+        Ok(SubagentSpawnReservation {
+            id: "mock-reservation".into(),
+            generation_id: generation_id.map(str::to_string),
+        })
+    }
+
+    async fn subagent_spawn_admit(
+        &self,
+        _reservation: &SubagentSpawnReservation,
+        _child_session_id: &str,
+    ) -> Result<Option<TeamMember>, String> {
+        Ok(None)
+    }
+
+    async fn subagent_spawn_finish(
+        &self,
+        _reservation: SubagentSpawnReservation,
+        _child_session_id: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn subagent_spawn_abort(
+        &self,
+        _reservation: SubagentSpawnReservation,
+        _unstarted_child_session_id: Option<&str>,
+    ) -> Result<(), String> {
+        Ok(())
     }
 
     async fn session_prompt(&self, session_id: &str, text: &str, resume: Option<bool>) -> Result<(), String> {
@@ -1189,6 +1228,8 @@ async fn registry_snapshot_and_execute() {
     assert_eq!(
         names,
         vec![
+            "claim",
+            "claims",
             "edit",
             "experimental_image_generate",
             "glob",
@@ -1196,10 +1237,14 @@ async fn registry_snapshot_and_execute() {
             "patch",
             "question",
             "read",
+            "release",
+            "send_message",
             "shell",
             "skill",
             "subagent",
+            "team_members",
             // Phase E: the shared task board, advertised to every session.
+            "team_review_update",
             "team_task_create",
             "team_task_get",
             "team_task_list",

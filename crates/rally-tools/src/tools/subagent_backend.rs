@@ -11,7 +11,7 @@ use rally_schema::message::{AssistantContent, CompactionStatus};
 use rally_schema::types::{FinishReason, ModelRef};
 use serde_json::{Value, json};
 
-use crate::host::SessionSummary;
+use crate::host::{SessionSummary, SubagentSpawnReservation};
 use crate::tool::{ErrorCause, ToolContext, ToolError, meta};
 
 /// The one-line prefix a fresh child's prompt carries (upstream's `SUBAGENT_PREFIX`).
@@ -50,6 +50,8 @@ pub struct Dispatch<'a> {
     pub resume: Option<bool>,
     /// How a new child is seeded. A follow-up is never re-seeded, whatever this says.
     pub seed: Seed<'a>,
+    /// Host reservation covering the new child slot until the initial prompt is accepted.
+    pub spawn_reservation: Option<&'a SubagentSpawnReservation>,
 }
 
 /// The created-or-existing child.
@@ -171,20 +173,67 @@ fn completed(messages: &[Message]) -> &[Message] {
     &messages[..first.unwrap_or(messages.len())]
 }
 
-/// `session_create` then `session_prompt`, the two calls both in-process impls make.
+/// Admit and prompt a reserved child. Failure before the first prompt aborts the reservation and
+/// removes any unstarted child/member state; success releases the reservation after prompt enqueue.
+pub async fn start_reserved(
+    ctx: &ToolContext,
+    reservation: Option<&SubagentSpawnReservation>,
+    child: &Child,
+    text: &str,
+    resume: Option<bool>,
+) -> Result<(), ToolError> {
+    let host = &ctx.host;
+    if let Some(reservation) = reservation {
+        if let Err(error) = host.subagent_spawn_admit(reservation, &child.id).await {
+            let _ = host.subagent_spawn_abort(reservation.clone(), Some(&child.id)).await;
+            return Err(ToolError::new(format!("TEAM_MEMBER_ADMISSION_FAILED: {error}")));
+        }
+    }
+    if let Err(error) = host.session_prompt(&child.id, text, resume).await {
+        if let Some(reservation) = reservation {
+            let _ = host.subagent_spawn_abort(reservation.clone(), Some(&child.id)).await;
+        }
+        return Err(ToolError::with_cause(
+            format!("Failed to prompt subagent: {}", child.id),
+            ErrorCause::Error(error),
+        ));
+    }
+    if let Some(reservation) = reservation {
+        if let Err(error) = host.subagent_spawn_finish(reservation.clone(), &child.id).await {
+            // The prompt is already accepted: release the pending slot without retiring the now
+            // running child, and preserve the host error for diagnosis.
+            let _ = host.subagent_spawn_abort(reservation.clone(), None).await;
+            return Err(ToolError::with_cause(
+                format!("Failed to finalize subagent spawn: {}", child.id),
+                ErrorCause::Error(error),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `session_create` then reserved admission/prompt, the calls both in-process impls make.
 async fn spawn(ctx: &ToolContext, req: &Dispatch<'_>, text: String) -> Result<Child, ToolError> {
     let host = &ctx.host;
     let child = match req.existing {
         Some(existing) => existing.clone(),
-        None => host
+        None => match host
             .session_create(req.parent_session_id, req.description, req.agent, req.model.clone())
-            .await
-            .map_err(|m| ToolError::with_cause(format!("Parent session not found: {}", ctx.session_id), ErrorCause::Error(m)))?,
+            .await {
+                Ok(child) => child,
+                Err(error) => {
+                    if let Some(reservation) = req.spawn_reservation {
+                        let _ = host.subagent_spawn_abort(reservation.clone(), None).await;
+                    }
+                    return Err(ToolError::with_cause(
+                        format!("Parent session not found: {}", ctx.session_id),
+                        ErrorCause::Error(error),
+                    ));
+                }
+            },
     };
     ctx.progress(meta(vec![("sessionID", json!(child.id)), ("status", json!("running"))]));
-    host.session_prompt(&child.id, &text, req.resume)
-        .await
-        .map_err(|m| ToolError::with_cause(format!("Failed to prompt subagent: {}", child.id), ErrorCause::Error(m)))?;
+    start_reserved(ctx, req.spawn_reservation, &child, &text, req.resume).await?;
     Ok(child)
 }
 

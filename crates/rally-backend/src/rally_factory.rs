@@ -10,7 +10,11 @@
 //! are not in the projection, and any value carrying a suspicious marker is replaced before it is.
 
 use rally_storage::Database;
-use rally_server::rally_api::{FactoryClaimRow, FactorySnapshot, FactoryTaskRow};
+use rally_server::rally_api::{
+    FactoryBoardTaskRow, FactoryClaimRow, FactoryReviewFindingRow, FactoryReviewRow, FactorySnapshot, FactoryTaskRow,
+    FactoryTeamBoardRow, FactoryTeamClaimRow,
+};
+use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::engine::Engine;
@@ -39,18 +43,143 @@ pub async fn read(engine: &Engine) -> Result<FactorySnapshot, String> {
 
 /// The whole snapshot at `now` (epoch ms): every task record, and every claim that has not expired.
 pub fn snapshot(db: &Database, now: u64) -> anyhow::Result<FactorySnapshot> {
-    Ok(FactorySnapshot { tasks: tasks(db)?, claims: claims(db, now)? })
+    Ok(FactorySnapshot {
+        tasks: tasks(db)?,
+        claims: claims(db, now)?,
+        team_boards: team_boards(db, now)?,
+    })
 }
 
 /// Every task worktree record under [`TASK_PREFIX`].
 pub fn tasks(db: &Database) -> anyhow::Result<Vec<FactoryTaskRow>> {
     let mut rows = Vec::new();
+    let boards = active_team_tasks(db)?;
     for (key, value) in db.kv_scan_all(TASK_PREFIX, PAGE, MAX_ROWS)? {
         let Some((root, slug)) = split_key(&key, TASK_PREFIX) else { continue };
-        rows.push(task_row(key, root, slug, &value));
+        let mut row = task_row(key, root.clone(), slug, &value);
+        row.team_tasks = boards.get(&root).cloned().unwrap_or_default();
+        rows.push(row);
     }
     rows.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(rows)
+}
+
+const TEAM_TASK_PREFIX: &str = "team:";
+
+/// Read only generation-scoped board rows and project an explicit allowlist of fields.
+fn team_task_rows(db: &Database) -> anyhow::Result<HashMap<(String, String), Vec<FactoryBoardTaskRow>>> {
+    let mut boards: HashMap<(String, String), Vec<FactoryBoardTaskRow>> = HashMap::new();
+    for (key, value) in db.kv_scan_all(TEAM_TASK_PREFIX, PAGE, MAX_ROWS)? {
+        let Some((root, suffix)) = split_key(&key, TEAM_TASK_PREFIX) else { continue };
+        let Some(task_id) = suffix.strip_prefix("task:").and_then(|id| id.parse::<u64>().ok()) else { continue };
+        let Some(generation_id) = value.get("generationID").and_then(Value::as_str) else { continue };
+        let review = value.get("review").and_then(project_review);
+        let row = FactoryBoardTaskRow {
+            id: task_id,
+            title: redacted_value(&value, "title"),
+            status: redacted_value(&value, "status"),
+            owner: optional_redacted(&value, "owner"),
+            owner_session_id: optional_redacted(&value, "ownerSession"),
+            depends_on: value.get("dependsOn").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(Value::as_u64).take(256).collect(),
+            write_scopes: value.get("writeScopes").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(Value::as_str).take(256).map(redact).collect(),
+            revision: value.get("revision").and_then(Value::as_u64).unwrap_or(0),
+            review,
+        };
+        boards.entry((root, generation_id.to_string())).or_default().push(row);
+    }
+    for rows in boards.values_mut() {
+        rows.sort_by_key(|row| row.id);
+    }
+    Ok(boards)
+}
+
+/// Compatibility projection for worktree task cards: attach only the currently active generation.
+fn active_team_tasks(db: &Database) -> anyhow::Result<HashMap<String, Vec<FactoryBoardTaskRow>>> {
+    let mut active = HashMap::new();
+    for (key, value) in db.kv_scan_all("team-active:", PAGE, MAX_ROWS)? {
+        let Some(root) = key.strip_prefix("team-active:").filter(|root| !root.is_empty()) else { continue };
+        let generation_id = value.as_str().map(str::to_string);
+        if let Some(generation_id) = generation_id {
+            active.insert(root.to_string(), generation_id);
+        }
+    }
+    let by_generation = team_task_rows(db)?;
+    Ok(active.into_iter().filter_map(|(root, generation)| {
+        by_generation.get(&(root.clone(), generation)).cloned().map(|rows| (root, rows))
+    }).collect())
+}
+
+/// All generations, including closed history and roots without worktree task rows.
+pub fn team_boards(db: &Database, now: u64) -> anyhow::Result<Vec<FactoryTeamBoardRow>> {
+    let mut generations = HashMap::new();
+    for (key, value) in db.kv_scan_all("team-generation:", PAGE, MAX_ROWS)? {
+        let Some((root, generation_id)) = split_key(&key, "team-generation:") else { continue };
+        let status = value.get("status").and_then(Value::as_str).unwrap_or_default().to_string();
+        generations.insert((root, generation_id), status);
+    }
+    let mut tasks = team_task_rows(db)?;
+    let mut claims: HashMap<(String, String), Vec<FactoryTeamClaimRow>> = HashMap::new();
+    for (key, value) in db.kv_scan_all("team-claim:", PAGE, MAX_ROWS)? {
+        let Some((root, suffix)) = split_key(&key, "team-claim:") else { continue };
+        let Some((generation_id, _encoded_path)) = suffix.split_once(':') else { continue };
+        let expires = value.get("expires").and_then(Value::as_u64).unwrap_or(0);
+        if expires <= now {
+            continue;
+        }
+        let Some(path) = value.get("path").and_then(Value::as_str) else { continue };
+        let claim = FactoryTeamClaimRow {
+            path: redact(path),
+            owner: optional_redacted(&value, "owner").unwrap_or_default(),
+            session_id: optional_redacted(&value, "sessionID").unwrap_or_default(),
+            expires,
+            task_id: value.get("taskID").and_then(Value::as_u64),
+        };
+        claims.entry((root, generation_id.to_string())).or_default().push(claim);
+    }
+    let mut rows = Vec::with_capacity(generations.len());
+    for ((root, generation_id), status) in generations {
+        let revision = db.kv_get(&format!("team-board-revision:{root}"))?
+            .and_then(|value| value.as_u64()).unwrap_or(0);
+        let mut generation_claims = claims.remove(&(root.clone(), generation_id.clone())).unwrap_or_default();
+        generation_claims.sort_by(|a, b| a.path.cmp(&b.path));
+        rows.push(FactoryTeamBoardRow {
+            root_session_id: root.clone(),
+            generation_id: generation_id.clone(),
+            status,
+            revision,
+            tasks: tasks.remove(&(root, generation_id)).unwrap_or_default(),
+            claims: generation_claims,
+        });
+    }
+    rows.sort_by(|a, b| a.root_session_id.cmp(&b.root_session_id).then(a.generation_id.cmp(&b.generation_id)));
+    Ok(rows)
+}
+
+fn project_review(value: &Value) -> Option<FactoryReviewRow> {
+    Some(FactoryReviewRow {
+        status: value.get("status").and_then(Value::as_str).map(redact).unwrap_or_default(),
+        findings: value.get("findings").and_then(Value::as_array).into_iter().flatten().take(128).map(|finding| {
+            FactoryReviewFindingRow {
+                id: finding.get("id").and_then(Value::as_str).map(redact).unwrap_or_default(),
+                severity: finding.get("severity").and_then(Value::as_str).map(redact).unwrap_or_default(),
+                status: finding.get("status").and_then(Value::as_str).map(redact).unwrap_or_default(),
+                path: finding.get("path").and_then(Value::as_str).map(redact),
+                line: finding.get("line").and_then(Value::as_u64),
+                summary: finding.get("summary").and_then(Value::as_str).map(redact).unwrap_or_default(),
+                reviewer_session_id: finding.get("reviewerSessionID").and_then(Value::as_str).map(redact),
+            }
+        }).collect(),
+    })
+}
+
+fn redacted_value(value: &Value, field: &str) -> String {
+    value.get(field).and_then(Value::as_str).map(redact).unwrap_or_default()
+}
+
+fn optional_redacted(value: &Value, field: &str) -> Option<String> {
+    value.get(field).and_then(Value::as_str).map(redact)
 }
 
 /// Every claim under [`CLAIM_PREFIX`] still held at `now` (epoch ms).
@@ -89,6 +218,7 @@ fn task_row(key: String, root: String, slug: String, value: &Value) -> FactoryTa
         branch: text(value, "branch"),
         created: value.get("created").and_then(Value::as_i64).unwrap_or(0),
         created_by: text(value, "createdBy"),
+        team_tasks: Vec::new(),
     }
 }
 
@@ -161,6 +291,7 @@ mod tests {
                 branch: "feat/beta".into(),
                 created: 0,
                 created_by: String::new(),
+                team_tasks: Vec::new(),
             }
         );
         let feature = rows.iter().find(|r| r.slug == "feature").unwrap();
@@ -194,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_prefixes_are_read() {
+    fn only_explicit_factory_prefixes_are_projected() {
         let db = db_with(&[
             ("auth.token", json!({"access": "sk-live"})),
             ("subagent-task:ses_r:a", json!({"directory": "/w/a"})),
@@ -207,6 +338,96 @@ mod tests {
         let json = serde_json::to_string(&snap).unwrap();
         assert!(!json.contains("sk-live"), "{json}");
         assert!(!json.contains("nope"), "{json}");
+    }
+
+    #[test]
+    fn factory_snapshot_attaches_sanitized_team_rows_without_inventing_review_verdicts() {
+        let db = db_with(&[
+            ("subagent-task:ses_root:implementation", json!({"directory": "/w/implementation", "branch": "feat/work"})),
+            ("team-generation:ses_root:gen_fixture", json!({"status":"open"})),
+            ("team-active:ses_root", json!("gen_fixture")),
+            (
+                "team:ses_root:task:4",
+                json!({
+                    "id": 4,
+                    "generationID": "gen_fixture",
+                    "title": "Implement parser",
+                    "status": "in_progress",
+                    "owner": "worker",
+                    "ownerSession": "ses_worker",
+                    "dependsOn": [2],
+                    "writeScopes": ["src/parser.rs"],
+                    "revision": 7,
+                    "review": {
+                        "status": "changes_requested",
+                        "findings": [{
+                            "id": "finding-1",
+                            "severity": "high",
+                            "status": "open",
+                            "path": "src/parser.rs",
+                            "line": 12,
+                            "summary": "Reject malformed token input",
+                            "reviewerSessionID": "ses_reviewer"
+                        }]
+                    },
+                    "unrelated": {"accessToken": "sk-live"}
+                }),
+            ),
+        ]);
+        let snapshot = snapshot(&db, 0).unwrap();
+        let task = &snapshot.tasks[0];
+        assert_eq!(task.team_tasks.len(), 1);
+        let row = &task.team_tasks[0];
+        assert_eq!(row.id, 4);
+        assert_eq!(row.owner_session_id.as_deref(), Some("ses_worker"));
+        assert_eq!(row.depends_on, vec![2]);
+        assert_eq!(row.review.as_ref().unwrap().status, "changes_requested");
+        assert_eq!(row.review.as_ref().unwrap().findings[0].line, Some(12));
+        let wire = serde_json::to_string(&snapshot).unwrap();
+        assert!(!wire.contains("sk-live"), "{wire}");
+        assert!(!wire.contains("\"passed\""), "empty or absent findings are never upgraded to pass: {wire}");
+    }
+
+    #[test]
+    fn generation_projection_includes_roots_without_worktrees_and_scopes_claims() {
+        let db = db_with(&[
+            ("team-generation:ses_root:gen_new", json!({"status": "open"})),
+            ("team-generation:ses_root:gen_old", json!({"status": "closed"})),
+            ("team-active:ses_root", json!("gen_new")),
+            ("team-board-revision:ses_root", json!(12)),
+            ("team:ses_root:task:4", json!({"id":4,"generationID":"gen_new","title":"Current","status":"pending","writeScopes":["src/"]})),
+            ("team:ses_root:task:5", json!({"id":5,"generationID":"gen_old","title":"Historical","status":"complete"})),
+            (
+                "team-claim:ses_root:gen_new:2f772f737263",
+                json!({"path":"/w/src","owner":"worker","sessionID":"ses_worker","taskID":4,"expires":2000}),
+            ),
+            (
+                "team-claim:ses_root:gen_old:2f772f6f6c64",
+                json!({"path":"/w/old","owner":"worker","sessionID":"ses_old_worker","expires":2000}),
+            ),
+            (
+                "team-claim:ses_root:gen_new:expired",
+                json!({"path":"/w/expired","owner":"worker","sessionID":"ses_worker","expires":1000}),
+            ),
+        ]);
+
+        let snap = snapshot(&db, 1000).unwrap();
+        assert!(snap.tasks.is_empty(), "a generation must not depend on a worktree row");
+        assert_eq!(snap.team_boards.len(), 2);
+
+        let current = snap.team_boards.iter().find(|board| board.generation_id == "gen_new").unwrap();
+        assert_eq!(current.root_session_id, "ses_root");
+        assert_eq!(current.status, "open");
+        assert_eq!(current.revision, 12);
+        assert_eq!(current.tasks.iter().map(|task| task.id).collect::<Vec<_>>(), vec![4]);
+        assert_eq!(current.claims.len(), 1);
+        assert_eq!(current.claims[0].task_id, Some(4));
+        assert_eq!(current.claims[0].session_id, "ses_worker");
+
+        let historical = snap.team_boards.iter().find(|board| board.generation_id == "gen_old").unwrap();
+        assert_eq!(historical.status, "closed");
+        assert_eq!(historical.tasks.iter().map(|task| task.id).collect::<Vec<_>>(), vec![5]);
+        assert_eq!(historical.claims.len(), 1);
     }
 
     #[test]
@@ -241,6 +462,7 @@ mod tests {
                 branch: "feat/feature".into(),
                 created: 7,
                 created_by: "ses_r".into(),
+                team_tasks: Vec::new(),
             }],
             claims: vec![FactoryClaimRow {
                 key: "subagent-claim:ses_r:/w/feature".into(),
@@ -250,6 +472,7 @@ mod tests {
                 session_id: "ses_c".into(),
                 expires: 1_790_000_000_000,
             }],
+            team_boards: vec![],
         };
         assert_eq!(
             serde_json::to_value(&snap).unwrap(),

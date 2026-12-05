@@ -853,6 +853,75 @@ pub struct FactoryTask {
     pub created: i64,
     #[serde(default)]
     pub created_by: String,
+    /// Optional root-scoped team-board projection. Older servers omit it.
+    #[serde(default)]
+    pub team_tasks: Vec<FactoryBoardTask>,
+}
+
+/// Read-only team task row projected for the factory floor. Status remains an open string so a
+/// newer server's lifecycle value is visible rather than silently mapped to a false state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryBoardTask {
+    pub id: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(rename = "ownerSessionID", alias = "ownerSession", default)]
+    pub owner_session: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<u64>,
+    #[serde(default)]
+    pub write_scopes: Vec<String>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub review: Option<FactoryReview>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryReview {
+    /// Producer-defined state, displayed verbatim. An empty findings list is not evidence of pass.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub findings: Vec<FactoryReviewFinding>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryReviewFinding {
+    #[serde(default)]
+    pub id: String,
+    /// Producer-defined severity, displayed verbatim.
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<u64>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(rename = "reviewerSessionID", alias = "reviewerSessionId", default)]
+    pub reviewer_session_id: Option<String>,
+}
+
+/// Invalidation-only SSE event. The client refetches the snapshot instead of applying a partial
+/// mutable board payload.
+pub const FACTORY_TEAM_BOARD_UPDATED: &str = "team.board.updated";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryTeamBoardUpdate {
+    #[serde(rename = "rootSessionID", alias = "rootSessionId")]
+    pub root_session_id: String,
+    pub revision: u64,
 }
 
 /// One live path claim on the connected server.
@@ -874,11 +943,47 @@ pub struct FactoryClaim {
     pub expires: u64,
 }
 
-/// `{"tasks": [...], "claims": [...]}` — the whole read-only floor.
+/// Generation-scoped collaboration board. Unlike `teamTasks` on a task-worktree row, this
+/// projection also exists when the team has not created a `subagent-task` worktree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryTeamBoard {
+    pub root_session_id: String,
+    pub generation_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub tasks: Vec<FactoryBoardTask>,
+    #[serde(default)]
+    pub claims: Vec<FactoryTeamClaim>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryTeamClaim {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(rename = "sessionID", default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub expires: u64,
+    #[serde(default)]
+    pub task_id: Option<u64>,
+}
+
+/// `{"tasks": [...], "claims": [...], "teamBoards": [...]}` — the whole read-only floor.
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FactorySnapshot {
     #[serde(default)]
     pub tasks: Vec<FactoryTask>,
     #[serde(default)]
     pub claims: Vec<FactoryClaim>,
+    /// Generation-keyed boards, including active boards without task-worktree rows.
+    #[serde(default)]
+    pub team_boards: Vec<FactoryTeamBoard>,
 }

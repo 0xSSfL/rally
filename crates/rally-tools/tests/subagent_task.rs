@@ -12,7 +12,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use rally_schema::types::ModelRef;
-use rally_tools::host::{AgentSummary, PermissionError, PermissionRequest, SessionSummary, ToolHost};
+use rally_tools::host::{
+    AgentSummary, PermissionError, PermissionRequest, SessionSummary, SubagentSpawnReservation, ToolHost,
+};
 use rally_tools::tool::{Tool, ToolConfig, ToolContext, ToolResult};
 use rally_tools::tools::subagent::{
     PlanFile, SubagentTool, start_team_plan, team_brief,
@@ -98,6 +100,39 @@ impl ToolHost for TeamHost {
         let id = format!("ses_child{}", self.placed.lock().len() + 1);
         self.placed.lock().push((id.clone(), directory.clone()));
         Ok(session(&id, Some("ses_root"), None, directory.as_deref().unwrap_or("/lead")))
+    }
+
+    async fn subagent_spawn_reserve(
+        &self,
+        _parent_session_id: &str,
+        _max_active: u64,
+        generation_id: Option<&str>,
+    ) -> Result<SubagentSpawnReservation, String> {
+        Ok(SubagentSpawnReservation { id: "team-host-reservation".into(), generation_id: generation_id.map(str::to_string) })
+    }
+
+    async fn subagent_spawn_admit(
+        &self,
+        _reservation: &SubagentSpawnReservation,
+        _child_session_id: &str,
+    ) -> Result<Option<rally_tools::host::TeamMember>, String> {
+        Ok(None)
+    }
+
+    async fn subagent_spawn_finish(
+        &self,
+        _reservation: SubagentSpawnReservation,
+        _child_session_id: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn subagent_spawn_abort(
+        &self,
+        _reservation: SubagentSpawnReservation,
+        _unstarted_child_session_id: Option<&str>,
+    ) -> Result<(), String> {
+        Ok(())
     }
 
     async fn session_prompt(&self, session_id: &str, text: &str, _resume: Option<bool>) -> Result<(), String> {
@@ -630,6 +665,39 @@ impl ToolHost for GitHost {
         let id = format!("ses_child{}", self.placed.lock().len() + 1);
         self.placed.lock().push((id.clone(), directory.clone()));
         Ok(session(&id, Some("ses_root"), None, directory.as_deref().unwrap_or(&self.lead)))
+    }
+
+    async fn subagent_spawn_reserve(
+        &self,
+        _parent_session_id: &str,
+        _max_active: u64,
+        generation_id: Option<&str>,
+    ) -> Result<SubagentSpawnReservation, String> {
+        Ok(SubagentSpawnReservation { id: "git-host-reservation".into(), generation_id: generation_id.map(str::to_string) })
+    }
+
+    async fn subagent_spawn_admit(
+        &self,
+        _reservation: &SubagentSpawnReservation,
+        _child_session_id: &str,
+    ) -> Result<Option<rally_tools::host::TeamMember>, String> {
+        Ok(None)
+    }
+
+    async fn subagent_spawn_finish(
+        &self,
+        _reservation: SubagentSpawnReservation,
+        _child_session_id: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn subagent_spawn_abort(
+        &self,
+        _reservation: SubagentSpawnReservation,
+        _unstarted_child_session_id: Option<&str>,
+    ) -> Result<(), String> {
+        Ok(())
     }
 
     async fn session_prompt(&self, _session_id: &str, _text: &str, _resume: Option<bool>) -> Result<(), String> {

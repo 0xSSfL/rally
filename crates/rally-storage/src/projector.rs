@@ -65,30 +65,46 @@ impl Database {
     pub fn commit_session_events(
         &self,
         events: &[Committing<'_>],
-        mut hook: impl FnMut(&Connection, usize, i64) -> anyhow::Result<()>,
+        hook: impl FnMut(&Connection, usize, i64) -> anyhow::Result<()>,
     ) -> anyhow::Result<Vec<i64>> {
         let Some(first) = events.first() else { return Ok(vec![]) };
         let aggregate = first.event.session_id().to_string();
         if events.iter().any(|e| e.event.session_id() != aggregate) {
             anyhow::bail!("Published events must belong to the same aggregate");
         }
+        self.commit_session_events_multi(events, hook)
+    }
+
+    /// Commit durable events for several session aggregates in one transaction.
+    ///
+    /// Team onboarding needs one inbox row per worker while generation membership and budgets
+    /// become visible at the same instant; per-session commits could leave only part of a team
+    /// admitted after a crash.
+    pub fn commit_session_events_multi(
+        &self,
+        events: &[Committing<'_>],
+        mut hook: impl FnMut(&Connection, usize, i64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Vec<i64>> {
+        if events.is_empty() {
+            return Ok(vec![]);
+        }
         self.immediate(|c| {
-            let latest = latest_seq(c, &aggregate)?;
             let mut seqs = Vec::with_capacity(events.len());
+            let mut latest = std::collections::HashMap::<String, i64>::new();
             for (i, e) in events.iter().enumerate() {
-                let seq = latest + 1 + i as i64;
+                let aggregate = e.event.session_id();
+                let last = match latest.get(aggregate) {
+                    Some(last) => *last,
+                    None => latest_seq(c, aggregate)?,
+                };
+                let seq = last + 1;
                 project(c, e, seq)?;
                 hook(c, i, seq)?;
+                latest.insert(aggregate.to_string(), seq);
                 seqs.push(seq);
             }
-            let last = *seqs.last().unwrap();
-            if events.len() == 1 {
-                store_seq(c, &aggregate, last)?;
-            } else {
-                c.execute(
-                    "INSERT INTO event_sequence (aggregate_id, seq, owner_id) VALUES (?, ?, NULL) ON CONFLICT(aggregate_id) DO UPDATE SET seq = excluded.seq",
-                    params![aggregate, last],
-                )?;
+            for (aggregate, seq) in latest {
+                store_seq(c, &aggregate, seq)?;
             }
             Ok(seqs)
         })

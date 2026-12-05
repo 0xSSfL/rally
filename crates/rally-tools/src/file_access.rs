@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use rally_schema::Metadata;
 
-use crate::host::PermissionError;
+use crate::host::{PermissionError, TeamWritePermit};
 use crate::tool::ToolContext;
 use crate::util;
 
@@ -58,6 +58,93 @@ pub fn resolve_path(directory: &Path, input: &str, home: &Path) -> PathBuf {
         return util::normalize(&home.join(&normalized[2..]));
     }
     util::resolve(directory, &normalized)
+}
+
+/// Canonical path for write authorization, including a not-yet-created leaf under existing
+/// symlinks. Canonicalizing only the complete target fails for new files and falling back to a
+/// purely lexical path would let `link/new.rs` evade a claim on the link's real destination.
+pub fn canonical_write_path(path: &Path) -> std::io::Result<PathBuf> {
+    let path = util::normalize(path);
+    match std::fs::canonicalize(&path) {
+        Ok(canonical) => return Ok(canonical),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let mut missing = Vec::new();
+    let mut ancestor = path.as_path();
+    loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(mut canonical) => {
+                for component in missing.iter().rev() {
+                    canonical.push(component);
+                }
+                return Ok(util::normalize(&canonical));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        if let Some(name) = ancestor.file_name() {
+            // A dangling symlink is not a safe lexical component to authorize.
+            if std::fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "write target traverses an unresolved symlink"));
+            }
+            missing.push(name.to_os_string());
+        }
+        ancestor = ancestor.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "no existing ancestor for write target")
+        })?;
+    }
+}
+
+fn has_symlink_component(path: &Path) -> std::io::Result<bool> {
+    let path = util::normalize(path);
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+/// Acquire a host-owned team-write fence for all targets in one operation. The caller must keep the
+/// returned permit alive until every filesystem mutation for these paths is complete. Active-team
+/// writes reject paths that currently traverse symlinks; the fence protects ownership state, not
+/// unrelated external changes to the filesystem namespace.
+pub async fn authorize_team_writes(
+    ctx: &ToolContext,
+    paths: &[&Path],
+) -> Result<(Vec<PathBuf>, Option<TeamWritePermit>), String> {
+    let mut canonical = Vec::with_capacity(paths.len());
+    for path in paths {
+        let resolved = canonical_write_path(path).map_err(|e| format!("unable to resolve write path: {e}"))?;
+        if !canonical.contains(&resolved) {
+            canonical.push(resolved);
+        }
+    }
+    let permit = ctx.host.team_write_begin(&ctx.session_id, &canonical).await?;
+    if permit.is_some() {
+        for path in paths {
+            if has_symlink_component(path).map_err(|e| e.to_string())? {
+                return Err("team writes through symlink paths are denied; use the canonical in-worktree path".into());
+            }
+        }
+    }
+    Ok((canonical, permit))
+}
+
+/// Single-target helper. The permit is returned to, and must be retained by, the mutation tool.
+pub async fn authorize_team_write(
+    ctx: &ToolContext,
+    path: &Path,
+) -> Result<(PathBuf, Option<TeamWritePermit>), String> {
+    let (mut paths, permit) = authorize_team_writes(ctx, &[path]).await?;
+    Ok((paths.remove(0), permit))
 }
 
 /// `Project.root`: nearest ancestor containing `.git` or `.hg`.
@@ -188,5 +275,31 @@ mod tests {
         assert!(t.external_directory.is_none());
         let t = resolve_in(root, Path::new("/"), Path::new("/home"), "/etc/x", Some(Kind::File));
         assert!(t.external_directory.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_write_path_resolves_existing_symlink_ancestors_for_new_files() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = temp.path().join("link");
+        symlink(&real, &link).unwrap();
+
+        let canonical = canonical_write_path(&link.join("new.rs")).unwrap();
+        assert_eq!(canonical, real.join("new.rs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_write_path_rejects_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dangling = temp.path().join("dangling");
+        symlink(temp.path().join("missing-target"), &dangling).unwrap();
+        assert!(canonical_write_path(&dangling.join("new.rs")).is_err());
     }
 }

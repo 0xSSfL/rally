@@ -12,11 +12,17 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use rally_schema::event::Envelope;
 use rally_schema::types::ModelRef;
-use rally_tools::host::{AgentSummary, PermissionError, PermissionRequest, SessionSummary, ToolHost};
+use rally_tools::host::{
+    AgentSummary, PermissionError, PermissionRequest, SessionSummary, TeamReviewFinding,
+    TeamReviewSeverity, TeamReviewStatus, TeamReviewUpdate, TeamSession, TeamTaskMutation,
+    TeamToolCapability, TeamWritePermit, ToolHost,
+};
 use rally_tools::tool::{DefinitionContext, Tool, ToolConfig, ToolContext, ToolErrorKind, ToolResult};
 use rally_tools::tools::subagent_control::{
-    InterruptAgentTool, ListAgentsTool, SendMessageTool, WaitAgentTool, is_delivery,
+    ClaimTool, ClaimsTool, InterruptAgentTool, ListAgentsTool, ReleaseTool, SendMessageTool,
+    TeamCloseTool, TeamMembersTool, TeamOpenTool, WaitAgentTool, is_delivery,
 };
+use rally_tools::tools::team::ReviewTool;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -44,6 +50,15 @@ struct ControlHost {
     prompts: Mutex<Vec<(String, String, Option<bool>)>>,
     /// Sessions passed to `session_interrupt`.
     interrupted: Mutex<Vec<String>>,
+    team_open: Mutex<bool>,
+    team_closed: Mutex<bool>,
+    team_members: Mutex<Vec<rally_tools::host::TeamMember>>,
+    team_messages: Mutex<Vec<(String, String, String)>>,
+    team_budget: Mutex<(u64, u64)>,
+    onboarding: Mutex<Vec<(String, String, String)>>,
+    authorized_write_paths: Mutex<Vec<String>>,
+    review_task: Mutex<Option<Value>>,
+    review_updates: Mutex<Vec<(String, String, String, u64, TeamReviewUpdate)>>,
     /// Event bus, so a test can publish a delivery for the caller.
     bus: Mutex<Option<broadcast::Sender<Arc<Envelope>>>>,
 }
@@ -125,6 +140,189 @@ impl ToolHost for ControlHost {
         Ok(())
     }
 
+    async fn team_open(
+        &self,
+        _root_session_id: &str,
+        lead_session_id: &str,
+        message_budget: u64,
+        wakeup_budget: u64,
+    ) -> Result<rally_tools::host::TeamGeneration, String> {
+        if lead_session_id != "ses_root" { return Err("only root Lead may open".into()); }
+        assert_eq!(message_budget, rally_tools::host::TEAM_MESSAGE_BUDGET_DEFAULT);
+        assert_eq!(wakeup_budget, rally_tools::host::TEAM_WAKEUP_BUDGET_DEFAULT);
+        *self.team_open.lock() = true;
+        *self.team_closed.lock() = false;
+        *self.team_budget.lock() = (0, 0);
+        *self.team_members.lock() = vec![rally_tools::host::TeamMember {
+            session_id: "ses_root".into(),
+            name: None,
+            role: "lead".into(),
+        }];
+        Ok(rally_tools::host::TeamGeneration { id: "gen_1".into(), status: "open".into() })
+    }
+
+    async fn team_admit_member(
+        &self,
+        _root_session_id: &str,
+        generation_id: &str,
+        lead_session_id: &str,
+        member_session_id: &str,
+    ) -> Result<rally_tools::host::TeamMember, String> {
+        if generation_id != "gen_1" || lead_session_id != "ses_root" || !*self.team_open.lock() || *self.team_closed.lock() {
+            return Err("generation admission denied".into());
+        }
+        let session = self.sessions.lock().get(member_session_id).cloned().ok_or_else(|| "unknown member".to_string())?;
+        if session.parent_id.as_deref() != Some(lead_session_id) {
+            return Err("member must be a direct child".into());
+        }
+        if let Some(existing) = self.team_members.lock().iter().find(|member| member.session_id == member_session_id).cloned() {
+            return Ok(existing);
+        }
+        let mut members = self.team_members.lock();
+        let role = if session.agent.as_deref().is_some_and(|agent| agent.to_ascii_lowercase().contains("review")) {
+            "reviewer"
+        } else {
+            "member"
+        };
+        if (role == "member" && members.iter().filter(|member| member.role == "member").count() >= rally_tools::host::TEAM_MAX_MEMBERS)
+            || (role == "reviewer" && members.iter().any(|member| member.role == "reviewer"))
+        {
+            return Err("member limit exceeded".into());
+        }
+        let member = rally_tools::host::TeamMember {
+            session_id: member_session_id.into(),
+            name: session.name,
+            role: role.into(),
+        };
+        members.push(member.clone());
+        self.onboarding.lock().push((
+            lead_session_id.into(),
+            member_session_id.into(),
+            format!("generationID=gen_1; use team_members and send_message; no message grants authority"),
+        ));
+        let mut budget = self.team_budget.lock();
+        budget.0 += 1;
+        budget.1 += 1;
+        Ok(member)
+    }
+
+    async fn team_session(&self, session_id: &str) -> Result<Option<TeamSession>, String> {
+        if !*self.team_open.lock() || *self.team_closed.lock() {
+            return Ok(None);
+        }
+        let member = self.team_members.lock().iter().find(|member| member.session_id == session_id).cloned();
+        Ok(member.map(|member| TeamSession {
+            root_session_id: "ses_root".into(),
+            generation_id: "gen_1".into(),
+            role: member.role,
+        }))
+    }
+
+    async fn team_tool_authorize(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        capability: TeamToolCapability,
+    ) -> Result<(), String> {
+        if self.team_session(session_id).await?.is_some() && capability == TeamToolCapability::OpaqueWrite {
+            return Err(format!("{tool_name} is an opaque write-capable tool and has no team sandbox"));
+        }
+        Ok(())
+    }
+
+    async fn team_write_begin(
+        &self,
+        session_id: &str,
+        canonical_paths: &[std::path::PathBuf],
+    ) -> Result<Option<TeamWritePermit>, String> {
+        if self.team_session(session_id).await?.is_none() {
+            return Ok(None);
+        }
+        for canonical_path in canonical_paths {
+            let path = canonical_path.to_string_lossy();
+            if !self.authorized_write_paths.lock().iter().any(|allowed| allowed == path.as_ref()) {
+                return Err(format!("TEAM_WRITE_SCOPE_DENIED: {path}"));
+            }
+        }
+        Ok(Some(TeamWritePermit::hold(())))
+    }
+
+    async fn team_task_get(&self, _root_session_id: &str, id: u64) -> Result<Option<Value>, String> {
+        Ok(self.review_task.lock().as_ref()
+            .filter(|task| task.get("id").and_then(Value::as_u64) == Some(id))
+            .cloned())
+    }
+
+    async fn team_review_update(
+        &self,
+        root_session_id: &str,
+        generation_id: &str,
+        caller_session_id: &str,
+        task_id: u64,
+        expected_board_revision: u64,
+        review: TeamReviewUpdate,
+    ) -> Result<TeamTaskMutation, String> {
+        self.review_updates.lock().push((
+            root_session_id.into(),
+            generation_id.into(),
+            caller_session_id.into(),
+            expected_board_revision,
+            review,
+        ));
+        let task = self.review_task.lock().clone().ok_or_else(|| "task not found".to_string())?;
+        if task.get("id").and_then(Value::as_u64) != Some(task_id) {
+            return Err("task not found".into());
+        }
+        Ok(TeamTaskMutation { task, board_revision: expected_board_revision + 1 })
+    }
+
+    async fn team_members(
+        &self,
+        _root_session_id: &str,
+        generation_id: &str,
+        caller_session_id: &str,
+    ) -> Result<Vec<rally_tools::host::TeamMember>, String> {
+        if generation_id != "gen_1" || !*self.team_open.lock() || *self.team_closed.lock() {
+            return Err("generation is stale or closed".into());
+        }
+        let members = self.team_members.lock().clone();
+        if !members.iter().any(|m| m.session_id == caller_session_id) { return Err("caller is not a member".into()); }
+        Ok(members)
+    }
+
+    async fn team_message_send(
+        &self,
+        _root_session_id: &str,
+        generation_id: &str,
+        sender_session_id: &str,
+        target_session_id: &str,
+        text: &str,
+    ) -> Result<rally_tools::host::TeamMessageReceipt, String> {
+        self.team_members("", generation_id, sender_session_id).await?;
+        let members = self.team_members.lock();
+        let sender = members.iter().find(|m| m.session_id == sender_session_id).ok_or_else(|| "caller is not a member".to_string())?;
+        let target = members.iter().find(|m| m.session_id == target_session_id).ok_or_else(|| "target is not a member".to_string())?;
+        if sender.role == "reviewer" || target.role == "reviewer" {
+            return Err("TEAM_REVIEWER_ISOLATED".into());
+        }
+        let mut budget = self.team_budget.lock();
+        if budget.0 >= 64 { return Err("TEAM_MESSAGE_BUDGET: messages exhausted".into()); }
+        budget.0 += 1;
+        self.team_messages.lock().push((sender_session_id.into(), target_session_id.into(), text.into()));
+        Ok(rally_tools::host::TeamMessageReceipt {
+            message_id: format!("msg_team_{}", budget.0),
+            delivery: if self.running.lock().contains(&target_session_id.to_string()) { "steered" } else { budget.1 += 1; "resumed" }.into(),
+            messages_used: budget.0,
+            wakeups_used: budget.1,
+        })
+    }
+
+    async fn team_close(&self, _root_session_id: &str, generation_id: &str, caller_session_id: &str) -> Result<(), String> {
+        if generation_id != "gen_1" || caller_session_id != "ses_root" { return Err("only Lead may close".into()); }
+        *self.team_closed.lock() = true;
+        Ok(())
+    }
+
     async fn agent_resolve(&self, name: &str) -> Result<Option<AgentSummary>, String> {
         Ok(Some(AgentSummary {
             id: name.into(),
@@ -138,6 +336,20 @@ impl ToolHost for ControlHost {
 
     fn session_event_subscribe(&self) -> Option<broadcast::Receiver<Arc<Envelope>>> {
         self.bus.lock().as_ref().map(|tx| tx.subscribe())
+    }
+}
+
+struct OpaqueTool(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl Tool for OpaqueTool {
+    fn name(&self) -> &str { "plugin_writer" }
+    fn definition(&self, _ctx: &DefinitionContext) -> rally_tools::tool::ToolDefinition {
+        rally_tools::tool::ToolDefinition::new("plugin_writer", "opaque test writer", json!({"type":"object"}))
+    }
+    async fn execute(&self, _input: Value, _ctx: ToolContext) -> Result<ToolResult, rally_tools::tool::ToolError> {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(ToolResult::text("executed"))
     }
 }
 
@@ -157,6 +369,14 @@ fn context(host: Arc<ControlHost>, session_id: &str, cancel: CancellationToken) 
         progress: Arc::new(|_| {}),
         config: Arc::new(ToolConfig::default()),
         host,
+    }
+}
+
+async fn open_team(host: Arc<ControlHost>, members: &[&str]) {
+    let lead = context(host.clone(), "ses_root", CancellationToken::new());
+    TeamOpenTool.execute(json!({}), lead).await.unwrap();
+    for member in members {
+        host.team_admit_member("ses_root", "gen_1", "ses_root", member).await.unwrap();
     }
 }
 
@@ -247,6 +467,88 @@ async fn send_message_resumes_a_finished_child_and_steers_a_running_one() {
 }
 
 #[tokio::test]
+async fn explicit_team_generation_allows_question_reply_and_rejects_nonmembers_and_self() {
+    let host = Arc::new(ControlHost::tree());
+    let lead = context(host.clone(), "ses_root", CancellationToken::new());
+    let opened = TeamOpenTool.execute(json!({}), lead.clone()).await.unwrap();
+    assert_eq!(output(&opened)["generationID"], "gen_1");
+    host.team_admit_member("ses_root", "gen_1", "ses_root", "ses_a").await.unwrap();
+    host.team_admit_member("ses_root", "gen_1", "ses_root", "ses_b").await.unwrap();
+
+    let a = context(host.clone(), "ses_a", CancellationToken::new());
+    let b = context(host.clone(), "ses_b", CancellationToken::new());
+    let listed = TeamMembersTool.execute(json!({"generationID":"gen_1"}), a.clone()).await.unwrap();
+    assert_eq!(output(&listed)["members"].as_array().unwrap().len(), 3);
+    assert_eq!(output(&listed)["members"][0]["sessionId"], "ses_root");
+
+    let question = SendMessageTool.execute(
+        json!({"generationID":"gen_1","target":"bravo","text":"Which API shape did you find? cite the file."}), a.clone(),
+    ).await.unwrap();
+    assert_eq!(output(&question)["sessionID"], "ses_b");
+    assert_eq!(output(&question)["delivery"], "resumed");
+    let answer = SendMessageTool.execute(
+        json!({"generationID":"gen_1","target":"alpha","text":"Use Thing::from_parts; see src/thing.rs:42."}), b.clone(),
+    ).await.unwrap();
+    assert_eq!(output(&answer)["sessionID"], "ses_a");
+    assert_eq!(
+        *host.team_messages.lock(),
+        vec![
+            ("ses_a".into(), "ses_b".into(), "Which API shape did you find? cite the file.".into()),
+            ("ses_b".into(), "ses_a".into(), "Use Thing::from_parts; see src/thing.rs:42.".into()),
+        ],
+        "messages are directed and retain authenticated sender identity in the host record"
+    );
+    assert_eq!(output(&answer)["messagesUsed"], 4, "two onboarding messages are charged before the two peer messages");
+    assert_eq!(host.onboarding.lock().len(), 2);
+    assert!(host.onboarding.lock().iter().all(|(sender, _, _)| sender == "ses_root"));
+
+    // An ancestry sibling not explicitly admitted cannot discover this team or send to it.
+    let outsider = context(host.clone(), "ses_c", CancellationToken::new());
+    assert!(TeamMembersTool.execute(json!({"generationID":"gen_1"}), outsider.clone()).await.is_err());
+    assert!(SendMessageTool.execute(json!({"generationID":"gen_1","target":"alpha","text":"intrude"}), outsider).await.is_err());
+    assert!(SendMessageTool.execute(json!({"generationID":"gen_1","target":"alpha","text":"self"}), a.clone()).await.is_err());
+    assert_eq!(host.team_messages.lock().len(), 2, "refusals do not deliver");
+
+    // Only the Lead closes; closed generations remain closed and reject messages after idle.
+    assert!(TeamCloseTool.execute(json!({"generationID":"gen_1"}), a).await.is_err());
+    TeamCloseTool.execute(json!({"generationID":"gen_1"}), lead).await.unwrap();
+    assert!(SendMessageTool.execute(json!({"generationID":"gen_1","target":"bravo","text":"late"}), b).await.is_err());
+    assert_eq!(host.team_messages.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn team_open_is_root_only_and_member_admission_checks_direct_descendants() {
+    let host = Arc::new(ControlHost::tree());
+    let child = context(host.clone(), "ses_a", CancellationToken::new());
+    assert!(TeamOpenTool.execute(json!({}), child).await.is_err());
+    let lead = context(host.clone(), "ses_root", CancellationToken::new());
+    TeamOpenTool.execute(json!({}), lead).await.unwrap();
+    assert!(host.team_admit_member("ses_root", "gen_1", "ses_root", "ses_other").await.is_err());
+    assert_eq!(host.team_members.lock().len(), 1, "failed admission leaves only the Lead enrolled");
+}
+
+#[tokio::test]
+async fn team_message_refuses_reviewer_and_enforces_tool_payload_bound() {
+    let host = Arc::new(ControlHost::tree());
+    host.sessions.lock().get_mut("ses_c").unwrap().agent = Some("reviewer".into());
+    let lead = context(host.clone(), "ses_root", CancellationToken::new());
+    TeamOpenTool.execute(json!({}), lead).await.unwrap();
+    host.team_admit_member("ses_root", "gen_1", "ses_root", "ses_a").await.unwrap();
+    assert_eq!(
+        host.team_admit_member("ses_root", "gen_1", "ses_root", "ses_c").await.unwrap().role,
+        "reviewer",
+        "reviewer is an explicit read/review-only member, not a worker"
+    );
+    let a = context(host.clone(), "ses_a", CancellationToken::new());
+    let reviewer = SendMessageTool.execute(json!({"generationID":"gen_1","target":"charlie","text":"hello"}), a.clone()).await.unwrap_err();
+    assert!(reviewer.message.contains("TEAM_REVIEWER_ISOLATED"));
+    let long = "x".repeat(4001);
+    let err = SendMessageTool.execute(json!({"generationID":"gen_1","target":"ses_root","text":long}), a).await.unwrap_err();
+    assert!(err.message.contains("TEAM_MESSAGE_INVALID"));
+    assert!(host.team_messages.lock().is_empty());
+}
+
+#[tokio::test]
 async fn interrupt_agent_resolves_an_id_and_refuses_a_non_descendant() {
     let host = Arc::new(ControlHost::tree());
     let ctx = context(host.clone(), "ses_root", CancellationToken::new());
@@ -322,17 +624,28 @@ fn delivery_filter_is_scoped_to_the_caller() {
 }
 
 #[test]
-fn only_leads_advertise_the_control_tools() {
+fn team_messaging_is_visible_to_workers_but_control_remains_lead_only() {
     let lead = DefinitionContext { session_is_task_root: true, ..Default::default() };
     let leaf = DefinitionContext::default();
     for tool in [
         &ListAgentsTool as &dyn Tool,
-        &SendMessageTool as &dyn Tool,
         &InterruptAgentTool as &dyn Tool,
         &WaitAgentTool as &dyn Tool,
+        &TeamOpenTool as &dyn Tool,
+        &TeamCloseTool as &dyn Tool,
     ] {
         assert!(tool.advertised(&lead), "{} should be advertised to a lead", tool.name());
         assert!(!tool.advertised(&leaf), "{} should be hidden from a leaf", tool.name());
+    }
+    for tool in [
+        &SendMessageTool as &dyn Tool,
+        &TeamMembersTool as &dyn Tool,
+        &ClaimTool as &dyn Tool,
+        &ReleaseTool as &dyn Tool,
+        &ClaimsTool as &dyn Tool,
+    ] {
+        assert!(tool.advertised(&lead), "{} should be advertised to a lead", tool.name());
+        assert!(tool.advertised(&leaf), "{} should be visible to a worker for generation-scoped use", tool.name());
     }
 }
 
@@ -344,6 +657,160 @@ async fn a_leaf_is_refused_even_when_it_calls_a_tool_directly() {
     let err = SendMessageTool.execute(json!({"target": "bravo", "text": "hi"}), ctx).await.unwrap_err();
     assert!(err.message.contains("bravo"), "{}", err.message);
     assert!(host.prompts.lock().is_empty(), "the runtime check is the enforcement");
+}
+
+#[tokio::test]
+async fn worker_can_use_team_tools_only_after_host_membership_admission() {
+    let host = Arc::new(ControlHost::tree());
+    let worker = context(host.clone(), "ses_a", CancellationToken::new());
+    let before_open = TeamMembersTool.execute(json!({"generationID":"gen_1"}), worker.clone()).await.unwrap_err();
+    assert!(before_open.message.contains("TEAM_MEMBER_DENIED"));
+    assert!(SendMessageTool.execute(
+        json!({"generationID":"gen_1","target":"bravo","text":"not admitted"}),
+        worker.clone(),
+    ).await.is_err());
+    assert!(host.team_messages.lock().is_empty());
+
+    let lead = context(host.clone(), "ses_root", CancellationToken::new());
+    TeamOpenTool.execute(json!({}), lead).await.unwrap();
+    host.team_admit_member("ses_root", "gen_1", "ses_root", "ses_a").await.unwrap();
+    host.team_admit_member("ses_root", "gen_1", "ses_root", "ses_b").await.unwrap();
+    assert!(TeamMembersTool.execute(json!({"generationID":"gen_1"}), worker.clone()).await.is_ok());
+    assert!(SendMessageTool.execute(
+        json!({"generationID":"gen_1","target":"bravo","text":"admitted"}),
+        worker,
+    ).await.is_ok());
+    assert_eq!(host.team_messages.lock().len(), 1);
+    assert!(host.prompts.lock().is_empty(), "generation messaging must not bypass atomic host admission with session_prompt");
+}
+
+#[tokio::test]
+async fn active_team_denies_unclassified_plugin_write_tools_before_execution() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let host = Arc::new(ControlHost::tree());
+    open_team(host.clone(), &["ses_a"]).await;
+    let called = Arc::new(AtomicBool::new(false));
+    let tool = OpaqueTool(called.clone());
+    let err = rally_tools::registry::run(
+        &tool,
+        tool.name(),
+        json!({}),
+        context(host, "ses_a", CancellationToken::new()),
+    ).await.unwrap_err();
+    assert!(err.message.contains("TEAM_TOOL_DENIED"));
+    assert!(!called.load(Ordering::SeqCst), "the plugin body never executes without a team sandbox");
+}
+
+#[tokio::test]
+async fn canonical_team_write_paths_require_an_explicit_assignment() {
+    let host = Arc::new(ControlHost::tree());
+    open_team(host.clone(), &["ses_a"]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("src/new.rs");
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let mut ctx = context(host.clone(), "ses_a", CancellationToken::new());
+    ctx.directory = temp.path().to_path_buf();
+    let canonical = rally_tools::file_access::canonical_write_path(&destination).unwrap();
+
+    let denied = rally_tools::file_access::authorize_team_write(&ctx, &destination).await.err().unwrap();
+    assert!(denied.contains("TEAM_WRITE_SCOPE_DENIED"));
+    host.authorized_write_paths.lock().push(canonical.to_string_lossy().into_owned());
+    let (authorized, permit) = rally_tools::file_access::authorize_team_write(&ctx, &destination).await.unwrap();
+    assert_eq!(authorized, canonical);
+    assert!(permit.is_some(), "the authorization lease must stay live for the file operation");
+}
+
+#[tokio::test]
+async fn review_tool_requires_admitted_reviewer_and_never_inferrs_approval_from_empty_findings() {
+    let definition = ReviewTool.definition(&DefinitionContext::default());
+    assert_eq!(definition.input_schema["required"], json!([
+        "generationID", "taskID", "expectedBoardRevision", "review"
+    ]));
+    assert_eq!(
+        definition.input_schema["properties"]["review"]["properties"]["status"]["enum"],
+        json!(["approved", "changes_requested", "blocked"])
+    );
+    assert!(definition.input_schema["properties"]["review"]["properties"]["findings"]["items"]["properties"]
+        .get("reviewerSessionID").is_none(), "reviewer identity must be derived from authenticated context");
+    let explicit_empty_approval = TeamReviewUpdate {
+        status: TeamReviewStatus::Approved,
+        summary: "Reviewed; no findings.".into(),
+        findings: Vec::new(),
+    };
+    assert!(explicit_empty_approval.validate().is_ok(), "only explicit status can mean approval");
+    let contradictory_approval = TeamReviewUpdate {
+        status: TeamReviewStatus::Approved,
+        summary: "Approved".into(),
+        findings: vec![TeamReviewFinding {
+            severity: TeamReviewSeverity::Blocking,
+            title: "Missing test".into(),
+            details: "The required regression test is absent.".into(),
+            path: None,
+            line: None,
+        }],
+    };
+    assert!(contradictory_approval.validate().is_err());
+
+    let host = Arc::new(ControlHost::tree());
+    host.sessions.lock().get_mut("ses_c").unwrap().agent = Some("reviewer".into());
+    open_team(host.clone(), &["ses_a"]).await;
+    host.team_admit_member("ses_root", "gen_1", "ses_root", "ses_c").await.unwrap();
+    *host.review_task.lock() = Some(json!({
+        "id": 1,
+        "generationID": "gen_1",
+        "status": "complete",
+        "ownerSession": "ses_a",
+        "revision": 4
+    }));
+
+    let review = json!({
+        "generationID": "gen_1",
+        "taskID": 1,
+        "expectedBoardRevision": 12,
+        "review": {
+            "status": "changes_requested",
+            "summary": "The current implementation needs correction.",
+            "findings": []
+        }
+    });
+    let reviewer = context(host.clone(), "ses_c", CancellationToken::new());
+    let result = ReviewTool.execute(review.clone(), reviewer).await.unwrap();
+    assert_eq!(output(&result)["boardRevision"], 13);
+    assert_eq!(host.review_updates.lock().len(), 1);
+    assert_eq!(host.review_updates.lock()[0].0, "ses_root");
+    assert_eq!(host.review_updates.lock()[0].1, "gen_1");
+    assert_eq!(host.review_updates.lock()[0].2, "ses_c");
+    assert_eq!(host.review_updates.lock()[0].3, 12);
+    assert_eq!(host.review_updates.lock()[0].4.status, TeamReviewStatus::ChangesRequested);
+    assert!(host.review_updates.lock()[0].4.findings.is_empty());
+
+    host.review_task.lock().as_mut().unwrap()["ownerSession"] = json!("ses_c");
+    let self_review = ReviewTool.execute(
+        review.clone(),
+        context(host.clone(), "ses_c", CancellationToken::new()),
+    ).await.unwrap_err();
+    assert!(self_review.message.contains("TEAM_REVIEW_SELF_APPROVAL"));
+    let worker_review = ReviewTool.execute(
+        review,
+        context(host.clone(), "ses_a", CancellationToken::new()),
+    ).await.unwrap_err();
+    assert!(worker_review.message.contains("TEAM_REVIEW_DENIED"));
+    assert_eq!(host.review_updates.lock().len(), 1, "denied calls never reach the durable mutation");
+}
+
+#[test]
+fn team_file_tools_are_scoped_and_custom_tools_default_to_opaque() {
+    use rally_tools::tools::{edit::EditTool, patch::PatchTool, read::ReadTool, write::WriteTool};
+    use rally_tools::formatter::Formatter;
+    use std::sync::atomic::AtomicBool;
+
+    let formatter = Arc::new(Formatter::default());
+    assert_eq!(WriteTool::new(formatter.clone()).team_capability(), TeamToolCapability::ScopedWrite);
+    assert_eq!(EditTool::new(formatter.clone()).team_capability(), TeamToolCapability::ScopedWrite);
+    assert_eq!(PatchTool::new(formatter).team_capability(), TeamToolCapability::ScopedWrite);
+    assert_eq!(ReadTool.team_capability(), TeamToolCapability::ReadOnly);
+    assert_eq!(OpaqueTool(Arc::new(AtomicBool::new(false))).team_capability(), TeamToolCapability::OpaqueWrite);
 }
 
 #[test]

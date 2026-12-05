@@ -2959,7 +2959,9 @@ fn floor_lines_with_local(remote: Option<&super::fleet::RemoteFactorySnapshot>) 
             claims: vec![],
             diffstat: String::new(),
             attention: String::new(),
+            lead: None,
             agents: vec![],
+            team_tasks: vec![],
         }],
     };
     crate::ui::factory_view::lines_with_remote(&factory, remote, 10_000, "ctrl+space", 120, &t)

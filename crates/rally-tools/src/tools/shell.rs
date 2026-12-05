@@ -377,6 +377,11 @@ impl Tool for ShellTool {
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let input: Input = decode(input)?;
+        ctx.host.team_tool_authorize(
+            &ctx.session_id,
+            "shell",
+            crate::host::TeamToolCapability::OpaqueWrite,
+        ).await.map_err(|m| ToolError::new(format!("TEAM_TOOL_DENIED: {m}")))?;
         // Listens for the user's stop for the whole call, starting before the command does, so a stop always reaches
         // this tool instead of interrupting it, even while the command starts.
         let listener = ctx.stop.listen();

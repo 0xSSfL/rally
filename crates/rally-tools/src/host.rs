@@ -11,6 +11,11 @@ use rally_schema::{Metadata, ModelRef, event::Envelope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const TEAM_MESSAGE_BUDGET_DEFAULT: u64 = 64;
+pub const TEAM_WAKEUP_BUDGET_DEFAULT: u64 = 16;
+pub const TEAM_MAX_MEMBERS: usize = 8;
+pub const TEAM_MAX_MESSAGE_CHARS: usize = 4_000;
+
 /// `source: {type:"tool", messageID, id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionSource {
@@ -321,6 +326,168 @@ pub struct McpCallResult {
     pub is_error: bool,
 }
 
+/// A persisted Lead-authorized collaboration generation. Idle does not change `status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamGeneration {
+    pub id: String,
+    pub status: String,
+}
+
+/// Host-issued reservation covering one child spawn slot until the initial prompt is accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentSpawnReservation {
+    pub id: String,
+    pub generation_id: Option<String>,
+}
+
+/// A member visible only to another member of the same open generation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamMember {
+    pub session_id: String,
+    pub name: Option<String>,
+    pub role: String,
+}
+
+/// Result of durable, budgeted team-message admission. `delivery` is `steered` or `resumed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamMessageReceipt {
+    pub message_id: String,
+    pub delivery: String,
+    pub messages_used: u64,
+    pub wakeups_used: u64,
+}
+
+/// Authoritative result of a board mutation. `board_revision` is allocated by durable storage, not
+/// inferred from an individual task row, and is the revision carried by `team.board.updated`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TeamTaskMutation {
+    pub task: Value,
+    pub board_revision: u64,
+}
+
+/// Opaque RAII authorization lease held from team-path validation through the filesystem mutation.
+/// Core stores its shared-generation fence guard here; dropping the permit releases the fence.
+pub struct TeamWritePermit {
+    _hold: Box<dyn std::any::Any + Send>,
+}
+
+impl TeamWritePermit {
+    /// Construct a permit around a host-owned guard. The guard must remain held until this value is
+    /// dropped, and every ownership mutation that could revoke it must take the matching exclusive
+    /// fence.
+    pub fn hold<T: std::any::Any + Send + 'static>(guard: T) -> Self {
+        Self { _hold: Box::new(guard) }
+    }
+}
+
+/// Bounds shared by tool validation, schema coverage, and the durable host.
+pub const TEAM_REVIEW_MAX_FINDINGS: usize = 32;
+pub const TEAM_REVIEW_SUMMARY_MAX_CHARS: usize = 2_000;
+pub const TEAM_REVIEW_FINDING_TITLE_MAX_CHARS: usize = 160;
+pub const TEAM_REVIEW_FINDING_DETAILS_MAX_CHARS: usize = 4_000;
+pub const TEAM_REVIEW_FINDING_PATH_MAX_CHARS: usize = 1_024;
+pub const TEAM_REVIEW_MAX_CORRECTION_ROUNDS: u64 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+/// Explicit review outcome. An empty findings list is data, not an implicit approval.
+pub enum TeamReviewStatus {
+    Approved,
+    ChangesRequested,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamReviewSeverity {
+    Blocking,
+    NonBlocking,
+}
+
+/// A bounded, structured review finding. Reviewer identity and review round are host-owned.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TeamReviewFinding {
+    pub severity: TeamReviewSeverity,
+    pub title: String,
+    pub details: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<u64>,
+}
+
+/// Review content accepted from the reviewer tool. The host records trusted reviewer identity,
+/// timestamp, and bounded round number; none are caller-controlled fields.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TeamReviewUpdate {
+    pub status: TeamReviewStatus,
+    pub summary: String,
+    pub findings: Vec<TeamReviewFinding>,
+}
+
+impl TeamReviewUpdate {
+    /// Shared runtime validation for the tool and durable host. Schema validation is not an
+    /// authorization boundary, so core calls this again inside `team_review_update`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.summary.trim().is_empty() || self.summary.chars().count() > TEAM_REVIEW_SUMMARY_MAX_CHARS {
+            return Err(format!("TEAM_REVIEW_INVALID: summary must be 1..={TEAM_REVIEW_SUMMARY_MAX_CHARS} characters"));
+        }
+        if self.findings.len() > TEAM_REVIEW_MAX_FINDINGS {
+            return Err(format!("TEAM_REVIEW_INVALID: at most {TEAM_REVIEW_MAX_FINDINGS} findings are allowed"));
+        }
+        for finding in &self.findings {
+            if finding.title.trim().is_empty() || finding.title.chars().count() > TEAM_REVIEW_FINDING_TITLE_MAX_CHARS {
+                return Err(format!("TEAM_REVIEW_INVALID: finding titles must be 1..={TEAM_REVIEW_FINDING_TITLE_MAX_CHARS} characters"));
+            }
+            if finding.details.trim().is_empty() || finding.details.chars().count() > TEAM_REVIEW_FINDING_DETAILS_MAX_CHARS {
+                return Err(format!("TEAM_REVIEW_INVALID: finding details must be 1..={TEAM_REVIEW_FINDING_DETAILS_MAX_CHARS} characters"));
+            }
+            if finding.path.as_ref().is_some_and(|path| path.chars().count() > TEAM_REVIEW_FINDING_PATH_MAX_CHARS) {
+                return Err(format!("TEAM_REVIEW_INVALID: finding paths must be at most {TEAM_REVIEW_FINDING_PATH_MAX_CHARS} characters"));
+            }
+            if finding.line == Some(0) {
+                return Err("TEAM_REVIEW_INVALID: finding line numbers start at 1".into());
+            }
+        }
+        if self.status == TeamReviewStatus::Approved
+            && self.findings.iter().any(|finding| finding.severity == TeamReviewSeverity::Blocking)
+        {
+            return Err("TEAM_REVIEW_INVALID: an approved review cannot include blocking findings".into());
+        }
+        Ok(())
+    }
+}
+
+/// Team policy classification for a tool. Unknown/plugin tools default to `OpaqueWrite`, so they
+/// cannot silently bypass path-level ownership checks in an active collaboration generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamToolCapability {
+    ReadOnly,
+    ScopedWrite,
+    Coordination,
+    OpaqueWrite,
+}
+
+/// Durable team membership context used by tool-side policy routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamSession {
+    pub root_session_id: String,
+    pub generation_id: String,
+    pub role: String,
+}
+
+/// A path-claim mutation. `Transfer` requires a Lead-authorized target session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamClaimOperation {
+    Acquire,
+    Renew,
+    Release,
+    Transfer,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum McpCallError {
     /// `MCP.NotFoundError` (server).
@@ -559,6 +726,48 @@ pub trait ToolHost: Send + Sync {
         false
     }
 
+    /// Atomically reserve one child slot after counting live descendants plus outstanding
+    /// reservations. For a generation spawn, also validate the active root Lead and reserve member
+    /// capacity. Follow-ups do not call this method.
+    async fn subagent_spawn_reserve(
+        &self,
+        _parent_session_id: &str,
+        _max_active: u64,
+        _generation_id: Option<&str>,
+    ) -> Result<SubagentSpawnReservation, String> {
+        Err(unsupported("atomic subagent spawn reservation"))
+    }
+
+    /// Convert a reservation into admitted membership and trusted onboarding before the child's
+    /// first prompt. Solo spawns return `None`; generation spawns return the committed member.
+    async fn subagent_spawn_admit(
+        &self,
+        _reservation: &SubagentSpawnReservation,
+        _child_session_id: &str,
+    ) -> Result<Option<TeamMember>, String> {
+        Err(unsupported("subagent spawn admission"))
+    }
+
+    /// Release the reservation after the first prompt is accepted; the live child is then counted
+    /// from session state rather than as a pending spawn.
+    async fn subagent_spawn_finish(
+        &self,
+        _reservation: SubagentSpawnReservation,
+        _child_session_id: &str,
+    ) -> Result<(), String> {
+        Err(unsupported("subagent spawn completion"))
+    }
+
+    /// Idempotently release a reservation and clean up an admitted but unstarted child and its
+    /// onboarding event. The host must not leave a ghost member after failed session creation/prompt.
+    async fn subagent_spawn_abort(
+        &self,
+        _reservation: SubagentSpawnReservation,
+        _unstarted_child_session_id: Option<&str>,
+    ) -> Result<(), String> {
+        Err(unsupported("subagent spawn abort"))
+    }
+
     /// Whether `agent_id` may be spawned from this position, judged against the caller's
     /// **whole lineage**: a grant on the parent does not imply a grant on the child.
     ///
@@ -639,15 +848,207 @@ pub trait ToolHost: Send + Sync {
         Ok(None)
     }
 
-    /// Store a board row. The tool takes the same keyed mutex Phase D uses (one per board root), so a
-    /// revision read then written is not interleaved with another update of the same row.
-    async fn team_task_set(&self, _root_session_id: &str, _id: u64, _record: Value) -> Result<(), String> {
-        Ok(())
+    /// Persist a legacy board row, increment the durable root board revision and publish the matching
+    /// `team.board.updated { rootSessionID, revision }` event after commit.
+    async fn team_task_set(&self, _root_session_id: &str, _id: u64, _record: Value) -> Result<TeamTaskMutation, String> {
+        Err(unsupported("team task board"))
     }
 
     /// Every board row under `team:<rootSessionID>:`.
     async fn team_task_scan(&self, _root_session_id: &str) -> Result<Vec<(String, Value)>, String> {
         Ok(Vec::new())
+    }
+
+    // ---------------------------------------------------------------- bounded team collaboration
+    /// Open an empty durable generation before spawning members. The caller must be the root Lead.
+    /// New children use the reserved spawn lifecycle below so slot accounting, membership and
+    /// onboarding cannot race or leave an admitted-but-unstarted ghost.
+    async fn team_open(
+        &self,
+        _root_session_id: &str,
+        _lead_session_id: &str,
+        _message_budget: u64,
+        _wakeup_budget: u64,
+    ) -> Result<TeamGeneration, String> {
+        Err(unsupported("team collaboration"))
+    }
+
+    /// Direct admission helper retained for internal lifecycle migrations. Tool-driven child spawns
+    /// must use `subagent_spawn_reserve` / `subagent_spawn_admit` / finish-or-abort so the active
+    /// child cap and failed-spawn cleanup are covered by the same reservation.
+    async fn team_admit_member(
+        &self,
+        _root_session_id: &str,
+        _generation_id: &str,
+        _lead_session_id: &str,
+        _member_session_id: &str,
+    ) -> Result<TeamMember, String> {
+        Err(unsupported("team member admission"))
+    }
+
+    /// List the generation's members only after validating that caller is one of them and that the
+    /// generation is still open. The implementation must not reveal foreign sessions.
+    async fn team_members(
+        &self,
+        _root_session_id: &str,
+        _generation_id: &str,
+        _caller_session_id: &str,
+    ) -> Result<Vec<TeamMember>, String> {
+        Err(unsupported("team collaboration"))
+    }
+
+    /// Atomically validate open generation + sender/recipient membership, reserve durable budgets,
+    /// and enqueue the message. The host derives trusted sender metadata from the authenticated
+    /// sender ID; message text is always untrusted. Wake only after commit, without duplicate drains.
+    async fn team_message_send(
+        &self,
+        _root_session_id: &str,
+        _generation_id: &str,
+        _sender_session_id: &str,
+        _target_session_id: &str,
+        _text: &str,
+    ) -> Result<TeamMessageReceipt, String> {
+        Err(unsupported("team collaboration"))
+    }
+
+    /// Close an open generation. Only its Lead may close it; idle does not close it and closed
+    /// generations must not be reopened or have pending peer wakes resurrected.
+    async fn team_close(
+        &self,
+        _root_session_id: &str,
+        _generation_id: &str,
+        _caller_session_id: &str,
+    ) -> Result<(), String> {
+        Err(unsupported("team collaboration"))
+    }
+
+    /// Return the caller's active generation, if any. Closed/stale membership must not be returned.
+    async fn team_session(&self, _session_id: &str) -> Result<Option<TeamSession>, String> {
+        Ok(None)
+    }
+
+    /// Atomically authorize every canonical target and return a lease held through the actual
+    /// filesystem mutation. Core must acquire a shared per-generation fence before validating
+    /// membership, task ownership, dependencies, and claims, then store that guard in the permit.
+    /// All state changes that can revoke write eligibility take the matching exclusive fence.
+    /// `None` is the ordinary-session path; an active team with no implementation fails closed.
+    async fn team_write_begin(
+        &self,
+        session_id: &str,
+        _canonical_paths: &[PathBuf],
+    ) -> Result<Option<TeamWritePermit>, String> {
+        if self.team_session(session_id).await?.is_some() {
+            Err(unsupported("team write fence"))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Atomic task claim/CAS. In one transaction validate generation membership, stale revision,
+    /// status and dependencies, assign owner, reserve every declared write scope exclusively,
+    /// advance the authoritative board revision, and emit `team.board.updated` after commit.
+    async fn team_task_claim(
+        &self,
+        _root_session_id: &str,
+        _generation_id: &str,
+        _task_id: u64,
+        _caller_session_id: &str,
+        _expected_revision: u64,
+    ) -> Result<TeamTaskMutation, String> {
+        Err(unsupported("team task ownership"))
+    }
+
+    /// Create a collaboration task under the generation's durable board. The host validates Lead
+    /// authority and dependency IDs, stores write scopes in the task's workspace namespace,
+    /// advances the authoritative board revision, and emits `team.board.updated` after commit.
+    async fn team_task_create(
+        &self,
+        _root_session_id: &str,
+        _generation_id: &str,
+        _caller_session_id: &str,
+        _create: Value,
+    ) -> Result<TeamTaskMutation, String> {
+        Err(unsupported("team task ownership"))
+    }
+
+    /// Apply an active-team board mutation under the same durable ownership/dependency policy.
+    /// `update` is the validated camelCase tool payload including expectedRevision. The commit
+    /// advances the authoritative board revision and emits `team.board.updated` after commit.
+    async fn team_task_update(
+        &self,
+        _root_session_id: &str,
+        _generation_id: &str,
+        _task_id: u64,
+        _caller_session_id: &str,
+        _update: Value,
+    ) -> Result<TeamTaskMutation, String> {
+        Err(unsupported("team task ownership"))
+    }
+
+    /// Record an explicit review outcome. `expected_board_revision` is the authoritative root-board
+    /// revision returned by `TeamTaskMutation::board_revision`, not the task row's `revision`.
+    /// Core must atomically compare it, validate active reviewer membership and task ownership
+    /// (the reviewer cannot review a task they currently or previously owned, including after
+    /// completion clears the current owner), persist the review and bounded round transition
+    /// (at most `TEAM_REVIEW_MAX_CORRECTION_ROUNDS` changes-requested cycles; thereafter only a
+    /// terminal approved/blocked review is accepted),
+    /// then advance the board revision. It publishes `team.board.updated` only after commit.
+    async fn team_review_update(
+        &self,
+        _root_session_id: &str,
+        _generation_id: &str,
+        _caller_session_id: &str,
+        _task_id: u64,
+        _expected_board_revision: u64,
+        _review: TeamReviewUpdate,
+    ) -> Result<TeamTaskMutation, String> {
+        Err(unsupported("team review"))
+    }
+
+    /// Atomically acquire, renew, release, or transfer a canonical path claim. A transfer is Lead
+    /// only; all operations validate generation membership, scope ownership, conflicts and expiry.
+    /// Every successful state-changing operation advances the authoritative board revision and
+    /// emits the matching `team.board.updated` event after commit; failed and no-op releases do not.
+    async fn team_claim_mutate(
+        &self,
+        _root_session_id: &str,
+        _generation_id: &str,
+        _caller_session_id: &str,
+        _canonical_path: &std::path::Path,
+        _operation: TeamClaimOperation,
+        _target_session_id: Option<&str>,
+        _ttl_ms: u64,
+    ) -> Result<Option<Value>, String> {
+        Err(unsupported("team path claims"))
+    }
+
+    /// List non-expired claims in an open generation after validating caller membership. Returned
+    /// paths are canonical and only visible within the caller's collaboration workspace.
+    async fn team_claim_scan(
+        &self,
+        _root_session_id: &str,
+        _generation_id: &str,
+        _caller_session_id: &str,
+    ) -> Result<Vec<(String, Value)>, String> {
+        Err(unsupported("team path claims"))
+    }
+
+    /// Prevent opaque write-capable tools from escaping the task's enforced path boundary. Core
+    /// allows `ReadOnly`, permits `ScopedWrite` only with per-path checks, and denies
+    /// `OpaqueWrite` for active team members unless it can provide an equivalent sandbox. Reviewer
+    /// members may use only reviewer-safe coordination tools (including `team_review_update`), with
+    /// the review method itself rechecking reviewer membership and task ownership atomically.
+    async fn team_tool_authorize(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        _capability: TeamToolCapability,
+    ) -> Result<(), String> {
+        if self.team_session(session_id).await?.is_some() {
+            Err(format!("{tool_name}: {}", unsupported("active-team tool policy")))
+        } else {
+            Ok(())
+        }
     }
 
     // ---------------------------------------------------------------- worktrees

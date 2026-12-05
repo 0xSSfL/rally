@@ -10326,6 +10326,7 @@
                     "session.tool.progress",
                     "session.tool.success",
                     "session.tool.failed",
+                    "team.board.updated",
                     "session.retry.scheduled",
                     "session.compaction.started",
                     "session.compaction.delta",
@@ -10437,6 +10438,7 @@
                           "session.tool.progress",
                           "session.tool.success",
                           "session.tool.failed",
+                          "team.board.updated",
                           "session.retry.scheduled",
                           "session.compaction.started",
                           "session.compaction.delta",
@@ -25987,6 +25989,9 @@
             "$ref": "#/components/schemas/session.tool.failed"
           },
           {
+            "$ref": "#/components/schemas/team.board.updated"
+          },
+          {
             "$ref": "#/components/schemas/session.retry.scheduled"
           },
           {
@@ -31033,6 +31038,51 @@
             "not": {
               "type": "null"
             }
+          }
+        },
+        "required": ["id", "created", "type", "data"],
+        "additionalProperties": false
+      },
+      "team.board.updated": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Event.ID"
+          },
+          "created": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["team.board.updated"]
+          },
+          "location": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Location.Ref"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "rootSessionID": {
+                "$ref": "#/components/schemas/Session.ID"
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": ["rootSessionID", "revision"],
+            "additionalProperties": false
           }
         },
         "required": ["id", "created", "type", "data"],

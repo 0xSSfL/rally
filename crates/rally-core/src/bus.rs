@@ -260,6 +260,56 @@ impl Bus {
         self.commit_with(events, |_, _, _| Ok(()))
     }
 
+    /// Commit durable events for several sessions atomically, then broadcast them.
+    ///
+    /// A Lead's onboarding must enter every admitted worker's inbox in the same
+    /// transaction as the team generation. A partial per-session commit could
+    /// otherwise leave a generation whose members never received instructions.
+    pub fn commit_many_with(
+        &self,
+        events: Vec<Durable1>,
+        hook: impl FnMut(&rusqlite::Connection, usize, i64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Vec<Event>> {
+        if events.is_empty() {
+            return Ok(vec![]);
+        }
+        let ids: Vec<String> = events.iter().map(|e| e.id.clone().unwrap_or_else(rally_schema::id::event)).collect();
+        let created = rally_schema::id::now_ms();
+        let committing: Vec<Committing> = events
+            .iter()
+            .zip(&ids)
+            .map(|(e, id)| {
+                let session_id = e.event.session_id();
+                let location = self.session_location(session_id);
+                let media = location.as_ref().is_some_and(|l| self.media_blob(&l.directory));
+                let part_rows = !unlocated() && location.as_ref().is_some_and(|l| self.part_rows(&l.directory));
+                Committing { id, created, metadata: e.metadata.as_ref(), event: &e.event, media, part_rows }
+            })
+            .collect();
+        let seqs = self.db.commit_session_events_multi(&committing, hook)?;
+        let unlocated = unlocated();
+        let out = events
+            .into_iter()
+            .zip(ids)
+            .zip(seqs)
+            .map(|((e, id), seq)| {
+                let session = e.event.session_id().to_string();
+                let location = if unlocated { None } else { self.session_location(&session) };
+                let env = Envelope {
+                    id,
+                    created,
+                    metadata: e.metadata,
+                    kind: e.event.type_name(),
+                    durable: Some(Durable { aggregate_id: session, seq, version: e.event.version() }),
+                    location,
+                    data: e.event.data(),
+                };
+                self.broadcast(env)
+            })
+            .collect();
+        Ok(out)
+    }
+
     pub fn commit_one(&self, event: SessionEvent) -> anyhow::Result<Event> {
         Ok(self.commit(vec![event.into()])?.remove(0))
     }
