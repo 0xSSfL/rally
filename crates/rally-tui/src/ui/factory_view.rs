@@ -7,7 +7,7 @@
 //! could not be read. A machine that answered with an empty floor is shown as empty, never as an
 //! error. No action is offered on a remote row.
 
-use crate::app::factory::{Focus, MISSING, TeamPlan, clean, rows};
+use crate::app::factory::{Action, Agent, Focus, MISSING, Preview, Task, TeamPlan, clean, rows};
 use crate::theme::Theme;
 use crate::ui::text::{SLine, Seg, bold, fg, fill, put_segs};
 use crate::util::locale::width as sw;
@@ -78,6 +78,18 @@ pub fn lines_with_remote(
     width: usize,
     t: &Theme,
 ) -> Vec<SLine> {
+    lines_with_remote_height(factory, remote, now, leader, width, None, t)
+}
+
+fn lines_with_remote_height(
+    factory: &crate::app::factory::Factory,
+    remote: Option<&crate::app::fleet::RemoteFactorySnapshot>,
+    now: i64,
+    leader: &str,
+    width: usize,
+    viewport_height: Option<usize>,
+    t: &Theme,
+) -> Vec<SLine> {
     let mut out = Vec::new();
     let hint = format!("{leader} shift+F · ↑↓ select · enter details · tab panels · r refresh · esc back");
     out.push(SLine::new(fit(
@@ -145,14 +157,42 @@ pub fn lines_with_remote(
             let task = &factory.snapshot.tasks[i];
             let on_timeline = factory.focus == Focus::Timeline;
             out.push(line(
-                if on_timeline { "    Detail  · [Timeline]   (tab to switch)" } else { "    [Detail]  · Timeline   (tab to switch)" },
+                if on_timeline {
+                    "    Detail  · [Timeline]   (tab to switch · ↑↓ scroll)"
+                } else {
+                    "    [Detail]  · Timeline   (tab to switch · ↑↓ scroll)"
+                },
                 bold(fg(t.text.base)),
                 width,
             ));
             if on_timeline {
                 out.extend(timeline_lines(factory, width, t));
             } else {
-                out.extend(detail_lines(factory, task, now, width, t));
+                let detail = detail_lines(factory, task, now, width, t);
+                if let Some(height) = viewport_height {
+                    let detail_len = detail.len();
+                    let available = height.saturating_sub(out.len()).max(1);
+                    let mut scroll = factory.detail_scroll.min(detail_len.saturating_sub(available));
+                    if let Some(selected) = detail.iter().position(|line| line.text().contains('▶')) {
+                        let card_end = detail
+                            .iter()
+                            .enumerate()
+                            .skip(selected + 1)
+                            .find(|(_, line)| line.text().contains('└'))
+                            .map(|(index, _)| index)
+                            .unwrap_or(selected);
+                        let card_height = card_end.saturating_sub(selected) + 1;
+                        if selected < scroll {
+                            scroll = selected;
+                        } else if selected + card_height > scroll + available {
+                            scroll = selected.saturating_add(card_height).saturating_sub(available);
+                        }
+                        scroll = scroll.min(detail_len.saturating_sub(available));
+                    }
+                    out.extend(detail.into_iter().skip(scroll).take(available));
+                } else {
+                    out.extend(detail);
+                }
             }
         }
     }
@@ -229,53 +269,373 @@ fn remote_lines(snapshot: &crate::app::fleet::RemoteFactorySnapshot, width: usiz
     out
 }
 
-/// The team plan, agent cards and claims. Everything is read-only and every string has already
-/// passed through the redactor.
-fn detail_lines(
+pub const MIN_BOARD: usize = 48;
+pub const TEAM_PREVIEW: usize = 3;
+
+fn board_status_color(status: &str, t: &Theme) -> crate::theme::Rgba {
+    match status {
+        "working" | "completed" => t.text.feedback.success.base,
+        "failed" | "blocked" | "cancelled" | "rate-limited" => t.text.feedback.error.base,
+        "retrying" | "waiting" | "idle" => t.text.feedback.warning.base,
+        _ => t.text.muted,
+    }
+}
+
+fn card_rule(gutter: &str, outer: usize, title: Option<&str>, style: ratatui::style::Style) -> SLine {
+    if outer < 2 {
+        return SLine::new(vec![seg(short(gutter, 160), style)]);
+    }
+    let inner = outer - 2;
+    let mut middle = String::new();
+    if let Some(title) = title {
+        middle.push_str("─ ");
+        middle.push_str(title);
+        middle.push(' ');
+    }
+    let used = sw(&middle);
+    middle.push_str(&"─".repeat(inner.saturating_sub(used)));
+    SLine::new(vec![seg(gutter, style), seg("┌", style), seg(short(&middle, inner), style), seg("┐", style)])
+}
+
+fn card_bottom(gutter: &str, outer: usize, style: ratatui::style::Style) -> SLine {
+    let fill = "─".repeat(outer.saturating_sub(2));
+    SLine::new(vec![seg(gutter, style), seg("└", style), seg(fill, style), seg("┘", style)])
+}
+
+fn card_row(gutter: &str, outer: usize, contents: Vec<Seg>, border: ratatui::style::Style) -> SLine {
+    let inner = outer.saturating_sub(2);
+    let content_width = inner.saturating_sub(2);
+    let mut clipped = Vec::new();
+    let mut used = 0usize;
+    for content in contents {
+        let left = content_width.saturating_sub(used);
+        if left == 0 {
+            break;
+        }
+        let text = short(&content.text, left);
+        let cells = sw(&text);
+        clipped.push(Seg::new(text, content.style));
+        used += cells;
+        if cells >= left {
+            break;
+        }
+    }
+    if used < content_width {
+        clipped.push(Seg::new(" ".repeat(content_width - used), fg(Theme::default().text.base)));
+    }
+    let mut segs = vec![seg(gutter, border), seg("│ ", border)];
+    segs.extend(clipped);
+    segs.push(seg(" │", border));
+    SLine::new(segs)
+}
+
+fn status_segment(agent: &Agent, t: &Theme) -> Seg {
+    seg(format!("  {}", clean(agent.status)), fg(board_status_color(agent.status, t)))
+}
+
+fn agent_header(agent: &Agent, marker: bool, t: &Theme) -> Vec<Seg> {
+    let mut out = Vec::new();
+    if marker {
+        out.push(seg("▶ ", fg(t.accent(400))));
+    }
+    out.push(seg(short(&agent.name, 24), bold(fg(t.text.base))));
+    let mut secondary = Vec::new();
+    if agent.agent != MISSING {
+        secondary.push(short(&agent.agent, 14));
+    }
+    if agent.model != MISSING {
+        secondary.push(short(&agent.model, 24));
+    }
+    if !secondary.is_empty() {
+        out.push(seg(format!("  {}", secondary.join(" · ")), fg(t.text.muted)));
+    }
+    out.push(status_segment(agent, t));
+    out
+}
+
+fn agent_card(
+    agent: &Agent,
+    lead: bool,
+    last_child: bool,
+    selected: bool,
+    task: &Task,
+    objective: Option<&str>,
+    now: i64,
+    width: usize,
+    t: &Theme,
+) -> Vec<SLine> {
+    let lead_gutter = "    ";
+    let child_top = if last_child { "    └── " } else { "    ├── " };
+    let child_body = if last_child { "        " } else { "    │   " };
+    let (top_gutter, body_gutter, outer) = if lead {
+        (lead_gutter, lead_gutter, width.saturating_sub(5))
+    } else {
+        (child_top, child_body, width.saturating_sub(9))
+    };
+    let accent = selected && !lead;
+    let border_color = if accent { t.accent(400) } else { t.border };
+    let border = fg(border_color);
+    let mut out = vec![card_rule(top_gutter, outer, lead.then_some("LEAD"), border)];
+    out.push(card_row(body_gutter, outer, agent_header(agent, selected, t), border));
+    if lead {
+        if let Some(objective) = objective {
+            out.push(card_row(
+                body_gutter,
+                outer,
+                vec![seg("goal  ", fg(t.text.muted)), seg(short(&objective, 160), fg(t.text.formfield.base))],
+                border,
+            ));
+        }
+        if agent.activity != MISSING {
+            let mut contents = vec![seg("last  ", fg(t.text.muted)), seg(short(&agent.activity, 160), fg(t.text.formfield.base))];
+            if agent.last_seen > 0 {
+                contents.push(seg(format!("  · {}", crate::util::locale::time(agent.last_seen)), fg(t.text.muted)));
+            }
+            out.push(card_row(body_gutter, outer, contents, border));
+        }
+    } else {
+        if agent.tool == MISSING {
+            out.push(card_row(body_gutter, outer, vec![seg("# no tool call in flight", fg(t.text.muted))], border));
+        } else {
+            let mut contents = vec![seg("> ", fg(t.accent(400))), seg(short(&agent.tool, 24), bold(fg(t.text.base)))];
+            if agent.target != MISSING {
+                contents.push(seg(format!(" {}", short(&agent.target, 160)), fg(t.text.formfield.base)));
+            }
+            out.push(card_row(body_gutter, outer, contents, border));
+        }
+        if !agent.preview.is_empty() {
+            for item in agent.preview.iter().take(2) {
+                let (prefix, value, color) = match item {
+                    Preview::Added(value) => ("+ ", value, t.diff.text_added),
+                    Preview::Removed(value) => ("- ", value, t.diff.text_removed),
+                    Preview::Hunk(value) => ("", value, t.diff.text_hunk_header),
+                    Preview::Context(value) => ("  ", value, t.text.formfield.base),
+                };
+                out.push(card_row(body_gutter, outer, vec![seg(format!("{prefix}{}", short(value, 160)), fg(color))], border));
+            }
+        } else if agent.activity != MISSING {
+            out.push(card_row(body_gutter, outer, vec![seg(format!("# {}", short(&agent.activity, 160)), fg(t.text.muted))], border));
+        }
+        let claim = task
+            .live_claims(now)
+            .into_iter()
+            .find(|claim| claim.session_id == agent.session_id)
+            .map(|claim| {
+                claim
+                    .path
+                    .strip_prefix(&task.directory)
+                    .unwrap_or(&claim.path)
+                    .trim_start_matches('/')
+                    .to_string()
+            });
+        let mut meta = vec![seg("● ", fg(board_status_color(agent.status, t)))];
+        if agent.tool_started > 0 {
+            meta.push(seg(crate::util::locale::time(agent.tool_started), fg(t.text.muted)));
+            if agent.tool_state != MISSING {
+                meta.push(seg(format!(" · {}", clean(&agent.tool_state)), fg(t.text.muted)));
+            }
+            if matches!(agent.tool_state.as_str(), "running" | "streaming") && now >= agent.tool_started {
+                meta.push(seg(format!(" · {:.1}s", (now - agent.tool_started) as f64 / 1000.0), fg(t.text.muted)));
+            }
+        } else if agent.last_seen > 0 {
+            meta.push(seg(format!("last activity {}", crate::util::locale::time(agent.last_seen)), fg(t.text.muted)));
+        } else {
+            meta.push(seg(clean(agent.status), fg(t.text.muted)));
+        }
+        if let Some(claim) = claim {
+            meta.push(seg(format!(" · claim {}", short(&claim, 40)), fg(t.text.muted)));
+        }
+        if agent.delivery != MISSING {
+            meta.push(seg(format!(" · inbox {}", clean(&agent.delivery)), fg(t.text.muted)));
+        }
+        out.push(card_row(body_gutter, outer, meta, border));
+    }
+    out.push(card_bottom(body_gutter, outer, border));
+    out
+}
+
+fn factory_objective(task: &Task) -> Option<String> {
+    (!task.objective.trim().is_empty()).then(|| task.objective.trim().to_string())
+}
+
+/// Lead and children rendered as a tree of bounded cards. The selection marker remains on the
+/// child the existing controls target; the Lead is never selectable.
+pub fn board_lines(
     factory: &crate::app::factory::Factory,
-    task: &crate::app::factory::Task,
+    task: &Task,
     now: i64,
     width: usize,
     t: &Theme,
 ) -> Vec<SLine> {
     let mut out = Vec::new();
+    let objective = factory.team_plan.objective().or_else(|| factory_objective(task));
+    if width.saturating_sub(9) < MIN_BOARD {
+        if let Some(lead) = &task.lead {
+            out.push(line(
+                format!("      LEAD  {} · {} · {} · {}", lead.name, lead.agent, lead.model, lead.status),
+                fg(t.text.formfield.base),
+                width,
+            ));
+        }
+        for (i, agent) in task.agents.iter().enumerate() {
+            out.push(line(
+                format!("      {}{} · {} · {} · {}", if i == factory.selected_child { "▶ " } else { "" }, agent.name, agent.agent, agent.model, agent.status),
+                fg(t.text.formfield.base),
+                width,
+            ));
+            let row = if agent.tool != MISSING {
+                format!("        > {} {}{}", agent.tool, agent.target, if agent.delivery == MISSING { String::new() } else { format!(" · inbox {}", agent.delivery) })
+            } else if agent.activity != MISSING {
+                format!("        # {}{}", agent.activity, if agent.delivery == MISSING { String::new() } else { format!(" · inbox {}", agent.delivery) })
+            } else if agent.delivery != MISSING {
+                format!("        # inbox {}", agent.delivery)
+            } else {
+                format!("        # {}", agent.status)
+            };
+            out.push(line(row, fg(t.text.muted), width));
+        }
+    } else {
+        if let Some(lead) = &task.lead {
+            out.extend(agent_card(lead, true, false, false, task, objective.as_deref(), now, width, t));
+        }
+        for (i, agent) in task.agents.iter().enumerate() {
+            out.extend(agent_card(
+                agent,
+                false,
+                i + 1 == task.agents.len(),
+                i == factory.selected_child,
+                task,
+                objective.as_deref(),
+                now,
+                width,
+                t,
+            ));
+        }
+    }
+    if task.agents.is_empty() && task.lead.is_none() {
+        out.push(line(format!("      {MISSING}  no session details available"), fg(t.text.muted), width));
+    }
+    let actions = [Action::OpenSession, Action::SendMessage, Action::Interrupt, Action::OpenWorktree]
+        .map(|action| format!("{} {}", action.key(), action.short_label()));
+    out.push(line(format!("    ←→ child · {}", actions.join(" · ")), fg(t.text.muted), width));
+    out
+}
+
+/// Team plan, board, claims. The plan is capped so it cannot push every card off-screen.
+fn detail_lines(factory: &crate::app::factory::Factory, task: &Task, now: i64, width: usize, t: &Theme) -> Vec<SLine> {
+    let mut out = Vec::new();
     out.push(line("    Team plan  (.rally/team.md, read-only)", bold(fg(t.text.base)), width));
     match &factory.team_plan {
         TeamPlan::Lines(lines) if !lines.is_empty() => {
-            for l in lines {
-                out.push(line(format!("      {l}"), fg(t.text.formfield.base), width));
+            for plan_line in lines.iter().take(TEAM_PREVIEW) {
+                out.push(line(format!("      {plan_line}"), fg(t.text.formfield.base), width));
+            }
+            if lines.len() > TEAM_PREVIEW {
+                out.push(line(format!("      … {} more lines (see .rally/team.md)", lines.len() - TEAM_PREVIEW), fg(t.text.muted), width));
             }
         }
         TeamPlan::Lines(_) => out.push(line(format!("      {MISSING}"), fg(t.text.muted), width)),
         TeamPlan::Missing(reason) => out.push(line(format!("      {MISSING}  {reason}"), fg(t.text.muted), width)),
     }
+    out.extend(team_task_lines(task, width, t));
     out.push(line("    Agents", bold(fg(t.text.base)), width));
-    if task.agents.is_empty() {
-        out.push(line(format!("      {MISSING}"), fg(t.text.muted), width));
-    }
-    for agent in &task.agents {
-        out.push(line(
-            format!("      {} · {} · {} · {} · {}", short(&agent.name, 18), short(&agent.session_id, 18), short(&agent.agent, 12), short(&agent.model, 26), agent.status),
-            fg(t.text.formfield.base),
-            width,
-        ));
-        out.push(line(
-            format!("        step {} · tool {} · last {}", short(&agent.step, 20), short(&agent.tool, 22), short(&agent.activity, width.saturating_sub(48).max(10))),
-            fg(t.text.muted),
-            width,
-        ));
-    }
+    out.extend(board_lines(factory, task, now, width, t));
     out.push(line("    Claims", bold(fg(t.text.base)), width));
     let live = task.live_claims(now);
     if live.is_empty() {
         out.push(line(format!("      {MISSING}"), fg(t.text.muted), width));
     }
-    for c in live {
+    for claim in live {
+        let conflict = task.attention.contains("claim conflict") && task.attention.contains(&claim.path);
         out.push(line(
-            format!("      {} — {} ({})", short(&c.path, 40), short(&c.owner, 18), short(&c.session_id, 16)),
+            format!("      {} — {} ({}){}", short(&claim.path, 40), short(&claim.owner, 18), short(&claim.session_id, 16), if conflict { "  ! conflict" } else { "" }),
+            fg(if conflict { t.text.feedback.error.base } else { t.text.formfield.base }),
+            width,
+        ));
+    }
+    out
+}
+
+fn team_task_lines(task: &Task, width: usize, t: &Theme) -> Vec<SLine> {
+    let mut out = vec![line("    Team tasks  (read-only snapshot)", bold(fg(t.text.base)), width)];
+    if task.team_tasks.is_empty() {
+        out.push(line(
+            format!("      {MISSING}  team board details unavailable"),
+            fg(t.text.muted),
+            width,
+        ));
+        return out;
+    }
+    for item in &task.team_tasks {
+        let owner = item.owner.as_deref().map(clean).unwrap_or_else(|| MISSING.into());
+        let owner_session = item.owner_session.as_deref().map(clean).unwrap_or_else(|| MISSING.into());
+        out.push(line(
+            format!(
+                "      #{} [{}] {} · owner {} ({}) · rev {}",
+                item.id,
+                if item.status.is_empty() { MISSING } else { &item.status },
+                short(&item.title, width.saturating_sub(48).max(8)),
+                short(&owner, 18),
+                short(&owner_session, 18),
+                item.revision
+            ),
             fg(t.text.formfield.base),
             width,
         ));
+        if !item.depends_on.is_empty() {
+            let dependencies = item
+                .depends_on
+                .iter()
+                .map(|id| match task.team_tasks.iter().find(|candidate| candidate.id == *id) {
+                    Some(candidate) if candidate.status == "complete" => format!("#{id} complete"),
+                    Some(candidate) if !candidate.status.is_empty() => format!("#{id} {}", candidate.status),
+                    Some(_) => format!("#{id} {MISSING}"),
+                    None => format!("#{id} {MISSING}"),
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            out.push(line(format!("        depends on {dependencies}"), fg(t.text.muted), width));
+        }
+        if !item.write_scopes.is_empty() {
+            let scopes = item.write_scopes.iter().take(3).map(|path| short(path, 32)).collect::<Vec<_>>().join(", ");
+            out.push(line(format!("        scopes {scopes}"), fg(t.text.muted), width));
+        }
+        if let Some(review) = &item.review {
+            let state = if review.status.is_empty() { MISSING } else { &review.status };
+            out.push(line(
+                format!("        review {state} · {} finding(s)", review.findings.len()),
+                fg(t.text.muted),
+                width,
+            ));
+            for finding in review.findings.iter().take(2) {
+                let location = finding.path.as_deref().map(clean).map(|path| {
+                    if let Some(line) = finding.line {
+                        format!("{path}:{line}")
+                    } else {
+                        path
+                    }
+                });
+                let severity = if finding.severity.is_empty() { MISSING } else { &finding.severity };
+                let status = if finding.status.is_empty() { MISSING } else { &finding.status };
+                let mut detail = format!("          [{severity}/{status}]");
+                if let Some(location) = location {
+                    detail.push(' ');
+                    detail.push_str(&location);
+                }
+                if !finding.summary.is_empty() {
+                    detail.push_str(" — ");
+                    detail.push_str(&finding.summary);
+                }
+                out.push(line(detail, fg(t.text.feedback.warning.base), width));
+            }
+            if review.findings.len() > 2 {
+                out.push(line(
+                    format!("          … {} more findings", review.findings.len() - 2),
+                    fg(t.text.muted),
+                    width,
+                ));
+            }
+        }
     }
     out
 }
@@ -323,7 +683,7 @@ pub fn draw_with_remote(
     leader: &str,
 ) {
     fill(buf, area, t.background.base.tui());
-    let body = lines_with_remote(factory, remote, now, leader, area.width as usize, t);
+    let body = lines_with_remote_height(factory, remote, now, leader, area.width as usize, Some(area.height as usize), t);
     for (i, l) in body.iter().take(area.height as usize).enumerate() {
         let y = area.y + i as u16;
         if let Some(bg) = l.bg {

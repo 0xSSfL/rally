@@ -9,7 +9,7 @@
 //!   skippedMessages, skippedEvents}`
 //! * `GET  /api/rally/usage/records?from=&to=` → `{"records": [{providerID, modelID, sessionID, timeCreated,
 //!   tokens: {input, output, reasoning, cache: {read, write}}, cost, credentialLabel?}]}`
-//! * `GET  /api/rally/factory/snapshot` → `{"tasks": [{key, root, slug, directory, branch, created, createdBy}],
+//! * `GET  /api/rally/factory/snapshot` → `{"tasks": [{key, root, slug, directory, branch, created, createdBy, teamTasks?}],
 //!   "claims": [{key, root, path, owner, sessionID, expires}]}`
 //!
 //! These are rally extras, not spec operations: nothing here is generated, and [`crate::router::api_router`] mounts
@@ -112,6 +112,88 @@ pub struct FactoryTaskRow {
     /// Epoch ms the worktree was registered.
     pub created: i64,
     pub created_by: String,
+    /// Root-scoped collaboration task rows. Older implementations may omit the projection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_tasks: Vec<FactoryBoardTaskRow>,
+}
+
+/// Minimal read-only task projection for the factory view. Lifecycle/status strings are preserved
+/// verbatim; the server does not infer success or a review pass from absent findings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryBoardTaskRow {
+    pub id: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(rename = "ownerSessionID", alias = "ownerSession", default)]
+    pub owner_session_id: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<u64>,
+    #[serde(default)]
+    pub write_scopes: Vec<String>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub review: Option<FactoryReviewRow>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryReviewRow {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub findings: Vec<FactoryReviewFindingRow>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryReviewFindingRow {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<u64>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(rename = "reviewerSessionID", alias = "reviewerSessionId", default)]
+    pub reviewer_session_id: Option<String>,
+}
+
+/// One persisted collaboration generation, including a board that has no task worktree row.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryTeamBoardRow {
+    pub root_session_id: String,
+    pub generation_id: String,
+    pub status: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub tasks: Vec<FactoryBoardTaskRow>,
+    #[serde(default)]
+    pub claims: Vec<FactoryTeamClaimRow>,
+}
+
+/// Allowlisted live claim projection scoped to one generation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryTeamClaimRow {
+    pub path: String,
+    pub owner: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub expires: u64,
+    #[serde(default)]
+    pub task_id: Option<u64>,
 }
 
 /// One live path claim from the factory floor.
@@ -129,11 +211,15 @@ pub struct FactoryClaimRow {
     pub expires: u64,
 }
 
-/// `{"tasks": [...], "claims": [...]}` — the read-only floor's entire view of one server.
+/// `{"tasks": [...], "claims": [...], "teamBoards": [...]}` — the read-only floor's view of one server.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FactorySnapshot {
     pub tasks: Vec<FactoryTaskRow>,
     pub claims: Vec<FactoryClaimRow>,
+    /// Persisted collaboration boards, independent of whether a worktree task row exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_boards: Vec<FactoryTeamBoardRow>,
 }
 
 /// The operations, implemented by the binary (`rally-backend`), not by the generated [`crate::Backend`].

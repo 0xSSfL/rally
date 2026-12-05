@@ -2296,6 +2296,19 @@ struct CoreHooks {
 
 #[async_trait]
 impl rally_tools::registry::ExecuteHooks for CoreHooks {
+    fn team_capability(&self) -> rally_tools::host::TeamToolCapability {
+        if self.plugins.has_hook(&self.key, "tool.execute.before", None)
+            || self.plugins.has_hook(&self.key, "tool.execute.after", None)
+        {
+            rally_tools::host::TeamToolCapability::OpaqueWrite
+        } else {
+            // Core's built-in input repair and tool-owned input preparation are constrained by each
+            // registered tool's own capability. With no arbitrary plugin callbacks, this wrapper
+            // adds no authority beyond that classification.
+            rally_tools::host::TeamToolCapability::ReadOnly
+        }
+    }
+
     async fn before(&self, tool: &mut String, input: &mut serde_json::Value, ctx: &ToolContext) -> Result<(), rally_tools::ToolError> {
         if self.repair {
             if let Some(target) = self.snapshot.alias(tool) {
@@ -2507,6 +2520,33 @@ impl Driver for ExecutionDriver {
         use crate::subagent_report::Outcome;
         let app = &self.engine.app;
         let bus = &app.bus;
+        if matches!(exit, Exit::Interrupted) && reason == Some(Reason::User) {
+            let memberships = match crate::team::open_memberships(&app.db, key) {
+                Ok(memberships) => memberships,
+                Err(error) => {
+                    tracing::error!(sessionID = key, error = %error, "Failed to inspect collaboration fences for cancellation");
+                    return;
+                }
+            };
+            let mut fences = Vec::with_capacity(memberships.len());
+            for state in memberships {
+                let fence = app.sessions.locks.team_fence(&state.root, &state.id);
+                fences.push(fence.write_owned().await);
+            }
+            let gate = app.sessions.locks.team_gate();
+            let _guard = gate.lock();
+            match app.db.immediate(|c| crate::team::close_for_session(c, key)) {
+                Ok(cleanup) => {
+                    crate::team::publish_board_updates(bus, &cleanup.board_updates);
+                    if let Some(coordinator) = app.coordinator.get() {
+                        for member in cleanup.interrupt {
+                            coordinator.interrupt_now(&member, Some(Reason::User));
+                        }
+                    }
+                }
+                Err(error) => tracing::error!(sessionID = key, error = %error, "Failed to close collaboration membership after cancellation"),
+            }
+        }
         let (event, outcome) = match exit {
             Exit::Success => (SessionEvent::ExecutionSucceeded { session_id: key.into() }, Outcome::Succeeded),
             Exit::Interrupted => {
@@ -2541,10 +2581,27 @@ impl Driver for ExecutionDriver {
             // `jobs.cancel(sessionID)`: the job named after the session, i.e. a subagent run of this child.
             app.jobs.cancel(key);
         }
-        if let Err(e) = bus.commit_with(vec![event.into()], |c, _, _| settlement.commit(c)) {
+        let memberships = match crate::team::open_memberships(&app.db, key) {
+            Ok(memberships) => memberships,
+            Err(error) => {
+                tracing::error!(sessionID = key, error = %error, "Failed to inspect collaboration fences before settlement");
+                return;
+            }
+        };
+        let mut fences = Vec::with_capacity(memberships.len());
+        for state in memberships {
+            let fence = app.sessions.locks.team_fence(&state.root, &state.id);
+            fences.push(fence.write_owned().await);
+        }
+        let mut board_updates = Vec::new();
+        if let Err(e) = bus.commit_with(vec![event.into()], |c, _, _| {
+            board_updates = crate::team::release_task_ownership_for_session(c, key)?;
+            settlement.commit(c)
+        }) {
             tracing::error!(sessionID = key, error = %e, "Failed to publish Session execution lifecycle");
             return;
         }
+        crate::team::publish_board_updates(bus, &board_updates);
         // Best effort: a retained outbox row is recovered on the next restart.
         if let Err(e) = settlement.deliver(app).await {
             tracing::error!(sessionID = key, error = %e, "Subagent report delivery failed");

@@ -1,9 +1,9 @@
 //! Factory floor tests. Kept here (not in the shared `tests.rs`) per the F1 brief.
 
-use super::factory::{Action, Agent, Claim, Disabled, FACTORY_INTERRUPT_PURPOSE, FACTORY_SEND_PURPOSE, Focus, MISSING, Notice, Provenance, Task, TEAM_LIMIT, TeamPlan, clean, entry_from_event, entries_from_messages, from_wire, map_wire, path_inside, read_team_plan, rows, sort_entries, team_plan_from_bytes, too_old};
+use super::factory::{Action, Agent, Claim, Disabled, FACTORY_INTERRUPT_PURPOSE, FACTORY_SEND_PURPOSE, Focus, MISSING, Notice, Preview, Provenance, Task, TEAM_LIMIT, TeamPlan, clean, enrich_agent, entry_from_event, entries_from_messages, factory_team_board_update, from_wire, map_wire, path_inside, read_team_plan, rows, sort_entries, team_plan_from_bytes, too_old, tool_facts};
 use super::tests::{app, render};
 use super::*;
-use crate::api::types::{Content, Event, FactoryClaim, FactorySnapshot, FactoryTask, LocationRef, Message, MessageTime, ModelRef, SessionInfo, SessionTime, ToolPart, ToolState, ToolTime};
+use crate::api::types::{Content, Event, FactoryBoardTask, FactoryClaim, FactoryReview, FactoryReviewFinding, FactorySnapshot, FactoryTask, FactoryTeamBoardUpdate, LocationRef, Message, MessageTime, ModelRef, SessionInfo, SessionTime, ToolPart, ToolState, ToolTime};
 use crate::keymap::Stroke;
 use crate::ui::dialog::Body;
 use serde_json::{Value, json};
@@ -30,6 +30,7 @@ fn wire_task(slug: &str, dir: &str) -> FactoryTask {
         branch: format!("feat/{slug}"),
         created: 100,
         created_by: "root".into(),
+        team_tasks: vec![],
     }
 }
 
@@ -75,6 +76,412 @@ fn tool(name: &str, status: &str, created: i64, input: Value) -> Content {
     })
 }
 
+#[test]
+fn tool_facts_extract_bounded_targets_and_previews_without_parsing_streaming_json() {
+    let write = match tool("write", "running", 10, json!({
+        "filePath": "src/a.rs",
+        "content": "one\n two\nthree"
+    })) {
+        Content::Tool(part) => part,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        tool_facts(&write),
+        ("src/a.rs".into(), vec![Preview::Added("one".into()), Preview::Added(" two".into())])
+    );
+    let edit = match tool("edit", "running", 10, json!({
+        "filePath": "src/b.rs",
+        "oldString": "old\nlater",
+        "newString": "new\nlater"
+    })) {
+        Content::Tool(part) => part,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        tool_facts(&edit),
+        ("src/b.rs".into(), vec![Preview::Removed("old".into()), Preview::Added("new".into())])
+    );
+    let raw = match tool("write", "streaming", 10, json!("{\"filePath\":\"src/a.rs\"")) {
+        Content::Tool(part) => part,
+        _ => unreachable!(),
+    };
+    assert_eq!(tool_facts(&raw), (MISSING.into(), vec![]));
+    let odd = match tool("write", "running", 10, json!({"filePath": 42})) {
+        Content::Tool(part) => part,
+        _ => unreachable!(),
+    };
+    assert_eq!(tool_facts(&odd), (MISSING.into(), vec![]));
+    let long = match tool("write", "running", 10, json!({
+        "filePath": "a",
+        "content": format!("{}\napi_key: secret", "宽".repeat(100))
+    })) {
+        Content::Tool(part) => part,
+        _ => unreachable!(),
+    };
+    let (target, preview) = tool_facts(&long);
+    assert_eq!(target, "a");
+    assert_eq!(preview[0], Preview::Added(format!("{}…", "宽".repeat(79))));
+    assert_eq!(preview[1], Preview::Added("<redacted>".into()));
+}
+
+#[test]
+fn explicit_store_evidence_distinguishes_worker_lifecycle_states() {
+    let mut a = app_with_tasks(1);
+    a.store.active.insert("child-0".into(), true);
+    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
+    });
+    assert_eq!(a.factory.snapshot.tasks[0].agents[0].status, "working");
+
+    a.store.active.insert("child-0".into(), false);
+    let mut retry = msg("retry", "assistant", 200);
+    retry.retry = Some(crate::api::types::Retry {
+        error: crate::api::types::SessionError { kind: "provider.rate-limit".into(), ..Default::default() },
+        ..Default::default()
+    });
+    a.store.messages.insert("child-0".into(), vec![retry]);
+    a.factory.snapshot = from_wire(
+        &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
+    },
+        &a.store,
+        a.now(),
+    );
+    assert_eq!(a.factory.snapshot.tasks[0].agents[0].status, "rate-limited");
+
+    a.store.messages.insert("child-0".into(), vec![Message {
+        kind: "idle".into(),
+        outcome: Some("interrupted".into()),
+        ..Default::default()
+    }]);
+    a.factory.snapshot = from_wire(
+        &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
+    },
+        &a.store,
+        a.now(),
+    );
+    assert_eq!(a.factory.snapshot.tasks[0].agents[0].status, "cancelled");
+
+    a.store.messages.insert("child-0".into(), vec![Message {
+        kind: "idle".into(),
+        outcome: Some("succeeded".into()),
+        ..Default::default()
+    }]);
+    a.factory.snapshot = from_wire(
+        &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
+    },
+        &a.store,
+        a.now(),
+    );
+    assert_eq!(a.factory.snapshot.tasks[0].agents[0].status, "completed");
+}
+
+#[test]
+fn pending_delivery_and_permission_requests_are_visible_as_waiting_and_blocked() {
+    let wire = FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
+    };
+    let mut a = app_with_tasks(1);
+    a.store.pending.insert(
+        "child-0".into(),
+        vec![crate::api::types::InboxItem {
+            id: "queued-message".into(),
+            session_id: "child-0".into(),
+            kind: "user".into(),
+            delivery: "queue".into(),
+            ..Default::default()
+        }],
+    );
+    a.factory.snapshot = from_wire(&wire, &a.store, a.now());
+    let worker = &a.factory.snapshot.tasks[0].agents[0];
+    assert_eq!(worker.status, "waiting");
+    assert_eq!(worker.delivery, "queued");
+
+    a.store.permissions.insert("child-0".into(), vec![crate::api::types::PermissionRequest::default()]);
+    a.factory.snapshot = from_wire(&wire, &a.store, a.now());
+    assert_eq!(a.factory.snapshot.tasks[0].agents[0].status, "blocked");
+}
+
+fn board_app() -> App {
+    let mut a = app_with_tasks(1);
+    a.store.remember(child("child-1", "/work/proj/wt/task-0"));
+    a.store.sessions.get_mut("root").unwrap().title = Some("rate limiting".into());
+    a.store.sessions.get_mut("child-0").unwrap().title = Some("ratelimit".into());
+    a.store.sessions.get_mut("child-1").unwrap().title = Some("verify".into());
+    a.store.active.insert("child-0".into(), true);
+    a.open_factory();
+    install(
+        &mut a,
+        &FactorySnapshot {
+            tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")],
+            claims: vec![wire_claim("root", "/work/proj/wt/task-0/src/a.rs", "child-0", 20_000)],
+        team_boards: vec![],
+    },
+    );
+    a.on_key(Stroke::key("return"));
+    let mut message = msg("board-edit", "assistant", 300);
+    message.content.push(tool(
+        "edit",
+        "running",
+        9_000,
+        json!({"filePath":"src/routes/quote.rs", "oldString":"old", "newString":"new"}),
+    ));
+    a.store.messages.insert("child-0".into(), vec![message]);
+    a.refresh_factory_detail();
+    a
+}
+
+#[test]
+fn factory_board_shows_lead_workers_tool_preview_claim_and_selection() {
+    let mut a = board_app();
+    let screen = render(&mut a, 140, 48).join("\n");
+    assert!(screen.contains("LEAD"), "{screen}");
+    assert!(screen.find("LEAD").unwrap() < screen.find("ratelimit").unwrap(), "{screen}");
+    assert!(screen.find("ratelimit").unwrap() < screen.find("verify").unwrap(), "{screen}");
+    assert!(screen.contains("▶ ratelimit"), "{screen}");
+    assert!(screen.contains("> edit src/routes/quote.rs"), "{screen}");
+    assert!(screen.contains("- old"), "{screen}");
+    assert!(screen.contains("+ new"), "{screen}");
+    assert!(screen.contains("claim src/a.rs"), "{screen}");
+    for control in ["o open", "m message", "x interrupt", "w worktree"] {
+        assert!(screen.contains(control), "{control}: {screen}");
+    }
+
+    a.on_key(Stroke::key("right"));
+    let screen = render(&mut a, 140, 48).join("\n");
+    assert!(screen.contains("▶ verify"), "{screen}");
+    assert!(!screen.contains("▶ ratelimit"), "{screen}");
+}
+
+#[test]
+fn expanded_detail_scrolls_and_keeps_the_selected_child_visible() {
+    let mut a = board_app();
+    for n in 2..=8 {
+        let id = format!("child-{n}");
+        a.store.remember(child(&id, "/work/proj/wt/task-0"));
+        a.store.sessions.get_mut(&id).unwrap().title = Some(format!("worker-{n}"));
+    }
+    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
+    });
+    a.refresh_factory_detail();
+    let before = render(&mut a, 120, 24).join("\n");
+    assert!(before.contains("▶ ratelimit"), "{before}");
+    a.on_key(Stroke::key("down"));
+    assert_eq!(a.factory.detail_scroll, 1);
+    let scrolled = render(&mut a, 120, 24).join("\n");
+    assert!(scrolled.contains("↑↓ scroll"), "{scrolled}");
+    assert!(scrolled.contains("▶ ratelimit"), "selected child remains visible:\n{scrolled}");
+    assert!(scrolled.lines().all(|line| crate::util::locale::width(line) <= 120));
+    for _ in 0..8 {
+        a.on_key(Stroke::key("right"));
+    }
+    let bottom_selected = render(&mut a, 120, 24).join("\n");
+    assert!(bottom_selected.contains("▶ worker-8"), "selected child auto-scrolls into view:\n{bottom_selected}");
+}
+
+#[test]
+fn factory_board_has_safe_narrow_and_missing_lead_fallbacks() {
+    let mut a = board_app();
+    let task = a.factory.selected_task().cloned().unwrap();
+    let narrow = crate::ui::factory_view::board_lines(&a.factory, &task, a.now(), 40, &crate::theme::Theme::default());
+    assert!(narrow.iter().all(|line| line.width() <= 40));
+    assert!(!narrow.iter().any(|line| line.text().contains('┌')));
+    a.factory.snapshot.tasks[0].lead = None;
+    let task = a.factory.selected_task().cloned().unwrap();
+    let board = crate::ui::factory_view::board_lines(&a.factory, &task, a.now(), 120, &crate::theme::Theme::default());
+    assert!(!board.iter().any(|line| line.text().contains("LEAD")));
+}
+
+#[test]
+fn factory_board_projects_team_dependencies_owner_and_structured_review_verbatim() {
+    let mut a = board_app();
+    let wire = FactorySnapshot {
+        tasks: vec![FactoryTask {
+            team_tasks: vec![
+                FactoryBoardTask {
+                    id: 1,
+                    title: "Implement coordinator".into(),
+                    status: "complete".into(),
+                    revision: 2,
+                    ..Default::default()
+                },
+                FactoryBoardTask {
+                    id: 2,
+                    title: "Integrate messaging".into(),
+                    status: "in_progress".into(),
+                    owner: Some("tools".into()),
+                    owner_session: Some("ses_owner".into()),
+                    depends_on: vec![1, 99],
+                    write_scopes: vec!["crates/rally-tools/src".into()],
+                    revision: 7,
+                    review: Some(FactoryReview {
+                        status: "changes_requested".into(),
+                        findings: vec![
+                            FactoryReviewFinding {
+                                id: "finding-1".into(),
+                                severity: "high".into(),
+                                status: "open".into(),
+                                path: Some("src/team.rs".into()),
+                                line: Some(42),
+                                summary: "Concurrent claim update can lose ownership".into(),
+                                reviewer_session_id: Some("ses_reviewer".into()),
+                            },
+                            FactoryReviewFinding {
+                                id: "finding-2".into(),
+                                severity: "vendor-new-level".into(),
+                                status: "untriaged".into(),
+                                summary: "Producer-defined values stay visible".into(),
+                                ..Default::default()
+                            },
+                            FactoryReviewFinding {
+                                id: "finding-3".into(),
+                                severity: "low".into(),
+                                status: "open".into(),
+                                summary: "Third finding is counted but capped".into(),
+                                ..Default::default()
+                            },
+                        ],
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..wire_task("task-0", "/work/proj/wt/task-0")
+        }],
+        claims: vec![],
+    team_boards: vec![],
+    };
+    install(&mut a, &wire);
+    assert!(a.factory.expanded, "board_app already expanded the detail before installing this snapshot");
+    let screen = render(&mut a, 140, 60).join("\n");
+    assert!(screen.contains("Team tasks"), "{screen}");
+    assert!(screen.contains("#1 [complete] Implement coordinator"), "{screen}");
+    assert!(screen.contains("#2 [in_progress] Integrate messaging"), "{screen}");
+    assert!(screen.contains("owner tools (ses_owner)"), "{screen}");
+    assert!(screen.contains("depends on #1 complete · #99 —"), "{screen}");
+    assert!(screen.contains("scopes crates/rally-tools/src"), "{screen}");
+    assert!(screen.contains("review changes_requested · 3 finding(s)"), "{screen}");
+    assert!(screen.contains("[high/open] src/team.rs:42 — Concurrent claim update can lose ownership"), "{screen}");
+    assert!(screen.contains("[vendor-new-level/untriaged]"), "{screen}");
+    assert!(screen.contains("… 1 more findings"), "{screen}");
+    assert!(!screen.contains("review passed"), "empty or non-passing review evidence must never be upgraded: {screen}");
+}
+
+#[test]
+fn optional_team_task_wire_dto_accepts_legacy_and_new_snapshots() {
+    let legacy: FactoryTask = serde_json::from_value(json!({
+        "root":"root",
+        "slug":"legacy",
+        "directory":"/w/legacy",
+        "branch":"main"
+    }))
+    .unwrap();
+    assert!(legacy.team_tasks.is_empty());
+
+    let current: FactoryTask = serde_json::from_value(json!({
+        "root":"root",
+        "slug":"current",
+        "directory":"/w/current",
+        "branch":"main",
+        "teamTasks":[{
+            "id":17,
+            "title":"Review implementation",
+            "status":"in_progress",
+            "owner":"reviewer",
+            "ownerSessionID":"ses_review",
+            "dependsOn":[3],
+            "writeScopes":["crates/rally-tui/src"],
+            "revision":4,
+            "review":{
+                "status":"changes_requested",
+                "findings":[{
+                    "id":"f-1",
+                    "severity":"high",
+                    "status":"open",
+                    "path":"src/app/factory.rs",
+                    "line":12,
+                    "summary":"State is not refreshed after an event",
+                    "reviewerSessionID":"ses_review"
+                }]
+            }
+        }]
+    }))
+    .unwrap();
+    let task = &current.team_tasks[0];
+    assert_eq!(task.owner_session.as_deref(), Some("ses_review"));
+    assert_eq!(task.depends_on, vec![3]);
+    let finding = &task.review.as_ref().unwrap().findings[0];
+    assert_eq!(finding.line, Some(12));
+    assert_eq!(finding.reviewer_session_id.as_deref(), Some("ses_review"));
+
+    let update: FactoryTeamBoardUpdate =
+        serde_json::from_value(json!({"rootSessionID":"root","revision":5})).unwrap();
+    assert_eq!(update.root_session_id, "root");
+    assert_eq!(update.revision, 5);
+}
+
+#[test]
+fn active_generation_without_subagent_worktree_gets_a_synthetic_floor_row() {
+    let a = app_with_tasks(0);
+    let wire: FactorySnapshot = serde_json::from_value(json!({
+        "tasks": [],
+        "claims": [],
+        "teamBoards": [
+            {
+                "rootSessionId": "root",
+                "generationId": "gen_active",
+                "status": "open",
+                "revision": 3,
+                "tasks": [{
+                    "id": 8,
+                    "title": "Coordinate release",
+                    "status": "in_progress",
+                    "owner": "lead",
+                    "ownerSessionID": "root",
+                    "dependsOn": [],
+                    "writeScopes": [],
+                    "revision": 2
+                }],
+                "claims": [{
+                    "path": "/work/proj/src/release.rs",
+                    "owner": "lead",
+                    "sessionID": "root",
+                    "expires": 20000,
+                    "taskID": 8
+                }]
+            },
+            {
+                "rootSessionId": "root",
+                "generationId": "gen_closed",
+                "status": "closed",
+                "revision": 4,
+                "tasks": [],
+                "claims": []
+            }
+        ]
+    }))
+    .unwrap();
+
+    let snapshot = from_wire(&wire, &a.store, a.now());
+    assert_eq!(snapshot.tasks.len(), 1, "closed generation should not add a current floor row");
+    let task = &snapshot.tasks[0];
+    assert_eq!(task.root, "root");
+    assert_eq!(task.slug, "team-gen_active");
+    assert!(task.directory.is_empty(), "the synthetic row must not invent a worktree path");
+    assert_eq!(task.team_tasks[0].title, "Coordinate release");
+    assert_eq!(task.live_claims(a.now()).len(), 1);
+    assert_eq!(rows(&snapshot, a.now())[0].slug, "team-gen_active");
+}
+
+#[test]
+fn team_board_update_event_is_only_an_invalidation_contract() {
+    let update = ev(
+        crate::api::types::FACTORY_TEAM_BOARD_UPDATED,
+        "root",
+        500,
+        json!({"rootSessionID":"root","revision":9}),
+    );
+    assert_eq!(factory_team_board_update(&update).unwrap().revision, 9);
+    assert!(factory_team_board_update(&ev("team.board.updated", "root", 501, json!({}))).is_none());
+    assert!(factory_team_board_update(&ev("session.message.updated", "root", 502, json!({}))).is_none());
+}
+
 fn ev(kind: &str, sid: &str, at: i64, data: Value) -> Event {
     let mut data = data;
     data["sessionID"] = Value::String(sid.into());
@@ -92,7 +499,8 @@ fn leader_shift_f_opens_and_escape_returns_to_the_prior_route() {
     assert!(matches!(a.previous_route, Some(Route::Session(ref id)) if id == "root"));
     // The request cannot resolve in a headless test; the floor renders its loading state.
     a.factory.loading = false;
-    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![] });
+    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
+    });
     let joined = render(&mut a, 100, 24).join("\n");
     assert!(joined.contains("FACTORY FLOOR"), "{joined}");
     assert!(joined.contains("task-0"), "{joined}");
@@ -112,13 +520,14 @@ fn down_and_up_move_the_selection_and_enter_expands_the_row() {
             wire_task("c", "/work/proj/wt/task-2"),
         ],
         claims: vec![],
+    team_boards: vec![],
     });
     assert_eq!(a.factory.selected, 0);
     a.on_key(Stroke::key("down"));
     assert_eq!(a.factory.selected, 1);
     a.on_key(Stroke::key("j"));
     assert_eq!(a.factory.selected, 2);
-    // Clamped at the end, and an expansion is dismissed by movement.
+    // Selection is clamped at the end before expanding the selected row.
     a.on_key(Stroke::key("down"));
     assert_eq!(a.factory.selected, 2);
     a.on_key(Stroke::key("return"));
@@ -126,9 +535,16 @@ fn down_and_up_move_the_selection_and_enter_expands_the_row() {
     let expanded = render(&mut a, 100, 24).join("\n");
     assert!(expanded.contains("Agents"), "{expanded}");
     assert!(expanded.contains("Claims"), "{expanded}");
+    // In Detail focus ↑↓ scrolls the expanded content; task selection is preserved until the row
+    // is collapsed, then the same key moves to the adjacent task.
+    a.on_key(Stroke::key("up"));
+    assert_eq!(a.factory.selected, 2);
+    assert_eq!(a.factory.detail_scroll, 0, "scroll is clamped at the top");
+    assert!(a.factory.expanded);
+    a.on_key(Stroke::key("escape"));
+    assert!(!a.factory.expanded);
     a.on_key(Stroke::key("up"));
     assert_eq!(a.factory.selected, 1);
-    assert!(!a.factory.expanded);
 }
 
 #[test]
@@ -160,6 +576,7 @@ fn a_snapshot_maps_to_rows_with_the_real_slug_and_branch() {
     let wire = FactorySnapshot {
         tasks: vec![wire_task("parser-fix", "/work/proj/wt/task-0")],
         claims: vec![wire_claim("root", "/work/proj/wt/task-0/src/a.rs", "child-0", 20_000)],
+    team_boards: vec![],
     };
     install(&mut a, &wire);
     let row = &rows(&a.factory.snapshot, 10_000)[0];
@@ -170,7 +587,7 @@ fn a_snapshot_maps_to_rows_with_the_real_slug_and_branch() {
     assert!(row.claims.contains("src/a.rs"), "{}", row.claims);
     assert_eq!(row.objective, MISSING);
     assert_eq!(row.diffstat, MISSING);
-    assert_eq!(row.agents, "0 running · 1 idle");
+    assert_eq!(row.agents, "2 unknown");
     // The agent is the session that runs in that worktree.
     assert_eq!(a.factory.snapshot.tasks[0].agents[0].session_id, "child-0");
 }
@@ -181,6 +598,7 @@ fn a_claim_outside_the_task_directory_does_not_attach() {
     let wire = FactorySnapshot {
         tasks: vec![wire_task("one", "/work/proj/wt/task-0"), wire_task("two", "/work/proj/wt/task-1")],
         claims: vec![wire_claim("root", "/work/proj/wt/task-1/src/b.rs", "child-1", 20_000)],
+    team_boards: vec![],
     };
     install(&mut a, &wire);
     let tasks = &a.factory.snapshot.tasks;
@@ -201,6 +619,7 @@ fn a_sibling_directory_sharing_a_prefix_does_not_attach() {
     let wire = FactorySnapshot {
         tasks: vec![wire_task("task", "/w/task"), wire_task("task-2", "/w/task-2")],
         claims: vec![wire_claim("root", "/w/task-2/a.rs", "s2", 20_000)],
+    team_boards: vec![],
     };
     let snap = map_wire(&wire, &refs, &HashMap::new(), &HashSet::new(), &HashSet::new(), 10_000);
     let first = snap.tasks.iter().find(|t| t.directory == "/w/task").unwrap();
@@ -214,6 +633,7 @@ fn a_claim_from_another_root_does_not_attach() {
     let wire = FactorySnapshot {
         tasks: vec![wire_task("task", "/w/task")],
         claims: vec![wire_claim("other-root", "/w/task/a.rs", "s1", 20_000)],
+    team_boards: vec![],
     };
     let snap = map_wire(&wire, &refs, &HashMap::new(), &HashSet::new(), &HashSet::new(), 10_000);
     assert!(snap.tasks[0].claims.is_empty());
@@ -221,7 +641,21 @@ fn a_claim_from_another_root_does_not_attach() {
 
 #[test]
 fn expired_claims_are_hidden_and_live_ones_are_shown() {
-    let agent = Agent { name: "build".into(), session_id: "s1".into(), agent: "build".into(), model: "anthropic/claude".into(), status: "running", step: MISSING.into(), tool: MISSING.into(), activity: MISSING.into() };
+    let agent = Agent {
+        name: "build".into(),
+        session_id: "s1".into(),
+        agent: "build".into(),
+        model: "anthropic/claude".into(),
+        status: "working",
+        tool: MISSING.into(),
+        tool_state: MISSING.into(),
+        target: MISSING.into(),
+        preview: vec![],
+        delivery: MISSING.into(),
+        activity: MISSING.into(),
+        last_seen: 0,
+        tool_started: 0,
+    };
     let task = Task {
         root: "root".into(),
         directory: "/w/task".into(),
@@ -235,7 +669,9 @@ fn expired_claims_are_hidden_and_live_ones_are_shown() {
         ],
         diffstat: String::new(),
         attention: String::new(),
+        lead: None,
         agents: vec![agent],
+        team_tasks: vec![],
     };
     let snap = super::factory::Snapshot { tasks: vec![task] };
     let row = &rows(&snap, 10_000)[0];
@@ -244,7 +680,7 @@ fn expired_claims_are_hidden_and_live_ones_are_shown() {
     assert_eq!(row.branch, "feat/task");
     assert_eq!(row.diffstat, MISSING);
     assert_eq!(row.objective, MISSING);
-    assert_eq!(row.agents, "1 running · 0 idle");
+    assert_eq!(row.agents, "1 working");
 }
 
 #[test]
@@ -257,6 +693,7 @@ fn mapping_groups_agents_by_worktree_and_flags_failures() {
     let wire = FactorySnapshot {
         tasks: vec![wire_task("one", "/work/proj/wt/one"), wire_task("two", "/work/proj/wt/two")],
         claims: vec![],
+    team_boards: vec![],
     };
     let active = HashMap::from([("c1".to_string(), true)]);
     let snap = map_wire(&wire, &[&a, &b, &c], &active, &HashSet::new(), &HashSet::new(), 10_000);
@@ -264,7 +701,7 @@ fn mapping_groups_agents_by_worktree_and_flags_failures() {
     let one = snap.tasks.iter().find(|t| t.directory == "/work/proj/wt/one").unwrap();
     assert_eq!(one.agents.len(), 2);
     assert_eq!(one.running(), 1);
-    assert_eq!(one.idle(), 1);
+    assert_eq!(one.idle(), 0);
     assert_eq!(one.attention, "failed turn");
     assert_eq!(one.agents[0].name, "One");
     let r = &rows(&snap, 10_000)[0];
@@ -279,6 +716,7 @@ fn conflicting_live_claims_are_reported_as_attention() {
     let wire = FactorySnapshot {
         tasks: vec![wire_task("t", "/w/t")],
         claims: vec![wire_claim("root", "/w/t/a.rs", "s1", 20_000), wire_claim("root", "/w/t/a.rs", "s2", 20_000)],
+    team_boards: vec![],
     };
     let snap = map_wire(&wire, &refs, &HashMap::new(), &HashSet::new(), &HashSet::new(), 10_000);
     assert_eq!(snap.tasks[0].attention, "claim conflict: /w/t/a.rs");
@@ -332,7 +770,8 @@ fn any_other_failure_is_a_retryable_notice() {
 fn r_refreshes_the_floor() {
     let mut a = app_with_tasks(1);
     a.open_factory();
-    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("a", "/work/proj/wt/task-0")], claims: vec![] });
+    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("a", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
+    });
     assert!(!a.factory.loading);
     a.on_key(Stroke::key("r"));
     assert!(a.factory.loading, "r must start a reload");
@@ -345,7 +784,8 @@ fn rendered_secrets_are_redacted() {
     a.open_factory();
     let mut task = wire_task("t", "/work/proj/wt/task-0");
     task.branch = "feat/authToken-abc".into();
-    install(&mut a, &FactorySnapshot { tasks: vec![task], claims: vec![] });
+    install(&mut a, &FactorySnapshot { tasks: vec![task], claims: vec![], team_boards: vec![],
+    });
     let joined = render(&mut a, 140, 24).join("\n");
     assert!(!joined.to_lowercase().contains("authtoken"), "{joined}");
     assert!(joined.contains("<redacted>"), "{joined}");
@@ -405,6 +845,25 @@ fn timeline_redacts_a_secret_looking_string() {
     assert!(!joined.to_lowercase().contains("authtoken"), "{joined}");
     assert!(joined.contains("<redacted>"), "{joined}");
     assert!(clean("turn_offer_sdp").contains("<redacted>"));
+    assert_eq!(clean("\u{1b}[31mplain\u{1b}[0m"), "plain");
+}
+
+#[test]
+fn team_plan_objective_is_trimmed_and_case_insensitive() {
+    assert_eq!(
+        TeamPlan::Lines(vec!["# Team".into(), "- objective:  Ship it  ".into()]).objective(),
+        Some("Ship it".into())
+    );
+    assert_eq!(TeamPlan::Missing("unavailable").objective(), None);
+    assert_eq!(TeamPlan::Lines(vec!["- Objective:".into()]).objective(), None);
+}
+
+#[test]
+fn action_short_labels_match_the_board_controls() {
+    assert_eq!(
+        [Action::OpenSession, Action::SendMessage, Action::Interrupt, Action::OpenWorktree].map(Action::short_label),
+        ["open", "message", "interrupt", "worktree"]
+    );
 }
 
 #[test]
@@ -427,7 +886,8 @@ fn team_plan_is_redacted_and_capped() {
 fn tab_toggles_the_expanded_panels_and_scrolls_the_timeline() {
     let mut a = app_with_tasks(1);
     a.open_factory();
-    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![] });
+    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
+    });
     a.on_key(Stroke::key("return"));
     assert!(a.factory.expanded);
     assert_eq!(a.factory.focus, Focus::Detail);
@@ -459,7 +919,8 @@ fn tab_toggles_the_expanded_panels_and_scrolls_the_timeline() {
 fn events_arriving_while_the_tab_is_mounted_are_appended_to_the_timeline() {
     let mut a = app_with_tasks(1);
     a.open_factory();
-    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![] });
+    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
+    });
     a.on_key(Stroke::key("return"));
     a.on_event(ev("session.inbox.delivered", "child-0", 250, json!({"inboxID":"msg_0"})));
     a.on_event(ev("session.execution.interrupted", "root", 251, json!({"reason":"steer"})));
@@ -472,14 +933,17 @@ fn events_arriving_while_the_tab_is_mounted_are_appended_to_the_timeline() {
 }
 
 #[test]
-fn agent_cards_show_observed_step_tool_and_activity_or_missing() {
+fn agent_cards_show_observed_tool_target_and_activity_or_missing() {
     let mut a = app_with_tasks(1);
     a.open_factory();
-    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![] });
+    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
+    });
     a.on_key(Stroke::key("return"));
     let idle_without_events = &a.factory.snapshot.tasks[0].agents[0];
-    assert_eq!(idle_without_events.step, MISSING);
+    assert_eq!(idle_without_events.status, "unknown");
     assert_eq!(idle_without_events.tool, MISSING);
+    assert_eq!(idle_without_events.tool_state, MISSING);
+    assert_eq!(idle_without_events.target, MISSING);
     assert_eq!(idle_without_events.activity, MISSING);
 
     let mut m = msg("msg_1", "assistant", 100);
@@ -489,8 +953,9 @@ fn agent_cards_show_observed_step_tool_and_activity_or_missing() {
     a.store.messages.insert("child-0".into(), vec![m]);
     a.refresh_factory_detail();
     let agent = &a.factory.snapshot.tasks[0].agents[0];
-    assert_eq!(agent.step, "build");
-    assert_eq!(agent.tool, "grep · running");
+    assert_eq!(agent.tool, "grep");
+    assert_eq!(agent.tool_state, "running");
+    assert_eq!(agent.target, "x");
     // A still-running tool is the most recent activity; prose becomes the last observation once
     // the tool completes, so no stale text is presented as the current step.
     assert_eq!(agent.activity, "tool grep");
@@ -498,10 +963,27 @@ fn agent_cards_show_observed_step_tool_and_activity_or_missing() {
 }
 
 #[test]
+fn tool_delta_refreshes_the_card_even_without_a_timeline_entry() {
+    let mut a = board_app();
+    let mut message = msg("streaming-tool", "assistant", 400);
+    message.content.push(tool("write", "streaming", 500, json!("{\"filePath\":\"src/live.rs\"")));
+    a.store.messages.insert("child-0".into(), vec![message]);
+    let timeline_before = a.factory.timeline();
+    a.dirty = false;
+    a.factory_on_event(&ev("session.tool.progress", "child-0", 500, json!({"toolID":"write"})));
+    let agent = &a.factory.snapshot.tasks[0].agents[0];
+    assert_eq!(agent.tool, "write");
+    assert_eq!(agent.target, MISSING, "a streaming raw JSON string is never guessed");
+    assert_eq!(a.factory.timeline(), timeline_before, "tool progress refreshes the card but adds no timeline event");
+    assert!(a.dirty, "the card refresh requests a redraw");
+}
+
+#[test]
 fn child_prose_is_rendered_as_data() {
     let mut a = app_with_tasks(1);
     a.open_factory();
-    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![] });
+    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
+    });
     a.on_key(Stroke::key("return"));
     a.on_key(Stroke::key("tab"));
     let mut prose = msg("msg_1", "assistant", 100);
@@ -517,11 +999,13 @@ fn child_prose_is_rendered_as_data() {
 
 fn local_floor() -> App {
     let mut a = app_with_tasks(2);
+    a.store.sessions.get_mut("child-0").unwrap().title = Some("Review API".into());
     a.opts.local_server = true; // launched here with no environment switch: this machine
     a.open_factory();
     install(&mut a, &FactorySnapshot {
         tasks: vec![wire_task("task-0", "/work/proj/wt/task-0"), wire_task("task-1", "/work/proj/wt/task-1")],
         claims: vec![],
+    team_boards: vec![],
     });
     assert!(a.on_this_machine(), "the test harness must start local");
     a.on_key(Stroke::key("return"));
@@ -563,13 +1047,14 @@ fn m_opens_a_confirmable_prompt_for_the_selected_child() {
 #[test]
 fn x_opens_a_confirmation_dialog_for_the_selected_child() {
     let mut a = local_floor();
+    let selected_name = a.store.sessions.get("child-0").unwrap().display_label();
     a.on_key(Stroke::key("x"));
     assert_eq!(a.dialogs.len(), 1);
     let d = &a.dialogs[0];
     assert_eq!(d.purpose, FACTORY_INTERRUPT_PURPOSE);
     assert!(matches!(&d.body, Body::Confirm { confirm, .. } if !*confirm), "default to No");
     assert_eq!(d.data["session"], "child-0");
-    assert!(matches!(&d.body, Body::Confirm { message, .. } if message.contains("build")));
+    assert!(matches!(&d.body, Body::Confirm { message, .. } if message.contains(&selected_name)));
 }
 
 #[test]
@@ -600,6 +1085,7 @@ fn f2_keys_still_work_with_the_new_controls_installed() {
             wire_task("c", "/work/proj/wt/task-2"),
         ],
         claims: vec![],
+    team_boards: vec![],
     });
     // Navigation, detail, panels, refresh and Esc are unchanged.
     a.on_key(Stroke::key("down"));

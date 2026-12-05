@@ -85,6 +85,11 @@ impl Tool for McpTool {
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let full = name(&self.info.server, &self.info.name);
+        ctx.host.team_tool_authorize(
+            &ctx.session_id,
+            &full,
+            crate::host::TeamToolCapability::OpaqueWrite,
+        ).await.map_err(|m| ToolError::new(format!("TEAM_TOOL_DENIED: {m}")))?;
         // Every other failure keeps its cause, so the model sees the underlying message (#60102).
         let generic = |cause: String| ToolError::with_cause(format!("Unable to execute {full}"), ErrorCause::Error(cause));
         let args = if input.is_null() { json!({}) } else { input };

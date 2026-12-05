@@ -217,6 +217,13 @@ impl Tool for OpenCodeTool {
         }
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability {
+        match self.kind {
+            Kind2::Models | Kind2::WorktreeList => crate::host::TeamToolCapability::ReadOnly,
+            _ => crate::host::TeamToolCapability::OpaqueWrite,
+        }
+    }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         let (name, description, schema, _) = self.info();
         super::definition(&format!("opencode_{name}"), description, schema)
@@ -236,6 +243,11 @@ impl Tool for OpenCodeTool {
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        ctx.host.team_tool_authorize(
+            &ctx.session_id,
+            self.name(),
+            self.team_capability(),
+        ).await.map_err(|m| ToolError::new(format!("TEAM_TOOL_DENIED: {m}")))?;
         let args: Args = decode(input)?;
         let host = &ctx.host;
         match self.kind {

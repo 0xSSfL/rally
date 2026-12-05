@@ -56,6 +56,8 @@ impl Tool for GlobTool {
         ToolOptions::direct()
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::ReadOnly }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("glob", DESCRIPTION, include_str!("../../schemas/glob.json"))
     }

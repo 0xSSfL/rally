@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 use super::subagent::with_task_lock;
 use super::subagent_control::root_session;
-use crate::host::ToolHost;
+use crate::host::{TeamReviewUpdate, TeamTaskMutation, ToolHost};
 use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode};
 
 /// The maximum number of live tasks one root may hold. Non-deleted tasks count; a deleted one frees
@@ -59,9 +59,8 @@ struct Task {
     owner_session: Option<String>,
     #[serde(default)]
     depends_on: Vec<u64>,
-    /// Paths the task intends to write. **Advisory**: stored and returned, not enforced. Enforcing it
-    /// needs the Phase D worktree record to name an owner, which is a separate change; today the
-    /// path-level guard is `claim` / `release` / `claims` with `subagent_claim_enforce`.
+    /// Paths the task owns for writes in an active collaboration generation. The host reserves them
+    /// atomically when the task is claimed and checks canonical paths on every scoped mutation.
     #[serde(default)]
     write_scopes: Vec<String>,
     /// Incremented on every successful mutation. A writer must present the revision it read.
@@ -104,7 +103,7 @@ async fn read_task(host: &dyn ToolHost, root: &str, id: u64) -> Result<Option<Ta
         .transpose()
 }
 
-async fn write_task(host: &dyn ToolHost, root: &str, task: &Task) -> Result<(), ToolError> {
+async fn write_task(host: &dyn ToolHost, root: &str, task: &Task) -> Result<TeamTaskMutation, ToolError> {
     host.team_task_set(root, task.id, task.to_json())
         .await
         .map_err(|m| ToolError::with_cause(format!("Unable to write task {}", task.id), ErrorCause::Error(m)))
@@ -120,7 +119,7 @@ fn next_id(tasks: &[Task]) -> u64 {
 // team_task_create
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateInput {
     title: String,
@@ -138,6 +137,7 @@ pub struct CreateTool;
 impl Tool for CreateTool {
     fn name(&self) -> &str { "team_task_create" }
     fn options(&self) -> ToolOptions { ToolOptions::direct() }
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::Coordination }
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("team_task_create", CREATE_DESCRIPTION, include_str!("../../schemas/team_task_create.json"))
@@ -146,6 +146,18 @@ impl Tool for CreateTool {
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let input: CreateInput = decode(input)?;
         let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;
+        if let Some(team) = ctx.host.team_session(&ctx.session_id).await.map_err(ToolError::new)? {
+            if team.root_session_id != root || team.role != "lead" {
+                return Err(typed("only this generation's Lead may create or assign tasks", "TEAM_TASK_DENIED"));
+            }
+            let create = serde_json::to_value(&input).map_err(|e| ToolError::new(e.to_string()))?;
+            let mutation = ctx.host.team_task_create(&root, &team.generation_id, &ctx.session_id, create)
+                .await.map_err(ToolError::new)?;
+            return Ok(ToolResult::default().with_output(json!({
+                "task": mutation.task,
+                "boardRevision": mutation.board_revision,
+            })));
+        }
         if input.title.trim().is_empty() {
             return Err(typed("a task needs a title", "TEAM_TASK_INVALID"));
         }
@@ -176,8 +188,11 @@ impl Tool for CreateTool {
             write_scopes: input.write_scopes,
             revision: 0,
         };
-        write_task(ctx.host.as_ref(), &root, &task).await?;
-        Ok(ToolResult::default().with_output(json!({"task": task.to_json()})))
+        let mutation = write_task(ctx.host.as_ref(), &root, &task).await?;
+        Ok(ToolResult::default().with_output(json!({
+            "task": mutation.task,
+            "boardRevision": mutation.board_revision,
+        })))
     }
 }
 
@@ -199,6 +214,7 @@ pub struct ListTool;
 impl Tool for ListTool {
     fn name(&self) -> &str { "team_task_list" }
     fn options(&self) -> ToolOptions { ToolOptions::direct() }
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::Coordination }
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("team_task_list", LIST_DESCRIPTION, include_str!("../../schemas/team_task_list.json"))
@@ -239,6 +255,7 @@ pub struct GetTool;
 impl Tool for GetTool {
     fn name(&self) -> &str { "team_task_get" }
     fn options(&self) -> ToolOptions { ToolOptions::direct() }
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::Coordination }
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("team_task_get", GET_DESCRIPTION, include_str!("../../schemas/team_task_get.json"))
@@ -260,7 +277,7 @@ impl Tool for GetTool {
 
 /// What an update may change. Every field is optional; `None` means "leave it alone", which is why
 /// the status is an `Option<String>` rather than a defaulted enum.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateInput {
     id: u64,
@@ -290,6 +307,7 @@ pub struct UpdateTool;
 impl Tool for UpdateTool {
     fn name(&self) -> &str { "team_task_update" }
     fn options(&self) -> ToolOptions { ToolOptions::direct() }
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::Coordination }
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("team_task_update", UPDATE_DESCRIPTION, include_str!("../../schemas/team_task_update.json"))
@@ -298,6 +316,44 @@ impl Tool for UpdateTool {
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let input: UpdateInput = decode(input)?;
         let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;
+        if let Some(team) = ctx.host.team_session(&ctx.session_id).await.map_err(ToolError::new)? {
+            if team.root_session_id != root {
+                return Err(typed("active generation does not match this task root", "TEAM_TASK_DENIED"));
+            }
+            if input.claim {
+                if input.release || input.title.is_some() || input.details.is_some() || input.status.is_some()
+                    || input.depends_on.is_some() || input.write_scopes.is_some()
+                {
+                    return Err(typed("claim must be a standalone task operation", "TEAM_TASK_INVALID"));
+                }
+                // One durable core operation must validate dependencies/revision, assign ownership,
+                // and reserve every declared write scope. The in-process row lock below is not an
+                // authorization or exclusivity boundary.
+                let mutation = ctx.host.team_task_claim(
+                    &root,
+                    &team.generation_id,
+                    input.id,
+                    &ctx.session_id,
+                    input.expected_revision,
+                ).await.map_err(|m| ToolError::new(m))?;
+                return Ok(ToolResult::default().with_output(json!({
+                    "task": mutation.task,
+                    "boardRevision": mutation.board_revision,
+                })));
+            }
+            let update = serde_json::to_value(&input).map_err(|e| ToolError::new(e.to_string()))?;
+            let mutation = ctx.host.team_task_update(
+                &root,
+                &team.generation_id,
+                input.id,
+                &ctx.session_id,
+                update,
+            ).await.map_err(|m| ToolError::new(m))?;
+            return Ok(ToolResult::default().with_output(json!({
+                "task": mutation.task,
+                "boardRevision": mutation.board_revision,
+            })));
+        }
         // The lock is what makes `expectedRevision` a compare-and-swap rather than a check that can
         // be raced: without it two updates read revision 0 and both write revision 1.
         let _guard = with_task_lock(&format!("team:{root}")).await;
@@ -432,18 +488,107 @@ impl Tool for UpdateTool {
         }
 
         task.revision = task.revision.saturating_add(1);
-        write_task(ctx.host.as_ref(), &root, &task).await?;
-        Ok(ToolResult::default().with_output(json!({"task": task.to_json()})))
+        let mutation = write_task(ctx.host.as_ref(), &root, &task).await?;
+        Ok(ToolResult::default().with_output(json!({
+            "task": mutation.task,
+            "boardRevision": mutation.board_revision,
+        })))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// team_review_update
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReviewInput {
+    #[serde(rename = "generationID")]
+    generation_id: String,
+    #[serde(rename = "taskID")]
+    task_id: u64,
+    expected_board_revision: u64,
+    review: TeamReviewUpdate,
+}
+
+pub struct ReviewTool;
+
+#[async_trait]
+impl Tool for ReviewTool {
+    fn name(&self) -> &str { "team_review_update" }
+    fn options(&self) -> ToolOptions { ToolOptions::direct() }
+    fn team_capability(&self) -> crate::host::TeamToolCapability {
+        crate::host::TeamToolCapability::Coordination
+    }
+
+    fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
+        super::definition(
+            "team_review_update",
+            REVIEW_DESCRIPTION,
+            include_str!("../../schemas/team_review_update.json"),
+        )
+    }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        let input: ReviewInput = decode(input)?;
+        let team = ctx.host.team_session(&ctx.session_id).await
+            .map_err(|m| ToolError::new(format!("TEAM_REVIEW_DENIED: {m}")))?
+            .ok_or_else(|| typed("caller is not an active reviewer member", "TEAM_REVIEW_DENIED"))?;
+        if team.role != "reviewer" || team.generation_id != input.generation_id {
+            return Err(typed(
+                "caller must be an admitted reviewer in the specified active generation",
+                "TEAM_REVIEW_DENIED",
+            ));
+        }
+        let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;
+        if root != team.root_session_id {
+            return Err(typed("reviewer membership does not match the task root", "TEAM_REVIEW_DENIED"));
+        }
+
+        // This is an early, user-facing check only. Core repeats reviewer membership, task role,
+        // ownership, expected board revision and review-round checks atomically with the mutation.
+        let task = ctx.host.team_task_get(&root, input.task_id).await
+            .map_err(|m| ToolError::with_cause("Unable to read the task for review", ErrorCause::Error(m)))?
+            .ok_or_else(|| typed(format!("no task {}", input.task_id), "TEAM_TASK_NOT_FOUND"))?;
+        if task.get("generationID").and_then(Value::as_str) != Some(input.generation_id.as_str()) {
+            return Err(typed("task does not belong to this review generation", "TEAM_TASK_NOT_FOUND"));
+        }
+        if task.get("ownerSession").and_then(Value::as_str) == Some(ctx.session_id.as_str())
+            || task.get("lastOwnerSession").and_then(Value::as_str) == Some(ctx.session_id.as_str())
+        {
+            return Err(typed("a task owner cannot review or approve their own task", "TEAM_REVIEW_SELF_APPROVAL"));
+        }
+        input.review.validate().map_err(ToolError::new)?;
+
+        let mutation = ctx.host.team_review_update(
+            &root,
+            &input.generation_id,
+            &ctx.session_id,
+            input.task_id,
+            input.expected_board_revision,
+            input.review,
+        ).await.map_err(ToolError::new)?;
+        Ok(ToolResult::default().with_output(json!({
+            "task": mutation.task,
+            "boardRevision": mutation.board_revision,
+        })))
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 
-const CREATE_DESCRIPTION: &str = "Create a row on the team's shared task board. Use the board when several agents divide work they cannot see all of at once: it is the only place a row can be updated safely by two writers, because every update carries the revision it read. A task created here starts pending and unowned; claim it with team_task_update. The board is keyed to the task root, so every agent in the task sees the same rows.";
+const CREATE_DESCRIPTION: &str = "Create a row on the team's shared task board. During an active collaboration generation, only the Lead may create/assign tasks; `writeScopes` become enforced path ownership, not documentation. A task created here starts pending; dependencies must be complete before a teammate can claim it. Updates use expectedRevision to avoid lost writes.";
 const LIST_DESCRIPTION: &str = "List the team's shared task board, oldest first. Deleted rows are omitted unless you ask for status \"deleted\". Read-only.";
 const GET_DESCRIPTION: &str = "Read one task board row by id, including its current revision. Read it before updating it: an update must present the revision it read. Read-only.";
-const UPDATE_DESCRIPTION: &str = "Update a task board row. `expectedRevision` must be the revision you read; a stale value is refused with TEAM_TASK_STALE_REVISION rather than overwriting another agent's change, so re-read and retry. Set `claim` to take the row (refused while a dependency is incomplete, with TEAM_TASK_BLOCKED) and `release` to give it back; only the holder may release or complete it.";
+const UPDATE_DESCRIPTION: &str = "Update a task board row. `expectedRevision` must be the revision you read; a stale value is refused with TEAM_TASK_STALE_REVISION. In an active generation, claiming atomically assigns the task and all declared write scopes; blocked dependencies prevent eligibility and writes. Only the task owner may update or complete it, except Lead-authorized reassignment.";
+const REVIEW_DESCRIPTION: &str = "Submit an explicit review for a task in your active generation. Only an admitted reviewer may use this tool, and reviewers cannot review their own task. `expectedBoardRevision` is the root board revision returned by the last mutation, not the task row revision. Set `review.status` explicitly; an empty findings list never implies approval. Core bounds review/correction rounds and atomically publishes the updated board.";
 
 pub fn tools() -> Vec<Arc<dyn Tool>> {
-    vec![Arc::new(CreateTool), Arc::new(ListTool), Arc::new(GetTool), Arc::new(UpdateTool)]
+    vec![
+        Arc::new(CreateTool),
+        Arc::new(ListTool),
+        Arc::new(GetTool),
+        Arc::new(UpdateTool),
+        Arc::new(ReviewTool),
+    ]
 }

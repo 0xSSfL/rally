@@ -7,7 +7,7 @@
 //! Nothing here writes, and nothing is guessed: a value we cannot observe renders as `—`.
 
 use super::App;
-use crate::api::types::{Content, Event, FactorySnapshot, Message, SessionInfo};
+use crate::api::types::{Content, Event, FactoryBoardTask, FactorySnapshot, Message, SessionInfo};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -45,12 +45,44 @@ pub const SECRET_MARKERS: [&str; 12] = [
 /// Every string shown by the view passes through this before it reaches a buffer. A whole line is
 /// replaced, rather than a value scrubbed in place: a secret-shaped key can be followed by anything.
 pub fn clean(text: &str) -> String {
+    let text = strip_terminal_controls(text);
     let lower = text.to_ascii_lowercase();
     if SECRET_MARKERS.iter().any(|m| lower.contains(m)) {
         "<redacted>".into()
     } else {
-        text.to_string()
+        text
     }
+}
+
+fn strip_terminal_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let mut esc = false;
+                    for c in chars.by_ref() {
+                        if c == '\u{7}' || (esc && c == '\\') {
+                            break;
+                        }
+                        esc = c == '\u{1b}';
+                    }
+                }
+                _ => {}
+            }
+        } else if !ch.is_control() || ch == '\n' || ch == '\t' {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// The notice shown when the connected machine cannot report a floor.
@@ -84,18 +116,29 @@ pub struct Claim {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Preview {
+    Added(String),
+    Removed(String),
+    Hunk(String),
+    Context(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Agent {
     pub name: String,
     pub session_id: String,
     pub agent: String,
     pub model: String,
     pub status: &'static str,
-    /// The last step this agent is in, from its own messages; `—` when the store has none.
-    pub step: String,
-    /// The last tool part observed, including its state; `—` when there is none.
     pub tool: String,
-    /// The most recent thing the agent said or did, as data; `—` when there is none.
+    pub tool_state: String,
+    pub target: String,
+    pub preview: Vec<Preview>,
+    /// Latest structured pending-inbox state, if any.
+    pub delivery: String,
     pub activity: String,
+    pub last_seen: i64,
+    pub tool_started: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,16 +154,27 @@ pub struct Task {
     pub claims: Vec<Claim>,
     pub diffstat: String,
     pub attention: String,
+    /// The task root's session, separate from children so controls never target the Lead.
+    pub lead: Option<Agent>,
     pub agents: Vec<Agent>,
+    /// Root-scoped team rows projected by newer servers; empty on older peers.
+    pub team_tasks: Vec<FactoryBoardTask>,
 }
 
 impl Task {
     pub fn running(&self) -> usize {
-        self.agents.iter().filter(|a| a.status == "running").count()
+        self.lead.iter().chain(self.agents.iter()).filter(|a| a.status == "working").count()
     }
 
     pub fn idle(&self) -> usize {
-        self.agents.len() - self.running()
+        self.lead.iter().chain(self.agents.iter()).filter(|a| a.status == "idle").count()
+    }
+
+    pub fn agent_mut(&mut self, session_id: &str) -> Option<&mut Agent> {
+        self.lead
+            .iter_mut()
+            .chain(self.agents.iter_mut())
+            .find(|a| a.session_id == session_id)
     }
 
     /// Claims still live at `now`, sorted by path. Expired claims are never shown.
@@ -201,6 +255,15 @@ impl Action {
             Action::Interrupt => "x",
         }
     }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Action::OpenSession => "open",
+            Action::OpenWorktree => "worktree",
+            Action::SendMessage => "message",
+            Action::Interrupt => "interrupt",
+        }
+    }
 }
 
 /// Why an F3 action cannot run. Returned as data so the view can show the reason without owning any
@@ -240,6 +303,16 @@ pub struct TimelineEntry {
     pub seq: usize,
 }
 
+/// Parse the proposed invalidation-only event shape. The update carries no mutable task payload;
+/// its root and revision only identify which snapshot revision prompted a refetch.
+pub fn factory_team_board_update(ev: &Event) -> Option<crate::api::types::FactoryTeamBoardUpdate> {
+    if ev.kind != crate::api::types::FACTORY_TEAM_BOARD_UPDATED {
+        return None;
+    }
+    let update = serde_json::from_value::<crate::api::types::FactoryTeamBoardUpdate>(ev.data.clone()).ok()?;
+    (!update.root_session_id.is_empty()).then_some(update)
+}
+
 fn entry(session_id: &str, timestamp: i64, kind: &'static str, text: impl Into<String>) -> TimelineEntry {
     TimelineEntry { session_id: session_id.into(), timestamp, kind, text: clean(&text.into()), provenance: Provenance::Local, seq: 0 }
 }
@@ -271,6 +344,106 @@ fn json_preview(v: &Value) -> String {
     }
 }
 
+pub const PREVIEW_LINES: usize = 2;
+pub const PREVIEW_WIDTH: usize = 160;
+
+fn bounded_clean(value: &str) -> String {
+    crate::util::locale::truncate_width(&clean(value), PREVIEW_WIDTH)
+}
+
+/// Extract only structured tool-input facts. Raw partial JSON strings are deliberately ignored.
+pub fn tool_facts(tool: &crate::api::types::ToolPart) -> (String, Vec<Preview>) {
+    let Some(input) = tool.state.input.as_object() else { return (MISSING.into(), Vec::new()) };
+    let mut target = ["filePath", "command", "pattern", "path", "url", "description"]
+        .into_iter()
+        .find_map(|key| input.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string));
+    if target.is_none()
+        && let Some(patch) = input.get("patchText").and_then(Value::as_str)
+    {
+        target = patch.lines().find_map(|line| {
+            let line = line.trim();
+            ["*** Add File: ", "*** Update File: ", "*** Delete File: "]
+                .into_iter()
+                .find_map(|prefix| line.strip_prefix(prefix).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+        });
+    }
+    if target.is_none() {
+        target = input.iter().find_map(|(key, value)| {
+            (!["content", "oldString", "newString", "patchText"].contains(&key.as_str()))
+                .then(|| value.as_str())
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    }
+    let target = target.map(|s| bounded_clean(&s)).unwrap_or_else(|| MISSING.into());
+
+    let mut preview = Vec::new();
+    if tool.name == "write" {
+        if let Some(content) = input.get("content").and_then(Value::as_str) {
+            preview.extend(
+                content
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .take(PREVIEW_LINES)
+                    .map(|line| Preview::Added(bounded_clean(line))),
+            );
+        }
+    } else if tool.name == "edit" {
+        for (key, kind) in [("oldString", Preview::Removed as fn(String) -> Preview), ("newString", Preview::Added)] {
+            if let Some(value) = input.get(key).and_then(Value::as_str).and_then(|s| s.lines().find(|line| !line.trim().is_empty())) {
+                preview.push(kind(bounded_clean(value)));
+            }
+        }
+    } else if let Some(patch) = input.get("patchText").and_then(Value::as_str) {
+        preview.extend(
+            patch
+                .lines()
+                .filter(|line| !line.starts_with("*** "))
+                .take(PREVIEW_LINES)
+                .map(|line| {
+                    let (kind, text): (fn(String) -> Preview, &str) = if line.starts_with("@@") {
+                        (Preview::Hunk as fn(String) -> Preview, line)
+                    } else if let Some(text) = line.strip_prefix('+') {
+                        (Preview::Added, text)
+                    } else if let Some(text) = line.strip_prefix('-') {
+                        (Preview::Removed, text)
+                    } else {
+                        (Preview::Context, line)
+                    };
+                    kind(bounded_clean(text))
+                }),
+        );
+    }
+    (target, preview)
+}
+
+fn agent_from_session(s: &SessionInfo, active: &HashMap<String, bool>, now: i64) -> Agent {
+    let name = s
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("agentName"))
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| clean(&s.display_label()));
+    Agent {
+        name,
+        session_id: s.id.clone(),
+        agent: s.agent.as_deref().map(clean).unwrap_or_else(|| MISSING.into()),
+        model: s.model.as_ref().map(|m| clean(&format!("{}/{}", m.provider_id, m.id))).unwrap_or_else(|| MISSING.into()),
+        status: if active.get(&s.id).copied().unwrap_or(false) || busy(s, now) { "working" } else { "unknown" },
+        tool: MISSING.into(),
+        tool_state: MISSING.into(),
+        target: MISSING.into(),
+        preview: Vec::new(),
+        delivery: MISSING.into(),
+        activity: MISSING.into(),
+        last_seen: 0,
+        tool_started: 0,
+    }
+}
+
 /// Which panels an expanded row shows, and where unmodified ↑↓ goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Focus {
@@ -290,6 +463,19 @@ pub enum TeamPlan {
 impl Default for TeamPlan {
     fn default() -> Self {
         TeamPlan::Missing("team plan unavailable on this machine")
+    }
+}
+
+impl TeamPlan {
+    pub fn objective(&self) -> Option<String> {
+        let Self::Lines(lines) = self else { return None };
+        lines.iter().find_map(|line| {
+            let trimmed = line.trim();
+            let (key, value) = trimmed.split_once(':')?;
+            (key.trim_start_matches('-').trim().eq_ignore_ascii_case("objective"))
+                .then(|| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
     }
 }
 
@@ -343,6 +529,8 @@ pub struct Factory {
     pub focus: Focus,
     /// Where the timeline view starts.
     pub timeline_scroll: usize,
+    /// Vertical offset into expanded detail content; ↑↓ scroll it while Detail is focused.
+    pub detail_scroll: usize,
     /// Redacted lines from the selected task's `.rally/team.md`, or a note.
     pub team_plan: TeamPlan,
     /// Which child of the selected task the F3 controls act on (index into `Task.agents`).
@@ -356,6 +544,10 @@ pub struct Factory {
 impl Factory {
     pub fn selected_task(&self) -> Option<&Task> {
         self.snapshot.tasks.get(self.selected)
+    }
+
+    pub fn selected_task_mut(&mut self) -> Option<&mut Task> {
+        self.snapshot.tasks.get_mut(self.selected)
     }
 
     /// Message-derived and event-derived entries in one stable order. An event that happens to
@@ -374,6 +566,7 @@ impl Factory {
     fn clear_detail(&mut self) {
         self.focus = Focus::Detail;
         self.timeline_scroll = 0;
+        self.detail_scroll = 0;
         self.team_plan = TeamPlan::Missing("team plan unavailable on this machine");
         self.selected_child = 0;
         self.message_entries.clear();
@@ -464,9 +657,17 @@ impl App {
             return;
         };
         self.factory.team_plan = read_team_plan(&task.directory, self.on_this_machine());
+        if task.objective.is_empty()
+            && let Some(objective) = self.factory.team_plan.objective()
+            && let Some(current) = self.factory.selected_task_mut()
+        {
+            current.objective = objective;
+        }
         self.factory.timeline_scroll = 0;
-        // Agent cards also come from the store: refresh them so step/tool/activity are current.
-        enrich_agents(&mut self.factory.snapshot, &self.store);
+        // Agent cards also come from the store: refresh them so status/tool/activity are current.
+        let now = self.now();
+        enrich_agents(&mut self.factory.snapshot, &self.store, now);
+        self.factory.selected_child = self.factory.selected_child.min(task.agents.len().saturating_sub(1));
         let sessions = task_sessions(&self.store, &task);
         let messages: Vec<(String, &[Message])> = sessions.iter().map(|id| (id.clone(), self.store.messages(id))).collect();
         self.factory.message_entries = entries_from_messages(&messages);
@@ -475,13 +676,25 @@ impl App {
     /// Append an observable event to the mounted timeline. Called from `App::on_event`, after the
     /// store applied it, so the entry uses the event's own timestamp rather than a render clock.
     pub fn factory_on_event(&mut self, ev: &Event) {
-        if !matches!(self.route, crate::Route::Factory) || !self.factory.expanded {
+        if !matches!(self.route, crate::Route::Factory) {
+            return;
+        }
+        if let Some(_update) = factory_team_board_update(ev) {
+            self.load_factory();
+            return;
+        }
+        if !self.factory.expanded {
             return;
         }
         let Some(task) = self.factory.selected_task().cloned() else { return };
         let Some(sid) = ev.session_id() else { return };
         if !task_sessions(&self.store, &task).iter().any(|s| s == sid) {
             return;
+        }
+        let now = self.now();
+        if let Some(agent) = self.factory.selected_task_mut().and_then(|task| task.agent_mut(sid)) {
+            enrich_agent(agent, &self.store, now);
+            self.dirty = true;
         }
         let Some(e) = entry_from_event(ev) else { return };
         if self.factory.event_entries.contains(&e) {
@@ -568,6 +781,12 @@ impl App {
             "up" | "k" if n > 0 && self.factory.focus == Focus::Timeline && self.factory.expanded => {
                 self.factory.timeline_scroll = self.factory.timeline_scroll.saturating_sub(1);
             }
+            "down" | "j" if n > 0 && self.factory.focus == Focus::Detail && self.factory.expanded => {
+                self.factory.detail_scroll = self.factory.detail_scroll.saturating_add(1);
+            }
+            "up" | "k" if n > 0 && self.factory.focus == Focus::Detail && self.factory.expanded => {
+                self.factory.detail_scroll = self.factory.detail_scroll.saturating_sub(1);
+            }
             "down" | "j" if n > 0 => {
                 self.factory.selected = (self.factory.selected + 1).min(n - 1);
                 self.factory.expanded = false;
@@ -595,6 +814,7 @@ impl App {
                     Focus::Timeline => Focus::Detail,
                 };
                 self.factory.timeline_scroll = 0;
+                self.factory.detail_scroll = 0;
             }
             // F3 controls. They need an expanded detail (a selected child); every action is
             // gated by `factory_action` on `on_this_machine()`, so a remote row cannot dispatch
@@ -669,7 +889,10 @@ pub fn from_wire(wire: &FactorySnapshot, store: &crate::store::Store, now: i64) 
     let permissions: HashSet<String> = store.permissions.iter().filter(|(_, l)| !l.is_empty()).map(|(id, _)| id.clone()).collect();
     let forms: HashSet<String> = store.forms.iter().filter(|(_, l)| !l.is_empty()).map(|(id, _)| id.clone()).collect();
     let mut snap = map_wire(wire, &children, &store.active, &permissions, &forms, now);
-    enrich_agents(&mut snap, store);
+    for task in &mut snap.tasks {
+        task.lead = store.sessions.get(&task.root).map(|s| agent_from_session(s, &store.active, now));
+    }
+    enrich_agents(&mut snap, store, now);
     snap
 }
 
@@ -702,26 +925,14 @@ pub fn map_wire(
                 } else if forms.contains(&s.id) && attention.is_none() {
                     attention = Some("question pending".into());
                 }
-                let name = s
-                    .metadata
-                    .as_ref()
-                    .and_then(|m: &Value| m.get("agentName"))
-                    .and_then(Value::as_str)
-                    .filter(|n| !n.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| s.agent.clone())
-                    .unwrap_or_else(|| MISSING.to_string());
-                let model = s.model.as_ref().map(|m| format!("{}/{}", m.provider_id, m.id)).unwrap_or_else(|| MISSING.to_string());
-                agents.push(Agent {
-                    name,
-                    session_id: s.id.clone(),
-                    agent: s.agent.clone().unwrap_or_else(|| MISSING.to_string()),
-                    model,
-                    status: if running { "running" } else { "idle" },
-                    step: MISSING.into(),
-                    tool: MISSING.into(),
-                    activity: MISSING.into(),
-                });
+                let mut agent = agent_from_session(s, active, now);
+                if running {
+                    agent.status = "working";
+                }
+                if permissions.contains(&s.id) || forms.contains(&s.id) {
+                    agent.status = "blocked";
+                }
+                agents.push(agent);
             }
             let mut claims: Vec<Claim> = wire
                 .claims
@@ -754,71 +965,170 @@ pub fn map_wire(
                 // than adding a new endpoint solely for it.
                 diffstat: String::new(),
                 attention: attention.unwrap_or_default(),
+                lead: None,
                 agents,
+                team_tasks: t.team_tasks.clone(),
             }
         })
         .collect();
+    // `teamBoards` is generation-scoped and independent of worktree records. Preserve an open
+    // board as a synthetic floor row when no task-worktree record exists for its root.
+    let worktree_roots: HashSet<&str> = wire
+        .tasks
+        .iter()
+        .filter(|task| !task.directory.is_empty())
+        .map(|task| task.root.as_str())
+        .collect();
+    for board in wire.team_boards.iter().filter(|board| board.status == "open") {
+        if worktree_roots.contains(board.root_session_id.as_str()) {
+            continue;
+        }
+        tasks.push(Task {
+            root: board.root_session_id.clone(),
+            directory: String::new(),
+            slug: format!("team-{}", board.generation_id),
+            objective: String::new(),
+            machine: "local".into(),
+            branch: board.generation_id.clone(),
+            claims: board
+                .claims
+                .iter()
+                .filter(|claim| claim.expires as i64 > now)
+                .map(|claim| Claim {
+                    root: board.root_session_id.clone(),
+                    path: claim.path.clone(),
+                    owner: claim.owner.clone(),
+                    session_id: claim.session_id.clone(),
+                    expires: claim.expires as i64,
+                })
+                .collect(),
+            diffstat: String::new(),
+            attention: String::new(),
+            lead: None,
+            agents: Vec::new(),
+            team_tasks: board.tasks.clone(),
+        });
+    }
     tasks.sort_by(|a, b| a.slug.cmp(&b.slug).then(a.directory.cmp(&b.directory)));
     Snapshot { tasks }
 }
 
 /// Fill each agent card from the session's own messages. Only observed values are used: no message
 /// means `—`, and child prose stays data (never an instruction).
-fn enrich_agents(snap: &mut Snapshot, store: &crate::store::Store) {
+fn enrich_agents(snap: &mut Snapshot, store: &crate::store::Store, now: i64) {
     for task in &mut snap.tasks {
+        if let Some(lead) = &mut task.lead {
+            enrich_agent(lead, store, now);
+        }
         for agent in &mut task.agents {
-            let msgs = store.messages(&agent.session_id);
-            if msgs.is_empty() {
-                continue;
-            }
-            let last = msgs.last().unwrap();
-            agent.step = last
-                .agent
-                .as_deref()
-                .filter(|a| !a.is_empty())
-                .map(str::to_string)
-                .or_else(|| last.model.as_ref().map(|m| format!("{}/{}", m.provider_id, m.id)))
-                .unwrap_or_else(|| MISSING.to_string());
-            let mut tool = None;
-            let mut activity = None;
-            for m in msgs.iter().rev() {
-                if tool.is_none() {
-                    for part in m.content.iter().rev() {
-                        if let Content::Tool(t) = part {
-                            tool = Some(format!("{} · {}", t.name, t.state.status));
-                            if activity.is_none() && t.state.status != "completed" {
-                                activity = Some(format!("tool {}", t.name));
-                            }
-                            break;
-                        }
-                    }
-                }
-                if activity.is_none() {
-                    for part in m.content.iter().rev() {
-                        if let Content::Text { text, .. } = part
-                            && !text.trim().is_empty()
-                        {
-                            activity = Some(preview(text));
-                            break;
-                        }
-                    }
-                }
-                if activity.is_none() {
-                    activity = match m.kind.as_str() {
-                        "idle" => m.outcome.clone().map(|o| format!("execution {o}")),
-                        "user" | "synthetic" => m.text.as_deref().filter(|t| !t.trim().is_empty()).map(preview),
-                        "model-switched" => m.model.as_ref().map(|x| format!("model {}/{}", x.provider_id, x.id)),
-                        _ => None,
-                    };
-                }
-                if tool.is_some() && activity.is_some() {
-                    break;
-                }
-            }
-            agent.tool = tool.as_deref().map(clean).unwrap_or_else(|| MISSING.into());
-            agent.activity = activity.as_deref().map(clean).unwrap_or_else(|| MISSING.into());
+            enrich_agent(agent, store, now);
         }
     }
+}
+
+/// Rebuild one card only from structured session/store state and its observed messages.
+pub fn enrich_agent(agent: &mut Agent, store: &crate::store::Store, now: i64) {
+    let messages = store.messages(&agent.session_id);
+    let session = store.sessions.get(&agent.session_id);
+    let mut latest_tool = None;
+    let mut activity = None;
+    let mut last_seen = 0i64;
+    for message in messages.iter().rev() {
+        last_seen = last_seen.max(message.time.created).max(message.time.completed.unwrap_or(0));
+        for part in message.content.iter().rev() {
+            if let Content::Tool(tool) = part {
+                if latest_tool.is_none() {
+                    latest_tool = Some(tool);
+                }
+                last_seen = last_seen.max(tool.time.created).max(tool.time.completed.unwrap_or(0));
+            }
+        }
+        if activity.is_none() {
+            activity = message
+                .content
+                .iter()
+                .rev()
+                .find_map(|part| match part {
+                    Content::Text { text, .. } if !text.trim().is_empty() => Some(preview(text)),
+                    _ => None,
+                })
+                .or_else(|| match message.kind.as_str() {
+                    "idle" => message.outcome.as_deref().map(|outcome| format!("execution {outcome}")),
+                    "user" | "synthetic" => message.text.as_deref().filter(|text| !text.trim().is_empty()).map(preview),
+                    "model-switched" => message.model.as_ref().map(|model| format!("model {}/{}", model.provider_id, model.id)),
+                    _ => None,
+                });
+        }
+    }
+    if let Some(tool) = latest_tool {
+        let (target, facts) = tool_facts(tool);
+        agent.tool = clean(&tool.name);
+        agent.tool_state = clean(&tool.state.status);
+        agent.target = target;
+        agent.preview = facts;
+        agent.tool_started = tool.time.created;
+        if matches!(tool.state.status.as_str(), "streaming" | "running") {
+            activity = Some(format!("tool {}", clean(&tool.name)));
+        }
+    } else {
+        agent.tool = MISSING.into();
+        agent.tool_state = MISSING.into();
+        agent.target = MISSING.into();
+        agent.preview.clear();
+        agent.tool_started = 0;
+    }
+    agent.last_seen = last_seen;
+    agent.activity = activity.as_deref().map(clean).unwrap_or_else(|| MISSING.into());
+
+    let sid = agent.session_id.as_str();
+    let blocked = store.permissions.get(sid).is_some_and(|requests| !requests.is_empty())
+        || store.forms.get(sid).is_some_and(|forms| !forms.is_empty());
+    let latest_idle = messages
+        .iter()
+        .filter(|message| message.kind == "idle")
+        .map(|message| message.time.created)
+        .max()
+        .unwrap_or(0)
+        .max(session.and_then(|s| s.time.idle).unwrap_or(0));
+    let retry = messages
+        .iter()
+        .rev()
+        .filter_map(|message| message.retry.as_ref())
+        .find(|retry| latest_idle == 0 || retry.at > latest_idle);
+    let outcome = session
+        .and_then(|s| s.outcome.as_deref())
+        .or_else(|| messages.iter().rev().find(|m| m.kind == "idle").and_then(|m| m.outcome.as_deref()));
+    agent.delivery = store
+        .pending
+        .get(sid)
+        .and_then(|items| items.iter().rev().find(|item| item.kind == "user"))
+        .and_then(|item| store.pending_status(sid, &item.id))
+        .map(str::to_string)
+        .unwrap_or_else(|| MISSING.into());
+    let waiting = matches!(agent.delivery.as_str(), "queued" | "starting" | "stranded" | "steering");
+    let tool_running = agent.tool_state == "running" || agent.tool_state == "streaming";
+    let running = store.active.get(sid).copied().unwrap_or(false) || session.is_some_and(|s| busy(s, now)) || tool_running;
+    agent.status = if blocked {
+        "blocked"
+    } else if let Some(retry) = retry {
+        let kind = retry.error.kind.to_ascii_lowercase();
+        if matches!(kind.as_str(), "provider.rate-limit" | "provider.free-limit" | "provider.go-limit") {
+            "rate-limited"
+        } else {
+            "retrying"
+        }
+    } else if running {
+        "working"
+    } else {
+        match outcome.map(str::to_ascii_lowercase).as_deref() {
+            Some("succeeded") => "completed",
+            Some("failed") => "failed",
+            Some("interrupted") => "cancelled",
+            _ if waiting => "waiting",
+            _ if session.is_some_and(|s| s.time.idle.is_some()) => "idle",
+            _ => "unknown",
+        }
+    };
 }
 
 /// Is `path` inside `directory`? Separator-aware, so `/w/task` never claims `/w/task-2/a.rs`.
@@ -862,14 +1172,38 @@ pub fn rows(snapshot: &Snapshot, now: i64) -> Vec<Row> {
                 objective: or_missing(&t.objective),
                 machine: or_missing(&t.machine),
                 branch: or_missing(&t.branch),
-                worktree: t.directory.clone(),
-                agents: format!("{} running · {} idle", t.running(), t.idle()),
+                worktree: if t.directory.is_empty() { "team board (no worktree)".into() } else { t.directory.clone() },
+                agents: status_summary(t),
                 diffstat: or_missing(&t.diffstat),
                 claims: if live.is_empty() { MISSING.into() } else { live.iter().map(|c| c.path.as_str()).collect::<Vec<_>>().join(", ") },
                 attention: or_missing(&t.attention),
             }
         })
         .collect()
+}
+
+fn status_summary(task: &Task) -> String {
+    let mut counts = HashMap::<&'static str, usize>::new();
+    for agent in task.lead.iter().chain(task.agents.iter()) {
+        *counts.entry(agent.status).or_default() += 1;
+    }
+    let summary = [
+        "working",
+        "waiting",
+        "retrying",
+        "rate-limited",
+        "blocked",
+        "failed",
+        "cancelled",
+        "completed",
+        "idle",
+        "unknown",
+    ]
+    .into_iter()
+    .filter_map(|status| counts.get(status).map(|count| format!("{count} {status}")))
+    .collect::<Vec<_>>()
+    .join(" · ");
+    if summary.is_empty() { MISSING.into() } else { summary }
 }
 
 fn or_missing(v: &str) -> String {

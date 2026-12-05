@@ -144,6 +144,8 @@ impl Tool for WebSearchTool {
         ToolOptions::direct()
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::ReadOnly }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("websearch", description(), include_str!("../../schemas/websearch.json"))
     }

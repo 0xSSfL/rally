@@ -18,19 +18,22 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::host::{SessionSummary, ToolHost};
+use crate::host::{
+    SessionSummary, TeamClaimOperation, TeamMember, ToolHost, TEAM_MAX_MEMBERS, TEAM_MAX_MESSAGE_CHARS,
+    TEAM_MESSAGE_BUDGET_DEFAULT, TEAM_WAKEUP_BUDGET_DEFAULT,
+};
 use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode};
 
 pub const LIST_DESCRIPTION: &str =
     "List the agents in your own subtree (all descendants, not siblings or ancestors): each agent's name, sessionID, agent, model, running/idle status, directory and claimed paths. Reports how many are running and the active-agent limit. Read-only.";
 pub const CLAIM_DESCRIPTION: &str =
-    "Publish an intention to work on one or more paths. A claim is not a lock: another agent sees who owns a path and can talk to it before reading a stale file. Claims expire after 10 minutes by default so a crashed child cannot hold a path forever. A second claim by another agent does not overwrite the first.";
+    "Atomically acquire or renew exclusive write claims for paths in an open team generation. Claims are checked by write/edit/patch and expire after 10 minutes by default. Transfer is Lead-only and requires targetSessionID. Outside a team generation, acquire/release retain the lightweight advisory claim behavior.";
 pub const RELEASE_DESCRIPTION: &str =
-    "Release claims you own on the given paths. Claims held by another agent are left alone.";
+    "Atomically release claims you own on the given paths. In a team generation, foreign claims are never removed; only the Lead can transfer one to another admitted member.";
 pub const CLAIMS_DESCRIPTION: &str =
-    "List the live claims in your task worktree. Expired claims are never reported as held. Read-only.";
+    "List live generation-scoped claims (or legacy task-worktree claims outside a generation). Expired claims are never reported as held. Read-only.";
 pub const SEND_DESCRIPTION: &str =
-    "Send a message to one of your descendant agents by name or sessionID. A running child is steered (delivery \"steered\"); a finished or idle child is resumed and starts a new run (delivery \"resumed\"). Targets outside your subtree are refused.";
+    "Send a short, directed message. Teammates should use the generationID provided in the Lead-authenticated onboarding message to message another explicitly admitted teammate or the Lead. Without generationID, only a Lead may message a descendant as before. Messages are budgeted, do not grant authority or control, and carry host-authenticated sender metadata.";
 pub const INTERRUPT_DESCRIPTION: &str =
     "Interrupt one of your descendant agents by name or sessionID. Stops its current turn; queued messages survive. Targets outside your subtree are refused.";
 pub const WAIT_DESCRIPTION: &str =
@@ -202,6 +205,100 @@ pub struct WaitAgentTool;
 pub struct ClaimTool;
 pub struct ReleaseTool;
 pub struct ClaimsTool;
+pub struct TeamOpenTool;
+pub struct TeamMembersTool;
+pub struct TeamCloseTool;
+
+#[async_trait]
+impl Tool for TeamOpenTool {
+    fn name(&self) -> &str { "team_open" }
+    fn options(&self) -> ToolOptions { ToolOptions::direct() }
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::Coordination }
+    fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
+        super::definition("team_open", TEAM_OPEN_DESCRIPTION, include_str!("../../schemas/subagent_control_team_open.json"))
+    }
+    fn advertised(&self, ctx: &DefinitionContext) -> bool { lead_only(ctx) }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        let _: serde_json::Map<String, Value> = decode(input)?;
+        let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;
+        if root != ctx.session_id {
+            return Err(ToolError::new("TEAM_OPEN_DENIED: only the team root Lead can open a generation"));
+        }
+        if ctx.host.team_session(&ctx.session_id).await.map_err(ToolError::new)?.is_some() {
+            return Err(ToolError::new("TEAM_OPEN_DENIED: close the current generation before opening another"));
+        }
+        let generation = ctx.host.team_open(
+            &root,
+            &ctx.session_id,
+            TEAM_MESSAGE_BUDGET_DEFAULT,
+            TEAM_WAKEUP_BUDGET_DEFAULT,
+        ).await
+            .map_err(|m| ToolError::new(format!("TEAM_OPEN_FAILED: {m}")))?;
+        Ok(ToolResult::default().with_output(json!({
+            "generationID": generation.id,
+            "status": generation.status,
+            "messagesMax": TEAM_MESSAGE_BUDGET_DEFAULT,
+            "wakeupsMax": TEAM_WAKEUP_BUDGET_DEFAULT,
+            "messageMaxChars": TEAM_MAX_MESSAGE_CHARS,
+            "memberMax": TEAM_MAX_MEMBERS,
+        })))
+    }
+}
+
+const TEAM_OPEN_DESCRIPTION: &str =
+    "Open a durable collaboration generation before spawning workers. Only the root Lead can open it. Pass the returned generationID to each `subagent` spawn; the host admits that new child and durably queues a trusted onboarding message before its first prompt. Do not spawn ordinary workers first and enroll them after they start. Up to 8 members, 64 messages, 16 wakeups and 4,000 characters per message; budgets persist across idle/restart. Messages do not grant permissions, interrupt/control rights, or task ownership.";
+
+const TEAM_MEMBERS_DESCRIPTION: &str =
+    "Discover the Lead and teammates in an open generation you belong to. Provide generationID. Never reveals other sessions.";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GenerationInput {
+    #[serde(rename = "generationID")]
+    generation_id: String,
+}
+
+#[async_trait]
+impl Tool for TeamMembersTool {
+    fn name(&self) -> &str { "team_members" }
+    fn options(&self) -> ToolOptions { ToolOptions::direct() }
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::Coordination }
+    fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
+        super::definition("team_members", TEAM_MEMBERS_DESCRIPTION, include_str!("../../schemas/subagent_control_team_members.json"))
+    }
+    fn advertised(&self, _ctx: &DefinitionContext) -> bool { true }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        let input: GenerationInput = decode(input)?;
+        let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;
+        let members = ctx.host.team_members(&root, &input.generation_id, &ctx.session_id).await
+            .map_err(|m| ToolError::new(format!("TEAM_MEMBER_DENIED: {m}")))?;
+        Ok(ToolResult::default().with_output(json!({"generationID": input.generation_id, "members": members})))
+    }
+}
+
+const TEAM_CLOSE_DESCRIPTION: &str =
+    "Close a collaboration generation permanently. Only its Lead may close it. Idle does not close a generation; closing prevents further messages or peer wakeups.";
+
+#[async_trait]
+impl Tool for TeamCloseTool {
+    fn name(&self) -> &str { "team_close" }
+    fn options(&self) -> ToolOptions { ToolOptions::direct() }
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::Coordination }
+    fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
+        super::definition("team_close", TEAM_CLOSE_DESCRIPTION, include_str!("../../schemas/subagent_control_team_close.json"))
+    }
+    fn advertised(&self, ctx: &DefinitionContext) -> bool { lead_only(ctx) }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        let input: GenerationInput = decode(input)?;
+        let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;
+        ctx.host.team_close(&root, &input.generation_id, &ctx.session_id).await
+            .map_err(|m| ToolError::new(format!("TEAM_CLOSE_DENIED: {m}")))?;
+        Ok(ToolResult::default().with_output(json!({"generationID": input.generation_id, "status": "closed"})))
+    }
+}
 
 #[async_trait]
 impl Tool for ListAgentsTool {
@@ -213,6 +310,8 @@ impl Tool for ListAgentsTool {
         // Direct, like `subagent`: a Lead calls these one at a time, not from generated code.
         ToolOptions::direct()
     }
+
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::Coordination }
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("list_agents", LIST_DESCRIPTION, include_str!("../../schemas/subagent_control_list_agents.json"))
@@ -262,6 +361,8 @@ struct TargetInput {
 struct MessageInput {
     target: String,
     text: String,
+    #[serde(rename = "generationID")]
+    generation_id: Option<String>,
 }
 
 #[async_trait]
@@ -274,16 +375,66 @@ impl Tool for SendMessageTool {
         ToolOptions::direct()
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::Coordination }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("send_message", SEND_DESCRIPTION, include_str!("../../schemas/subagent_control_send_message.json"))
     }
 
-    fn advertised(&self, ctx: &DefinitionContext) -> bool {
-        lead_only(ctx)
+    fn advertised(&self, _ctx: &DefinitionContext) -> bool {
+        // Team members need to ask peers and their Lead. The runtime still requires a generation
+        // and the host enforces explicit membership; this does not advertise interrupt/control.
+        true
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let input: MessageInput = decode(input)?;
+        let active_team = ctx.host.team_session(&ctx.session_id).await
+            .map_err(|m| ToolError::new(format!("TEAM_MESSAGE_DENIED: {m}")))?;
+        match (&active_team, input.generation_id.as_deref()) {
+            (Some(team), Some(generation)) if team.generation_id == generation => {}
+            (Some(_), _) => return Err(ToolError::new("TEAM_MESSAGE_DENIED: active team members must use their current generationID")),
+            (None, Some(_)) => return Err(ToolError::new("TEAM_MESSAGE_DENIED: generationID is stale or caller is not an active member")),
+            (None, None) => {}
+        }
+        if let Some(generation_id) = input.generation_id.as_deref() {
+            let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;
+            let members = ctx.host.team_members(&root, generation_id, &ctx.session_id).await
+                .map_err(|m| ToolError::new(format!("TEAM_MESSAGE_DENIED: {m}")))?;
+            let matches: Vec<&TeamMember> = members.iter()
+                .filter(|m| m.session_id == input.target || m.name.as_deref() == Some(input.target.as_str()))
+                .collect();
+            let target = match matches.as_slice() {
+                [one] => one.session_id.as_str(),
+                [] => return Err(ToolError::new(format!("TEAM_MESSAGE_DENIED: unknown team member \"{}\"", input.target))),
+                many => return Err(ToolError::new(format!("TEAM_MESSAGE_AMBIGUOUS: {} members match \"{}\"; use sessionID", many.len(), input.target))),
+            };
+            if target == ctx.session_id {
+                return Err(ToolError::new("TEAM_MESSAGE_SELF: cannot message yourself"));
+            }
+            if input.text.trim().is_empty() || input.text.chars().count() > TEAM_MAX_MESSAGE_CHARS {
+                return Err(ToolError::new(format!(
+                    "TEAM_MESSAGE_INVALID: text must contain 1 to {TEAM_MAX_MESSAGE_CHARS} characters"
+                )));
+            }
+            let sender = members.iter().find(|m| m.session_id == ctx.session_id)
+                .ok_or_else(|| ToolError::new("TEAM_MESSAGE_DENIED: caller is not a generation member"))?;
+            let target_member = members.iter().find(|m| m.session_id == target)
+                .expect("target resolved from this member list");
+            if sender.role == "reviewer" || target_member.role == "reviewer" {
+                return Err(ToolError::new("TEAM_REVIEWER_ISOLATED: reviewers do not participate in team messages"));
+            }
+            let receipt = ctx.host.team_message_send(&root, generation_id, &ctx.session_id, target, &input.text).await
+                .map_err(|m| ToolError::new(m))?;
+            return Ok(ToolResult::default().with_output(json!({
+                "status": "sent",
+                "sessionID": target,
+                "delivery": receipt.delivery,
+                "messageID": receipt.message_id,
+                "messagesUsed": receipt.messages_used,
+                "wakeupsUsed": receipt.wakeups_used,
+            })));
+        }
         let list = descendants(ctx.host.as_ref(), &ctx.session_id).await?;
         let found = resolve(&list, &input.target)?;
         // A running child picks the text up on its next step (steer). A child that has finished has no
@@ -313,6 +464,8 @@ impl Tool for InterruptAgentTool {
     fn options(&self) -> ToolOptions {
         ToolOptions::direct()
     }
+
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::Coordination }
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("interrupt_agent", INTERRUPT_DESCRIPTION, include_str!("../../schemas/subagent_control_interrupt_agent.json"))
@@ -365,6 +518,8 @@ impl Tool for WaitAgentTool {
         ToolOptions::direct()
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::Coordination }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("wait_agent", WAIT_DESCRIPTION, include_str!("../../schemas/subagent_control_wait_agent.json"))
     }
@@ -415,36 +570,91 @@ fn wait_timeout(session_id: &str) -> ToolResult {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ClaimInput {
     paths: Vec<String>,
-    #[serde(rename = "ttl_ms")]
+    #[serde(rename = "ttl_ms", default)]
     ttl_ms: Option<u64>,
+    #[serde(default = "default_claim_operation")]
+    operation: String,
+    #[serde(rename = "targetSessionID", default)]
+    target_session_id: Option<String>,
 }
 
-/// Resolve a declared path to the absolute path in the caller's directory. The key is the resolved
-/// path, so `src/a.rs` and `./src/a.rs` cannot produce two claims for one file.
-fn absolute_claim_path(ctx: &ToolContext, path: &str) -> String {
+fn default_claim_operation() -> String { "acquire".into() }
+
+/// Resolve a declared path to the canonical absolute target, including existing symlink ancestors.
+fn absolute_claim_path(ctx: &ToolContext, path: &str) -> Result<std::path::PathBuf, ToolError> {
     let resolved = crate::file_access::resolve_path(&ctx.directory, path, &ctx.global.home);
-    crate::file_mutation::fs_resolve(&resolved)
+    crate::file_access::canonical_write_path(&resolved)
+        .map_err(|e| ToolError::new(format!("Unable to resolve claim path safely: {e}")))
 }
 
 #[async_trait]
 impl Tool for ClaimTool {
     fn name(&self) -> &str { "claim" }
     fn options(&self) -> ToolOptions { ToolOptions::direct() }
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::Coordination }
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("claim", CLAIM_DESCRIPTION, include_str!("../../schemas/subagent_control_claim.json"))
     }
-    fn advertised(&self, ctx: &DefinitionContext) -> bool { lead_only(ctx) }
+    fn advertised(&self, _ctx: &DefinitionContext) -> bool { true }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let input: ClaimInput = decode(input)?;
         let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;
+        let ttl = input.ttl_ms.unwrap_or(600_000).clamp(1, 3_600_000);
+        let operation = match input.operation.as_str() {
+            "acquire" => TeamClaimOperation::Acquire,
+            "renew" => TeamClaimOperation::Renew,
+            "release" => TeamClaimOperation::Release,
+            "transfer" => TeamClaimOperation::Transfer,
+            other => return Err(ToolError::new(format!("TEAM_CLAIM_INVALID: unsupported operation {other:?}"))),
+        };
+        if let Some(team) = ctx.host.team_session(&ctx.session_id).await.map_err(ToolError::new)? {
+            if team.root_session_id != root {
+                return Err(ToolError::new("TEAM_CLAIM_DENIED: active generation does not match this task root"));
+            }
+            if operation == TeamClaimOperation::Transfer && input.target_session_id.is_none() {
+                return Err(ToolError::new("TEAM_CLAIM_INVALID: transfer requires targetSessionID"));
+            }
+            let mut claims = Vec::new();
+            for path in &input.paths {
+                let canonical = absolute_claim_path(&ctx, path)?;
+                let claim = ctx.host.team_claim_mutate(
+                    &root,
+                    &team.generation_id,
+                    &ctx.session_id,
+                    &canonical,
+                    operation,
+                    input.target_session_id.as_deref(),
+                    ttl,
+                ).await.map_err(|m| ToolError::new(m))?;
+                if let Some(claim) = claim {
+                    claims.push(claim);
+                }
+            }
+            return Ok(ToolResult::default().with_output(json!({"claims": claims})));
+        }
+        if operation == TeamClaimOperation::Transfer || operation == TeamClaimOperation::Renew {
+            return Err(ToolError::new("TEAM_CLAIM_INVALID: renew and transfer require an open collaboration generation"));
+        }
+        if operation == TeamClaimOperation::Release {
+            for path in &input.paths {
+                let absolute = absolute_claim_path(&ctx, path)?.to_string_lossy().into_owned();
+                let existing = ctx.host.claim_get(&root, &absolute).await.map_err(ToolError::new)?;
+                let owned = existing.as_ref().and_then(|v| serde_json::from_value::<Claim>(v.clone()).ok())
+                    .is_some_and(|c| c.session_id == ctx.session_id);
+                if owned {
+                    ctx.host.claim_remove(&root, &absolute).await.map_err(ToolError::new)?;
+                }
+            }
+            return Ok(ToolResult::default().with_output(json!({"claims": []})));
+        }
         let owner = ctx.agent.clone();
-        let ttl = input.ttl_ms.unwrap_or(600_000);
         let mut claims = Vec::new();
         for path in &input.paths {
-            let absolute = absolute_claim_path(&ctx, path);
+            let absolute = absolute_claim_path(&ctx, path)?.to_string_lossy().into_owned();
             let key = absolute.clone();
             let now = crate::util::now_ms();
             let existing = ctx.host.claim_get(&root, &key).await.map_err(|m| {
@@ -475,17 +685,40 @@ struct ReleaseInput {
 impl Tool for ReleaseTool {
     fn name(&self) -> &str { "release" }
     fn options(&self) -> ToolOptions { ToolOptions::direct() }
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::Coordination }
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("release", RELEASE_DESCRIPTION, include_str!("../../schemas/subagent_control_release.json"))
     }
-    fn advertised(&self, ctx: &DefinitionContext) -> bool { lead_only(ctx) }
+    fn advertised(&self, _ctx: &DefinitionContext) -> bool { true }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let input: ReleaseInput = decode(input)?;
         let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;
+        if let Some(team) = ctx.host.team_session(&ctx.session_id).await.map_err(ToolError::new)? {
+            if team.root_session_id != root {
+                return Err(ToolError::new("TEAM_CLAIM_DENIED: active generation does not match this task root"));
+            }
+            let mut released = Vec::new();
+            for path in &input.paths {
+                let canonical = absolute_claim_path(&ctx, path)?;
+                let claim = ctx.host.team_claim_mutate(
+                    &root,
+                    &team.generation_id,
+                    &ctx.session_id,
+                    &canonical,
+                    TeamClaimOperation::Release,
+                    None,
+                    0,
+                ).await.map_err(ToolError::new)?;
+                if claim.is_some() {
+                    released.push(canonical.to_string_lossy().into_owned());
+                }
+            }
+            return Ok(ToolResult::default().with_output(json!({"released": released})));
+        }
         let mut released = Vec::new();
         for path in &input.paths {
-            let absolute = absolute_claim_path(&ctx, path);
+            let absolute = absolute_claim_path(&ctx, path)?.to_string_lossy().into_owned();
             let existing = ctx.host.claim_get(&root, &absolute).await.map_err(|m| {
                 ToolError::with_cause(format!("Unable to read the claim on {absolute}"), ErrorCause::Error(m))
             })?;
@@ -506,15 +739,36 @@ impl Tool for ReleaseTool {
 impl Tool for ClaimsTool {
     fn name(&self) -> &str { "claims" }
     fn options(&self) -> ToolOptions { ToolOptions::direct() }
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::Coordination }
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("claims", CLAIMS_DESCRIPTION, include_str!("../../schemas/subagent_control_claims.json"))
     }
-    fn advertised(&self, ctx: &DefinitionContext) -> bool { lead_only(ctx) }
+    fn advertised(&self, _ctx: &DefinitionContext) -> bool { true }
 
     async fn execute(&self, _input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;
         let now = crate::util::now_ms();
-        let directory = crate::file_mutation::fs_resolve(&ctx.directory);
+        let directory = crate::file_access::canonical_write_path(&ctx.directory)
+            .map_err(|e| ToolError::new(format!("Unable to resolve work directory: {e}")))?;
+        if let Some(team) = ctx.host.team_session(&ctx.session_id).await.map_err(ToolError::new)? {
+            if team.root_session_id != root {
+                return Err(ToolError::new("TEAM_CLAIM_DENIED: active generation does not match this task root"));
+            }
+            let records = ctx.host.team_claim_scan(&root, &team.generation_id, &ctx.session_id)
+                .await.map_err(ToolError::new)?;
+            let mut claims = Vec::new();
+            for (path, value) in records {
+                if !std::path::Path::new(&path).starts_with(&directory) {
+                    continue;
+                }
+                let Ok(claim) = serde_json::from_value::<Claim>(value) else { continue };
+                if claim.expires > now {
+                    claims.push(claim.to_json(&path));
+                }
+            }
+            claims.sort_by(|a, b| a["path"].as_str().unwrap_or_default().cmp(b["path"].as_str().unwrap_or_default()));
+            return Ok(ToolResult::default().with_output(json!({"claims": claims})));
+        }
         let mut claims = Vec::new();
         let records = ctx.host.claim_scan(&root).await.map_err(|m| {
             ToolError::with_cause("Unable to list claims", ErrorCause::Error(m))
@@ -522,7 +776,7 @@ impl Tool for ClaimsTool {
         for (key, value) in records {
             let Some(path) = key.strip_prefix(&format!("subagent-claim:{root}:")).map(str::to_string) else { continue };
             // Only claims in the caller's task worktree are visible.
-            if !path.starts_with(&directory) {
+            if !std::path::Path::new(&path).starts_with(&directory) {
                 continue;
             }
             let Ok(claim) = serde_json::from_value::<Claim>(value) else { continue };
@@ -539,6 +793,9 @@ pub fn tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(ListAgentsTool),
         Arc::new(SendMessageTool),
+        Arc::new(TeamOpenTool),
+        Arc::new(TeamMembersTool),
+        Arc::new(TeamCloseTool),
         Arc::new(InterruptAgentTool),
         Arc::new(WaitAgentTool),
         Arc::new(ClaimTool),

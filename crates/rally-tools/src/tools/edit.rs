@@ -394,6 +394,8 @@ impl EditTool {
         }
         let target = file_access::resolve(ctx, &input.path, Some(Kind::File));
         file_access::authorize_external(ctx, &[&target], None).await.map_err(super::perm(leaf.clone()))?;
+        let (_canonical, _team_write) = file_access::authorize_team_write(ctx, &target.absolute).await
+            .map_err(|m| ToolError::new(format!("TEAM_WRITE_DENIED: {m}")))?;
         let original = match file_mutation::read_text(&target.absolute) {
             Ok(text) => text,
             Err(FileError::NotFound) => return Err(ToolError::new(format!("File not found: {}", input.path))),
@@ -468,6 +470,10 @@ impl Tool for EditTool {
         ToolOptions { permission: Some("edit".into()), ..ToolOptions::direct() }
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability {
+        crate::host::TeamToolCapability::ScopedWrite
+    }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("edit", DESCRIPTION, include_str!("../../schemas/edit.json"))
     }
@@ -480,7 +486,9 @@ impl Tool for EditTool {
         let input: Input = decode(input)?;
         let lock = file_access::resolve_path(&ctx.directory, &input.path, &ctx.global.home);
         let _guard = file_mutation::with_lock(&[lock.clone()]).await;
-        ctx.host.claim_check(&ctx.session_id, &lock).await.map_err(ToolError::new)?;
+        let canonical = file_access::canonical_write_path(&lock)
+            .map_err(|e| ToolError::new(format!("Unable to resolve edit target safely: {e}")))?;
+        ctx.host.claim_check(&ctx.session_id, &canonical).await.map_err(ToolError::new)?;
         let (files, replacements) = self.run(&input, &ctx).await?;
         let files_json: Vec<Value> = files.iter().map(FileDiff::to_json).collect();
         let text = format!(

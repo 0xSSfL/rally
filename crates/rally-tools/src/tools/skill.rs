@@ -182,6 +182,8 @@ impl Tool for SkillTool {
         ToolOptions::direct()
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::ReadOnly }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("skill", DESCRIPTION, include_str!("../../schemas/skill.json"))
     }

@@ -87,6 +87,7 @@ impl RallyApi for Fake {
                 branch: "feat/feature".into(),
                 created: 1_790_000_000_000,
                 created_by: "ses_root".into(),
+                team_tasks: vec![],
             }],
             claims: vec![FactoryClaimRow {
                 key: "subagent-claim:ses_root:/w/feature/src/lib.rs".into(),
@@ -96,6 +97,7 @@ impl RallyApi for Fake {
                 session_id: "ses_child".into(),
                 expires: 1_790_000_600_000,
             }],
+            team_boards: vec![],
         })
     }
 }

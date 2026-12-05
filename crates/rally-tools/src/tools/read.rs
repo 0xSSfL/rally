@@ -882,6 +882,8 @@ impl Tool for ReadTool {
         ToolOptions::direct()
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::ReadOnly }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("read", DESCRIPTION, include_str!("../../schemas/read.json"))
     }

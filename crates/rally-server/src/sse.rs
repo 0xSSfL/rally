@@ -77,6 +77,7 @@ pub const PUBLIC_EVENT_TYPES: &[&str] = &[
     "session.tool.progress",
     "session.tool.success",
     "session.tool.failed",
+    "team.board.updated",
     "session.retry.scheduled",
     "session.compaction.started",
     "session.compaction.delta",

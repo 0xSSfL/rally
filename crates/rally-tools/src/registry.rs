@@ -206,6 +206,12 @@ impl Registry {
 /// Plugin `tool.execute.before/after` hooks (owned by core).
 #[async_trait]
 pub trait ExecuteHooks: Send + Sync {
+    /// Extension hooks are arbitrary code and default to opaque. Active teams require a sandbox
+    /// before hooks may execute; `NoHooks` is the only built-in safe implementation.
+    fn team_capability(&self) -> crate::host::TeamToolCapability {
+        crate::host::TeamToolCapability::OpaqueWrite
+    }
+
     /// May rewrite the tool name and input, or reject the call with a `Tool.Error`.
     async fn before(&self, _tool: &mut String, _input: &mut Value, _ctx: &ToolContext) -> Result<(), ToolError> {
         Ok(())
@@ -216,7 +222,11 @@ pub trait ExecuteHooks: Send + Sync {
 
 pub struct NoHooks;
 
-impl ExecuteHooks for NoHooks {}
+impl ExecuteHooks for NoHooks {
+    fn team_capability(&self) -> crate::host::TeamToolCapability {
+        crate::host::TeamToolCapability::ReadOnly
+    }
+}
 
 /// Definitions and executors captured for one model request.
 #[derive(Clone)]
@@ -312,6 +322,11 @@ impl Snapshot {
         advertised: Option<&HashSet<String>>,
         hooks: &dyn ExecuteHooks,
     ) -> Result<ToolResult, ToolError> {
+        ctx.host.team_tool_authorize(
+            &ctx.session_id,
+            "plugin.execute_hooks",
+            hooks.team_capability(),
+        ).await.map_err(|m| ToolError::new(format!("TEAM_TOOL_DENIED: {m}")))?;
         let mut tool_name = name.to_string();
         let mut input = input;
         if let Some(tool) = self.direct_tool(&tool_name) {
@@ -334,6 +349,11 @@ impl Snapshot {
 
 /// Validate, execute, apply `execute.after`, normalize content and images.
 pub async fn execute_tool(tool: &dyn Tool, name: &str, input: Value, ctx: ToolContext, hooks: &dyn ExecuteHooks) -> Result<ToolResult, ToolError> {
+    ctx.host.team_tool_authorize(
+        &ctx.session_id,
+        "plugin.execute_hooks",
+        hooks.team_capability(),
+    ).await.map_err(|m| ToolError::new(format!("TEAM_TOOL_DENIED: {m}")))?;
     let limits = ctx.config.image;
     let hook_ctx = ctx.clone();
     let mut result = run(tool, name, input.clone(), ctx).await;
@@ -349,6 +369,10 @@ pub async fn run(tool: &dyn Tool, name: &str, input: Value, ctx: ToolContext) ->
     if !issues.is_empty() {
         return Err(ToolError::new(validate::format_input_issues(name, &issues, &input)));
     }
+    ctx.host
+        .team_tool_authorize(&ctx.session_id, name, tool.team_capability())
+        .await
+        .map_err(|message| ToolError::new(format!("TEAM_TOOL_DENIED: {message}")))?;
     let cancel = ctx.cancel.clone();
     let result = tokio::select! {
         result = tool.execute(input, ctx) => result,

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use indexmap::IndexMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -213,6 +213,9 @@ impl PatchTool {
 
         let patch_files: Vec<FileDiff> = prepared.iter().map(|c| patch_file(c, None)).collect();
         let targets: Vec<&Target> = prepared.iter().flat_map(|c| std::iter::once(&c.target).chain(c.move_target.iter())).collect();
+        let team_paths: Vec<&Path> = targets.iter().map(|target| target.absolute.as_path()).collect();
+        let (_canonical_team_paths, _team_write) = file_access::authorize_team_writes(ctx, &team_paths)
+            .await.map_err(|m| ToolError::new(format!("TEAM_WRITE_DENIED: {m}")))?;
         let mut resources: Vec<String> = Vec::new();
         for t in &targets {
             if !resources.contains(&t.resource) {
@@ -308,6 +311,10 @@ impl Tool for PatchTool {
         ToolOptions { permission: Some("edit".into()), ..ToolOptions::direct() }
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability {
+        crate::host::TeamToolCapability::ScopedWrite
+    }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("patch", DESCRIPTION, include_str!("../../schemas/patch.json"))
             .with_freeform(Some(rally_schema::Freeform::Lark { grammar: GRAMMAR.into() }))
@@ -323,9 +330,11 @@ impl Tool for PatchTool {
         let mut locks: Vec<PathBuf> = Vec::new();
         if let Ok(hunks) = &parsed {
             for hunk in hunks {
-                locks.push(file_access::resolve_path(&ctx.directory, hunk.path(), &ctx.global.home));
+                let path = file_access::resolve_path(&ctx.directory, hunk.path(), &ctx.global.home);
+                locks.push(file_access::canonical_write_path(&path).unwrap_or(path));
                 if let Hunk::Update { move_path: Some(dest), .. } = hunk {
-                    locks.push(file_access::resolve_path(&ctx.directory, dest, &ctx.global.home));
+                    let path = file_access::resolve_path(&ctx.directory, dest, &ctx.global.home);
+                    locks.push(file_access::canonical_write_path(&path).unwrap_or(path));
                 }
             }
         }

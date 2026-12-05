@@ -12,6 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::host::ToolHost;
 
+use crate::host::TeamToolCapability;
+
 /// Registration options (`Tool.Options`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ToolOptions {
@@ -487,6 +489,13 @@ pub trait Tool: Send + Sync {
 
     fn options(&self) -> ToolOptions {
         ToolOptions::direct()
+    }
+
+    /// Team members get a deny-by-default capability classification at execution time. File
+    /// mutation tools perform canonical per-path authorization themselves; arbitrary plugin tools
+    /// remain opaque unless explicitly classified as read-only.
+    fn team_capability(&self) -> TeamToolCapability {
+        TeamToolCapability::OpaqueWrite
     }
 
     /// Definition with description and JSON schemas exactly as upstream emits.

@@ -216,6 +216,8 @@ impl Tool for WebFetchTool {
         ToolOptions::direct()
     }
 
+    fn team_capability(&self) -> crate::host::TeamToolCapability { crate::host::TeamToolCapability::ReadOnly }
+
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("webfetch", DESCRIPTION, include_str!("../../schemas/webfetch.json"))
     }
