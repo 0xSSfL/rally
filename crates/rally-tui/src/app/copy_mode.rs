@@ -110,7 +110,7 @@ impl App {
         let h = area.height as usize;
         let total = self.transcript_lines.max(self.tcache.len());
         let max = total.saturating_sub(h);
-        let from_bottom = self.views.get(sid).map(|v| v.scroll_from_bottom).unwrap_or(0).min(max);
+        let from_bottom = self.view_of(sid).map(|v| v.scroll_from_bottom).unwrap_or(0).min(max);
         Some((max - from_bottom, total, area))
     }
 
@@ -615,9 +615,9 @@ impl App {
     /// Scroll one line through `App::scroll`, returning whether the view actually moved.
     fn copy_scroll_one(&mut self, up: bool) -> bool {
         let Some(sid) = self.session_id().map(|s| s.to_string()) else { return false };
-        let before = self.views.get(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
+        let before = self.view_of(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
         self.scroll(up, 1);
-        let moved = self.views.get(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0) != before;
+        let moved = self.view_of(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0) != before;
         if moved {
             self.copy_pin_after_scroll(up);
         }
@@ -644,9 +644,9 @@ impl App {
         let Some((line, col)) = cm.t_focus else { return };
         // The view scrolls by `n`; the cursor moves the same `n` lines, so it keeps its screen row.
         let Some(sid) = self.session_id().map(|s| s.to_string()) else { return };
-        let before = self.views.get(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
+        let before = self.view_of(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
         self.scroll(up, n);
-        let after = self.views.get(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
+        let after = self.view_of(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
         let moved = after.abs_diff(before);
         let Some((offset, total, area)) = self.transcript_window() else { return };
         let h = area.height as usize;
@@ -692,9 +692,9 @@ impl App {
             let known = self.transcript_lines;
             self.transcript_complete();
             self.transcript_lines = self.transcript_lines.max(known);
-            let slack = self.views.get(&sid).map(|v| v.nav_slack).unwrap_or(0);
+            let slack = self.view_of(&sid).map(|v| v.nav_slack).unwrap_or(0);
             let max = self.transcript_lines.saturating_sub(self.transcript_rect.height as usize + slack);
-            let v = self.view(&sid);
+            let v = self.view_mut_of(&sid);
             v.scroll_from_bottom = max;
             v.nav_slack = 0;
             // The cursor goes to the oldest line in line space; the anchor stays where it was, so a
@@ -719,8 +719,8 @@ impl App {
     fn copy_g_bottom(&mut self) {
         // G: return to live bottom (scroll_from_bottom == 0)
         if let Some(sid) = self.session_id().map(|s| s.to_string()) {
-            self.view(&sid).scroll_from_bottom = 0;
-            self.view(&sid).nav_slack = 0;
+            self.view_mut_of(&sid).scroll_from_bottom = 0;
+            self.view_mut_of(&sid).nav_slack = 0;
             let bottom_y = self.copy_mode.as_ref().map(|c| c.area.bottom().saturating_sub(1)).unwrap_or(0);
             let col = self.copy_mode.as_ref().and_then(|c| c.t_focus).map(|f| f.1).unwrap_or(0);
             let total = self.transcript_lines.max(self.tcache.len());
@@ -1268,7 +1268,7 @@ mod tests {
         a.transcript_rect = Rect::new(0, 0, w, rows);
         a.transcript_lines = total;
         let sid = a.session_id().map(|s| s.to_string()).expect("session");
-        a.views.entry(sid).or_default().scroll_from_bottom = 0;
+        a.view_mut_of(&sid).scroll_from_bottom = 0;
         // The frame shows the window the cache and scroll position lay out (the last `rows` lines).
         let offset = total.saturating_sub(rows as usize);
         let visible: Vec<String> = all[offset..].iter().map(|l| format!("{l:<width$}", width = w as usize)).collect();
@@ -1281,7 +1281,7 @@ mod tests {
     /// How far the view is scrolled from the live bottom.
     fn from_bottom(a: &App) -> usize {
         let sid = a.session_id().expect("session");
-        a.views.get(sid).map(|v| v.scroll_from_bottom).unwrap_or(0)
+        a.view_of(sid).map(|v| v.scroll_from_bottom).unwrap_or(0)
     }
 
     #[test]

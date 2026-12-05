@@ -57,7 +57,8 @@ impl App {
             self.panel = Some(target);
         }
         self.terminal_open = false;
-        if let Some(v) = self.views.get_mut(session_id) {
+        {
+            let v = self.view_mut_of(session_id);
             v.sidebar_open = None;
         }
         self.right_focus = true;

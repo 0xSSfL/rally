@@ -166,6 +166,9 @@ fn tui_options(input: &Input, server: &connection::Resolved, requested_server: b
         turn: Some(turn_hook()),
         // This PC's own models, so a remote session's picker can offer them too.
         local_models: Some(local_models_hook(&server.endpoint, requested_server)),
+        // Left for `rally_tui::run` to fill: the event-stream sender it owns is the one the app calls
+        // to start a machine's stream, and it does not exist when these options are built.
+        spawn_stream: None,
     }
 }
 

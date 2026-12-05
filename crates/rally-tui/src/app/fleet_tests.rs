@@ -72,7 +72,7 @@ fn snapshot() -> FleetSnapshot {
 fn seeded() -> App {
     let mut a = fleet_app();
     session(&mut a);
-    a.tabs = vec!["ses_test".into()];
+    a.set_tabs(&["ses_test"]);
     // The fixture session is finished and not read yet: an open tab alone no longer keeps a chat on
     // the rail, so the fixture has to be genuinely live (unread) for the tests that expect it there.
     let mut local = a.store.session("ses_test").cloned().expect("the fixture session");
@@ -382,7 +382,7 @@ fn enter_opens_the_selected_local_chat() {
     a.fleet.focus = true;
     select_chat(&mut a, "ses_test");
     a.on_key(Stroke::key("return"));
-    assert_eq!(a.route, Route::Session("ses_test".into()));
+    assert_eq!(a.route, a.session_route("ses_test"));
 }
 
 #[test]
@@ -452,9 +452,9 @@ fn after_switching_the_rail_has_one_group_and_loads_the_new_servers_sessions() {
         time: SessionTime { updated: 5, ..Default::default() },
         ..Default::default()
     });
-    a.tabs = vec!["ses_test".into(), "ses_laptop".into()];
-    a.closed_tabs = vec!["ses_closed".into()];
-    a.views.insert("ses_test".into(), Default::default());
+    a.set_tabs(&["ses_test", "ses_laptop"]);
+    a.closed_tabs = vec![Tab::new(a.host.clone(), "ses_closed")];
+    a.view_mut_of("ses_test");
     a.notified.insert("ses_test".into());
 
     let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -468,15 +468,15 @@ fn after_switching_the_rail_has_one_group_and_loads_the_new_servers_sessions() {
     assert_eq!(a.fleet.env.as_deref(), Some("scraping"));
     assert_eq!(a.fleet.env_id.as_deref(), Some("dev_b"));
 
-    // Everything from the old server is gone before the new one's list is fetched: no stale tab
-    // can route to a laptop session, and no stale transcript can be drawn under a new id.
+    // The focused store is scraping's, and it holds none of the old server's sessions: no stale
+    // tab can route to a laptop session, and no stale transcript can be drawn under a new id. The
+    // machine we left keeps its own store — it is simply not the one being read.
     assert!(a.store.session("ses_test").is_none());
     assert!(a.store.session("ses_laptop").is_none());
-    assert!(a.tabs.is_empty());
+    assert!(a.tabs.is_empty(), "scraping has no tab of its own yet");
     assert!(a.closed_tabs.is_empty());
-    assert!(a.views.is_empty());
-    assert!(a.notified.is_empty());
-    assert!(a.tcache.is_empty());
+    assert!(a.view_of("ses_test").is_none(), "and none of laptop's view state");
+    assert!(a.store_for(&Host::local("laptop")).is_some(), "laptop's store was kept, not wiped");
 
     // The relay still lists scraping as remote, but the first group IS scraping now: one header.
     let groups = a.fleet_groups();
@@ -518,7 +518,7 @@ fn a_store_session_without_a_tab_is_listed_and_can_be_opened() {
         time: SessionTime { updated: 50, idle: Some(50), ..Default::default() },
         ..Default::default()
     });
-    assert!(!a.tabs.iter().any(|id| id == "ses_imported"));
+    assert!(!a.tabs.iter().any(|t| t.id == "ses_imported"));
 
     let groups = a.fleet_groups();
     assert_eq!(groups[0].chats.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["ses_imported", "ses_test"], "newest first; tabs are not the source");
@@ -528,8 +528,8 @@ fn a_store_session_without_a_tab_is_listed_and_can_be_opened() {
     a.fleet.focus = true;
     select_chat(&mut a, "ses_imported");
     a.on_key(Stroke::key("return"));
-    assert_eq!(a.route, Route::Session("ses_imported".into()));
-    assert!(a.tabs.iter().any(|id| id == "ses_imported"), "selecting it opens it as a tab");
+    assert_eq!(a.route, a.session_route("ses_imported"));
+    assert!(a.tabs.iter().any(|t| t.id == "ses_imported"), "selecting it opens it as a tab");
 }
 
 #[test]
@@ -568,7 +568,7 @@ fn an_open_tab_keeps_tab_status() {
 }
 
 #[test]
-fn enter_on_a_remote_rail_chat_switches_through_fleet_switch() {
+fn enter_on_a_remote_rail_chat_opens_it_on_its_machine() {
     let mut a = seeded();
     let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     a.opts.switch_env = Some(switch_hook(Some("secret"), &requested));
@@ -576,10 +576,13 @@ fn enter_on_a_remote_rail_chat_switches_through_fleet_switch() {
     // The remote chat "Index the crawl" on `scraping`.
     select_chat(&mut a, "ses_r1");
     a.on_key(Stroke::key("return"));
+    // M4: the chat opens on its own machine — the route names `scraping`, not a bare id — and the
+    // rail's label follows focus. The machine was resolved once, through the hook.
     assert_eq!(a.client.base(), "http://scraping:4096");
     assert_eq!(a.fleet.env.as_deref(), Some("scraping"));
     assert_eq!(requested.lock().unwrap().as_slice(), &["dev_b".to_string()][..]);
-    assert!(a.dialogs.is_empty(), "switching does not open a read-only summary dialog");
+    assert_eq!(a.route, Route::Session(Host::new(Some("dev_b".into()), "scraping"), "ses_r1".into()), "opened on the machine that owns it");
+    assert!(a.dialogs.is_empty(), "opening the chat is not the read-only summary");
 }
 
 #[test]
@@ -793,7 +796,7 @@ fn the_rail_paints_under_horizontal_tabs() {
     // The predicate being true is not enough: the draw path must reserve the columns and paint.
     let mut a = horizontal_fleet_app();
     session(&mut a);
-    a.tabs = vec!["ses_test".into()];
+    a.set_tabs(&["ses_test"]);
     a.fleet.snapshot = Some(snapshot());
     a.route = Route::Home;
     let lines = render(&mut a, 140, 30);
@@ -893,11 +896,14 @@ fn sync_fleet_selection_clamps_when_the_chat_it_was_on_disappears() {
         time: SessionTime { updated: 20, busy: Some(20), idle: Some(10), viewed: Some(0), ..Default::default() },
         ..Default::default()
     });
-    a.route = Route::Session("ses_test".into());
+    a.route = a.session_route("ses_test");
     a.sync_fleet_selection();
     let on_chat = a.fleet.selected;
     assert!(on_chat > 0, "the cursor is on a chat, past the environments");
 
+    // The turn ends and is read. Since M6 the chat you are *in* would keep its row, so the user
+    // leaves it first — which is exactly the case this guards: a row the cursor was on going away.
+    a.route = Route::Home;
     a.store.remember(SessionInfo {
         id: "ses_test".into(),
         title: Some("Fix parser bug".into()),
@@ -924,8 +930,8 @@ fn an_unfocused_rail_highlights_the_open_session_after_a_refresh_reorders_chats(
     // the transcript still shows the original one.
     let mut a = seeded();
     make_local(&mut a, "ses_test", "Review subagent plan", 20, true);
-    a.tabs = vec!["ses_test".into()];
-    a.route = Route::Session("ses_test".into());
+    a.set_tabs(&["ses_test"]);
+    a.route = a.session_route("ses_test");
     a.sync_fleet_selection();
     assert_eq!(a.fleet_highlighted_chat().as_deref(), Some("ses_test"));
 
@@ -965,8 +971,8 @@ fn an_unfocused_rail_highlights_the_open_session_after_a_refresh_reorders_chats(
 fn the_busy_dot_stays_with_its_chat_without_moving_the_highlight() {
     let mut a = seeded();
     make_local(&mut a, "ses_test", "Review subagent plan", 20, true);
-    a.tabs = vec!["ses_test".into()];
-    a.route = Route::Session("ses_test".into());
+    a.set_tabs(&["ses_test"]);
+    a.route = a.session_route("ses_test");
     a.sync_fleet_selection();
     // Another chat, newer and unread, sorts above the open busy one.
     make_local(&mut a, "ses_new", "DWM Troubleshooting", 50, false);
@@ -992,8 +998,8 @@ fn a_focused_rail_keeps_arrow_navigation_and_the_numbered_jump_on_the_cursor() {
     let mut a = seeded();
     make_local(&mut a, "ses_test", "Review subagent plan", 20, true);
     make_local(&mut a, "ses_new", "DWM Troubleshooting", 50, true);
-    a.tabs = vec!["ses_test".into(), "ses_new".into()];
-    a.route = Route::Session("ses_test".into());
+    a.set_tabs(&["ses_test", "ses_new"]);
+    a.route = a.session_route("ses_test");
     a.sync_fleet_selection();
     assert_eq!(a.fleet_highlighted_chat().as_deref(), Some("ses_test"));
 
@@ -1030,7 +1036,7 @@ fn a_finished_read_chat_is_not_on_the_rail_even_with_a_tab_open() {
         time: SessionTime { updated: 30, busy: Some(20), idle: Some(30), viewed: Some(30), ..Default::default() },
         ..Default::default()
     });
-    assert!(a.tabs.iter().any(|t| t == "ses_test"), "its tab is open here");
+    assert!(a.tabs.iter().any(|t| t.id == "ses_test"), "its tab is open here");
 
     // Act
     let groups = a.fleet_groups();
@@ -1222,7 +1228,7 @@ fn only_active_chats_are_on_the_rail() {
         ..Default::default()
     });
     assert!(quiet.fleet_groups()[0].chats.is_empty(), "not open, not active");
-    quiet.tabs = vec!["ses_open".into()];
+    quiet.set_tabs(&["ses_open"]);
     assert!(quiet.fleet_groups()[0].chats.is_empty(), "an open tab does not keep a finished, read chat on the rail: {:?}", quiet.fleet_groups()[0].chats.iter().map(|c| &c.id).collect::<Vec<_>>());
 }
 
@@ -1238,7 +1244,7 @@ fn a_finished_read_local_chat_with_a_tab_open_is_not_on_the_rail() {
         time: SessionTime { updated: 30, busy: Some(20), idle: Some(30), viewed: Some(30), ..Default::default() },
         ..Default::default()
     });
-    assert!(a.tabs.iter().any(|t| t == "ses_test"), "its tab is open here");
+    assert!(a.tabs.iter().any(|t| t.id == "ses_test"), "its tab is open here");
     let status = a.tab_status("ses_test");
     assert!(!status.busy, "the turn is over");
     assert_eq!(status.unread, None, "and it was read");
@@ -1516,7 +1522,7 @@ fn fleet_jump_renumbers_after_an_environment_drops_off() {
     assert_eq!(chat_rows(&fleet_rows(&a.fleet_groups())).len(), 2, "the hidden machine took its chat with it");
     assert!(a.run_command("fleet.jump.2", None));
     assert_eq!(requested.lock().unwrap().as_slice(), &["dev_c".to_string()][..], "chat 2 is build box's now, not the vanished one");
-    assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_r2"));
+    assert_eq!(a.route, Route::Session(Host::new(Some("dev_c".into()), "build box"), "ses_r2".into()));
     // Chat 3 no longer exists, and says so instead of jumping somewhere wrong.
     assert!(!a.run_command("fleet.jump.3", None));
     assert_eq!(a.toast.as_ref().map(|t| t.message.contains('3')), Some(true));
@@ -1740,7 +1746,7 @@ fn a_chat_with_no_spend_line_is_still_reachable_by_keys_and_click() {
     assert_eq!(rail_hits(&a).len(), chats.len(), "one target per chat row");
     let local_y = lines.iter().position(|l| l.contains("Fix parser bug")).expect("the local chat") as u16;
     click_rail(&mut a, local_y);
-    assert_eq!(a.route, Route::Session("ses_test".into()), "the local chat opened from its own row");
+    assert_eq!(a.route, a.session_route("ses_test"), "the local chat opened from its own row");
 }
 
 /// A `seeded` app whose chats have all spent nothing, so the rail draws no meta lines at all.
@@ -1951,34 +1957,37 @@ fn switch_to(a: &mut App, name: &str) {
 fn switching_away_and_back_restores_tabs_the_open_chat_scroll_and_drafts() {
     let (mut a, _) = switcher();
     // The local workspace: two tabs, one in front, scrolled up, with an unsent draft.
-    a.tabs = vec!["ses_test".into(), "ses_l1".into()];
-    a.route = Route::Session("ses_test".into());
-    a.views.entry("ses_test".into()).or_default().scroll_from_bottom = 42;
-    a.drafts.insert("ses_l1".into(), crate::state::PromptInfo { text: "half a thought".into(), ..Default::default() });
+    a.set_tabs(&["ses_test", "ses_l1"]);
+    a.route = a.session_route("ses_test");
+    a.view_mut_of("ses_test").scroll_from_bottom = 42;
+    a.put_draft("ses_l1", crate::state::PromptInfo { text: "half a thought".into(), ..Default::default() });
 
-    // Away to scraping: the old server's state is gone, exactly as before.
+    // Away to scraping: the focused view is its own, which is empty on a first visit. The local
+    // machine's work is untouched and waiting in its own store and workspace.
     switch_to(&mut a, "scraping");
     assert_eq!(a.fleet.env.as_deref(), Some("scraping"));
     assert!(a.tabs.is_empty(), "scraping starts with no tab of its own");
-    assert!(a.views.is_empty());
-    assert!(a.drafts.is_empty());
+    assert!(a.view_of("ses_test").is_none(), "laptop's scroll is not scraping's");
+    assert!(a.draft("ses_l1").is_none(), "nor its draft");
     assert_eq!(a.route, Route::Home, "a first visit has nothing to reopen");
+    let laptop = a.store_for(&Host::local("laptop")).expect("laptop keeps its store");
+    assert!(laptop.session("ses_test").is_some(), "and its sessions are still loaded");
 
     // ...and back to this machine: tabs, the chat in front, its scroll and the draft all return.
     switch_to(&mut a, "laptop");
     assert_eq!(a.fleet.env.as_deref(), Some("laptop"));
-    assert_eq!(a.tabs, vec!["ses_test".to_string(), "ses_l1".to_string()], "the tabs we left open");
-    assert_eq!(a.views.get("ses_test").map(|v| v.scroll_from_bottom), Some(42), "the scroll position");
-    assert_eq!(a.drafts.get("ses_l1").map(|d| d.text.as_str()), Some("half a thought"), "the unsent draft");
+    assert_eq!(a.tab_ids(), vec!["ses_test".to_string(), "ses_l1".to_string()], "the tabs we left open");
+    assert_eq!(a.view_of("ses_test").map(|v| v.scroll_from_bottom), Some(42), "the scroll position");
+    assert_eq!(a.draft("ses_l1").map(|d| d.text.as_str()), Some("half a thought"), "the unsent draft");
 }
 
 #[test]
 fn two_environments_keep_separate_workspaces() {
     let (mut a, _) = switcher();
-    a.tabs = vec!["ses_test".into()];
-    a.route = Route::Session("ses_test".into());
-    a.views.entry("ses_test".into()).or_default().scroll_from_bottom = 7;
-    a.drafts.insert("ses_test".into(), crate::state::PromptInfo { text: "local draft".into(), ..Default::default() });
+    a.set_tabs(&["ses_test"]);
+    a.route = a.session_route("ses_test");
+    a.view_mut_of("ses_test").scroll_from_bottom = 7;
+    a.put_draft("ses_test", crate::state::PromptInfo { text: "local draft".into(), ..Default::default() });
 
     // Scraping gets its own workspace, on a session id that exists over there.
     switch_to(&mut a, "scraping");
@@ -1988,40 +1997,43 @@ fn two_environments_keep_separate_workspaces() {
         time: SessionTime { updated: 9, idle: Some(9), ..Default::default() },
         ..Default::default()
     }]);
-    a.navigate(Route::Session("ses_scrape".into()));
-    a.views.entry("ses_scrape".into()).or_default().scroll_from_bottom = 300;
-    a.drafts.insert("ses_scrape".into(), crate::state::PromptInfo { text: "remote draft".into(), ..Default::default() });
+    a.navigate(a.session_route("ses_scrape"));
+    a.view_mut_of("ses_scrape").scroll_from_bottom = 300;
+    a.put_draft("ses_scrape", crate::state::PromptInfo { text: "remote draft".into(), ..Default::default() });
 
     // Back home: the local workspace, not scraping's.
     switch_to(&mut a, "laptop");
-    assert_eq!(a.tabs, vec!["ses_test".to_string()]);
-    assert_eq!(a.views.get("ses_test").map(|v| v.scroll_from_bottom), Some(7));
-    assert!(a.views.get("ses_scrape").is_none(), "scraping's view state did not follow us here");
-    assert_eq!(a.drafts.get("ses_test").map(|d| d.text.as_str()), Some("local draft"));
-    assert!(a.drafts.get("ses_scrape").is_none(), "nor its draft");
+    assert_eq!(a.tab_ids(), vec!["ses_test".to_string()]);
+    assert_eq!(a.view_of("ses_test").map(|v| v.scroll_from_bottom), Some(7));
+    assert!(a.view_of("ses_scrape").is_none(), "scraping's view state did not follow us here");
+    assert_eq!(a.draft("ses_test").map(|d| d.text.as_str()), Some("local draft"));
+    assert!(a.draft("ses_scrape").is_none(), "nor its draft");
 
     // And scraping still has its own when we go back.
     switch_to(&mut a, "scraping");
-    assert_eq!(a.views.get("ses_scrape").map(|v| v.scroll_from_bottom), Some(300));
-    assert_eq!(a.drafts.get("ses_scrape").map(|d| d.text.as_str()), Some("remote draft"));
-    assert_eq!(a.tabs, vec!["ses_scrape".to_string()], "scraping's own tab list");
+    assert_eq!(a.view_of("ses_scrape").map(|v| v.scroll_from_bottom), Some(300));
+    assert_eq!(a.draft("ses_scrape").map(|d| d.text.as_str()), Some("remote draft"));
+    assert_eq!(a.tab_ids(), vec!["ses_scrape".to_string()], "scraping's own tab list");
 }
 
 #[test]
 fn a_restored_tab_that_no_longer_exists_on_the_server_is_dropped() {
     let (mut a, _) = switcher();
     // A tab and a draft for a session id that belongs to this machine only.
-    a.tabs = vec!["ses_test".into()];
-    a.route = Route::Session("ses_test".into());
-    a.views.entry("ses_test".into()).or_default().scroll_from_bottom = 12;
+    a.set_tabs(&["ses_test"]);
+    a.route = a.session_route("ses_test");
+    a.view_mut_of("ses_test").scroll_from_bottom = 12;
 
     switch_to(&mut a, "scraping");
     // The workspace comes back when we return...
     switch_to(&mut a, "laptop");
-    assert_eq!(a.tabs, vec!["ses_test".to_string()], "restored before the list arrives");
+    assert_eq!(a.tab_ids(), vec!["ses_test".to_string()], "restored before the list arrives");
 
     // ...but the server has since dropped that chat, so the restored tab must not stay routable.
     a.fleet.restore_open = Some("ses_test".to_string());
+    // The returned tab is laptop's again, and its `adopt_switched_sessions` prunes to *laptop's*
+    // store; the list therefore has to describe laptop, not scraping.
+    a.store = crate::store::Store::new("/work/proj");
     a.adopt_switched_sessions(vec![SessionInfo {
         id: "ses_other".into(),
         title: Some("Still here".into()),
@@ -2029,15 +2041,15 @@ fn a_restored_tab_that_no_longer_exists_on_the_server_is_dropped() {
         ..Default::default()
     }]);
     assert!(a.tabs.is_empty(), "a tab the server no longer has is dropped: {:?}", a.tabs);
-    assert!(!a.views.contains_key("ses_test"), "and so is its view state");
+    assert!(a.view_of("ses_test").is_none(), "and so is its view state");
     assert_eq!(a.route, Route::Home, "nothing routes to the vanished id");
 }
 
 #[test]
 fn the_open_chat_is_only_entered_once_the_server_confirms_it() {
     let (mut a, _) = switcher();
-    a.tabs = vec!["ses_test".into()];
-    a.route = Route::Session("ses_test".into());
+    a.set_tabs(&["ses_test"]);
+    a.route = a.session_route("ses_test");
 
     switch_to(&mut a, "scraping");
     switch_to(&mut a, "laptop");
@@ -2052,7 +2064,7 @@ fn the_open_chat_is_only_entered_once_the_server_confirms_it() {
         time: SessionTime { updated: 5, ..Default::default() },
         ..Default::default()
     }]);
-    assert_eq!(a.route, Route::Session("ses_test".into()), "the remembered chat reopens");
+    assert_eq!(a.route, a.session_route("ses_test"), "the remembered chat reopens");
     assert!(a.fleet.restore_open.is_none(), "and the request is consumed once");
 }
 
@@ -2063,7 +2075,7 @@ fn an_empty_workspace_is_not_remembered() {
     a.route = Route::Home;
     switch_to(&mut a, "scraping");
     assert!(
-        !a.fleet.workspaces.contains_key("laptop"),
+        !a.fleet.workspaces.contains_key(&Host::local("laptop").key()),
         "a machine visited and left untouched keeps no blank entry: {:?}",
         a.fleet.workspaces.keys().collect::<Vec<_>>()
     );
@@ -2072,7 +2084,7 @@ fn an_empty_workspace_is_not_remembered() {
 #[test]
 fn a_draft_typed_but_never_sent_survives_a_switch() {
     let (mut a, _) = switcher();
-    a.route = Route::Session("ses_test".into());
+    a.route = a.session_route("ses_test");
     a.editor.insert("typed but not sent");
     // `navigate` is what normally moves the editor into `drafts`; a switch has to save it too.
     switch_to(&mut a, "scraping");
@@ -2083,7 +2095,7 @@ fn a_draft_typed_but_never_sent_survives_a_switch() {
         time: SessionTime { updated: 5, ..Default::default() },
         ..Default::default()
     }]);
-    assert_eq!(a.route, Route::Session("ses_test".into()), "the chat reopens");
+    assert_eq!(a.route, a.session_route("ses_test"), "the chat reopens");
     assert_eq!(a.editor.info().text, "typed but not sent", "the prompt is back in the editor");
 }
 
@@ -2102,13 +2114,13 @@ fn fleet_jump_opens_the_nth_active_chat_across_machines() {
     let local_chats = groups[0].chats.iter().filter(|c| c.machine.is_none()).count();
     assert_eq!(local_chats, 1, "the fixture's local chat");
     a.run_command("fleet.jump.1", None);
-    assert_eq!(a.route, Route::Session("ses_test".into()), "chat 1 is the local one");
+    assert_eq!(a.route, a.session_route("ses_test"), "chat 1 is the local one");
 
     // Chat 2 is the first remote one: jumping there switches to its machine.
     assert!(a.run_command("fleet.jump.2", None));
     assert_eq!(a.fleet.env.as_deref(), Some("scraping"), "chat 2 lives on scraping");
     assert_eq!(a.client.base(), "http://scraping:4096");
-    assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_r1"), "and the chat is entered once its list arrives");
+    assert_eq!(a.route, Route::Session(Host::new(Some("dev_b".into()), "scraping"), "ses_r1".into()), "and the chat is open on its machine");
 }
 
 #[test]
@@ -2202,8 +2214,8 @@ fn three_local_chats() -> App {
             ..Default::default()
         });
     }
-    a.tabs = vec!["ses_c".into(), "ses_b".into(), "ses_a".into()];
-    a.route = Route::Session("ses_a".into());
+    a.set_tabs(&["ses_c", "ses_b", "ses_a"]);
+    a.route = a.session_route("ses_a");
     a
 }
 
@@ -2222,7 +2234,7 @@ fn ctrl_tab_walks_the_rail_chats_in_order_and_wraps() {
     // Driven through `on_key`, so the binding itself is what moves, not just `fleet_cycle`.
     for expected in ["ses_b", "ses_c", "ses_a"] {
         a.on_key(ctrl_tab());
-        assert_eq!(a.route, Route::Session(expected.into()), "past the last chat comes the first");
+        assert_eq!(a.route, a.session_route(expected), "past the last chat comes the first");
     }
 }
 
@@ -2230,20 +2242,20 @@ fn ctrl_tab_walks_the_rail_chats_in_order_and_wraps() {
 fn ctrl_shift_tab_from_the_first_chat_wraps_to_the_last() {
     let mut a = three_local_chats();
     a.on_key(ctrl_shift_tab());
-    assert_eq!(a.route, Route::Session("ses_c".into()), "behind the first chat is the last");
+    assert_eq!(a.route, a.session_route("ses_c"), "behind the first chat is the last");
     a.on_key(ctrl_shift_tab());
-    assert_eq!(a.route, Route::Session("ses_b".into()), "and backwards from there");
+    assert_eq!(a.route, a.session_route("ses_b"), "and backwards from there");
 }
 
 #[test]
 fn ctrl_tab_reaches_a_remote_chat_and_switches_to_its_machine() {
     let (mut a, requested) = switcher();
     // The rail: the local chat first, then scraping's, then build box's.
-    a.route = Route::Session("ses_test".into());
+    a.route = a.session_route("ses_test");
     a.on_key(ctrl_tab());
     assert_eq!(requested.lock().unwrap().as_slice(), &["dev_b".to_string()][..], "the remote chat went through the switch hook");
     assert_eq!(a.client.base(), "http://scraping:4096");
-    assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_r1"), "and is entered once its list arrives");
+    assert_eq!(a.route, Route::Session(Host::new(Some("dev_b".into()), "scraping"), "ses_r1".into()), "and is open on its machine");
 }
 
 #[test]
@@ -2251,10 +2263,10 @@ fn ctrl_tab_to_a_remote_chat_with_no_switch_path_toasts_and_stays() {
     // `seeded` has no switch hook, so the machine cannot be entered from here.
     let mut a = seeded();
     assert!(a.opts.switch_env.is_none());
-    a.route = Route::Session("ses_test".into());
+    a.route = a.session_route("ses_test");
     let before = a.client.base().to_string();
     a.on_key(ctrl_tab());
-    assert_eq!(a.route, Route::Session("ses_test".into()), "the local chat stays open");
+    assert_eq!(a.route, a.session_route("ses_test"), "the local chat stays open");
     assert_eq!(a.client.base(), before, "the client did not move");
     assert_eq!(a.fleet.env, None, "and no environment was claimed");
     let toast = a.toast.clone().expect("the failure is named");
@@ -2271,12 +2283,12 @@ fn ctrl_tab_with_a_single_chat_stays_on_it() {
         time: SessionTime { updated: 10, idle: Some(10), busy: Some(11), ..Default::default() },
         ..Default::default()
     });
-    a.route = Route::Session("ses_only".into());
+    a.route = a.session_route("ses_only");
     a.on_key(ctrl_tab());
-    assert_eq!(a.route, Route::Session("ses_only".into()), "one chat is its own next");
+    assert_eq!(a.route, a.session_route("ses_only"), "one chat is its own next");
     assert!(a.toast.is_none(), "and that is not an error");
     a.on_key(ctrl_shift_tab());
-    assert_eq!(a.route, Route::Session("ses_only".into()));
+    assert_eq!(a.route, a.session_route("ses_only"));
     assert!(a.toast.is_none());
 }
 
@@ -2290,6 +2302,9 @@ fn ctrl_tab_with_no_active_chats_says_so() {
         s.time = SessionTime { updated: 10, idle: Some(10), viewed: Some(10), ..Default::default() };
         a.store.remember(s);
     }
+    // Nothing is open: the chat you are *in* keeps its row (M6), so an empty rail is a rail with no
+    // focused chat.
+    a.route = Route::Home;
     a.on_key(ctrl_tab());
     let toast = a.toast.clone().expect("an empty rail is named");
     assert!(toast.message.contains("No active chats"), "{:?}", toast.message);
@@ -2433,7 +2448,7 @@ fn clicking_a_remote_rail_chat_switches_to_its_machine_and_opens_it() {
     assert_eq!(a.fleet.env.as_deref(), Some("scraping"), "the rail now names the machine clicked");
     assert_eq!(a.fleet.env_id.as_deref(), Some("dev_b"));
     assert_eq!(requested.lock().unwrap().as_slice(), &["dev_b".to_string()][..], "asked its own machine to switch, once");
-    assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_r1"), "the clicked chat is the one entered once its list arrives");
+    assert_eq!(a.route, Route::Session(Host::new(Some("dev_b".into()), "scraping"), "ses_r1".into()), "the clicked chat is open on its machine");
     assert!(a.dialogs.is_empty(), "switching is not the read-only fallback");
     assert!(a.toast.is_none(), "and nothing failed");
     assert_ne!(click_effects(&a), before, "the click is what changed all of it");
@@ -2450,9 +2465,15 @@ fn clicking_a_remote_rail_chat_never_routes_to_the_foreign_session_id() {
 
     click_rail(&mut a, y);
 
-    assert!(!matches!(&a.route, Route::Session(id) if id == "ses_r2" || id == "ses_r1"), "never the remote id: {:?}", a.route);
-    assert!(a.store.session("ses_r2").is_none(), "and no session was fabricated for it");
-    assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_r2"), "the switch carries the chat instead");
+    // The chat is open, but only **as that machine's**: the route carries `build box`, and the
+    // focused store is build box's, so nothing was read out of the machine we left.
+    match &a.route {
+        Route::Session(host, id) => {
+            assert_eq!(id, "ses_r2", "the chat that owns the row");
+            assert_eq!(host.id.as_deref(), Some("dev_c"), "addressed on the machine that owns it");
+        }
+        other => panic!("expected the chat open on build box, got {other:?}"),
+    }
     assert_eq!(a.fleet.env_id.as_deref(), Some("dev_c"), "on the machine that owns it");
 }
 
@@ -2482,7 +2503,7 @@ fn clicking_a_local_rail_chat_still_opens_it() {
 
     click_rail(&mut a, y);
 
-    assert_eq!(a.route, Route::Session("ses_test".into()), "a local row behaves exactly as before");
+    assert_eq!(a.route, a.session_route("ses_test"), "a local row behaves exactly as before");
     assert_eq!(a.fleet.env_id, None, "and stays in the environment it was in");
     assert!(requested.lock().unwrap().is_empty(), "no environment switch for one of our own chats");
     assert!(a.toast.is_none());
@@ -2659,8 +2680,8 @@ fn a_click_on_a_rail_row_names_the_chat_drawn_on_it() {
 
     // And the click itself, on each chat in turn, with the headings above them: the target
     // registered on the drawn row names that row's chat, and clicking it acts on that chat. A local
-    // row keeps its old dispatch (`Route::Session`); a remote one goes through `fleet_switch`, which
-    // resets the cursor for the new server's list, so its proof is the chat it asks to enter.
+    // row opens on this machine; a remote one opens on *its* machine (M4), so its proof is the
+    // route's chat and the host it is addressed on.
     for (title, local) in [("Fix parser bug", Some("ses_test")), ("Index the crawl", None), ("Ship the release", None)] {
         let mut a = seeded();
         let requested: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2681,8 +2702,12 @@ fn a_click_on_a_rail_row_names_the_chat_drawn_on_it() {
         click_rail(&mut a, y);
 
         match local {
-            Some(id) => assert_eq!(a.route, Route::Session(id.into()), "{title} opened the old way"),
-            None => assert_eq!(a.fleet.restore_open.as_deref(), Some(expected.as_str()), "{title} is the chat entered on its machine"),
+            Some(id) => assert_eq!(a.route, a.session_route(id), "{title} opened the old way"),
+            None => assert!(
+                matches!(&a.route, Route::Session(host, id) if id == &expected && !host.is_local()),
+                "{title} opened on its own machine, got {:?}",
+                a.route
+            ),
         }
     }
 }
@@ -3324,10 +3349,14 @@ async fn opening_a_local_chat_through_navigate_removes_it_on_the_next_poll() {
     poll(&mut a, &mut rx).await;
     assert_eq!(rail_ids(&a, 0), vec!["ses_test"], "held after the turn ended, unread");
 
-    a.navigate(Route::Session("ses_test".into()));
+    a.navigate(a.session_route("ses_test"));
     assert!(a.fleet.rail_memory.is_empty(), "opening it releases it: {:?}", a.fleet.rail_memory);
     poll(&mut a, &mut rx).await;
-    assert!(rail_ids(&a, 0).is_empty(), "the poll after has no row for it: {:?}", rail_ids(&a, 0));
+    // M6: memory released it, but the chat you are *in* keeps its row — the complaint this phase
+    // fixes is exactly that it used to vanish. Leaving it drops the row.
+    assert_eq!(rail_ids(&a, 0), vec!["ses_test"], "the focused chat keeps its row after the poll");
+    a.route = Route::Home;
+    assert!(rail_ids(&a, 0).is_empty(), "and leaves when you leave it: {:?}", rail_ids(&a, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

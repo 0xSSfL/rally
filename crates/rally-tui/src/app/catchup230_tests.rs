@@ -276,7 +276,7 @@ fn transcript(a: &mut App, current: &str, messages: Vec<Value>) {
     a.store.loaded.insert(format!("session:{current}"));
     a.store.loaded.insert(format!("session.message:{current}"));
     a.store.loaded.insert(format!("session.pending:{current}"));
-    a.route = Route::Session(current.into());
+    a.route = a.session_route(current);
 }
 
 /// Texts of the linked runs on screen, with their targets.

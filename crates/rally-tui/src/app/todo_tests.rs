@@ -57,7 +57,7 @@ fn with_messages(a: &mut App, messages: Vec<Value>) -> String {
     a.store.messages.insert(id.clone(), serde_json::from_value(Value::Array(all)).unwrap());
     a.store.loaded.insert(format!("session.message:{id}"));
     a.store.loaded.insert(format!("session.pending:{id}"));
-    a.route = Route::Session(id.clone());
+    a.route = a.session_route(id.clone());
     id
 }
 

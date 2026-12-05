@@ -720,7 +720,7 @@ impl App {
             Action::OpenSession => {
                 let sid = self.factory.selected_child_id().expect("action_disabled checked the selection").to_string();
                 self.close_factory();
-                self.navigate(crate::Route::Session(sid));
+                self.navigate(self.session_route(sid));
             }
             Action::OpenWorktree => {
                 let dir = task.directory.clone();

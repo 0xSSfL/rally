@@ -19,7 +19,7 @@ pub mod ui;
 pub mod util;
 
 pub use app::update::{UpdateCheck, UpdateNotice, UpdaterHooks};
-pub use app::{App, AppMsg, EndpointHook, Route, ServiceHooks, TuiOptions};
+pub use app::{App, AppMsg, EndpointHook, Host, Route, ServiceHooks, SpawnStream, TuiOptions};
 pub use app::fleet::{FleetSnapshot, FleetSource, FleetWatchSource, PendingPermission, RemoteFactoryMachine, RemoteFactoryRow, RemoteFactorySnapshot, RemoteFactoryStatus, RemoteMachine, RemoteSession, SwitchHook, TurnHook, WatchHandle, parse_fleet_machine};
 pub use api::types::ModelRef;
 pub use app::local_models::LocalModels;
@@ -267,12 +267,23 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<i32> {
     let mut term = Terminal::new(backend)?;
     term.clear()?;
 
-    // Event stream.
-    let client = app.client.clone();
+    // Event stream. One per machine: `App::ensure_stream` asks `spawn_stream` for any host it
+    // focuses and has no stream for yet, and each stream tags its events with the host it serves so
+    // the app can route them to that machine's store alone.
+    //
+    // The sender lives here rather than in `App`, which is why the app is handed this hook instead of
+    // opening streams itself. The machine the TUI started on is started with the managed-service
+    // reconnect hook; a machine reached later over the relay reconnects through the relay alone.
     let sse_tx = tx.clone();
     let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel();
+    let spawn_tx = stx.clone();
+    app.opts.spawn_stream = Some(app::SpawnStream::new(move |host: app::Host, client: api::Client| {
+        tokio::spawn(api::sse::run(client, host.key(), spawn_tx.clone(), api::sse::Retry::tui(None)));
+    }));
+    let local_client = app.client.clone();
     let retry = api::sse::Retry::tui(app.opts.service.as_ref().map(|s| s.reconnect.clone()));
-    tokio::spawn(api::sse::run(client, stx, retry));
+    tokio::spawn(api::sse::run(local_client, app.host.key(), stx.clone(), retry));
+    app.streams.insert(app.host.key());
     tokio::spawn(async move {
         while let Some(m) = srx.recv().await {
             if sse_tx.send(AppMsg::Sse(m)).is_err() {

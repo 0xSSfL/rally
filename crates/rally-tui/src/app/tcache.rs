@@ -313,7 +313,7 @@ impl App {
         Env {
             models: self.models_ref(),
             colors: self.agent_colors(),
-            expanded: self.views.get(sid).map(|v| &v.expanded).unwrap_or(&NO_EXPANDED),
+            expanded: self.view_of(sid).map(|v| &v.expanded).unwrap_or(&NO_EXPANDED),
             permission_tool: self.permission_tool(sid),
             pending_inputs: self.pending_inputs(sid),
             shells: self.shell_ids(),
@@ -416,7 +416,7 @@ impl App {
                 let w = self.tcache.width;
                 self.transcript_sync(&sid, w);
             }
-            self.transcript_lines = self.tcache.len() + self.views.get(&sid).map(|v| v.nav_slack).unwrap_or(0);
+            self.transcript_lines = self.tcache.len() + self.view_of(&sid).map(|v| v.nav_slack).unwrap_or(0);
         }
     }
 
@@ -464,7 +464,7 @@ impl App {
         }
         let width = self.tcache.width;
         let h = self.transcript_rect.height as usize;
-        let mut need = self.views.get(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0) + 2 * h.max(1);
+        let mut need = self.view_of(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0) + 2 * h.max(1);
         loop {
             if self.tcache.is_complete() {
                 return None;
@@ -638,7 +638,7 @@ impl TranscriptCache {
         }
 
         let view = DepView {
-            expanded: app.views.get(sid).map(|v| &v.expanded).unwrap_or(&NO_EXPANDED),
+            expanded: app.view_of(sid).map(|v| &v.expanded).unwrap_or(&NO_EXPANDED),
             permission_tool: app.permission_tool(sid),
             pending_inputs: app.pending_inputs(sid),
             shells: app.shell_ids(),

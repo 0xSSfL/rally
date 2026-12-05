@@ -773,7 +773,7 @@ async fn switches_rename_and_delete_accounts() {
     drive_until(&mut a, &mut rx, 2000, |_| requests(&state).len() == 1).await;
     assert_eq!(requests(&state), [("POST".to_string(), "/api/credential/cred_work/activate".to_string())]);
     assert_eq!(state.lock().unwrap().log.last().unwrap().query, "", "credential routes are not location scoped");
-    a.on_event(event("credential.switched", json!({ "integrationID": "openai", "credentialID": "cred_work" })));
+    a.on_event(crate::api::HostKey::local(), event("credential.switched", json!({ "integrationID": "openai", "credentialID": "cred_work" })));
     drive_until(&mut a, &mut rx, 2000, |_| state.lock().unwrap().reads.contains_key("provider")).await;
     let lines = render(&mut a, 100, 30);
     assert!(row(&lines, "Work").contains('●') && !row(&lines, "Personal").contains('●'), "{}", lines.join("\n"));
@@ -791,7 +791,7 @@ async fn switches_rename_and_delete_accounts() {
     a.on_key(Stroke::key("return"));
     drive_until(&mut a, &mut rx, 2000, |a| matches!(a.dialogs.last().map(|d| &d.body), Some(crate::ui::dialog::Body::Select(_)))).await;
     assert_eq!(state.lock().unwrap().log.iter().find(|r| r.method == "PATCH").unwrap().body, json!({ "label": "Work Account" }));
-    a.on_event(event("credential.updated", json!({})));
+    a.on_event(crate::api::HostKey::local(), event("credential.updated", json!({})));
     drive_until(&mut a, &mut rx, 2000, |a| titles(a).iter().any(|t| t == "Work Account")).await;
 
     // Delete needs a second press and keeps the manager while an account remains; renaming during the
@@ -814,7 +814,7 @@ async fn switches_rename_and_delete_accounts() {
     assert!(!requests(&state).iter().any(|r| r.0 == "DELETE"));
     a.on_key(Stroke::ctrl("d"));
     drive_until(&mut a, &mut rx, 2000, |_| requests(&state).iter().any(|r| r.0 == "DELETE")).await;
-    a.on_event(event("credential.updated", json!({})));
+    a.on_event(crate::api::HostKey::local(), event("credential.updated", json!({})));
     // Under load the list can reload once more after the entry is gone, so also wait for the selection to settle.
     drive_until(&mut a, &mut rx, 5000, |a| {
         !titles(a).iter().any(|t| t.starts_with("Work"))

@@ -1,7 +1,7 @@
 //! Composer drawer above the prompt: Subagents / Shell / Terminals tabs
 //! (`src/routes/session/composer/*`).
 
-use super::{App, Route, Toast};
+use super::{App, Toast};
 use crate::keymap::{Match, Stroke};
 use crate::theme::Theme;
 use crate::ui::text::*;
@@ -181,7 +181,7 @@ impl App {
         if let Some(p) = self.session().and_then(|s| s.parent_id.clone())
             && self.active_form().is_none()
         {
-            self.navigate(Route::Session(p));
+            self.navigate(self.session_route(p));
         }
     }
 
@@ -245,7 +245,7 @@ impl App {
                 "subagents" => {
                     if let Some(e) = self.subagent_entries().get(st.selected).cloned() {
                         self.composer = None;
-                        self.navigate(Route::Session(e.id));
+                        self.navigate(self.session_route(e.id));
                     }
                 }
                 "shell" => {

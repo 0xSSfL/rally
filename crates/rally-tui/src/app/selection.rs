@@ -358,7 +358,7 @@ mod tests {
             "animations": false,
         }));
         let sid = long_session(&mut a, 20);
-        a.tabs = vec![sid];
+        a.set_tabs(&[&sid]);
         let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
         a.transcript_complete();

@@ -52,7 +52,7 @@ fn family(a: &mut App) -> String {
 fn a_subagent_session_shows_its_permission_prompt_instead_of_the_composer() {
     let mut a = app();
     family(&mut a);
-    a.route = Route::Session(CHILD.into());
+    a.route = a.session_route(CHILD);
     // Without a request the subagent session shows its Subagents composer.
     assert!(a.composer_open());
     let lines = render(&mut a, 100, 50);
@@ -69,7 +69,7 @@ fn a_subagent_session_shows_its_permission_prompt_instead_of_the_composer() {
     // Keys reach the prompt, not the composer: right moves to "Always allow" and escape does not leave the session.
     a.on_key(Stroke::key("right"));
     assert_eq!(a.permission_ui.as_ref().map(|u| u.id.as_str()), Some("per_child"));
-    assert_eq!(a.route, Route::Session(CHILD.into()));
+    assert_eq!(a.route, a.session_route(CHILD));
 
     // Answered: the composer is back.
     a.store.permissions.remove(CHILD);
@@ -85,7 +85,7 @@ fn a_subagent_session_only_lists_its_own_requests() {
     let root = family(&mut a);
     ask(&mut a, SIBLING, "per_sibling", "rm -rf sibling");
     ask(&mut a, &root, "per_root", "rm -rf root");
-    a.route = Route::Session(CHILD.into());
+    a.route = a.session_route(CHILD);
     assert!(a.active_permission().is_none());
     assert!(a.composer_open());
     let lines = render(&mut a, 100, 50);
@@ -93,13 +93,13 @@ fn a_subagent_session_only_lists_its_own_requests() {
     assert!(has(&lines, "Subagents  Shell"), "{}", joined(&lines));
 
     // The root still gathers its descendants' requests, its own first.
-    a.route = Route::Session(root.clone());
+    a.route = a.session_route(root.clone());
     assert_eq!(a.active_permission().map(|p| p.id), Some("per_root".into()));
     a.store.permissions.remove(&root);
     assert_eq!(a.active_permission().map(|p| p.id), Some("per_sibling".into()));
 
     // Auto-accept prompts nothing anywhere.
-    a.route = Route::Session(SIBLING.into());
+    a.route = a.session_route(SIBLING);
     assert_eq!(a.active_permission().map(|p| p.id), Some("per_sibling".into()));
     a.autoaccept = true;
     assert!(a.active_permission().is_none());
@@ -132,7 +132,7 @@ fn an_open_composer_gives_way_to_an_arriving_permission_prompt() {
     assert!(a.composer_open());
     let lines = render(&mut a, 100, 50);
     assert!(has(&lines, "Subagents  Shell"), "{}", joined(&lines));
-    assert_eq!(a.route, Route::Session(root));
+    assert_eq!(a.route, a.session_route(root));
 }
 
 // permission.tsx `source`: the prompt reads the command from the input of the tool call that asked, as the server's
@@ -141,7 +141,7 @@ fn an_open_composer_gives_way_to_an_arriving_permission_prompt() {
 fn a_shell_ask_shows_the_command_of_its_source_call() {
     let mut a = app();
     family(&mut a);
-    a.route = Route::Session(CHILD.into());
+    a.route = a.session_route(CHILD);
     let msgs: Vec<Message> = serde_json::from_value(json!([
         {"id": "msg_child_user", "type": "user", "text": "run the build", "time": {"created": 1000}},
         {"id": "msg_child_tools", "type": "assistant", "agent": "general", "time": {"created": 2000},

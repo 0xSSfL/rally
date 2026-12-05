@@ -22,7 +22,7 @@ fn check(app: &mut App, sid: &str, width: usize, what: &str) {
 }
 
 fn e(app: &mut App, kind: &str, data: serde_json::Value) {
-    app.on_event(ev(kind, data));
+    app.on_event(crate::api::HostKey::local(), ev(kind, data));
 }
 
 /// Toggle expandable rows (groups, tools, errors), checking after each.
@@ -38,7 +38,7 @@ fn toggle_all(app: &mut App, sid: &str, width: usize, what: &str) {
         .collect();
     keys.dedup();
     for k in keys.iter().rev().take(6) {
-        let v = app.view(sid);
+        let v = app.view_mut_of(sid);
         let cur = v.expanded.get(k).copied().unwrap_or(false);
         v.expanded.insert(k.clone(), !cur);
         check(app, sid, width, &format!("{what}: toggle {k}"));
@@ -57,7 +57,7 @@ fn incremental_render_matches_reference() {
     start_stream(&mut a, s);
     check(&mut a, s, w, "stream started");
     for k in 0..12 {
-        a.on_event(delta(s, k));
+        a.on_event(crate::api::HostKey::local(), delta(s, k));
         check(&mut a, s, w, &format!("delta {k}"));
     }
     let live = |extra: serde_json::Value| {
@@ -222,11 +222,11 @@ fn delta_renders_one_row() {
     let sid = long_session(&mut a, 1500);
     a.tcache.budget = Some(std::time::Duration::ZERO);
     start_stream(&mut a, &sid);
-    a.on_event(delta(&sid, 0));
+    a.on_event(crate::api::HostKey::local(), delta(&sid, 0));
     a.transcript_sync_need(&sid, 100, Some(40));
     for k in 1..20 {
         let before = a.tcache.stats;
-        a.on_event(delta(&sid, k));
+        a.on_event(crate::api::HostKey::local(), delta(&sid, k));
         a.transcript_sync_need(&sid, 100, Some(40));
         let after = a.tcache.stats;
         assert_eq!(after.full, before.full, "no full rebuild");
@@ -289,7 +289,7 @@ fn lazy_frame_is_pixel_identical() {
     term.draw(|f| a.draw(f)).unwrap();
     assert_eq!(&lazy, term.backend().buffer());
     // Scrolled up: the same frame from a complete cache and from a fresh lazy one.
-    a.view(&sid).scroll_from_bottom = 57;
+    a.view_mut_of(&sid).scroll_from_bottom = 57;
     term.draw(|f| a.draw(f)).unwrap();
     let complete = term.backend().buffer().clone();
     a.tcache = Default::default();
@@ -318,20 +318,20 @@ fn navigation_without_the_full_render_matches_the_complete_one() {
     let messages: Vec<String> = app.store.messages(&sid).iter().map(|m| m.id.clone()).collect();
     let reset = |app: &mut App, from_bottom: usize, slack: usize, complete: bool, term: &mut Terminal<TestBackend>| {
         app.tcache = TranscriptCache { budget: Some(std::time::Duration::ZERO), ..Default::default() };
-        let v = app.view(&sid);
+        let v = app.view_mut_of(&sid);
         v.scroll_from_bottom = 0;
         v.nav_slack = 0;
         term.draw(|f| app.draw(f)).unwrap();
         if complete {
             app.transcript_complete();
         }
-        let v = app.view(&sid);
+        let v = app.view_mut_of(&sid);
         v.scroll_from_bottom = from_bottom;
         v.nav_slack = slack;
         term.draw(|f| app.draw(f)).unwrap();
     };
     let mut partial = 0;
-    let state = |app: &App| app.views.get(&sid).map(|v| (v.scroll_from_bottom, v.nav_slack)).unwrap();
+    let state = |app: &App| app.view_of(&sid).map(|v| (v.scroll_from_bottom, v.nav_slack)).unwrap();
     for from_bottom in (0..total).step_by(13).chain([total - 23, total - 24]) {
         for slack in [0, 5].into_iter().filter(|s| *s == 0 || from_bottom < 60) {
             for id in ids {

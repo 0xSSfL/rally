@@ -95,7 +95,7 @@ impl App {
 
     /// The viewed session's folder, when the server reported it missing.
     pub fn location_missing(&self) -> Option<String> {
-        let Route::Session(_) = &self.route else { return None };
+        let Route::Session(..) = &self.route else { return None };
         let dir = self.session().map(|s| s.location.directory.clone())?;
         (self.location.missing.as_deref() == Some(dir.as_str())).then_some(dir)
     }

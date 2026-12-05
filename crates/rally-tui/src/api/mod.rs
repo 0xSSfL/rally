@@ -38,6 +38,71 @@ pub struct Endpoint {
     pub password: Option<String>,
 }
 
+/// Which machine a thing belongs to (`plan/control-plane/multi-env-tabs.md`).
+///
+/// A session id names a session on **one** server; the same shape of id can exist on another, so
+/// an id alone cannot say where it is to be read from. `Host` is that missing half: it travels with
+/// a route, a store and an event stream, and it — never the id — decides which server a read is
+/// sent to. `id: None` is the machine this TUI was started against (the local service, or the one
+/// `--server` named); `id: Some(_)` is a fleet device reached through the relay.
+///
+/// `name` is for people ("work", "scraping"), the `id` is for addressing. An empty `id` and `None`
+/// are the same thing on purpose — the fleet already uses the empty string for "this machine" — so
+/// [`Host::new`] folds one into the other and two spellings of "here" cannot become two hosts.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Host {
+    pub id: Option<String>,
+    pub name: String,
+}
+
+impl Host {
+    /// The machine this TUI started on: the local service, named what the rail names it.
+    pub fn local(name: impl Into<String>) -> Host {
+        Host { id: None, name: name.into() }
+    }
+
+    /// A fleet machine. An empty `id` means "here", exactly as it does in the fleet snapshot.
+    pub fn new(id: Option<String>, name: impl Into<String>) -> Host {
+        Host { id: id.filter(|id| !id.is_empty()), name: name.into() }
+    }
+
+    /// Is this the machine the TUI is running against, rather than a peer on the relay?
+    pub fn is_local(&self) -> bool {
+        self.id.is_none()
+    }
+
+    /// The key a [`std::collections::HashMap`] of hosts is addressed by. Two `Host`s that differ
+    /// only in `name` are one machine — the id is what addresses it, the name is what shows.
+    pub fn key(&self) -> HostKey {
+        HostKey(self.id.clone())
+    }
+}
+
+impl std::fmt::Display for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+/// A [`Host`] reduced to what addresses it: the fleet id, or `None` for this machine. Maps are keyed
+/// by this rather than by `Host` so a machine that reports a new name keeps one entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HostKey(pub Option<String>);
+
+impl HostKey {
+    pub fn of(host: &Host) -> HostKey {
+        host.key()
+    }
+
+    pub fn local() -> HostKey {
+        HostKey(None)
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
 /// The swappable part of a [`Client`]. Every clone shares it, so a managed-service reconnect
 /// (`context/client.tsx`: `api = next.api; url = next.url`, new persistent PTY client) moves
 /// all of them, the terminal websocket included, to the new endpoint at once.

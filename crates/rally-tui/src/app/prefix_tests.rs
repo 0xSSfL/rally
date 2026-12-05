@@ -358,7 +358,7 @@ fn help_scrolls_through_every_binding() {
 fn the_count_guard_matches_the_table() {
     // `keymap::tests::matching` asserts the same number; this keeps the failure message local.
     // 247 upstream definitions (including `speed.cycle` / `speed.list`) plus `fleet.focus`,
-    // `fleet.refresh`, `fleet.next`, `fleet.previous`, `session.import`, `provider.add` and
-    // `copy.mode`. The nine `fleet.jump.N` are gone.
-    assert_eq!(defs::DEFINITIONS.len(), 254);
+    // `fleet.rail`, `fleet.refresh`, `fleet.next`, `fleet.previous`, `session.import`,
+    // `provider.add` and `copy.mode`. The nine `fleet.jump.N` are gone.
+    assert_eq!(defs::DEFINITIONS.len(), 255);
 }

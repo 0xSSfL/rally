@@ -22,7 +22,7 @@ fn leader_n_with_no_session_creates_and_shows_one() {
 
     let sid = a.session_id().expect("a session was created").to_string();
     assert!(a.store.session(&sid).is_some(), "the active session has a row");
-    assert_eq!(a.route, Route::Session(sid.clone()));
+    assert_eq!(a.route, a.session_route(sid.clone()));
     assert_eq!(a.store.sessions.len(), 1);
     assert!(a.pending_keys.is_empty(), "the leader sequence completed");
     assert!(a.editor.text.is_empty(), "no stray key was typed into the composer");
@@ -38,7 +38,7 @@ fn leader_t_with_no_session_creates_a_session_and_opens_the_terminal() {
 
     let sid = a.session_id().expect("a session was created").to_string();
     assert!(a.store.session(&sid).is_some());
-    assert_eq!(a.route, Route::Session(sid.clone()));
+    assert_eq!(a.route, a.session_route(sid.clone()));
     assert!(a.terminal_open, "the terminal pane was opened");
     assert!(a.editor.text.is_empty(), "the `t` did not leak into the composer");
     assert!(a.pending_keys.is_empty());

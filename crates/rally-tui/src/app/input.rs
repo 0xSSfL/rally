@@ -33,6 +33,7 @@ pub(super) const GLOBAL: &[&str] = &[
     "session.tab.close",
     "session.tab.reopen",
     "fleet.focus",
+    "fleet.rail",
     "fleet.refresh",
     "fleet.next",
     "fleet.previous",
@@ -349,16 +350,16 @@ impl App {
             // Narrow sidebar overlay.
             if (s.name == "escape" || (s.name == "c" && s.ctrl))
                 && let Some(sid) = self.session_id().map(|x| x.to_string())
-                && self.views.get(&sid).and_then(|v| v.sidebar_open) == Some(true)
+                && self.view_of(&sid).and_then(|v| v.sidebar_open) == Some(true)
                 && self.size.0 <= 120
             {
-                self.view(&sid).sidebar_open = Some(false);
+                self.view_mut_of(&sid).sidebar_open = Some(false);
                 return;
             }
         }
-        // The fleet rail owns the keyboard while it is focused (`<leader>f`): arrows move through
-        // the chats instead of the prompt history. Leader sequences still pass through so the
-        // binding that focuses it also unfocuses it.
+        // The fleet rail owns the keyboard while it is focused (`alt+r`): `j`/`k` move through the
+        // chats instead of the prompt history. The key that focuses it also unfocuses it, so it
+        // reaches `fleet_key` here and leaves; every other command keeps its own binding.
         if self.pending_keys.is_empty() && self.dialogs.is_empty() && self.fleet_key(&s) {
             return;
         }
@@ -597,16 +598,16 @@ impl App {
 
     pub fn scroll(&mut self, up: bool, amount: usize) {
         let Some(sid) = self.session_id().map(|s| s.to_string()) else { return };
-        let slack = self.views.get(&sid).map(|v| v.nav_slack).unwrap_or(0);
+        let slack = self.view_of(&sid).map(|v| v.nav_slack).unwrap_or(0);
         let max = self.transcript_lines.saturating_sub(self.transcript_rect.height as usize + slack);
-        let v = self.view(&sid);
+        let v = self.view_mut_of(&sid);
         v.nav_slack = 0;
         if up {
             v.scroll_from_bottom = (v.scroll_from_bottom.saturating_add(amount)).min(max);
         } else {
             v.scroll_from_bottom = v.scroll_from_bottom.saturating_sub(amount);
         }
-        let at_top = self.views.get(&sid).is_some_and(|v| v.scroll_from_bottom >= max);
+        let at_top = self.view_of(&sid).is_some_and(|v| v.scroll_from_bottom >= max);
         if up && at_top {
             self.fetch_older(&sid);
         }
@@ -618,9 +619,9 @@ impl App {
     /// to the next tick in the same direction.
     pub fn wheel_scroll(&mut self, up: bool) {
         let Some(sid) = self.session_id().map(|s| s.to_string()) else { return };
-        let slack = self.views.get(&sid).map(|v| v.nav_slack).unwrap_or(0);
+        let slack = self.view_of(&sid).map(|v| v.nav_slack).unwrap_or(0);
         let max = self.transcript_lines.saturating_sub(self.transcript_rect.height as usize + slack);
-        let position = self.views.get(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
+        let position = self.view_of(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
         if (up && position >= max) || (!up && position == 0) {
             // At the edge: nothing to scroll (the top still asks for older messages).
             self.scroll(up, 0);
@@ -635,7 +636,7 @@ impl App {
         remainder += sign * speed;
         let step = remainder.trunc();
         self.scroll(up, step.abs() as usize);
-        let moved = self.views.get(&sid).map(|v| v.scroll_from_bottom.abs_diff(position)).unwrap_or(0);
+        let moved = self.view_of(&sid).map(|v| v.scroll_from_bottom.abs_diff(position)).unwrap_or(0);
         // An edge clamp keeps no remainder toward the edge it hit.
         self.wheel.remainder = if moved as f64 == step.abs() { remainder - step } else { 0.0 };
     }
@@ -645,11 +646,11 @@ impl App {
         self.transcript_complete();
         let Some(sid) = self.session_id().map(|s| s.to_string()) else { return };
         let h = self.transcript_rect.height as usize;
-        let slack_before = self.views.get(&sid).map(|v| v.nav_slack).unwrap_or(0);
+        let slack_before = self.view_of(&sid).map(|v| v.nav_slack).unwrap_or(0);
         let lines = self.transcript_lines.saturating_sub(slack_before);
         let slack = (top + h).saturating_sub(lines);
         let total = lines + slack;
-        let v = self.view(&sid);
+        let v = self.view_mut_of(&sid);
         v.nav_slack = slack;
         v.scroll_from_bottom = total.saturating_sub(h).saturating_sub(top);
         self.dirty = true;
@@ -658,7 +659,7 @@ impl App {
     pub(super) fn current_top(&self) -> usize {
         let Some(sid) = self.session_id() else { return 0 };
         let h = self.transcript_rect.height as usize;
-        let from_bottom = self.views.get(sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
+        let from_bottom = self.view_of(sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
         self.transcript_lines.saturating_sub(h).saturating_sub(from_bottom)
     }
 
@@ -668,7 +669,7 @@ impl App {
         let Some(sid) = self.session_id().map(|s| s.to_string()) else { return };
         let h = self.transcript_rect.height as usize;
         let slack = h.saturating_sub(d);
-        let v = self.view(&sid);
+        let v = self.view_mut_of(&sid);
         v.nav_slack = slack;
         v.scroll_from_bottom = d + slack - h;
         self.dirty = true;
@@ -681,7 +682,7 @@ impl App {
         // bottom first, rendering only as far up as it lies.
         if let Some(sid) = self.session_id().map(|s| s.to_string()) {
             let h = self.transcript_rect.height as usize;
-            let (from_bottom, slack) = self.views.get(&sid).map(|v| (v.scroll_from_bottom, v.nav_slack)).unwrap_or((0, 0));
+            let (from_bottom, slack) = self.view_of(&sid).map(|v| (v.scroll_from_bottom, v.nav_slack)).unwrap_or((0, 0));
             // Lines from the viewport's top line to the end.
             let top = (from_bottom + h).saturating_sub(slack);
             let found = self.find_mark_from_bottom(|marks| {
@@ -701,7 +702,7 @@ impl App {
                     return true;
                 }
                 Some(None) => {
-                    let v = self.view(&sid);
+                    let v = self.view_mut_of(&sid);
                     v.nav_slack = 0;
                     v.scroll_from_bottom = 0;
                     return false;
@@ -726,7 +727,7 @@ impl App {
             None => {
                 if id.ends_with("next") {
                     if let Some(sid) = self.session_id().map(|s| s.to_string()) {
-                        let v = self.view(&sid);
+                        let v = self.view_mut_of(&sid);
                         v.nav_slack = 0;
                         v.scroll_from_bottom = 0;
                     }
@@ -1306,7 +1307,7 @@ impl App {
         if let Some(s) = sid.clone()
             && !self.config.submit_keeps_scroll()
         {
-            self.view(&s).scroll_from_bottom = 0;
+            self.view_mut_of(&s).scroll_from_bottom = 0;
         }
         let variant = self.current_variant();
         let model_ref = model.map(|mut m| {
@@ -1462,7 +1463,7 @@ impl App {
             self.models.add_recent(&m.provider_id, &m.id);
         }
         if created {
-            self.navigate(Route::Session(sid_nav));
+            self.navigate(self.session_route(sid_nav));
         }
     }
 
@@ -1729,7 +1730,7 @@ impl App {
             "settings" => self.change_setting(v, 1),
             "session" | "navigate" => {
                 self.dialogs.clear();
-                self.navigate(Route::Session(v.to_string()));
+                self.navigate(self.session_route(v.to_string()));
             }
             "timeline" => {
                 self.jump_to_message(v);
@@ -1975,7 +1976,7 @@ impl App {
                 self.spawn(async move { c.session_delete(&id2).await }, move |app, r| match r {
                     Ok(_) => {
                         app.store.remove_session(&v);
-                        app.tabs.retain(|t| *t != v);
+                        app.tabs.retain(|t| t.id != v);
                         app.save_tabs();
                         app.session_list_removed(&v);
                     }
@@ -2575,7 +2576,7 @@ impl App {
         while !self.dialogs.is_empty() {
             self.close_dialog();
         }
-        self.navigate(Route::Session(id.to_string()));
+        self.navigate(self.session_route(id.to_string()));
     }
 
     pub fn on_click(&mut self, c: Click) {
@@ -2649,7 +2650,7 @@ impl App {
             return;
         };
         let toggle = |app: &mut App, key: String, default: bool| {
-            let v = app.view(&sid);
+            let v = app.view_mut_of(&sid);
             let cur = v.expanded.get(&key).copied().unwrap_or(default);
             v.expanded.insert(key, !cur);
         };
@@ -2676,13 +2677,13 @@ impl App {
                 d.data = json!(id);
                 self.open_dialog(d);
             }
-            Click::Navigate(id) => self.navigate(Route::Session(id)),
+            Click::Navigate(id) => self.navigate(self.session_route(id)),
             Click::Execute(message, tool) => self.open_execute(&message, &tool),
             Click::RevertClear => {
                 let c = self.client.clone();
                 self.call(async move { c.revert_clear(&sid).await }, |_, _| {});
             }
-            Click::JumpBottom => self.view(&sid).scroll_from_bottom = 0,
+            Click::JumpBottom => self.view_mut_of(&sid).scroll_from_bottom = 0,
             Click::QueuedDialog => {
                 self.run_command("session.queued_prompts", None);
             }

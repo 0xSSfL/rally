@@ -57,7 +57,7 @@ impl App {
     /// `pickerLocation`: the viewed session's folder, else the current location.
     fn session_picker_dir(&self) -> String {
         match &self.route {
-            Route::Session(id) => self.store.session(id).map(|s| s.location.directory.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| self.location_dir()),
+            Route::Session(_, id) => self.store.session(id).map(|s| s.location.directory.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| self.location_dir()),
             _ => self.location_dir(),
         }
     }

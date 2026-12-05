@@ -157,7 +157,7 @@ impl App {
                 }
             },
         );
-        self.navigate(Route::Session(id.clone()));
+        self.navigate(self.session_route(id.clone()));
         id
     }
 
@@ -359,7 +359,7 @@ impl App {
         if s.parent_id.is_some() {
             return false;
         }
-        if let Some(open) = self.views.get(&s.id).and_then(|v| v.sidebar_open) {
+        if let Some(open) = self.view_of(&s.id).and_then(|v| v.sidebar_open) {
             return open;
         }
         let rail = if self.rail_drawn() { self.rail_width() } else { 0 };
@@ -605,27 +605,29 @@ impl App {
             }
             "session.tab.reopen" => {
                 if let Some(t) = self.closed_tabs.pop() {
-                    self.navigate(Route::Session(t));
+                    // Back to the machine the tab lived on, not necessarily this one.
+                    self.navigate(Route::Session(t.host, t.id));
                 }
             }
             "session.tab.next" | "session.tab.previous" => {
                 if self.tabs.is_empty() {
                     return false;
                 }
+                let key = self.host.key();
                 let cur = sid.map(|s| self.store.root(&s));
-                let i = cur.and_then(|c| self.tabs.iter().position(|t| *t == c));
+                let i = cur.and_then(|c| self.tabs.iter().position(|t| t.id == c && t.host.key() == key));
                 let n = self.tabs.len() as isize;
                 let next = match i {
                     Some(i) => (((i as isize) + if id.ends_with("next") { 1 } else { -1 }) % n + n) % n,
                     None => 0,
                 };
                 let t = self.tabs[next as usize].clone();
-                self.navigate(Route::Session(t));
+                self.navigate(Route::Session(t.host, t.id));
             }
             _ if id.starts_with("session.tab.select.") => {
                 let n: usize = id.rsplit('.').next().and_then(|n| n.parse().ok()).unwrap_or(1);
                 match self.tabs.get(n - 1).cloned() {
-                    Some(t) => self.navigate(Route::Session(t)),
+                    Some(t) => self.navigate(Route::Session(t.host, t.id)),
                     None => return false,
                 }
             }
@@ -633,7 +635,7 @@ impl App {
                 let n: usize = id.rsplit('.').next().and_then(|n| n.parse().ok()).unwrap_or(1);
                 let slots: Vec<String> = self.pins.pinned.iter().filter(|p| self.store.sessions.get(*p).is_some_and(|s| s.parent_id.is_none())).take(9).cloned().collect();
                 match slots.get(n - 1).cloned() {
-                    Some(t) => self.navigate(Route::Session(t)),
+                    Some(t) => self.navigate(self.session_route(t)),
                     None => return false,
                 }
             }
@@ -642,6 +644,20 @@ impl App {
                 // narrow split where the left rail cannot be drawn. Only the rail itself is
                 // width-gated (`fleet_rail`); navigation is not.
                 self.open_env_picker();
+            }
+            "fleet.rail" => {
+                // The rail's keyboard mode: the cursor is the user's while it is on, so `j`/`k`
+                // move through every machine's chats and `enter` opens the one under it. Pressing
+                // it again (or `esc`) hands the keyboard back to the prompt.
+                if !self.fleet_enabled() {
+                    return false;
+                }
+                self.fleet.focus = !self.fleet.focus;
+                if self.fleet.focus {
+                    self.fleet.selected = 0;
+                    self.sync_fleet_selection();
+                }
+                self.dirty = true;
             }
             "fleet.refresh" => {
                 if !self.fleet_enabled() {
@@ -774,7 +790,7 @@ impl App {
             "session.queued_prompts" => self.open_queued(),
             "session.parent" => {
                 let Some(p) = self.session().and_then(|s| s.parent_id.clone()) else { return false };
-                self.navigate(Route::Session(p));
+                self.navigate(self.session_route(p));
             }
             "session.page.up" | "session.page.down" | "session.half.page.up" | "session.half.page.down" | "session.line.up" | "session.line.down" | "session.first" | "session.last" => {
                 if sid.is_none() {
@@ -881,7 +897,7 @@ impl App {
                 if !visible && self.active_panel().is_some() {
                     self.close_panel();
                 }
-                self.view(&s).sidebar_open = Some(!visible);
+                self.view_mut_of(&s).sidebar_open = Some(!visible);
                 self.config.set("session.sidebar", Some(json!(if visible { "hide" } else { "auto" })));
             }
             "session.aside" => {
@@ -1502,7 +1518,7 @@ impl App {
             };
             let id = info.id.clone();
             app.store.remember(info);
-            app.navigate(Route::Session(id));
+            app.navigate(app.session_route(id));
             if let Some(p) = prompt {
                 app.history.reset();
                 app.editor.set(&p);

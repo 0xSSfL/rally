@@ -115,7 +115,44 @@ pub struct TuiOptions {
     /// picker. Injected by the `rally` crate for the same reason as [`fleet::FleetSource`]: the
     /// catalog is built from core's config/credentials, which the TUI does not link.
     pub local_models: Option<local_models::LocalModels>,
+    /// Start the event stream for a machine the app has just focused (`plan/control-plane/multi-env-tabs.md`,
+    /// M3). Each machine gets its own long-lived `chat.event` stream, and every event carries the host
+    /// it came from so the app can route it to that machine's store and no other.
+    ///
+    /// The app cannot open the stream itself: the channel and the runtime that send into it live in
+    /// `crates/rally-tui/src/lib.rs`, not in `App`. So the binary hands this hook (holding `stx`)
+    /// down, and the app calls it once per host. Left `None` headless (tests), where stores are fed
+    /// directly and no stream is expected.
+    pub spawn_stream: Option<SpawnStream>,
 }
+
+/// How the binary starts an event stream for a machine the app focuses (see [`TuiOptions::spawn_stream`]).
+///
+/// It is a closure rather than a channel because the app must not know how a stream is opened — it
+/// only knows *that* one is needed for a host it has not seen before. The binary closes over its own
+/// sender and spawns `api::sse::run` bound to that host's client.
+#[derive(Clone)]
+pub struct SpawnStream(std::sync::Arc<dyn Fn(Host, crate::api::Client) + Send + Sync>);
+
+impl SpawnStream {
+    pub fn new(f: impl Fn(Host, crate::api::Client) + Send + Sync + 'static) -> SpawnStream {
+        SpawnStream(std::sync::Arc::new(f))
+    }
+
+    /// Start streaming `host` through `client`.
+    pub fn start(&self, host: Host, client: crate::api::Client) {
+        (self.0)(host, client)
+    }
+}
+
+impl std::fmt::Debug for SpawnStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpawnStream")
+    }
+}
+
+/// A host, re-exported where [`TuiOptions`] needs it without a path through `api`.
+pub use crate::api::Host;
 
 /// An async endpoint resolution (`Service.ensure` behind a managed-service control).
 pub type EndpointHook = std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, anyhow::Result<crate::api::Endpoint>> + Send + Sync>;
@@ -146,7 +183,10 @@ pub enum AppMsg {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Route {
     Home,
-    Session(String),
+    /// A session, and the machine whose server it lives on. The machine is part of the address, not
+    /// a decoration: routing a chat is sending its reads to that server, and a bare id would say
+    /// nothing about which one. See [`crate::api::Host`].
+    Session(crate::api::Host, String),
     /// Plugin route (`diff`, `stats`).
     Plugin(String),
     /// Read-only factory floor (Phase F1).
@@ -174,6 +214,35 @@ impl Toast {
     pub fn duration(mut self, d: u64) -> Toast {
         self.duration = d;
         self
+    }
+}
+
+/// What per-session UI state is addressed by: the machine, and the session on it. The focused
+/// machine's entries are still kept in the same maps as every other machine's, because scroll and
+/// drafts are cheap and are wanted back the moment focus returns.
+pub type ViewKey = (crate::api::HostKey, String);
+
+/// An open tab: a session **on a machine**. The pair the design writes as `(Host, String)`, kept as
+/// a named struct so a host can never be mistaken for an id or read as `.1` by accident.
+///
+/// Two tab lists are equal when they name the same machine and session; the machine is compared
+/// through [`crate::api::Host`]'s identity (its id), so a peer that reports a new display name is
+/// still the same place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tab {
+    pub host: crate::api::Host,
+    pub id: String,
+}
+
+impl Tab {
+    pub fn new(host: crate::api::Host, id: impl Into<String>) -> Tab {
+        Tab { host, id: id.into() }
+    }
+}
+
+impl std::fmt::Display for Tab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.host.name, self.id)
     }
 }
 
@@ -275,8 +344,47 @@ pub struct FormUi {
 
 pub struct App {
     pub opts: TuiOptions,
+    /// The client for the **focused host** (`App::host`). Every `self.client` call site in this
+    /// crate talks to the machine you are looking at, so this stays the one field they read; what
+    /// changed with multi-environment tabs is only how it is *resolved* — on a focus change this is
+    /// reassigned from [`App::clients`], the per-machine map below, instead of a single shared
+    /// connection being moved.
     pub client: Client,
+    /// One client per machine, keyed by host id. A client is pinned to the endpoint it was minted
+    /// for and keeps its own `Conn`, so two machines' reads cannot be redirected into each other by
+    /// a switch. The **focused** host's client is in this map too; [`App::client`] is a copy of that
+    /// entry (a `Client` is a cheap handle), so a focus change only reassigns [`App::client`].
+    pub clients: HashMap<crate::api::HostKey, Client>,
+    /// The store for the **focused host** ([`App::host`]) — the same trick as [`App::client`]: the
+    /// hundreds of `self.store` reads stay put, and a focus change moves the store here.
+    ///
+    /// The focused host's store lives in this field, not in [`App::stores`], so there is exactly one
+    /// copy of each machine's state: [`App::focus_host`] swaps the outgoing store back into the map
+    /// and takes the incoming one out.
     pub store: Store,
+    /// Every machine's store except the focused one. Leaving a machine keeps its store here — a
+    /// chat opened on it stays loadable without a re-read — and returning to it takes the same store
+    /// back out instead of starting empty.
+    pub stores: HashMap<crate::api::HostKey, Store>,
+    /// The machine whose client and store are in [`App::client`] / [`App::store`].
+    pub host: crate::api::Host,
+    /// The working directory each machine was last using. `opts.directory` carries one value for
+    /// the whole app, but a path that means something on one machine ("/home/me/src/api") is
+    /// meaningless on another, so the directory a new chat, `ctrl+space l` and the catalogs carry is
+    /// kept per host and moved into `opts.directory` on a focus change.
+    pub host_dirs: HashMap<crate::api::HostKey, String>,
+    /// Which machines already have a live event stream. The stream is spawned by the binary
+    /// (`crates/rally-tui/src/lib.rs`), which owns the channel and the runtime; the app cannot open
+    /// one itself, so [`TuiOptions::spawn_stream`] is the seam it calls the first time it focuses a
+    /// host that has none.
+    pub streams: std::collections::HashSet<crate::api::HostKey>,
+    /// How many times a machine's session list has been asked for (`App::fetch_host_sessions`).
+    ///
+    /// The fetch is spawned, so nothing else about it is observable in a headless test: who asked
+    /// and what came back is gone by the time the test runs. This counter is what makes the
+    /// *decision* to fetch assertable — the one thing an open path can get wrong (asking on every
+    /// open, or never asking on the path that needs it) and still look correct from the store.
+    pub host_session_fetches: u32,
     pub config: Config,
     pub keybinds: Keybinds,
     pub themes: ThemeManager,
@@ -287,7 +395,9 @@ pub struct App {
     pub dialogs: Vec<Dialog>,
     pub toast: Option<Toast>,
     pub toast_queue: Vec<Toast>,
-    pub views: HashMap<String, SessionView>,
+    /// Per-session view state, keyed by **(machine, session)**: a session id only means something
+    /// on the machine that owns it, so scroll and expansion never carry from one server to another.
+    pub views: HashMap<ViewKey, SessionView>,
     pub connection: ConnStatus,
     pub connection_since: Instant,
     pub ever_connected: bool,
@@ -324,10 +434,15 @@ pub struct App {
     pub placeholder: usize,
     pub permission_ui: Option<PermissionUi>,
     pub form_ui: Option<FormUi>,
-    pub tabs: Vec<String>,
-    pub closed_tabs: Vec<String>,
+    /// Open tabs, each naming the machine it lives on (`plan/control-plane/multi-env-tabs.md`, M4).
+    /// Two machines' tabs share one list, so this is what lets you stay on `work` with a `scraping`
+    /// chat open beside its own: the host is how a tab's reads are addressed.
+    pub tabs: Vec<Tab>,
+    /// Recently closed tabs, with their machine, so `ctrl+shift+t` returns one to where it was.
+    pub closed_tabs: Vec<Tab>,
     pub shell_output: HashMap<String, String>,
-    pub drafts: HashMap<String, crate::state::PromptInfo>,
+    /// Unsent prompts, keyed by **(machine, session)** for the same reason as [`App::views`].
+    pub drafts: HashMap<ViewKey, crate::state::PromptInfo>,
     /// The cursor the last frame showed: its DECSCUSR style and color (`None`: no text input owns it).
     pub cursor_look: Option<(u8, crate::theme::Rgba)>,
     /// Tab motion (`session-tabs.tsx`): per-tab pulses and tweens of the rail and the strip, and the last step.
@@ -482,12 +597,20 @@ impl App {
         let channel = if opts.channel.is_empty() { "latest".to_string() } else { opts.channel.clone() };
         let autoaccept = opts.auto || config.permissions_mode() == "autoaccept";
         let route = match &opts.session {
-            Some(id) if !opts.fork => Route::Session(id.clone()),
+            // `--session <id>` names a session on the machine this TUI was started against, before
+            // any fleet machine has been focused, so it is that machine's by definition.
+            Some(id) if !opts.fork => Route::Session(Host::local(fleet::LOCAL_MACHINE), id.clone()),
             _ => Route::Home,
         };
         let mut app = App {
             client,
+            clients: HashMap::new(),
             store: Store::new(&opts.directory),
+            stores: HashMap::new(),
+            host: Host::local(fleet::LOCAL_MACHINE),
+            host_dirs: HashMap::new(),
+            streams: HashSet::new(),
+            host_session_fetches: 0,
             keybinds,
             themes,
             syntax,
@@ -620,6 +743,12 @@ impl App {
         if let Some(p) = app.opts.prompt.clone() {
             app.editor.insert(&p);
         }
+        // The machine this TUI started on is a host like any other: its client and store go into the
+        // per-machine maps (the store stays in `App::store`, see its doc), and its directory is the
+        // one the CLI was launched in, remembered the same way a switch records a peer's.
+        app.clients.insert(app.host.key(), app.client.clone());
+        app.host_dirs.insert(app.host.key(), app.opts.directory.clone());
+        app.ensure_stream(&app.host.clone());
         app.load_tabs();
         let layout = app.keyed.get("layout");
         if let Some(w) = layout.as_ref().and_then(|v| v.get("verticalTabsWidth").and_then(|w| w.as_u64())) {
@@ -706,9 +835,127 @@ impl App {
 
     pub fn session_id(&self) -> Option<&str> {
         match &self.route {
-            Route::Session(id) => Some(id),
+            // The id alone is what most of the app means by "the session" (a tab id, a store key);
+            // the host is how it is *addressed*, and `route_host` gives that. Everything that has to
+            // name a server reads it from there, so an id can never quietly stand in for a machine.
+            Route::Session(_, id) => Some(id),
             _ => None,
         }
+    }
+
+    /// The machine the open route belongs to. `Home`, a plugin or the factory have no session and so
+    /// no machine of their own; the focused host is what they act on, and is what this reports.
+    pub fn route_host(&self) -> &Host {
+        match &self.route {
+            Route::Session(host, _) => host,
+            _ => &self.host,
+        }
+    }
+
+    /// A route to `id` **on the focused machine**. A session that was just read from the focused
+    /// store belongs to that store's machine, so binding the route to it is what keeps a later read
+    /// going to the same server; a caller that has a different machine in mind names it itself
+    /// rather than going through here.
+    pub fn session_route(&self, id: impl Into<String>) -> Route {
+        Route::Session(self.host.clone(), id.into())
+    }
+
+    /// The store of one machine. The focused machine's store is [`App::store`]; any other that has
+    /// been visited is in [`App::stores`]; a machine never visited has no store yet, which reads as
+    /// "nothing loaded" — never as another machine's transcript.
+    pub fn store_for(&self, host: &Host) -> Option<&Store> {
+        if host.key() == self.host.key() { Some(&self.store) } else { self.stores.get(&host.key()) }
+    }
+
+    /// Start `host`'s event stream, once. Streams are owned by the binary (it has the channel), so
+    /// this asks the injected [`SpawnStream`]; with none (tests, headless), nothing is asked and a
+    /// store is fed directly by whoever is driving the test.
+    pub(crate) fn ensure_stream(&mut self, host: &Host) {
+        let key = host.key();
+        if self.streams.contains(&key) {
+            return;
+        }
+        let Some(spawn) = self.opts.spawn_stream.clone() else { return };
+        let Some(client) = self.clients.get(&key).cloned() else { return };
+        self.streams.insert(key);
+        spawn.start(host.clone(), client);
+    }
+
+    /// Move the app's focus to `host`, taking its client and store from the per-machine maps and
+    /// putting the ones it was on back.
+    ///
+    /// This is the single place [`App::client`] and [`App::store`] are reassigned, which is what lets
+    /// every `self.client` and `self.store` call site keep reading one field: the code does not know
+    /// about machines, the resolution does. The outgoing store goes **into** the map rather than
+    /// being dropped, so a machine you leave keeps its transcripts and a return to it is a swap, not
+    /// a refetch. A machine never visited before gets an empty store at its own directory.
+    pub(crate) fn focus_host(&mut self, host: &Host, endpoint: Option<&crate::api::Endpoint>, directory: Option<&str>) {
+        // `fleet.env` / `fleet.env_id` are a projection of the host being focused (`App::host` is
+        // the authority; see their doc on `Fleet`). This is the one place they are written, so they
+        // cannot disagree with the host. Without it the rail would draw the peer twice (once as
+        // "here", once as a snapshot row), and `on_this_machine`/health would still call a peer local.
+        self.fleet.env = Some(host.name.clone());
+        self.fleet.env_id = host.id.clone();
+        if host.key() == self.host.key() {
+            // Already there. A re-resolved endpoint still has to be applied: the same machine can be
+            // reached through a new tunnel port, and the client must follow it.
+            if let (Some(endpoint), Some(client)) = (endpoint, self.clients.get(&host.key())) {
+                client.set_endpoint(endpoint);
+            }
+            return;
+        }
+        // The directory and store of the machine we are leaving belong to it, not to the one we are
+        // entering. Remember them before anything moves.
+        let leaving = self.host.key();
+        self.host_dirs.insert(leaving.clone(), self.opts.directory.clone());
+        let old = std::mem::take(&mut self.store);
+        self.stores.insert(leaving, old);
+
+        self.host = host.clone();
+        let key = host.key();
+        // Mint the client for a machine never visited, or take the one it already has. A client is
+        // pinned to its endpoint for its lifetime, so re-entering a machine keeps the same client —
+        // and with it the same connection pool and event generation.
+        let client = match self.clients.get(&key) {
+            Some(client) => {
+                if let Some(endpoint) = endpoint {
+                    client.set_endpoint(endpoint);
+                }
+                client.clone()
+            }
+            None => {
+                let endpoint = endpoint.cloned().unwrap_or_default();
+                let directory = directory.map(str::to_string).unwrap_or_else(|| self.opts.directory.clone());
+                let client = Client::new(&endpoint.url, endpoint.password.as_deref(), &directory);
+                self.clients.insert(key.clone(), client.clone());
+                client
+            }
+        };
+        self.client = client;
+        // The endpoint moves with the client so the settings the prompt reads agree with what it
+        // talks to, and so a later `Client::new` for this host is minted against the right place.
+        if let Some(endpoint) = endpoint {
+            self.opts.url = endpoint.url.clone();
+            self.opts.password = endpoint.password.clone();
+        }
+        // Whatever `opts.directory` said while another machine was focused is that machine's; the
+        // machine we are entering uses the directory it was last on, which for a first visit is the
+        // one the caller passed (the peer's own location, never this machine's path).
+        let dir = self
+            .host_dirs
+            .get(&key)
+            .cloned()
+            .or_else(|| directory.map(str::to_string))
+            .unwrap_or_else(|| self.opts.directory.clone());
+        self.opts.directory = dir.clone();
+        self.client.directory = dir.clone();
+        // Its own store, kept from the last visit or started empty at its directory.
+        let store = self.stores.remove(&key).unwrap_or_else(|| Store::new(&dir));
+        self.store = store;
+        if self.store.directory.is_empty() {
+            self.store.directory = dir;
+        }
+        self.ensure_stream(host);
     }
 
     pub fn session(&self) -> Option<&SessionInfo> {
@@ -884,20 +1131,40 @@ impl App {
         self.connection == ConnStatus::Connected
     }
 
+    /// The focused machine's view state for `sid`, created empty on first touch.
     pub fn view(&mut self, sid: &str) -> &mut SessionView {
-        self.views.entry(sid.to_string()).or_default()
+        self.view_mut_of(sid)
     }
 
     // ---- navigation --------------------------------------------------------
 
     pub fn navigate(&mut self, route: Route) {
+        // A route names its machine, and everything below reads `self.store` and `self.client` —
+        // the **focused** machine's. So a route for another machine focuses it first; otherwise the
+        // id would be looked up in the wrong store and the reads sent to the wrong server, which is
+        // exactly the cross-machine read this whole design forbids.
+        //
+        // The endpoint is the one already minted for that machine: a host with a client is one we
+        // have talked to before, and `focus_host` only re-points it. A host with **no** client is a
+        // caller bug — nothing has resolved where it lives — so this refuses rather than guess a
+        // server, leaving the route where it was.
+        if let Route::Session(host, _) = &route
+            && host.key() != self.host.key()
+        {
+            let key = host.key();
+            if !self.clients.contains_key(&key) {
+                return;
+            }
+            let host = host.clone();
+            self.focus_host(&host, None, None);
+        }
         if self.route == route {
             return;
         }
         // Save draft of the current prompt.
         let key = self.session_id().unwrap_or("").to_string();
         if !self.editor.is_empty() {
-            self.drafts.insert(key, self.editor.info());
+            self.put_draft(&key, self.editor.info());
         }
         self.editor = Editor::new();
         self.history.reset();
@@ -908,11 +1175,11 @@ impl App {
         self.route = route;
         // A chat just opened is no longer news: drop it from the rail's memory so the next poll
         // takes its row away, instead of holding a busy-or-unread chat that has now been seen.
-        if let Route::Session(id) = self.route.clone() {
+        if let Route::Session(_, id) = self.route.clone() {
             self.rail_opened(&id);
         }
         let key = self.session_id().unwrap_or("").to_string();
-        if let Some(d) = self.drafts.remove(&key) {
+        if let Some(d) = self.take_draft(&key) {
             self.editor.set(&d);
         }
         self.placeholder = rand::random_range(0..3);
@@ -922,7 +1189,7 @@ impl App {
         if self.panel.as_ref().is_some_and(|p| Some(p.session_id.as_str()) != self.session_id()) {
             self.close_panel();
         }
-        if let Route::Session(id) = self.route.clone() {
+        if let Route::Session(_, id) = self.route.clone() {
             if self.terminals_available {
                 self.refresh_terminals(&id);
             }
@@ -951,20 +1218,56 @@ impl App {
         "tabs".into()
     }
 
+    /// The key a machine's tab list is stored under. `None` is this machine.
+    ///
+    /// Tabs are scoped by **machine**, not by directory: `cwd` is per host now, so the same list
+    /// filed under one machine's directory would vanish when another machine is focused, and a
+    /// restart would not put back the tabs of the machine it did not happen to be on.
+    fn tabs_slot(key: &crate::api::HostKey) -> String {
+        key.0.clone().unwrap_or_default()
+    }
+
     pub fn load_tabs(&mut self) {
         let v = self.keyed.get(&self.tabs_key()).unwrap_or(Value::Null);
-        let state = if self.config.tabs_scope() == "global" { v.get("global").cloned() } else { v.get("cwd").and_then(|c| c.get(&self.opts.directory)).cloned() };
+        let slot = Self::tabs_slot(&self.host.key());
+        let state = if self.config.tabs_scope() == "global" {
+            v.get("global").cloned()
+        } else {
+            // This machine's own list, under its own slot. The older `cwd` map is read once as a
+            // fallback so a tab set saved before tabs were scoped by machine is not lost.
+            v.get("hosts")
+                .and_then(|h| h.get(&slot))
+                .cloned()
+                .or_else(|| v.get("cwd").and_then(|c| c.get(&self.opts.directory)).cloned())
+        };
+        let local = self.host.clone();
         self.tabs = state
             .and_then(|s| s.get("tabs").cloned())
             .and_then(|t| t.as_array().cloned())
-            .map(|a| a.iter().filter_map(|t| t.get("sessionID").and_then(|s| s.as_str()).map(|s| s.to_string())).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| {
+                        let id = t.get("sessionID").and_then(|s| s.as_str())?.to_string();
+                        // A tab saved before machines were recorded, or one of this machine's own,
+                        // carries no host; it belongs to the machine the TUI opened on.
+                        let host = match t.get("host").and_then(|h| h.as_str()).filter(|h| !h.is_empty()) {
+                            Some(hid) => crate::api::Host::new(Some(hid.to_string()), hid.to_string()),
+                            None => local.clone(),
+                        };
+                        Some(Tab::new(host, id))
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
     }
 
     pub fn save_tabs(&self) {
-        let tabs: Vec<Value> = self.tabs.iter().map(|id| serde_json::json!({ "sessionID": id })).collect();
+        // Only the focused machine's tabs are being replaced; the other machines' slots are left
+        // exactly as they were, so saving on one machine never erases what another has open.
+        let tabs: Vec<Value> =
+            self.tabs.iter().map(|t| serde_json::json!({ "sessionID": t.id, "host": t.host.id.clone().unwrap_or_default() })).collect();
         let global = self.config.tabs_scope() == "global";
-        let dir = self.opts.directory.clone();
+        let slot = Self::tabs_slot(&self.host.key());
         self.keyed.update(&self.tabs_key(), move |v| {
             if !v.is_object() {
                 *v = serde_json::json!({});
@@ -973,12 +1276,86 @@ impl App {
             if global {
                 v["global"] = state;
             } else {
-                if !v.get("cwd").is_some_and(|c| c.is_object()) {
-                    v["cwd"] = serde_json::json!({});
+                if !v.get("hosts").is_some_and(|h| h.is_object()) {
+                    v["hosts"] = serde_json::json!({});
                 }
-                v["cwd"][dir] = state;
+                v["hosts"][slot] = state;
             }
         });
+    }
+
+    /// Is `id` open as a tab **on the focused machine**? Tabs are keyed by machine, so a session id
+    /// that exists on a peer is not "open" here unless this machine's tab of it is.
+    pub fn has_tab(&self, id: &str) -> bool {
+        let key = self.host.key();
+        self.tabs.iter().any(|t| t.id == id && t.host.key() == key)
+    }
+
+    /// The tab of `id` on the focused machine, if any.
+    pub fn tab_of(&self, id: &str) -> Option<&Tab> {
+        let key = self.host.key();
+        self.tabs.iter().find(|t| t.id == id && t.host.key() == key)
+    }
+
+    /// Replace the tab list with `ids`, all on the focused machine. Used where the caller means "these
+    /// chats are open here" and has no machine to name — the tests that set a tab list directly, and
+    /// any code that opens a set of this machine's sessions at once.
+    pub fn set_tabs(&mut self, ids: &[&str]) {
+        let host = self.host.clone();
+        self.tabs = ids.iter().map(|id| Tab::new(host.clone(), *id)).collect();
+    }
+
+    /// The session ids of the open tabs on the focused machine — what a tab list is compared by when
+    /// the machine is already known.
+    pub fn tab_ids(&self) -> Vec<String> {
+        let key = self.host.key();
+        self.tabs.iter().filter(|t| t.host.key() == key).map(|t| t.id.clone()).collect()
+    }
+
+    /// The address of one session's view state on the focused machine.
+    pub fn view_key(&self, id: &str) -> ViewKey {
+        (self.host.key(), id.to_string())
+    }
+
+    /// The focused machine's view state for `id`. (`App::view` is the *mutable* one that creates an
+    /// entry; this is the read that never does.)
+    pub fn view_of(&self, id: &str) -> Option<&SessionView> {
+        self.views.get(&self.view_key(id))
+    }
+
+    /// The focused machine's view state for `id`, created empty if this is the first touch.
+    pub fn view_mut_of(&mut self, id: &str) -> &mut SessionView {
+        let k = self.view_key(id);
+        self.views.entry(k).or_default()
+    }
+
+    /// The focused machine's unsent prompt for `id`.
+    pub fn draft(&self, id: &str) -> Option<&crate::state::PromptInfo> {
+        self.drafts.get(&self.view_key(id))
+    }
+
+    /// Take the focused machine's unsent prompt for `id` out of the map.
+    pub fn take_draft(&mut self, id: &str) -> Option<crate::state::PromptInfo> {
+        self.drafts.remove(&self.view_key(id))
+    }
+
+    /// Put an unsent prompt back for `id` on the focused machine.
+    pub fn put_draft(&mut self, id: &str, info: crate::state::PromptInfo) {
+        let k = self.view_key(id);
+        self.drafts.insert(k, info);
+    }
+
+    /// The focused machine's scroll state, by session id. Every read and write of [`App::views`] goes
+    /// through this or [`App::view_key`], so a stored entry is always the pair it is addressed by.
+    pub fn focused_views(&self) -> HashMap<String, &SessionView> {
+        let key = self.host.key();
+        self.views.iter().filter(|((h, _), _)| *h == key).map(|((_, id), v)| (id.clone(), v)).collect()
+    }
+
+    /// The focused machine's unsent prompts, by session id.
+    pub fn focused_drafts(&self) -> HashMap<String, crate::state::PromptInfo> {
+        let key = self.host.key();
+        self.drafts.iter().filter(|((h, _), _)| *h == key).map(|((_, id), d)| (id.clone(), d.clone())).collect()
     }
 
     pub fn open_tab(&mut self, id: &str) {
@@ -986,23 +1363,25 @@ impl App {
             return;
         }
         let root = self.store.root(id);
-        if !self.tabs.contains(&root) {
-            self.tabs.push(root);
+        if !self.has_tab(&root) {
+            let tab = Tab::new(self.host.clone(), root);
+            self.tabs.push(tab);
             self.save_tabs();
         }
     }
 
     pub fn close_tab(&mut self, id: &str) {
-        let Some(pos) = self.tabs.iter().position(|t| t == id) else { return };
+        let key = self.host.key();
+        let Some(pos) = self.tabs.iter().position(|t| t.id == id && t.host.key() == key) else { return };
         let removed = self.tabs.remove(pos);
-        self.prompt_pulses.remove(&removed);
+        self.prompt_pulses.remove(&removed.id);
         self.closed_tabs.push(removed);
         self.save_tabs();
         let current_root = self.session_id().map(|s| self.store.root(s));
         if current_root.as_deref() == Some(id) {
             let next = self.tabs.get(pos).or_else(|| pos.checked_sub(1).and_then(|p| self.tabs.get(p))).cloned();
             match next {
-                Some(n) => self.navigate(Route::Session(n)),
+                Some(n) => self.navigate(Route::Session(n.host, n.id)),
                 None => self.navigate(Route::Home),
             }
         }
@@ -1371,13 +1750,23 @@ impl App {
                 }
                 self.dirty = true;
             }
-            SseMsg::Event(ev) => self.on_event(*ev),
+            SseMsg::Event { host, event } => self.on_event(host, *event),
         }
     }
 
-    pub fn on_event(&mut self, ev: Event) {
-        let was_connected = ev.kind == "server.connected";
-        let current_deleted = ev.kind == "session.deleted" && ev.session_id() == self.session_id();
+    /// Apply one event from `host`.
+    ///
+    /// The event is for the machine that sent it, so it is applied to **that machine's store**. If
+    /// it is not the focused one the store is updated in place in [`App::stores`] and the app's own
+    /// state — the open transcript, the draft, the rail — is left exactly as it is: an event on a
+    /// machine you are not looking at must not reach across into the one you are. Events for the
+    /// focused host go through the ordinary path, which is the only path there was before.
+    pub fn on_event(&mut self, host: crate::api::HostKey, ev: Event) {
+        if host != self.host.key() {
+            self.on_background_event(host, ev);
+            return;
+        }
+        let was_connected = ev.kind == "server.connected";        let current_deleted = ev.kind == "session.deleted" && ev.session_id() == self.session_id();
         let deleted_title = if current_deleted { self.session().and_then(|s| s.title.clone()) } else { None };
         let fx = self.store.apply(&ev);
         // The factory timeline is live from tab open: append what we observe while it is mounted.
@@ -1412,7 +1801,7 @@ impl App {
             }
             "tui.session.select" if matches_dir => {
                 if let Some(id) = ev.data.get("sessionID").and_then(|v| v.as_str()) {
-                    self.navigate(Route::Session(id.to_string()));
+                    self.navigate(self.session_route(id.to_string()));
                 }
             }
             "plugin.updated" => self.plugins_updated(),
@@ -1495,7 +1884,7 @@ impl App {
                 if let Some(sid) = ev.session_id() {
                     let root = self.store.root(sid);
                     let current = self.session_id().map(|s| self.store.root(s));
-                    if current.as_deref() != Some(root.as_str()) && self.tabs.contains(&root) {
+                    if current.as_deref() != Some(root.as_str()) && self.has_tab(&root) {
                         *self.prompt_pulses.entry(root).or_default() += 1;
                     }
                 }
@@ -1511,6 +1900,100 @@ impl App {
             }
             "mcp.status.changed" => {}
             _ => {}
+        }
+    }
+
+    /// Apply an event for a machine that is not the focused one.
+    ///
+    /// Only the store moves. The event's effects — a re-read of a session, a sync of its messages —
+    /// would be issued through [`App::client`], which is the *focused* machine's, so running them
+    /// here would read the wrong server. The store still learns what the event said (a turn
+    /// finished, a title changed, a session vanished), which is what the per-machine view needs to
+    /// be correct when it is focused again; anything that needs a fetch waits for that focus, where
+    /// `App::client` is finally the right machine. Nothing else here touches the app's own state:
+    /// no toast, no navigation, no draft.
+    fn on_background_event(&mut self, host: crate::api::HostKey, ev: Event) {
+        let fx = match self.stores.get_mut(&host) {
+            Some(store) => store.apply(&ev),
+            // A machine with no store yet: its stream can start before anything has been opened on
+            // it, and the first event is `server.connected`, which carries no state to keep.
+            None => return,
+        };
+        self.run_background_effects(host, fx);
+        self.dirty = true;
+    }
+
+    /// Apply a background machine's effects **through that machine's own client**.
+    ///
+    /// A store effect is a request to re-read something the event changed (`SessionSync`,
+    /// `MessagesSync`, `PendingSync`, `MessageGet`). Every fetcher in this file reads through
+    /// `App::client` and writes `App::store`, which belong to the *focused* machine — so running them
+    /// here would fetch one server's session into another's store. Instead each is issued with a
+    /// clone of the host's own client (already minted; it pins that server) and its answer lands in
+    /// that host's store in [`App::stores`].
+    ///
+    /// The rest — `ActiveSync`, `LocationSync`, `Catalog` — describe the app's own surface (which
+    /// sessions are running here, this machine's location and catalogs); they are not per-machine
+    /// state and are left to the focused path. A host with no client cannot issue anything, so its
+    /// effects are dropped: the store still learned what the event said, and the next focus re-reads.
+    fn run_background_effects(&mut self, host: crate::api::HostKey, fx: Vec<Effect>) {
+        let Some(c) = self.clients.get(&host).cloned() else { return };
+        for e in fx {
+            let host = host.clone();
+            match e {
+                Effect::SessionSync(id) => {
+                    let c = c.clone();
+                    self.spawn(async move { c.session_get(&id).await }, move |app, r| {
+                        if let Ok(info) = r
+                            && let Some(store) = app.stores.get_mut(&host)
+                        {
+                            store.remember(info);
+                            app.dirty = true;
+                        }
+                    });
+                }
+                Effect::MessagesSync(id) => {
+                    let c = c.clone();
+                    self.spawn(async move { c.messages_refs(&id, 100, None).await.map(|p| (id, p)) }, move |app, r| {
+                        if let Ok((id, page)) = r
+                            && let Some(store) = app.stores.get_mut(&host)
+                        {
+                            let msgs: Vec<Message> = page.data.into_iter().filter_map(Message::from_value).collect();
+                            store.apply_messages(&id, msgs, page.cursor.next);
+                            app.dirty = true;
+                        }
+                    });
+                }
+                Effect::PendingSync(id) => {
+                    let c = c.clone();
+                    self.spawn(async move { c.inbox_refs(&id).await.map(|p| (id, p)) }, move |app, r| {
+                        if let Ok((id, items)) = r
+                            && let Some(store) = app.stores.get_mut(&host)
+                        {
+                            store.apply_pending(&id, items);
+                            app.dirty = true;
+                        }
+                    });
+                }
+                Effect::MessageGet(sid, mid) => {
+                    let c = c.clone();
+                    self.spawn(async move { c.message_get_refs(&sid, &mid).await.map(|v| (sid, v)) }, move |app, r| {
+                        if let Ok((sid, v)) = r
+                            && let Some(m) = Message::from_value(v)
+                            && let Some(store) = app.stores.get_mut(&host)
+                        {
+                            let list = store.messages.entry(sid).or_default();
+                            match list.iter().position(|x| x.id == m.id) {
+                                Some(i) => list[i] = m,
+                                None => list.push(m),
+                            }
+                            app.dirty = true;
+                        }
+                    });
+                }
+                // Not per-machine: see the doc comment above.
+                Effect::ActiveSync | Effect::LocationSync | Effect::Catalog(..) => {}
+            }
         }
     }
 
@@ -1555,7 +2038,9 @@ impl App {
                 }
             },
         );
-        for t in self.tabs.clone() {
+        // Only this machine's tabs: a tab of another machine's session is not in this store, and
+        // fetching it here would ask the focused server for an id that belongs to a peer.
+        for t in self.tabs.iter().filter(|t| t.host.key() == self.host.key()).map(|t| t.id.clone()).collect::<Vec<_>>() {
             if !self.store.sessions.contains_key(&t) {
                 self.fetch_session(&t);
             }
@@ -1596,7 +2081,7 @@ impl App {
                     Ok(Some(s)) => {
                         let id = s.id.clone();
                         app.store.remember(s);
-                        app.navigate(Route::Session(id));
+                        app.navigate(app.session_route(id));
                     }
                     Ok(None) => {}
                     Err(e) => app.toast_error(&e),
@@ -1607,7 +2092,7 @@ impl App {
             self.call(async move { c.session_fork(&id, None).await }, |app, s| {
                 let id = s.id.clone();
                 app.store.remember(s);
-                app.navigate(Route::Session(id));
+                app.navigate(app.session_route(id));
             });
         }
     }
@@ -1742,6 +2227,8 @@ mod perf;
 mod media_tests;
 #[cfg(test)]
 mod fleet_tests;
+#[cfg(test)]
+mod host_tests;
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]

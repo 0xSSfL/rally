@@ -516,9 +516,9 @@ fn setup(r: &mut Rng) -> App {
     let sid = session(&mut a);
     a.store.remember(SessionInfo { id: "ses_other".into(), title: Some(text(r)), location: LocationRef { directory: "/work/proj".into(), workspace_id: None }, ..Default::default() });
     a.store.remember(SessionInfo { id: "ses_child".into(), parent_id: Some(sid.clone()), title: Some(text(r)), ..Default::default() });
-    a.tabs = vec![sid.clone(), "ses_other".into()];
+    a.set_tabs(&[&sid, "ses_other"]);
     if r.chance(30) {
-        a.views.entry(sid.clone()).or_default().sidebar_open = Some(true);
+        a.view_mut_of(&sid).sidebar_open = Some(true);
     }
     if r.chance(15) {
         a.route = Route::Home;
@@ -618,7 +618,7 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
         }
         let ev = queue.pop_front().unwrap_or_else(|| event(&mut r));
         log.push(format!("{} {}", ev.kind, ev.data));
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.on_sse(crate::api::sse::SseMsg::Event(Box::new(ev)))));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.on_sse(crate::api::sse::SseMsg::Event { host: crate::api::HostKey::local(), event: Box::new(ev) })));
         if res.is_err() {
             return Err(format!("seed {seed} step {step}: panic applying event\n{}", tail(&log, 5)));
         }
@@ -641,7 +641,7 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
             if r.chance(10)
                 && let Some(sid) = a.session_id().map(str::to_string)
             {
-                a.views.entry(sid).or_default().scroll_from_bottom = r.below(200);
+                a.view_mut_of(&sid).scroll_from_bottom = r.below(200);
             }
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(&mut a, w, h)));
             if res.is_err() {
@@ -693,21 +693,21 @@ fn sweep_states() -> Vec<(&'static str, App)> {
     a.config.set("tabs", Some(json!({"mode": "on"})));
     let sid = session(&mut a);
     a.store.remember(SessionInfo { id: "ses_other".into(), title: Some("全角のタイトル 👨‍👩‍👧‍👦 with a long tail".into()), location: LocationRef { directory: "/work/proj".into(), workspace_id: None }, ..Default::default() });
-    a.tabs = vec![sid.clone(), "ses_other".into()];
-    a.on_event(ev("session.execution.started", json!({"sessionID": sid})));
-    a.on_event(ev("session.step.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "agent": "build", "model": {"id":"claude-sonnet","providerID":"anthropic"}, "started": 80000})));
-    a.on_event(ev("session.text.started", json!({"sessionID": sid, "assistantMessageID": "msg_9"})));
-    a.on_event(ev("session.text.delta", json!({"sessionID": sid, "assistantMessageID": "msg_9", "delta": "漢字 **bold** `code` |a|b|\n|-|-|\n|全角|x|\n\n```rust\nfn main() {}\n```\n> quote 👍"})));
-    a.on_event(ev("session.tool.input.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "id": "t9", "name": "bash"})));
-    a.on_event(ev("session.tool.called", json!({"sessionID": sid, "assistantMessageID": "msg_9", "id": "t9", "input": {"command": "echo 漢字\tand tabs\nsecond line"}})));
+    a.set_tabs(&[&sid, "ses_other"]);
+    a.on_event(crate::api::HostKey::local(), ev("session.execution.started", json!({"sessionID": sid})));
+    a.on_event(crate::api::HostKey::local(), ev("session.step.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "agent": "build", "model": {"id":"claude-sonnet","providerID":"anthropic"}, "started": 80000})));
+    a.on_event(crate::api::HostKey::local(), ev("session.text.started", json!({"sessionID": sid, "assistantMessageID": "msg_9"})));
+    a.on_event(crate::api::HostKey::local(), ev("session.text.delta", json!({"sessionID": sid, "assistantMessageID": "msg_9", "delta": "漢字 **bold** `code` |a|b|\n|-|-|\n|全角|x|\n\n```rust\nfn main() {}\n```\n> quote 👍"})));
+    a.on_event(crate::api::HostKey::local(), ev("session.tool.input.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "id": "t9", "name": "bash"})));
+    a.on_event(crate::api::HostKey::local(), ev("session.tool.called", json!({"sessionID": sid, "assistantMessageID": "msg_9", "id": "t9", "input": {"command": "echo 漢字\tand tabs\nsecond line"}})));
     a.toast(Toast::new("error", "Something 全角 failed\nbadly").title("Failed"));
-    a.views.entry(sid.clone()).or_default().sidebar_open = Some(true);
+    a.view_mut_of(&sid).sidebar_open = Some(true);
     out.push(("busy", a));
     // Vertical tabs and a permission prompt.
     let mut a = app();
     a.config.set("tabs", Some(json!({"mode": "on", "layout": "vertical"})));
     let sid = session(&mut a);
-    a.tabs = vec![sid.clone()];
+    a.set_tabs(&[&sid]);
     a.store.permissions.insert(
         sid.clone(),
         vec![PermissionRequest {

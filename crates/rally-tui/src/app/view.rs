@@ -58,7 +58,7 @@ impl App {
         let main = self.draw_tabs_frame(buf, area, &t);
         match self.route.clone() {
             Route::Home => self.draw_home(buf, main, &t, &mut cursor),
-            Route::Session(id) => self.draw_session(buf, main, &t, &id, &mut cursor),
+            Route::Session(_, id) => self.draw_session(buf, main, &t, &id, &mut cursor),
             Route::Plugin(name) => self.draw_plugin(buf, area, &t, &name),
             Route::Factory => {
                 crate::ui::factory_view::draw_with_remote(buf, main, &t, &self.factory, self.fleet.remote_factory.as_ref(), self.now(), &self.keybinds.leader_text);
@@ -688,7 +688,7 @@ impl App {
         let wide = area.width > 120;
         let sidebar = self.sidebar_visible();
         let mut pane = area;
-        let explicit_sidebar = self.views.get(sid).and_then(|v| v.sidebar_open) == Some(true);
+        let explicit_sidebar = self.view_of(sid).and_then(|v| v.sidebar_open) == Some(true);
         if self.active_panel().is_some() {
             if self.panel_fullscreen() {
                 // The session pane is hidden; the panel takes the frame and the keyboard.
@@ -770,7 +770,7 @@ impl App {
         let dock_h = (dock.len() + prompt_h).min(max_dock) as u16;
         // Status strip: the busy rows (rally addition) between blank rows, so they never touch the transcript or the
         // prompt box, or (idle) one row for "Jump to latest".
-        let away = self.views.get(sid).is_some_and(|v| v.scroll_from_bottom > 0);
+        let away = self.view_of(sid).is_some_and(|v| v.scroll_from_bottom > 0);
         let jump = "Jump to latest ↓";
         let busy_w = if away { width.saturating_sub(sw(jump) + 1) } else { width };
         let busy = self.busy_lines(t, busy_w, self.highlight(t));
@@ -799,7 +799,7 @@ impl App {
             self.render_prompt(buf, Rect::new(inner.x, y, inner.width, h), t, pl, cursor);
         }
         // Narrow sidebar overlay.
-        if sidebar && !wide && self.views.get(sid).and_then(|v| v.sidebar_open) == Some(true) {
+        if sidebar && !wide && self.view_of(sid).and_then(|v| v.sidebar_open) == Some(true) {
             dim(buf, area, 70, t.background.base);
             let sw = 42.min(area.width);
             self.draw_sidebar(buf, Rect::new(area.right() - sw, area.y, sw, area.height), t, sid);
@@ -905,9 +905,9 @@ impl App {
         }
         // Only rows whose inputs changed are rendered again, and only as far up as the window
         // reaches (the rest completes over the next frames); the window is drawn by reference.
-        let slack = self.views.get(sid).map(|v| v.nav_slack).unwrap_or(0);
+        let slack = self.view_of(sid).map(|v| v.nav_slack).unwrap_or(0);
         let h = area.height as usize;
-        let from_bottom = self.views.get(sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
+        let from_bottom = self.view_of(sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
         self.transcript_sync_need(sid, width, Some((from_bottom + h).saturating_sub(slack)));
         if !self.tcache.is_complete() {
             // The rows above the window are still being rendered: the total is not known yet, so
@@ -922,9 +922,7 @@ impl App {
         self.transcript_lines = total;
         let max = total.saturating_sub(h);
         let from_bottom = from_bottom.min(max);
-        if let Some(v) = self.views.get_mut(sid) {
-            v.scroll_from_bottom = from_bottom;
-        }
+        self.view_mut_of(sid).scroll_from_bottom = from_bottom;
         let offset = max - from_bottom;
         let visible = total.saturating_sub(offset).min(h);
         let lines = self.tcache.iter_from(offset).chain(std::iter::repeat(&SLINE_BLANK)).take(visible);

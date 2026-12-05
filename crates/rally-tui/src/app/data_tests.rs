@@ -13,9 +13,9 @@ fn ev(kind: &str, data: serde_json::Value) -> Event {
 fn archiving_sets_and_clears_the_archive_time() {
     let mut a = app();
     let sid = session(&mut a);
-    a.on_event(ev("session.archived", json!({ "sessionID": sid })));
+    a.on_event(crate::api::HostKey::local(), ev("session.archived", json!({ "sessionID": sid })));
     assert_eq!(a.store.session(&sid).unwrap().time.archived, Some(5000));
-    a.on_event(ev("session.unarchived", json!({ "sessionID": sid })));
+    a.on_event(crate::api::HostKey::local(), ev("session.unarchived", json!({ "sessionID": sid })));
     assert_eq!(a.store.session(&sid).unwrap().time.archived, None);
 }
 
@@ -23,11 +23,11 @@ fn archiving_sets_and_clears_the_archive_time() {
 fn model_switches_remember_the_previous_model() {
     let mut a = app();
     let sid = session(&mut a);
-    a.on_event(ev("session.model.selected", json!({ "sessionID": sid, "model": { "providerID": "openai", "id": "gpt-5" } })));
+    a.on_event(crate::api::HostKey::local(), ev("session.model.selected", json!({ "sessionID": sid, "model": { "providerID": "openai", "id": "gpt-5" } })));
     let m = a.store.messages(&sid).iter().find(|m| m.kind == "model-switched").cloned().unwrap();
     assert_eq!(m.previous, Some(json!({ "providerID": "anthropic", "id": "claude-sonnet" })));
     // The event's own `previous` wins.
-    a.on_event(Event { id: "evt_0123456789abABCDEFGHIJKLMO".into(), ..ev("session.model.selected", json!({ "sessionID": sid, "model": { "providerID": "x", "id": "y" }, "previous": { "providerID": "p", "id": "q" } })) });
+    a.on_event(crate::api::HostKey::local(), Event { id: "evt_0123456789abABCDEFGHIJKLMO".into(), ..ev("session.model.selected", json!({ "sessionID": sid, "model": { "providerID": "x", "id": "y" }, "previous": { "providerID": "p", "id": "q" } })) });
     let m = a.store.messages(&sid).iter().rev().find(|m| m.kind == "model-switched").cloned().unwrap();
     assert_eq!(m.previous, Some(json!({ "providerID": "p", "id": "q" })));
 }

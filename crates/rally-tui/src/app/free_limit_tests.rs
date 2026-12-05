@@ -30,7 +30,7 @@ fn free_limit_session(a: &mut App) -> String {
     a.store.messages.insert(id.clone(), msgs);
     a.store.loaded.insert(format!("session.message:{id}"));
     a.store.loaded.insert(format!("session.pending:{id}"));
-    a.route = Route::Session(id.clone());
+    a.route = a.session_route(id.clone());
     a.clock = Some(NOW + 1000);
     id
 }
@@ -66,7 +66,7 @@ fn notice_replaces_the_error_and_names_the_reset_time() {
 fn free_limit_recalls_the_prompt_and_offers_go_once_a_day() {
     let mut a = app();
     let sid = free_limit_session(&mut a);
-    a.on_event(step_failed(&sid, "msg_2"));
+    a.on_event(crate::api::HostKey::local(), step_failed(&sid, "msg_2"));
     assert_eq!(a.editor.text, "hello there");
     assert_eq!(a.dialogs.last().map(|d| d.purpose.as_str()), Some("go-upsell"));
     let lines = render(&mut a, 100, 30);
@@ -83,11 +83,11 @@ fn free_limit_recalls_the_prompt_and_offers_go_once_a_day() {
     assert!(a.dialogs.is_empty());
     // The same failure is handled once; another one within a day keeps the offer closed.
     a.editor.clear();
-    a.on_event(step_failed(&sid, "msg_2"));
+    a.on_event(crate::api::HostKey::local(), step_failed(&sid, "msg_2"));
     assert!(a.editor.is_empty());
     a.store.messages.get_mut(&sid).unwrap().push(serde_json::from_value(json!({"id":"msg_4","type":"user","text":"again","time":{"created":NOW + 10}})).unwrap());
     a.store.messages.get_mut(&sid).unwrap().push(serde_json::from_value(json!({"id":"msg_5","type":"assistant","time":{"created":NOW + 20},"content":[]})).unwrap());
-    a.on_event(step_failed(&sid, "msg_5"));
+    a.on_event(crate::api::HostKey::local(), step_failed(&sid, "msg_5"));
     assert_eq!(a.editor.text, "again");
     assert!(a.dialogs.is_empty());
     let stored = a.keyed.get("go-upsell").unwrap();
@@ -99,13 +99,13 @@ fn a_typed_prompt_is_kept_and_dont_show_again_sticks() {
     let mut a = app();
     let sid = free_limit_session(&mut a);
     a.editor.insert("draft");
-    a.on_event(step_failed(&sid, "msg_2"));
+    a.on_event(crate::api::HostKey::local(), step_failed(&sid, "msg_2"));
     assert_eq!(a.editor.text, "draft");
     assert!(a.dialogs.is_empty());
     // Don't show again: stored and remembered, even past a day.
     let mut a = app();
     let sid = free_limit_session(&mut a);
-    a.on_event(step_failed(&sid, "msg_2"));
+    a.on_event(crate::api::HostKey::local(), step_failed(&sid, "msg_2"));
     a.on_key(Stroke::key("left"));
     a.on_key(Stroke::key("left"));
     a.on_key(Stroke::key("return"));
@@ -114,7 +114,7 @@ fn a_typed_prompt_is_kept_and_dont_show_again_sticks() {
     a.clock = Some(NOW + 3 * 86_400_000);
     a.editor.clear();
     a.store.messages.get_mut(&sid).unwrap().push(serde_json::from_value(json!({"id":"msg_6","type":"assistant","time":{"created":NOW + 20},"content":[]})).unwrap());
-    a.on_event(step_failed(&sid, "msg_6"));
+    a.on_event(crate::api::HostKey::local(), step_failed(&sid, "msg_6"));
     assert!(a.dialogs.is_empty());
 }
 
@@ -123,9 +123,9 @@ fn free_limit_failures_skip_the_failed_toast() {
     let mut a = app();
     let sid = free_limit_session(&mut a);
     let ev = |t: &str| Event { kind: "session.execution.failed".into(), created: NOW, data: json!({ "sessionID": sid, "error": { "type": t, "message": "boom" } }), ..Default::default() };
-    a.on_event(ev("provider.free-limit"));
+    a.on_event(crate::api::HostKey::local(), ev("provider.free-limit"));
     assert!(a.toast.is_none());
-    a.on_event(ev("unknown"));
+    a.on_event(crate::api::HostKey::local(), ev("unknown"));
     assert_eq!(a.toast.as_ref().and_then(|t| t.title.as_deref()), Some("Session failed"));
 }
 
@@ -133,7 +133,7 @@ fn free_limit_failures_skip_the_failed_toast() {
 fn compact_offer_on_short_terminals() {
     let mut a = app();
     let sid = free_limit_session(&mut a);
-    a.on_event(step_failed(&sid, "msg_2"));
+    a.on_event(crate::api::HostKey::local(), step_failed(&sid, "msg_2"));
     // Short: centered, no art, the body and link without gaps.
     let lines = render(&mut a, 100, 20);
     let joined = lines.join("\n");
@@ -155,7 +155,7 @@ fn shell_mode_keeps_the_composer_and_skips_the_offer() {
     let mut a = app();
     let sid = free_limit_session(&mut a);
     a.editor.shell = true;
-    a.on_event(step_failed(&sid, "msg_2"));
+    a.on_event(crate::api::HostKey::local(), step_failed(&sid, "msg_2"));
     assert_eq!(a.editor.text, "");
     assert!(a.editor.shell);
     assert!(a.dialogs.is_empty());
