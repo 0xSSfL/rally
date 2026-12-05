@@ -115,7 +115,7 @@ pub(crate) fn long_session(app: &mut App, messages: usize) -> String {
     app.store.apply_messages(&id, msgs, None);
     app.store.loaded.insert(format!("session.message:{id}"));
     app.store.loaded.insert(format!("session.pending:{id}"));
-    app.route = Route::Session(id.clone());
+    app.route = app.session_route(id.clone());
     id
 }
 
@@ -125,9 +125,9 @@ pub(crate) fn ev(kind: &str, data: serde_json::Value) -> Event {
 
 /// Start a streaming step on `sid`: execution started, step started, text started.
 pub(crate) fn start_stream(app: &mut App, sid: &str) {
-    app.on_event(ev("session.execution.started", json!({"sessionID": sid})));
-    app.on_event(ev("session.step.started", json!({"sessionID": sid, "assistantMessageID": "msg_zz_live", "agent": "build", "model": {"id":"claude-sonnet","providerID":"anthropic"}})));
-    app.on_event(ev("session.text.started", json!({"sessionID": sid, "assistantMessageID": "msg_zz_live", "ordinal": 0})));
+    app.on_event(crate::api::HostKey::local(), ev("session.execution.started", json!({"sessionID": sid})));
+    app.on_event(crate::api::HostKey::local(), ev("session.step.started", json!({"sessionID": sid, "assistantMessageID": "msg_zz_live", "agent": "build", "model": {"id":"claude-sonnet","providerID":"anthropic"}})));
+    app.on_event(crate::api::HostKey::local(), ev("session.text.started", json!({"sessionID": sid, "assistantMessageID": "msg_zz_live", "ordinal": 0})));
 }
 
 pub(crate) fn delta(sid: &str, k: usize) -> Event {
@@ -148,12 +148,12 @@ pub(crate) fn frame_after_delta_ms(messages: usize, n: usize) -> f64 {
     app.tcache.budget = Some(std::time::Duration::ZERO);
     let mut term = Terminal::new(TestBackend::new(140, 50)).unwrap();
     for k in 0..3 {
-        app.on_event(delta(&sid, k));
+        app.on_event(crate::api::HostKey::local(), delta(&sid, k));
         draw(&mut app, &mut term);
     }
     let start = Instant::now();
     for k in 3..3 + n {
-        app.on_event(delta(&sid, k));
+        app.on_event(crate::api::HostKey::local(), delta(&sid, k));
         draw(&mut app, &mut term);
     }
     start.elapsed().as_secs_f64() * 1000.0 / n as f64
@@ -220,7 +220,7 @@ fn perf_bench() {
     let events: Vec<Event> = (0..20_000).map(|k| delta(&sid, k)).collect();
     let start = Instant::now();
     for e in events {
-        app.on_event(e);
+        app.on_event(crate::api::HostKey::local(), e);
     }
     let secs = start.elapsed().as_secs_f64();
     eprintln!("on_event throughput (1500 msgs): {:.0} deltas/s", 20_000.0 / secs);
@@ -370,7 +370,7 @@ pub(crate) async fn flood(messages: usize, rate: u64, secs: u64, legacy: bool) -
         while start.elapsed().as_secs() < secs {
             next += step;
             tokio::time::sleep_until(next.into()).await;
-            let _ = tx.send(AppMsg::Sse(crate::api::sse::SseMsg::Event(Box::new(delta(&sid2, k)))));
+            let _ = tx.send(AppMsg::Sse(crate::api::sse::SseMsg::Event { host: crate::api::HostKey::local(), event: Box::new(delta(&sid2, k)) }));
             k += 1;
             sn.store(k, std::sync::atomic::Ordering::Relaxed);
             if Instant::now() >= next_key {
@@ -506,8 +506,7 @@ fn perf_scroll_bench() {
     draw(&mut app, &mut term);
     let total = app.tcache.len();
     for frac in [0usize, 25, 50, 75, 99] {
-        let v = app.view(&sid2);
-        v.scroll_from_bottom = total * frac / 100;
+        app.view_mut_of(&sid2).scroll_from_bottom = total * frac / 100;
         draw(&mut app, &mut term);
         let t = Instant::now();
         for _ in 0..50 {

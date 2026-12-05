@@ -179,7 +179,14 @@ impl App {
     /// Pending open tabs plus the viewed session (`createProgramStatus` in `session-tabs.tsx`).
     pub fn program_status_sessions(&self) -> Vec<Pending> {
         let viewed = self.session_id().filter(|s| *s != "dummy").map(|s| self.store.root(s));
-        let mut ids: Vec<String> = if self.config.tabs_enabled() { self.tabs.clone() } else { vec![] };
+        // Only this machine's tabs: a peer's session id is not in this store, so its status would
+        // be computed from nothing (and the program status is this process's own).
+        let key = self.host.key();
+        let mut ids: Vec<String> = if self.config.tabs_enabled() {
+            self.tabs.iter().filter(|t| t.host.key() == key).map(|t| t.id.clone()).collect()
+        } else {
+            vec![]
+        };
         if let Some(v) = viewed
             && !ids.contains(&v)
         {

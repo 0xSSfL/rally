@@ -174,7 +174,7 @@ impl App {
         let candidates: Vec<_> = if searching {
             sessions
         } else {
-            sessions.into_iter().filter(|(attention, s)| !self.tabs.contains(&s.id) || (*attention && current.as_deref() != Some(s.id.as_str()))).collect()
+            sessions.into_iter().filter(|(attention, s)| !self.has_tab(&s.id) || (*attention && current.as_deref() != Some(s.id.as_str()))).collect()
         };
         let attention_count = candidates.iter().filter(|(a, _)| *a).count();
         let limit = if searching { usize::MAX } else { 8.max(attention_count) };
@@ -230,7 +230,7 @@ impl App {
     pub fn open_selected(&mut self, value: &str) {
         if let Some(id) = value.strip_prefix("session:") {
             self.dialogs.clear();
-            self.navigate(Route::Session(id.to_string()));
+            self.navigate(self.session_route(id.to_string()));
         } else if let Some(dir) = value.strip_prefix("project:").or_else(|| value.strip_prefix("worktree:")) {
             self.dialogs.clear();
             self.set_home_location(dir);

@@ -213,12 +213,12 @@ async fn a_persistent_terminal_update_refreshes_the_session_terminals() {
     let (mut a, mut rx, log) = flow(route).await;
     session(&mut a);
     a.terminal_lists.insert("ses_test".into(), vec![json!({ "id": "pty_1", "title": "Terminal", "sessionID": "ses_test" })]);
-    a.on_event(event("persistent-pty.updated", json!({ "sessionID": "ses_test", "id": "pty_1" })));
+    a.on_event(crate::api::HostKey::local(), event("persistent-pty.updated", json!({ "sessionID": "ses_test", "id": "pty_1" })));
     drive_until(&mut a, &mut rx, 3000, |a| a.terminal_lists.get("ses_test").is_some_and(|l| l[0]["title"] == "Renamed")).await;
     assert_eq!(a.terminal_lists["ses_test"][0]["title"], "Renamed");
     assert!(log.calls().contains(&"GET /api/experimental/session/ses_test/terminal".to_string()));
     // A session whose terminals were never listed is left alone.
-    a.on_event(event("persistent-pty.updated", json!({ "sessionID": "ses_other", "id": "pty_2" })));
+    a.on_event(crate::api::HostKey::local(), event("persistent-pty.updated", json!({ "sessionID": "ses_other", "id": "pty_2" })));
     assert!(!a.terminal_lists.contains_key("ses_other"));
 }
 
@@ -313,10 +313,10 @@ async fn a_revert_for_another_session_goes_to_its_draft() {
     let sid = session(&mut a);
     a.revert_message(&sid, "msg_1");
     a.navigate(Route::Home);
-    drive_until(&mut a, &mut rx, 3000, |a| a.drafts.contains_key("ses_test")).await;
-    assert_eq!(a.drafts["ses_test"].text, "Fix the bug in parser.ts");
+    drive_until(&mut a, &mut rx, 3000, |a| a.draft("ses_test").is_some()).await;
+    assert_eq!(a.draft("ses_test").unwrap().text, "Fix the bug in parser.ts");
     assert_eq!(a.editor.text, "");
-    a.navigate(Route::Session(sid));
+    a.navigate(a.session_route(sid));
     assert_eq!(a.editor.text, "Fix the bug in parser.ts");
 }
 
@@ -348,7 +348,7 @@ fn a_running_tab_pulses_across_the_whole_rail() {
     a.config = crate::config::Config::from_value(json!({ "tabs": { "mode": "on", "layout": "vertical" }, "animations": true }));
     let sid = session(&mut a);
     a.store.remember(SessionInfo { id: "ses_two".into(), title: Some("Second".into()), ..Default::default() });
-    a.tabs = vec!["ses_two".into(), sid.clone()];
+    a.set_tabs(&["ses_two", &sid]);
     a.store.active.insert(sid.clone(), true);
     render(&mut a, 120, 30);
     std::thread::sleep(std::time::Duration::from_millis(500));
@@ -361,8 +361,8 @@ fn a_running_tab_pulses_across_the_whole_rail() {
     assert!((0..w).all(|x| buf[(x, y)].symbol() == "▄"));
     assert!(a.animating());
     // A prompt queued into a background tab bumps its pulse counter; the routed one does not.
-    a.on_event(event("session.inbox.enqueued", json!({ "sessionID": "ses_two", "inboxID": "msg_x", "item": { "type": "user", "payload": { "text": "hi" }, "delivery": "steer" } })));
-    a.on_event(event("session.inbox.enqueued", json!({ "sessionID": sid, "inboxID": "msg_y", "item": { "type": "user", "payload": { "text": "hi" }, "delivery": "steer" } })));
+    a.on_event(crate::api::HostKey::local(), event("session.inbox.enqueued", json!({ "sessionID": "ses_two", "inboxID": "msg_x", "item": { "type": "user", "payload": { "text": "hi" }, "delivery": "steer" } })));
+    a.on_event(crate::api::HostKey::local(), event("session.inbox.enqueued", json!({ "sessionID": sid, "inboxID": "msg_y", "item": { "type": "user", "payload": { "text": "hi" }, "delivery": "steer" } })));
     assert_eq!(a.prompt_pulses.get("ses_two"), Some(&1));
     assert_eq!(a.prompt_pulses.get("ses_test"), None);
 }

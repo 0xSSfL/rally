@@ -83,11 +83,11 @@ impl App {
             self.dirty = true;
             return true;
         }
-        let next = match self.drafts.remove(sid) {
+        let next = match self.take_draft(sid) {
             Some(draft) => append_prompt(&draft, prompt),
             None => prompt.clone(),
         };
-        self.drafts.insert(sid.to_string(), next);
+        self.put_draft(sid, next);
         false
     }
 

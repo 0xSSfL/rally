@@ -791,7 +791,7 @@ mod tests {
         assert_eq!(sent(&a), b"b".to_vec(), "an unlisted follower was forwarded as a plain key");
         assert!(a.terminal_focused(), "the leader-b binding did not steal focus");
         assert!(a.dialogs.is_empty());
-        assert_eq!(a.views.get(&sid).and_then(|v| v.sidebar_open), None, "the sidebar binding did not fire");
+        assert_eq!(a.view_of(&sid).and_then(|v| v.sidebar_open), None, "the sidebar binding did not fire");
         assert!(a.pending_keys.is_empty() && !a.terminal_leader_pending);
     }
 

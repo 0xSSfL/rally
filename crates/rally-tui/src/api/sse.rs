@@ -1,7 +1,7 @@
 //! Event stream connection (`client/src/solid/connection.ts`): SSE `GET /api/event` with
 //! connect timeout 2000 ms, reconnect delay 1000 ms, idle watchdog 45 s.
 
-use super::Client;
+use super::{Client, HostKey};
 use crate::app::EndpointHook;
 use super::types::Event;
 use futures::StreamExt;
@@ -28,7 +28,10 @@ pub enum SseMsg {
     /// `Connected` state for such a message, so a switch never flashes "Restarting service…"
     /// or "Connection lost…" over the chat.
     Status { status: ConnStatus, attempt: u32, error: Option<String>, switch: bool },
-    Event(Box<Event>),
+    /// One event, and the machine whose server sent it. The app routes it to that host's store —
+    /// never to whichever store happens to be focused — so a stream for a machine you are not
+    /// looking at updates that machine's view and leaves the one on screen alone.
+    Event { host: crate::api::HostKey, event: Box<Event> },
 }
 
 /// Incremental SSE frame parser: `data: <json>\n\n`, comments start with `:`.
@@ -71,7 +74,7 @@ enum Outcome {
 /// Open one stream and pump it until it ends. Reading stops as soon as the client's endpoint
 /// generation moves: the response keeps reading the socket it was opened on, so without that the
 /// stream would stay attached to the environment the user just left until the idle watchdog fired.
-async fn connect(client: &Client, tx: &UnboundedSender<SseMsg>, idle_timeout: Duration) -> Outcome {
+async fn connect(client: &Client, host: &HostKey, tx: &UnboundedSender<SseMsg>, idle_timeout: Duration) -> Outcome {
     // Subscribed before the request: a switch that lands while the handshake is in flight bumps the
     // value, so the read loop's very first `changed()` fires instead of this stream attaching to the
     // environment the user just left and waiting out the idle watchdog.
@@ -109,12 +112,12 @@ async fn connect(client: &Client, tx: &UnboundedSender<SseMsg>, idle_timeout: Du
     };
     let connected_at = Instant::now();
     let mut watches_endpoint = true;
-    if tx.send(SseMsg::Event(Box::new(first))).is_err() {
+    if tx.send(SseMsg::Event { host: host.clone(), event: Box::new(first) }).is_err() {
         return Outcome::Aborted;
     }
     let _ = tx.send(SseMsg::Status { status: ConnStatus::Connected, attempt: 0, error: None, switch: false });
     for ev in rest {
-        let _ = tx.send(SseMsg::Event(Box::new(ev)));
+        let _ = tx.send(SseMsg::Event { host: host.clone(), event: Box::new(ev) });
     }
     loop {
         let next = tokio::select! {
@@ -144,7 +147,7 @@ async fn connect(client: &Client, tx: &UnboundedSender<SseMsg>, idle_timeout: Du
                 for frame in parser.feed(&String::from_utf8_lossy(&bytes)) {
                     match serde_json::from_str::<Event>(&frame) {
                         Ok(ev) => {
-                            if tx.send(SseMsg::Event(Box::new(ev))).is_err() {
+                            if tx.send(SseMsg::Event { host: host.clone(), event: Box::new(ev) }).is_err() {
                                 return Outcome::Aborted;
                             }
                         }
@@ -184,13 +187,13 @@ impl Retry {
 pub const MINI_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 
 /// Run the reconnecting event stream until the receiver is dropped.
-pub async fn run(client: Client, tx: UnboundedSender<SseMsg>, retry: Retry) {
-    run_with_idle(client, tx, retry, IDLE_TIMEOUT).await
+pub async fn run(client: Client, host: HostKey, tx: UnboundedSender<SseMsg>, retry: Retry) {
+    run_with_idle(client, host, tx, retry, IDLE_TIMEOUT).await
 }
 
 /// [`run`] with an explicit idle watchdog, so tests can use a short one instead of waiting
 /// [`IDLE_TIMEOUT`]. Production always goes through [`run`].
-pub(crate) async fn run_with_idle(client: Client, tx: UnboundedSender<SseMsg>, retry: Retry, idle_timeout: Duration) {
+pub(crate) async fn run_with_idle(client: Client, host: HostKey, tx: UnboundedSender<SseMsg>, retry: Retry, idle_timeout: Duration) {
     let mut attempt: u32 = 0;
     // The endpoint generation the reconnect hook resolved for. The hook is the *local* managed
     // service: it re-resolves this machine and moves the whole client to what it returns. Once a
@@ -208,7 +211,7 @@ pub(crate) async fn run_with_idle(client: Client, tx: UnboundedSender<SseMsg>, r
             return;
         }
         switched = false;
-        match connect(&client, &tx, idle_timeout).await {
+        match connect(&client, &host, &tx, idle_timeout).await {
             Outcome::Aborted => return,
             // The user switched environments: reconnect to the client's new base at once. No
             // backoff, no attempt bump and no error, so the status line never claims a broken
@@ -307,12 +310,12 @@ mod live_tests {
         });
         let client = crate::api::Client::new(&format!("http://{addr}"), Some("secret"), "/tmp");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(run(client, tx, Retry::tui(None)));
+        let task = tokio::spawn(run(client, HostKey::local(), tx, Retry::tui(None)));
         let mut kinds = Vec::new();
         while let Ok(Some(m)) = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await {
             match m {
                 SseMsg::Status { status, .. } => kinds.push(format!("{status:?}")),
-                SseMsg::Event(e) => kinds.push(e.kind.clone()),
+                SseMsg::Event { event, .. } => kinds.push(event.kind.clone()),
             }
             if kinds.iter().any(|k| k == "session.renamed") {
                 break;
@@ -383,7 +386,7 @@ mod live_tests {
         let (hook, calls) = hook(vec![super::super::Endpoint { url: new.clone(), password: Some("fresh".into()) }]);
         let client = crate::api::Client::new(&old, Some("stale"), "/tmp");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(run(client.clone(), tx, Retry::tui(Some(hook))));
+        let task = tokio::spawn(run(client.clone(), HostKey::local(), tx, Retry::tui(Some(hook))));
         let (_, old_auth) = old_rx.recv().await.unwrap();
         assert_eq!(old_auth, auth("stale"));
         let (at, new_auth) = tokio::time::timeout(Duration::from_secs(3), new_rx.recv()).await.unwrap().unwrap();
@@ -426,7 +429,7 @@ mod live_tests {
         ]);
         let client = crate::api::Client::new(&old, None, "/tmp");
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(run(client.clone(), tx, Retry::tui(Some(hook))));
+        let task = tokio::spawn(run(client.clone(), HostKey::local(), tx, Retry::tui(Some(hook))));
         let (at, _) = tokio::time::timeout(Duration::from_secs(5), new_rx.recv()).await.unwrap().unwrap();
         task.abort();
         let called = calls.lock().unwrap().clone();
@@ -450,7 +453,7 @@ mod live_tests {
         });
         let client = crate::api::Client::new(&old, None, "/tmp");
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(run(client.clone(), tx, Retry::tui(Some(hook))));
+        let task = tokio::spawn(run(client.clone(), HostKey::local(), tx, Retry::tui(Some(hook))));
         let (first, _) = old_rx.recv().await.unwrap();
         let (second, _) = tokio::time::timeout(Duration::from_secs(3), old_rx.recv()).await.unwrap().unwrap();
         task.abort();
@@ -467,7 +470,7 @@ mod live_tests {
         let (hook, calls) = hook(vec![super::super::Endpoint { url: new.clone(), password: None }]);
         let client = crate::api::Client::new(&old, None, "/tmp");
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(run(client.clone(), tx, Retry::mini(Some(hook))));
+        let task = tokio::spawn(run(client.clone(), HostKey::local(), tx, Retry::mini(Some(hook))));
         let (at, _) = tokio::time::timeout(Duration::from_secs(3), new_rx.recv()).await.unwrap().unwrap();
         task.abort();
         let called = calls.lock().unwrap().clone();
@@ -485,7 +488,7 @@ mod live_tests {
         let client = crate::api::Client::new(&url, None, "/tmp");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let idle = Duration::from_millis(200);
-        let task = tokio::spawn(run_with_idle(client, tx, Retry::tui(None), idle));
+        let task = tokio::spawn(run_with_idle(client, HostKey::local(), tx, Retry::tui(None), idle));
         reqs.recv().await.unwrap();
 
         // Act: wait for the watchdog to fire.
@@ -515,7 +518,7 @@ mod live_tests {
         let (second, mut second_rx) = mock(false).await;
         let client = crate::api::Client::new(&first, None, "/tmp");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(run(client.clone(), tx, Retry::tui(None)));
+        let task = tokio::spawn(run(client.clone(), HostKey::local(), tx, Retry::tui(None)));
         first_rx.recv().await.unwrap();
 
         // Act: the user switches environments, exactly as `apply_switch` does.
@@ -564,7 +567,7 @@ mod live_tests {
         let (url, mut reqs) = mock(true).await;
         let client = crate::api::Client::new(&url, None, "/tmp");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(run(client, tx, Retry::tui(None)));
+        let task = tokio::spawn(run(client, HostKey::local(), tx, Retry::tui(None)));
 
         // Act: let the stream end and the loop retry.
         let (first, _) = reqs.recv().await.unwrap();
@@ -602,7 +605,7 @@ mod live_tests {
         let (hook, calls) = hook(vec![super::super::Endpoint { url: local.clone(), password: None }]);
         let client = crate::api::Client::new(&remote, None, "/tmp");
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(run(client.clone(), tx, Retry::tui(Some(hook))));
+        let task = tokio::spawn(run(client.clone(), HostKey::local(), tx, Retry::tui(Some(hook))));
         remote_rx.recv().await.unwrap();
 
         // Act: switch to another environment, then let that stream die as a dropped service would.
@@ -634,7 +637,7 @@ mod live_tests {
         let (hook, calls) = hook(vec![super::super::Endpoint { url: local.clone(), password: Some("restarted".into()) }]);
         let client = crate::api::Client::new(&gone, None, "/tmp");
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(run(client.clone(), tx, Retry::tui(Some(hook))));
+        let task = tokio::spawn(run(client.clone(), HostKey::local(), tx, Retry::tui(Some(hook))));
         gone_rx.recv().await.unwrap();
 
         // Act: the stream ends by itself, no switch involved.

@@ -77,6 +77,7 @@ pub const DEFINITIONS: &[(&str, &str, &str)] = &[
     ("session.tab.close", "<leader>w", "Close current session tab"),
     ("session.tab.reopen", "ctrl+shift+t", "Reopen last closed session tab"),
     ("fleet.focus", "<leader>e", "Open the environment picker"),
+    ("fleet.rail", "alt+r", "Focus the fleet rail (j/k move, enter opens, esc leaves)"),
     ("fleet.refresh", "<leader>shift+e", "Refresh the fleet rail"),
     // `ctrl+tab` walks the rail's active chats (every machine), not the open tabs: the rail is the
     // list a reader is looking at, and the old `ctrl+tab` (next open tab) had no way to reach a

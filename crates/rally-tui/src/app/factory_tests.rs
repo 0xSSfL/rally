@@ -491,12 +491,12 @@ fn ev(kind: &str, sid: &str, at: i64, data: Value) -> Event {
 #[test]
 fn leader_shift_f_opens_and_escape_returns_to_the_prior_route() {
     let mut a = app_with_tasks(2);
-    a.route = Route::Session("root".into());
+    a.route = a.session_route("root");
     let leader = a.keybinds.leader.clone();
     a.on_key(leader);
     a.on_key(Stroke { name: "f".into(), shift: true, ..Default::default() });
     assert_eq!(a.route, Route::Factory);
-    assert!(matches!(a.previous_route, Some(Route::Session(ref id)) if id == "root"));
+    assert!(matches!(a.previous_route, Some(Route::Session(_, ref id)) if id == "root"));
     // The request cannot resolve in a headless test; the floor renders its loading state.
     a.factory.loading = false;
     install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
@@ -505,7 +505,7 @@ fn leader_shift_f_opens_and_escape_returns_to_the_prior_route() {
     assert!(joined.contains("FACTORY FLOOR"), "{joined}");
     assert!(joined.contains("task-0"), "{joined}");
     a.on_key(Stroke::key("escape"));
-    assert_eq!(a.route, Route::Session("root".into()));
+    assert_eq!(a.route, a.session_route("root"));
     assert!(a.previous_route.is_none());
 }
 
@@ -922,13 +922,13 @@ fn events_arriving_while_the_tab_is_mounted_are_appended_to_the_timeline() {
     install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
     });
     a.on_key(Stroke::key("return"));
-    a.on_event(ev("session.inbox.delivered", "child-0", 250, json!({"inboxID":"msg_0"})));
-    a.on_event(ev("session.execution.interrupted", "root", 251, json!({"reason":"steer"})));
+    a.on_event(crate::api::HostKey::local(), ev("session.inbox.delivered", "child-0", 250, json!({"inboxID":"msg_0"})));
+    a.on_event(crate::api::HostKey::local(), ev("session.execution.interrupted", "root", 251, json!({"reason":"steer"})));
     let entries = a.factory.timeline();
     assert!(entries.iter().any(|e| e.kind == "inbox" && e.session_id == "child-0"), "{entries:?}");
     assert!(entries.iter().any(|e| e.kind == "interrupt" && e.text.contains("steer")), "{entries:?}");
     // An event for an unrelated session is not part of this task's team.
-    a.on_event(ev("session.inbox.delivered", "ses_other", 252, json!({"inboxID":"msg_x"})));
+    a.on_event(crate::api::HostKey::local(), ev("session.inbox.delivered", "ses_other", 252, json!({"inboxID":"msg_x"})));
     assert_eq!(a.factory.timeline().len(), entries.len());
 }
 
@@ -1018,7 +1018,7 @@ fn local_floor() -> App {
 fn o_focuses_the_selected_child_session() {
     let mut a = local_floor();
     a.on_key(Stroke::key("o"));
-    assert_eq!(a.route, Route::Session("child-0".into()));
+    assert_eq!(a.route, a.session_route("child-0"));
     assert_ne!(a.route, Route::Factory);
 }
 

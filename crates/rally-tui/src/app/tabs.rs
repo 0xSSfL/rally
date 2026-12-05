@@ -2,7 +2,7 @@
 //! resizing (`src/component/session-tabs.tsx`, `src/context/session-tabs-model.ts`).
 
 use super::fleet::{FleetRow, FLEET_RAIL_MIN_WIDTH, fleet_content_width, fleet_rows, selectable_rows};
-use super::{App, Route, Toast};
+use super::{App, Route, Tab, Toast};
 use crate::api::types::SessionInfo;
 use crate::theme::{Rgba, Theme, tint};
 use crate::ui::text::*;
@@ -326,7 +326,7 @@ impl App {
 
     fn draw_strip(&mut self, buf: &mut Buffer, area: Rect, t: &Theme, delta: f64) {
         let current_root = self.session_id().map(|s| self.store.root(s));
-        let mut items: Vec<(Option<String>, String)> = self.tabs.iter().map(|id| (Some(id.clone()), self.tab_title(id))).collect();
+        let mut items: Vec<(Option<String>, String)> = self.tabs.iter().map(|t| (Some(t.id.clone()), self.tab_title(&t.id))).collect();
         let new_tab = current_root.is_none();
         if new_tab {
             items.push((None, "+".into()));
@@ -435,7 +435,7 @@ impl App {
             y += 2;
         }
         // Keep the active tab in view.
-        let active = if new_tab { n } else { self.tabs.iter().position(|id| Some(id) == current_root.as_ref()).unwrap_or(0) };
+        let active = if new_tab { n } else { self.tabs.iter().position(|t| Some(&t.id) == current_root.as_ref()).unwrap_or(0) };
         let visible_rows = area.bottom().saturating_sub(y);
         let height = if compact { 1 } else { 2 };
         let top = active as u16 * stride;
@@ -452,12 +452,13 @@ impl App {
             self.rail_fx.clear();
             self.rail_shimmer.clear();
         } else {
-            self.rail_fx.retain(|id, _| tabs.contains(id));
-            self.rail_shimmer.retain(|id, _| tabs.contains(id));
+            self.rail_fx.retain(|id, _| tabs.iter().any(|t| &t.id == id));
+            self.rail_shimmer.retain(|id, _| tabs.iter().any(|t| &t.id == id));
         }
         // Pulses stay inside the scrollbox (from the first tab row down).
         let clip = (y, area.bottom());
-        for (i, id) in tabs.iter().enumerate() {
+        for (i, tab) in tabs.iter().enumerate() {
+            let id = &tab.id;
             let ty = (i as u16 * stride).checked_sub(scroll).map(|o| y + o);
             let Some(ty) = ty else { continue };
             if ty + height > area.bottom() {
@@ -487,7 +488,7 @@ impl App {
                 }
             } else {
                 // The pulses paint under the tab's text (`zIndex` 0), over its background.
-                let prev = i.checked_sub(1).map(|p| tabs[p].clone());
+                let prev = i.checked_sub(1).map(|p| tabs[p].id.clone());
                 let look = self.rail_tab_fx(buf, t, area.x, ty, w, id, prev.as_deref(), i + 1 == n, selected, rowbg, delta, clip);
                 let num_c = if self.shows_unread_color(id, selected) { num_c } else { look.number };
                 // `TabIndicator` (`numberWidth + 1` wide: the label right-aligned before a 1-cell padding), then the title
@@ -573,7 +574,7 @@ impl App {
                     .iter()
                     .rev()
                     .take(10)
-                    .map(|id| (self.store.session(id).and_then(|s| s.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled session".into()), true))
+                    .map(|t| (self.store.session(&t.id).and_then(|s| s.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled session".into()), true))
                     .collect();
                 if closed.is_empty() {
                     v.push(("No recently closed tabs".into(), false));
@@ -645,10 +646,10 @@ impl App {
                 }
             },
             None => {
-                let closed: Vec<String> = self.closed_tabs.iter().rev().take(10).cloned().collect();
-                if let Some(id) = closed.get(index.saturating_sub(1)).cloned() {
-                    self.closed_tabs.retain(|c| *c != id);
-                    self.navigate(Route::Session(id));
+                let closed: Vec<Tab> = self.closed_tabs.iter().rev().take(10).cloned().collect();
+                if let Some(tab) = closed.get(index.saturating_sub(1)).cloned() {
+                    self.closed_tabs.retain(|c| *c != tab);
+                    self.navigate(Route::Session(tab.host, tab.id));
                 }
             }
         }
@@ -812,7 +813,7 @@ impl App {
                 }
                 Some(id) => {
                     let id = id.to_string();
-                    self.navigate(Route::Session(id));
+                    self.navigate(self.session_route(id));
                 }
                 None => {
                     self.run_command("session.new", None);

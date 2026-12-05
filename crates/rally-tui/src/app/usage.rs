@@ -142,7 +142,7 @@ impl App {
         if self.dialogs.iter().any(|d| d.purpose == PURPOSE) {
             self.usage_records_load(false);
         }
-        if matches!(self.route, Route::Session(_)) {
+        if matches!(self.route, Route::Session(..)) {
             self.usage_alerts();
         }
     }

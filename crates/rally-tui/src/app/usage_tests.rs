@@ -139,7 +139,7 @@ fn console_app(loaded: bool) -> (App, String) {
     a.store.messages.insert(id.clone(), msgs);
     a.store.loaded.insert(format!("session.message:{id}"));
     a.store.loaded.insert(format!("session.pending:{id}"));
-    a.route = Route::Session(id.clone());
+    a.route = a.session_route(id.clone());
     (a, id)
 }
 
@@ -523,9 +523,9 @@ fn goal_status_follows_changed_events_and_opens_the_dialog() {
     assert_eq!(a.toast.as_ref().map(|t| t.message.as_str()), Some("No goal is set. Start one with /goal <objective>."));
     a.toast = None;
     // Events for other sessions are ignored.
-    a.on_event(ev(super::goal::CHANGED, json!({ "sessionID": "ses_other", "goal": goal("active", None) }), Some("/work/proj")));
+    a.on_event(crate::api::HostKey::local(), ev(super::goal::CHANGED, json!({ "sessionID": "ses_other", "goal": goal("active", None) }), Some("/work/proj")));
     assert!(a.goal().is_none());
-    a.on_event(ev(super::goal::CHANGED, json!({ "sessionID": sid, "goal": goal("active", None) }), Some("/work/proj")));
+    a.on_event(crate::api::HostKey::local(), ev(super::goal::CHANGED, json!({ "sessionID": sid, "goal": goal("active", None) }), Some("/work/proj")));
     let lines = render(&mut a, 110, 36);
     let joined = lines.join("\n");
     let footer = lines.iter().find(|l| l.contains("◎ goal")).unwrap_or_else(|| panic!("{joined}"));
@@ -539,18 +539,18 @@ fn goal_status_follows_changed_events_and_opens_the_dialog() {
     assert!(contains(&lines, "Goal") && contains(&lines, "Make every parser test pass") && contains(&lines, "◎ Active"), "{joined}");
     assert!(contains(&lines, "pause p") && contains(&lines, "clear x") && !contains(&lines, "resume r"), "{joined}");
     // A pause arrives as an event; the dialog follows it.
-    a.on_event(ev(super::goal::CHANGED, json!({ "sessionID": sid, "goal": goal("paused", Some("Paused by the user")) }), Some("/work/proj")));
+    a.on_event(crate::api::HostKey::local(), ev(super::goal::CHANGED, json!({ "sessionID": sid, "goal": goal("paused", Some("Paused by the user")) }), Some("/work/proj")));
     let lines = render(&mut a, 110, 36);
     let joined = lines.join("\n");
     assert!(contains(&lines, "◎ Paused") && contains(&lines, "Paused by the user") && contains(&lines, "resume r"), "{joined}");
     a.dialogs.clear();
     let lines = render(&mut a, 110, 36);
     assert!(contains(&lines, "◎ goal paused"), "{}", lines.join("\n"));
-    a.on_event(ev(super::goal::CHANGED, json!({ "sessionID": sid, "goal": goal("complete", None) }), Some("/work/proj")));
+    a.on_event(crate::api::HostKey::local(), ev(super::goal::CHANGED, json!({ "sessionID": sid, "goal": goal("complete", None) }), Some("/work/proj")));
     let lines = render(&mut a, 110, 36);
     assert!(contains(&lines, "◎ goal met"), "{}", lines.join("\n"));
     // Clearing removes it.
-    a.on_event(ev(super::goal::CHANGED, json!({ "sessionID": sid, "goal": null }), Some("/work/proj")));
+    a.on_event(crate::api::HostKey::local(), ev(super::goal::CHANGED, json!({ "sessionID": sid, "goal": null }), Some("/work/proj")));
     let lines = render(&mut a, 110, 36);
     assert!(!contains(&lines, "◎ goal"));
 }

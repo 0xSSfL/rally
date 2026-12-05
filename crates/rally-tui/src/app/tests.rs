@@ -100,7 +100,7 @@ pub(super) fn session(app: &mut App) -> String {
     app.store.messages.insert(id.clone(), msgs);
     app.store.loaded.insert(format!("session.message:{id}"));
     app.store.loaded.insert(format!("session.pending:{id}"));
-    app.route = Route::Session(id.clone());
+    app.route = app.session_route(id.clone());
     id
 }
 
@@ -509,10 +509,10 @@ fn streaming_events_update_view() {
     let mut a = app();
     let sid = session(&mut a);
     let ev = |kind: &str, data: serde_json::Value| Event { id: format!("evt_{}", crate::util::id_body(false)), created: 80000, kind: kind.into(), data, ..Default::default() };
-    a.on_event(ev("session.execution.started", json!({"sessionID": sid})));
-    a.on_event(ev("session.step.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "agent": "build", "model": {"id":"claude-sonnet","providerID":"anthropic"}, "started": 80000})));
-    a.on_event(ev("session.text.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "ordinal": 0})));
-    a.on_event(ev("session.text.delta", json!({"sessionID": sid, "assistantMessageID": "msg_9", "ordinal": 0, "delta": "Streaming reply"})));
+    a.on_event(crate::api::HostKey::local(), ev("session.execution.started", json!({"sessionID": sid})));
+    a.on_event(crate::api::HostKey::local(), ev("session.step.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "agent": "build", "model": {"id":"claude-sonnet","providerID":"anthropic"}, "started": 80000})));
+    a.on_event(crate::api::HostKey::local(), ev("session.text.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "ordinal": 0})));
+    a.on_event(crate::api::HostKey::local(), ev("session.text.delta", json!({"sessionID": sid, "assistantMessageID": "msg_9", "ordinal": 0, "delta": "Streaming reply"})));
     let lines = render(&mut a, 80, 60);
     assert!(contains(&lines, "Streaming reply"), "{}", lines.join("\n"));
     assert!(contains(&lines, "esc interrupt"), "{}", lines.join("\n"));
@@ -526,7 +526,7 @@ fn vertical_rail_and_tab_menu() {
     let mut a = app();
     a.config.set("tabs", Some(json!({"mode": "on", "layout": "vertical"})));
     let sid = session(&mut a);
-    a.tabs = vec![sid.clone()];
+    a.set_tabs(&[&sid]);
     let lines = render(&mut a, 140, 70);
     let joined = lines.join("\n");
     assert!(lines[1].contains("Fix parser bug"), "{joined}");
@@ -556,7 +556,7 @@ fn diff_viewer_route() {
     session(&mut a);
     // Inside a session /diff opens the side panel; the route stays on the session.
     a.run_command("diff.open", None);
-    assert_eq!(a.route, Route::Session("ses_test".into()));
+    assert_eq!(a.route, a.session_route("ses_test"));
     assert!(a.active_panel().is_some());
     let d = a.diff.as_mut().unwrap();
     d.loading = false;
@@ -579,7 +579,7 @@ fn diff_viewer_route() {
     a.on_key(Stroke::key("g"));
     assert_eq!(a.diff.as_ref().unwrap().scroll, 0);
     a.on_key(Stroke::key("q"));
-    assert_eq!(a.route, Route::Session("ses_test".into()));
+    assert_eq!(a.route, a.session_route("ses_test"));
     assert!(a.panel.is_none());
     // Narrow: header line instead of tree.
     a.run_command("diff.open", None);
@@ -751,7 +751,7 @@ async fn enter_key_submits_from_home() {
     let ev = crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
     a.on_key(crate::keymap::stroke_from_event(&ev).unwrap());
     assert_eq!(a.editor.text, "");
-    assert!(matches!(a.route, Route::Session(_)), "{:?}", a.route);
+    assert!(matches!(a.route, Route::Session(..)), "{:?}", a.route);
 }
 
 // ---- v1 → v2 migration badge (upstream component/migration-overlay.tsx) ----
@@ -995,7 +995,7 @@ fn busy_ev(kind: &str, data: serde_json::Value) -> Event {
 /// A running session whose busy turn started 12.4 s ago.
 fn busy_fixture(a: &mut App) -> String {
     let sid = session(a);
-    a.on_event(busy_ev("session.execution.started", json!({"sessionID": sid})));
+    a.on_event(crate::api::HostKey::local(), busy_ev("session.execution.started", json!({"sessionID": sid})));
     let now = a.now();
     a.busy.get_mut(&sid).unwrap().started = now - 12_000;
     sid
@@ -1022,9 +1022,9 @@ fn busy_status_line_wide_and_narrow() {
     let lines = render(&mut a, 40, 30);
     assert_eq!(busy_row(&lines).trim(), "⋯ Waiting for Claude Sonnet 4.5… (12s)", "{}", lines.join("\n"));
     // A running tool.
-    a.on_event(busy_ev("session.step.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "agent": "build", "model": {"id":"claude-sonnet","providerID":"anthropic"}, "started": 80000})));
-    a.on_event(busy_ev("session.tool.input.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "id": "t9", "name": "bash"})));
-    a.on_event(busy_ev("session.tool.called", json!({"sessionID": sid, "assistantMessageID": "msg_9", "id": "t9", "input": {"command": "npm test"}})));
+    a.on_event(crate::api::HostKey::local(), busy_ev("session.step.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "agent": "build", "model": {"id":"claude-sonnet","providerID":"anthropic"}, "started": 80000})));
+    a.on_event(crate::api::HostKey::local(), busy_ev("session.tool.input.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "id": "t9", "name": "bash"})));
+    a.on_event(crate::api::HostKey::local(), busy_ev("session.tool.called", json!({"sessionID": sid, "assistantMessageID": "msg_9", "id": "t9", "input": {"command": "npm test"}})));
     // The command goes on its own row under the status, then a blank row, then the prompt box.
     let lines = render(&mut a, 100, 40);
     assert_eq!(busy_row(&lines).trim(), "⋯ Running shell… (12s · ↓ ~6 tokens · esc to interrupt)", "{}", lines.join("\n"));
@@ -1039,7 +1039,7 @@ fn busy_status_line_wide_and_narrow() {
     let lines = render(&mut a, 100, 40);
     assert!(busy_row(&lines).ends_with("esc again to interrupt)"), "{}", lines.join("\n"));
     // Idle: gone.
-    a.on_event(busy_ev("session.execution.succeeded", json!({"sessionID": sid})));
+    a.on_event(crate::api::HostKey::local(), busy_ev("session.execution.succeeded", json!({"sessionID": sid})));
     let lines = render(&mut a, 100, 40);
     assert!(!lines.iter().any(|l| l.contains("Running shell…") || l.contains("$ npm test") || l.contains("to interrupt")), "{}", lines.join("\n"));
     assert!(a.busy.is_empty());
@@ -1051,9 +1051,9 @@ fn busy_status_replaces_the_live_thinking_row() {
     // These rows show at medium verbosity (the default is low since 2.3.0).
     a.config.set("session.verbosity", Some(json!("medium")));
     let sid = busy_fixture(&mut a);
-    a.on_event(busy_ev("session.step.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "agent": "build", "model": {"id":"claude-sonnet","providerID":"anthropic"}, "started": 80000})));
-    a.on_event(busy_ev("session.reasoning.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "ordinal": 0})));
-    a.on_event(busy_ev("session.reasoning.delta", json!({"sessionID": sid, "assistantMessageID": "msg_9", "ordinal": 0, "delta": "**Planning the tests**\n\nFirst"})));
+    a.on_event(crate::api::HostKey::local(), busy_ev("session.step.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "agent": "build", "model": {"id":"claude-sonnet","providerID":"anthropic"}, "started": 80000})));
+    a.on_event(crate::api::HostKey::local(), busy_ev("session.reasoning.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "ordinal": 0})));
+    a.on_event(crate::api::HostKey::local(), busy_ev("session.reasoning.delta", json!({"sessionID": sid, "assistantMessageID": "msg_9", "ordinal": 0, "delta": "**Planning the tests**\n\nFirst"})));
     let lines = render(&mut a, 100, 40);
     // Thinking shows once: in the status line, with the thought's title, between blank rows.
     let rows: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.contains("Thinking")).map(|(i, _)| i).collect();
@@ -1061,8 +1061,8 @@ fn busy_status_replaces_the_live_thinking_row() {
     assert!(lines[rows[0]].trim().starts_with("⋯ Thinking: Planning the tests… (12s"), "{}", lines.join("\n"));
     assert!(lines[rows[0] - 1].trim().is_empty() && lines[rows[0] + 1].trim().is_empty(), "{}", lines.join("\n"));
     // Once the thought completes, the transcript shows it as usual.
-    a.on_event(busy_ev("session.reasoning.ended", json!({"sessionID": sid, "assistantMessageID": "msg_9", "ordinal": 0, "text": "**Planning the tests**\n\nFirst"})));
-    a.on_event(busy_ev("session.text.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "ordinal": 0})));
+    a.on_event(crate::api::HostKey::local(), busy_ev("session.reasoning.ended", json!({"sessionID": sid, "assistantMessageID": "msg_9", "ordinal": 0, "text": "**Planning the tests**\n\nFirst"})));
+    a.on_event(crate::api::HostKey::local(), busy_ev("session.text.started", json!({"sessionID": sid, "assistantMessageID": "msg_9", "ordinal": 0})));
     let lines = render(&mut a, 100, 40);
     assert!(contains(&lines, "+ Thought: Planning the tests"), "{}", lines.join("\n"));
     assert!(!lines.iter().any(|l| l.contains("Thinking")), "{}", lines.join("\n"));
@@ -1317,7 +1317,7 @@ fn wheel_scroll_speed_and_acceleration() {
     let sid = super::perf::long_session(&mut app, 8);
     term.draw(|f| app.draw(f)).unwrap();
     app.transcript_complete();
-    let pos = |app: &App| app.views.get(&sid).unwrap().scroll_from_bottom;
+    let pos = |app: &App| app.view_of(&sid).map(|v| v.scroll_from_bottom).unwrap();
     app.wheel_scroll(true);
     assert_eq!(pos(&app), 3);
     app.wheel_scroll(false);
@@ -1334,7 +1334,7 @@ fn wheel_scroll_speed_and_acceleration() {
     assert_eq!(pos(&app), 1);
     app.config = crate::config::Config::from_value(json!({ "tabs": { "mode": "off" }, "scroll": { "acceleration": true } }));
     app.wheel = Default::default();
-    app.views.get_mut(&sid).unwrap().scroll_from_bottom = 0;
+    app.view_mut_of(&sid).scroll_from_bottom = 0;
     let mut t = 10_000;
     for _ in 0..8 {
         app.clock = Some(t);

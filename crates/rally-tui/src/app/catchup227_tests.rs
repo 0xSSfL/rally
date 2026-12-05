@@ -509,15 +509,15 @@ fn scroll_on_send_keep_leaves_the_transcript_where_it_is() {
     let mut a = app();
     let sid = session(&mut a);
     assert!(super::commands::settings().iter().any(|s| s.1 == "Scroll on send" && s.2 == "session.submit_scroll"));
-    a.view(&sid).scroll_from_bottom = 7;
+    a.view_mut_of(&sid).scroll_from_bottom = 7;
     a.config.set("session.submit_scroll", Some(json!("keep")));
     a.paste("hello");
     a.submit("steer");
-    assert_eq!(a.view(&sid).scroll_from_bottom, 7);
+    assert_eq!(a.view_of(&sid).map(|v| v.scroll_from_bottom).unwrap(), 7);
     a.config.set("session.submit_scroll", None);
     a.paste("again");
     a.submit("steer");
-    assert_eq!(a.view(&sid).scroll_from_bottom, 0);
+    assert_eq!(a.view_of(&sid).map(|v| v.scroll_from_bottom).unwrap(), 0);
 }
 
 // ---- #62389: the docs command ------------------------------------------------------------------------------------

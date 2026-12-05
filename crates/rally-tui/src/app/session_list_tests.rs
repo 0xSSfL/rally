@@ -101,7 +101,7 @@ fn the_list_opens_at_the_top() {
     let mut a = setup();
     add(&mut a, "ses_c", "Newest", "prj_1", "/work/proj", 5000);
     add(&mut a, "ses_d", "Oldest", "prj_1", "/work/proj", 1000);
-    a.route = Route::Session("ses_d".into());
+    a.route = a.session_route("ses_d");
     a.open_session_list();
     a.session_search.loading = false;
     a.refresh_session_list();

@@ -39,7 +39,7 @@ fn col(line: &str, needle: &str) -> usize {
 fn diff_opens_docked_beside_the_transcript_and_toggles_closed() {
     let mut a = app();
     let sid = with_panel(&mut a);
-    assert_eq!(a.route, Route::Session(sid.clone()));
+    assert_eq!(a.route, a.session_route(sid.clone()));
     assert!(a.active_panel().is_some() && a.right_focus);
     let lines = render(&mut a, 140, 40);
     let joined = lines.join("\n");
