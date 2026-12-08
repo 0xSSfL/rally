@@ -81,8 +81,11 @@ Provider families present:
   "OpenCode Console" is one of the `opencode` integration's sign-in methods
   (`credentials/flows/console.rs`, `INTEGRATION_ID = "opencode"`), not a separate
   provider id.
-- Native hosted `opencode` / `opencode-go` language-model HTTP can opt into Bun networking
-  with `RALLY_ZEN_BUN_TRANSPORT=1`. Rust remains the default and still compiles requests,
+- Native hosted `opencode` / `opencode-go` language-model HTTP uses Bun networking for the free
+  tier by default: an anonymous request (no credential, or the free tier's `Bearer public`) is
+  what the official gateways refuse on the Rust client, so it needs no configuration. A request
+  carrying a real credential stays on Rust. `RALLY_ZEN_BUN_TRANSPORT=1` forces Bun for every
+  eligible host and `=0` forces Rust everywhere. Rust still compiles requests,
   applies hooks, parses SSE and classifies errors. The rally-owned stdin/stdout helper is
   selected only for those canonical families on official HTTPS hosts; other providers stay
   Rust. Plugins and this helper share the pinned resolver in `rally-util::bun` (plugin

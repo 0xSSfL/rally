@@ -1,8 +1,9 @@
-//! Optional Bun networking for native hosted Zen models. Compilation and SSE parsing remain Rust.
+//! Bun networking for native hosted Zen models: the free tier by default, the rest when forced.
+//! Compilation and SSE parsing remain Rust.
 //!
 //! This is unofficial compatibility support, not a quota or client-eligibility bypass.
 
-use super::{HttpExecution, HttpHook, PreparedRequest, Timeouts, WireRequest, WireResponse, compress_body};
+use super::{Headers, HttpExecution, HttpHook, PreparedRequest, Timeouts, WireRequest, WireResponse, compress_body};
 use crate::error::{AIError, HttpContext, TransportOperation, http_failure, http_status_message};
 use base64::Engine;
 use bytes::Bytes;
@@ -25,16 +26,43 @@ const MAX_BUFFERED: usize = 16 * 1024 * 1024;
 /// deadlines: a cold install must not consume the request's header or total budget.
 const RUNTIME_SETUP_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Strict provider and URL boundary; the flag is rally-only and defaults off.
-pub fn selected(provider: Option<&str>, url: &str, flag: Option<&str>) -> bool {
-    if !flag.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) || !matches!(provider, Some("opencode" | "opencode-go")) {
+/// Whether a request goes over Bun: the free tier by default, and the whole Zen surface when forced.
+///
+/// The official gateways' free models are only served to a client whose transport they accept, and
+/// rally's Rust client is refused. Anonymous free-tier requests are therefore routed over Bun with
+/// no configuration. A request that carries a real credential stays on Rust exactly as before; Bun is
+/// never needed there and its cost (a separate runtime) buys nothing.
+///
+/// `flag` is `RALLY_ZEN_BUN_TRANSPORT`, and still wins in both directions: `0`/`false` forces Rust
+/// everywhere (the opt-out), `1`/`true` forces Bun for every eligible host, authenticated or not.
+///
+/// `headers` are the headers the request will actually send, with lowercased keys. This is unofficial
+/// compatibility support, not a quota or client-eligibility bypass.
+pub fn selected(provider: Option<&str>, url: &str, flag: Option<&str>, headers: &Headers) -> bool {
+    if !matches!(provider, Some("opencode" | "opencode-go")) {
         return false;
     }
     let Ok(url) = url::Url::parse(url) else { return false };
-    url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.host_str().is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !url.host_str().is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
+    {
+        return false;
+    }
+    match flag.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
+        _ => anonymous(headers),
+    }
+}
+
+/// The free tier's placeholder credential: the request carries no account.
+fn anonymous(headers: &Headers) -> bool {
+    headers
+        .get("authorization")
+        .map(|v| v.trim().eq_ignore_ascii_case("bearer public"))
+        .unwrap_or(true)
 }
 
 fn failure(url: &str, operation: TransportOperation, message: &str) -> AIError {

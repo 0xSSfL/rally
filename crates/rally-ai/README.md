@@ -15,13 +15,18 @@ It covers:
 Retries are not performed inside a stream call; the session runner (core) drives them with
 `rally_ai::retry`.
 
-### Optional hosted Zen HTTP transport
+### Hosted Zen HTTP transport
 
-`RALLY_ZEN_BUN_TRANSPORT=1` (or `true`) opts native `opencode` / `opencode-go` language-model
-HTTP requests into Bun networking. Canonical provider identity and the **post-hook** URL must
-both match: HTTPS on `opencode.ai` or a real `.opencode.ai` subdomain, with no URL credentials.
-All other providers, custom endpoints, and the default (flag absent) stay on Rust. Compilation,
-auth, model/body/version/identity headers, middleware, hooks, SSE parsing and errors remain the same.
+Native `opencode` / `opencode-go` language-model HTTP requests for the **free tier** go over Bun
+networking with no configuration: the official gateways refuse an anonymous client on rally's Rust
+transport, and a request with no credential (or only the free tier's `Bearer public`) is exactly the
+one that needs it. A request carrying a real credential stays on Rust — Bun is never needed there.
+Canonical provider identity and the **post-hook** URL must both match: HTTPS on `opencode.ai` or a
+real `.opencode.ai` subdomain, with no URL credentials.
+`RALLY_ZEN_BUN_TRANSPORT=1` (or `true`) forces Bun for every eligible host, authenticated or not;
+`0` (or `false`) forces Rust everywhere. All other providers and custom endpoints stay on Rust.
+Compilation, auth, model/body/version/identity headers, middleware, hooks, SSE parsing and errors
+remain the same.
 This does not apply to media submissions, discovery/auth, or WebSocket connections.
 
 The one-request, rally-owned `route/transport/zen_bun.js` helper receives URL/headers/body over
