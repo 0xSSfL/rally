@@ -77,7 +77,8 @@ a plugin provider's functions cross wrapped so files travel as base64 and a type
 
 - **Lazy start.** `PluginHost::load` resolves operations with upstream's supervisor rules, in
   `src/supervisor.rs`. The sidecar starts only when an add operation needs a package or local plugin.
-  `bun` is resolved by `src/bun.rs`, and the embedded bundle is written to
+  `bun` is resolved by `rally_util::bun` (the `src/bun.rs` API remains a reexport),
+  shared with the separately opted-in native Zen HTTP helper, and the embedded bundle is written to
   `<Global.bin>/rally-plugin-host/<sha16>/host.js`.
 - **Load and activate.** Every add operation that needs a package or local plugin is loaded with
   `module.load`. npm packages are first resolved or installed by `src/npm.rs`. Then

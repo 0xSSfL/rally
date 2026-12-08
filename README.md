@@ -52,6 +52,12 @@ The TUI starts a background server that keeps running after you quit, like upstr
 instantly. Manage it with `rally service status|stop|restart`, or run `rally --standalone` to skip it. More in
 **[docs/USAGE.md](docs/USAGE.md)**.
 
+Native hosted Zen model requests can optionally use Bun networking:
+`RALLY_ZEN_BUN_TRANSPORT=1 rally --standalone run -m opencode/subq-savant-1.4-free "Hello"`.
+Rust remains the default for all providers. This is unofficial compatibility support, not a promise
+of free/unlimited access; quotas and provider restrictions still apply.
+See [transport setup, security limitations and tests](crates/rally-ai/README.md#optional-hosted-zen-http-transport).
+
 ### Your other machines (Connect)
 
 Rally connects your other machines through a self-hosted relay, without a VPN or open port.

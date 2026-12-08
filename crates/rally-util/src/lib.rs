@@ -1,6 +1,8 @@
 //! Shared utilities for the opencode Rust port (mirrors `packages/util`).
 
 pub mod flock;
+pub mod bun;
+pub mod zip;
 pub mod fs;
 pub mod global;
 pub mod hash;

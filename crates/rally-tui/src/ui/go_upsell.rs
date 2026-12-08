@@ -1,6 +1,6 @@
 //! The OpenCode Go offer shown when the free limit is hit (`src/component/dialog-go-upsell.tsx`):
-//! "Free limit reached", the reset time, the animated GO art behind the text, and
-//! `don't show again` / `dismiss` / `subscribe`.
+//! "Free limit reached", the gateway's reason for the refusal, the animated GO art behind the text,
+//! and `don't show again` / `dismiss` / `subscribe`.
 
 use super::go_art;
 use super::text::*;
@@ -19,6 +19,8 @@ const TEXT_ALPHA: f64 = 186.0 / 255.0;
 
 #[derive(Clone, Debug)]
 pub struct GoUpsell {
+    /// The gateway's own reason for refusing the request, and when it lifts if the server named it.
+    pub reason: String,
     pub reset: Option<String>,
     pub selected: usize,
     pub started: Instant,
@@ -26,8 +28,8 @@ pub struct GoUpsell {
 }
 
 impl GoUpsell {
-    pub fn new(reset: Option<String>, animate: bool) -> GoUpsell {
-        GoUpsell { reset, selected: 2, started: Instant::now(), animate }
+    pub fn new(reason: String, reset: Option<String>, animate: bool) -> GoUpsell {
+        GoUpsell { reason, reset, selected: 2, started: Instant::now(), animate }
     }
     /// Milliseconds into the animation (the still frame when animations are off).
     fn elapsed(&self) -> f64 {
@@ -97,7 +99,7 @@ pub fn render(buf: &mut Buffer, area: Rect, g: &GoUpsell, base: &Theme) -> (Rect
     let inner = w.saturating_sub(inset * 2) as usize;
     let gap: u16 = if short { 0 } else { 1 };
     let primary = t.background.action.primary.focused;
-    let first = format!("You've used today's free messages.{}", g.reset.as_ref().map(|r| format!(" Resets at {r}.")).unwrap_or_default());
+    let first = format!("{}{}", g.reason, g.reset.as_ref().map(|r| format!(" Resets {r}.")).unwrap_or_default());
     let second = "OpenCode Go gives you reliable access to the best open-source models for $10/month.";
     // A wrapped row keeps the space it broke at (it takes the text background too).
     let wrap_rows = |s: &str| -> Vec<String> {

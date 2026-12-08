@@ -81,6 +81,14 @@ Provider families present:
   "OpenCode Console" is one of the `opencode` integration's sign-in methods
   (`credentials/flows/console.rs`, `INTEGRATION_ID = "opencode"`), not a separate
   provider id.
+- Native hosted `opencode` / `opencode-go` language-model HTTP can opt into Bun networking
+  with `RALLY_ZEN_BUN_TRANSPORT=1`. Rust remains the default and still compiles requests,
+  applies hooks, parses SSE and classifies errors. The rally-owned stdin/stdout helper is
+  selected only for those canonical families on official HTTPS hosts; other providers stay
+  Rust. Plugins and this helper share the pinned resolver in `rally-util::bun` (plugin
+  reexports are retained). Runtime data stays in rally's cache; no upstream install is used.
+  This is unofficial compatibility, not a quota bypass. Client certificates and redirects
+  fail explicitly on the optional path; details and bounds are in `crates/rally-ai/README.md`.
 - `openai` / `chatgpt` / `codex` — ChatGPT and Codex account logins
   (`credentials/flows/{chatgpt,codex}.rs`), plus API keys.
 - `anthropic`, `google`, `github-copilot`, and the long tail in

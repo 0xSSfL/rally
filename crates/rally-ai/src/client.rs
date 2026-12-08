@@ -303,7 +303,7 @@ impl Client {
             _ = cancel.cancelled() => {
                 return Err(AIError::transport(TransportOperation::Request, "Request aborted", Some("Aborted"), Some(&url)));
             }
-            result = transport::execute_with(&self.http, &compiled.prepared, timeouts, hook.as_deref()) => result?,
+            result = transport::execute_for_provider(&self.http, Some(&compiled.request.model.provider), &compiled.prepared, timeouts, hook.as_deref()) => result?,
         };
         let mut driver = StreamDriver::new(&compiled.request);
         driver.http = Some(execution.http.clone());
@@ -342,7 +342,7 @@ impl Client {
             _ = cancel.cancelled() => {
                 return Err(AIError::transport(TransportOperation::Request, "Request aborted", Some("Aborted"), Some(&url)));
             }
-            result = transport::execute_with(&self.http, &compiled.prepared, timeouts, hook.as_deref()) => result?,
+            result = transport::execute_for_provider(&self.http, Some(&compiled.request.model.provider), &compiled.prepared, timeouts, hook.as_deref()) => result?,
         };
         let mut driver = StreamDriver::new(&compiled.request);
         driver.http = Some(first.http.clone());
@@ -396,7 +396,7 @@ impl Client {
                     started = tokio::time::Instant::now();
                     let next = tokio::select! {
                         _ = cancel.cancelled() => Err(AIError::transport(TransportOperation::Request, "Request aborted", Some("Aborted"), Some(&prepared.url))),
-                        result = transport::execute_with(&client.http, &prepared, timeouts, hook.as_deref()) => result,
+                        result = transport::execute_for_provider(&client.http, Some(&compiled.request.model.provider), &prepared, timeouts, hook.as_deref()) => result,
                     };
                     match next {
                         Ok(next) => { execution = next; continue; }
@@ -564,7 +564,7 @@ fn observe_checkpoint(frame: &Frame, token: &mut Option<String>, finish_reason: 
 }
 
 /// The response body with the chunk timeout, the whole-request deadline and cancellation applied.
-fn body_stream(
+pub(crate) fn body_stream(
     execution: transport::HttpExecution,
     timeouts: Timeouts,
     started: tokio::time::Instant,
@@ -630,7 +630,7 @@ fn http_frames(
                 yield Err(AIError::transport(TransportOperation::Request, "Request aborted", Some("Aborted"), Some(&url)));
                 return;
             }
-            result = transport::execute_with(&client, &compiled.prepared, timeouts, hook.as_deref()) => result,
+            result = transport::execute_for_provider(&client, Some(&compiled.request.model.provider), &compiled.prepared, timeouts, hook.as_deref()) => result,
         };
         let execution = match execution {
             Ok(e) => e,
