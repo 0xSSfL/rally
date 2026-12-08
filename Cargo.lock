@@ -3423,7 +3423,6 @@ name = "rally-plugin"
 version = "2.3.1"
 dependencies = [
  "async-trait",
- "flate2",
  "futures",
  "hex",
  "indexmap",
@@ -3633,6 +3632,7 @@ dependencies = [
  "cipher",
  "des",
  "dirs",
+ "flate2",
  "hex",
  "json5",
  "md-5",

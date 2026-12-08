@@ -73,8 +73,10 @@ pub fn from_ai(e: &AIError) -> SessionError {
         return error;
     }
     // The OpenCode free tier's quota error asks the user to connect a provider or subscribe.
+    // The gateway's own wording is kept: it distinguishes an exhausted allowance from a client
+    // that is not eligible for the free tier, and rally must not assert the former.
     if body.contains("FreeUsageLimitError") {
-        return SessionError { kind: "provider.free-limit".into(), message: FREE_USAGE_LIMIT_MESSAGE.into(), ..error };
+        return SessionError { kind: "provider.free-limit".into(), message: free_limit_message(body), ..error };
     }
     // OpenCode Console names what a refusing budget covers, in its envelope's metadata or, for Google
     // clients, ErrorInfo.
@@ -106,6 +108,16 @@ const FREE_USAGE_LIMIT_MESSAGE: &str =
     "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.";
 const BUDGET_LIMIT_MESSAGE: &str = "Workspace usage limit reached. Model use is paused until the limit resets.";
 const MODEL_BUDGET_LIMIT_MESSAGE: &str = "You've reached the spend limit for this model. Switch models to keep going.";
+
+/// The gateway's own wording for a free-tier refusal.
+///
+/// The gateway distinguishes two reasons behind the same `FreeUsageLimitError` code: an exhausted
+/// allowance, and a client that is not eligible for the free tier (its message then says the free
+/// models work in OpenCode). Only the gateway knows which one happened, so its message is kept
+/// verbatim instead of being replaced by a constant that asserts the allowance is exhausted.
+fn free_limit_message(body: &str) -> String {
+    rally_ai::error::provider_error_message(body).unwrap_or_else(|| FREE_USAGE_LIMIT_MESSAGE.to_string())
+}
 
 /// Generic fallback (`{type:"unknown", message}`).
 pub fn unknown(e: &anyhow::Error) -> SessionError {
@@ -169,16 +181,35 @@ mod tests {
         let free_body = json!({"type": "error", "error": {"type": "FreeUsageLimitError", "message": "Rate limit exceeded. Please try again later."}});
         let free = fail("https://opencode.ai/inference/openai/v1/chat/completions", free_body.clone(), "3600");
         assert!(!free.is_retryable());
+        // The gateway's own message is kept: only it knows whether an allowance ran out or the client is
+        // not eligible, so rally neither replaces it with a constant nor asserts the former.
         assert_eq!(
             serde_json::to_value(from_ai(&free)).unwrap(),
             json!({
                 "type": "provider.free-limit",
-                "message": "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.",
+                "message": "Rate limit exceeded. Please try again later.",
                 "status": 429,
                 "response": {"body": free_body.to_string()},
                 "retryAfterMs": 3_600_000,
             })
         );
+        // The real refusal seen for an anonymous free-tier request on 2026-12-07.
+        let refusal = "Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go";
+        let anonymous_body = json!({"type": "error", "error": {"type": "FreeUsageLimitError", "message": refusal}});
+        let anonymous = fail("https://opencode.ai/inference/openai/v1/chat/completions", anonymous_body.clone(), "49930");
+        let e = from_ai(&anonymous);
+        assert_eq!(e.kind, "provider.free-limit");
+        assert_eq!(e.message, refusal);
+        assert_eq!(e.response.as_ref().map(|r| r.body.as_str()), Some(anonymous_body.to_string().as_str()));
+        // No message to keep: a neutral sentence, never an assertion that a daily allowance ran out.
+        let bare = fail(
+            "https://opencode.ai/inference/openai/v1/chat/completions",
+            json!({"type": "error", "error": {"type": "FreeUsageLimitError"}}),
+            "3600",
+        );
+        let e = from_ai(&bare);
+        assert_eq!(e.kind, "provider.free-limit");
+        assert!(!e.message.contains("today's free messages"), "{}", e.message);
         let paid = fail(
             "https://opencode.ai/inference/openai/v1/chat/completions",
             json!({"error": {"type": "server_error", "message": "Upstream request failed: Rate limit exceeded."}}),

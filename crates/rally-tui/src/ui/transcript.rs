@@ -1436,9 +1436,11 @@ fn render_footer(ctx: &RCtx, id: &str) -> Vec<SLine> {
         && m.retry.is_none()
     {
         if e.kind == "provider.free-limit" {
-            // `FreeLimitNotice`: two muted lines instead of the error.
-            let reset = locale::free_limit_reset(e.retry_after_ms, m.time.completed.unwrap_or(m.time.created), ctx.now);
-            let first = format!("You've used today's free messages.{}", reset.map(|r| format!(" They reset at {r}.")).unwrap_or_default());
+            // `FreeLimitNotice`: two muted lines instead of the error. The first is the gateway's own
+            // wording — it names an exhausted allowance or an ineligible client, and rally must not
+            // guess which. No reset time is derived from `retry-after`: on a refusal it is not a reset.
+            let (text, reset) = crate::util::usage_limits::free_limit_text(e, ctx.now);
+            let first = format!("{text}{}", reset.map(|r| format!(" Resets {r}.")).unwrap_or_default());
             for l in wrap(&[s(first, th.text.muted)], ctx.width.saturating_sub(3), Wrap::Word) {
                 out.push(SLine::new(l).prefixed(&[pad(3)]));
             }

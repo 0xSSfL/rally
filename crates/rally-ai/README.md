@@ -15,6 +15,44 @@ It covers:
 Retries are not performed inside a stream call; the session runner (core) drives them with
 `rally_ai::retry`.
 
+### Optional hosted Zen HTTP transport
+
+`RALLY_ZEN_BUN_TRANSPORT=1` (or `true`) opts native `opencode` / `opencode-go` language-model
+HTTP requests into Bun networking. Canonical provider identity and the **post-hook** URL must
+both match: HTTPS on `opencode.ai` or a real `.opencode.ai` subdomain, with no URL credentials.
+All other providers, custom endpoints, and the default (flag absent) stay on Rust. Compilation,
+auth, model/body/version/identity headers, middleware, hooks, SSE parsing and errors remain the same.
+This does not apply to media submissions, discovery/auth, or WebSocket connections.
+
+The one-request, rally-owned `route/transport/zen_bun.js` helper receives URL/headers/body over
+stdin, never argv. Response headers and incremental byte chunks use bounded binary frames over
+stdout; there is no listening proxy. Pipe backpressure bounds buffering. Stream/future drop and
+cancellation kill and reap the child; header/chunk/total timeouts still apply. Compression settings
+are applied to the original body before it reaches Bun. Non-2xx status, headers, body and retry-after
+go through the normal error classifier, with no special retries for free-limit responses.
+
+Only an opted-in selected request resolves Bun through `rally_util::bun::BunResolver` (also
+reexported at `rally_plugin::bun`): `RALLY_BUN_PATH`, then `OPENCODE_BUN_PATH`, else the existing
+SHA-256-pinned Bun 1.4.4 download in rally's own cache. An unusable runtime fails explicitly;
+there is no silent Rust fallback. No upstream executable, installation, or storage is used.
+
+Bun runs with `--use-system-ca`, inheriting `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+`NODE_EXTRA_CA_CERTS`, and `NODE_TLS_REJECT_UNAUTHORIZED`. Proxy selection uses rally's shared
+environment/no-proxy rules and is passed explicitly to the child. HTTP/HTTPS proxies are supported;
+other selected schemes fail explicitly. **Limitations:** `settings.tls` client certificates and
+redirects fail explicitly rather than ignoring security policy or forwarding credentials to a new
+host. The helper uses process-level certificate trust, not an embedding application's custom
+reqwest client configuration. Requests are capped at 64 MiB; individual response frames at 1 MiB
+(body chunks 64 KiB); error/response-hook buffering at 16 MiB. Helper diagnostics never include
+the request or raw runtime stderr.
+
+This is **unofficial compatibility support**. Provider eligibility, regional restrictions, quotas
+and terms still apply; the opt-in does not promise free or unlimited access or impersonate a newer
+client. Start a private invocation with the flag for testing rather than restarting a real service.
+
+Real-runtime transport tests never silently skip. Set `RALLY_TEST_BUN_PATH` to a test Bun 1.4.4
+executable; otherwise tests acquire the same pinned runtime into an isolated temporary rally cache.
+
 ## Quick start (session runner)
 
 ```rust

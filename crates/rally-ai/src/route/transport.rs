@@ -12,6 +12,8 @@ use indexmap::IndexMap;
 use serde_json::Value;
 use std::time::Duration;
 
+pub mod zen_bun;
+
 /// A fully prepared HTTP request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedRequest {
@@ -315,6 +317,17 @@ pub async fn execute_with(
     timeouts: Timeouts,
     hook: Option<&dyn HttpHook>,
 ) -> Result<HttpExecution, AIError> {
+    execute_for_provider(client, None, prepared, timeouts, hook).await
+}
+
+/// The native model executor. Only the explicit Zen opt-in may replace the Rust send.
+pub async fn execute_for_provider(
+    client: &reqwest::Client,
+    provider: Option<&str>,
+    prepared: &PreparedRequest,
+    timeouts: Timeouts,
+    hook: Option<&dyn HttpHook>,
+) -> Result<HttpExecution, AIError> {
     let hooked = match hook {
         None => None,
         Some(hook) => Some(
@@ -327,6 +340,9 @@ pub async fn execute_with(
         Some(w) => (w.method.as_str(), w.url.as_str()),
         None => (prepared.method.as_str(), prepared.url.as_str()),
     };
+    if zen_bun::selected(provider, url, std::env::var("RALLY_ZEN_BUN_TRANSPORT").ok().as_deref()) {
+        return zen_bun::execute(prepared, hooked.as_ref(), timeouts, hook).await;
+    }
     let (client, certified) = certified(client, prepared.tls.as_ref(), url)?;
     let mut builder = client.request(reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::POST), url);
     let sent_url = url.to_string();
