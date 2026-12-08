@@ -340,7 +340,12 @@ pub async fn execute_for_provider(
         Some(w) => (w.method.as_str(), w.url.as_str()),
         None => (prepared.method.as_str(), prepared.url.as_str()),
     };
-    if zen_bun::selected(provider, url, std::env::var("RALLY_ZEN_BUN_TRANSPORT").ok().as_deref()) {
+    // The credential actually sent decides: a hook may add or strip it, so judge the hooked headers.
+    let effective = match &hooked {
+        Some(w) => normalize_headers(&w.headers),
+        None => prepared.headers.clone(),
+    };
+    if zen_bun::selected(provider, url, std::env::var("RALLY_ZEN_BUN_TRANSPORT").ok().as_deref(), &effective) {
         return zen_bun::execute(prepared, hooked.as_ref(), timeouts, hook).await;
     }
     let (client, certified) = certified(client, prepared.tls.as_ref(), url)?;

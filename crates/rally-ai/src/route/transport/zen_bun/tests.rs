@@ -113,16 +113,52 @@ async fn server(
     (url, rx, task)
 }
 
+fn anon() -> Headers {
+    let mut h = Headers::new();
+    h.insert("authorization".into(), "Bearer public".into());
+    h
+}
+
+fn keyed() -> Headers {
+    let mut h = Headers::new();
+    h.insert("authorization".into(), "Bearer sk-live-abc123".into());
+    h
+}
+
 #[test]
 fn selection_is_opt_in_and_checks_provider_and_real_https_host_boundaries() {
+    // The free tier is anonymous: no flag needed, no configuration.
+    let none = Headers::new();
+    let bare = anon();
+    let mut lower = Headers::new();
+    lower.insert("authorization".into(), "bearer public".into());
     for provider in ["opencode", "opencode-go"] {
         for url in ["https://opencode.ai/v1", "https://inference.opencode.ai/v1", "https://OPENCODE.AI/v1"] {
-            assert!(selected(Some(provider), url, Some("1")));
-            assert!(selected(Some(provider), url, Some("TRUE")));
-            for flag in [None, Some("0"), Some("false"), Some("yes")] {
-                assert!(!selected(Some(provider), url, flag));
+            for headers in [&none, &bare, &lower] {
+                assert!(selected(Some(provider), url, None, headers), "{provider} {url}");
+                // The opt-out wins over the default.
+                assert!(!selected(Some(provider), url, Some("0"), headers));
+                assert!(!selected(Some(provider), url, Some("FALSE"), headers));
+                // The forced-on value keeps working.
+                assert!(selected(Some(provider), url, Some("1"), headers));
+                assert!(selected(Some(provider), url, Some("TRUE"), headers));
             }
         }
+    }
+    // A real credential stays on Rust unless explicitly forced.
+    for provider in ["opencode", "opencode-go"] {
+        let url = "https://opencode.ai/v1";
+        assert!(!selected(Some(provider), url, None, &keyed()));
+        assert!(!selected(Some(provider), url, Some("0"), &keyed()));
+        assert!(!selected(Some(provider), url, Some("yes"), &keyed()));
+        // Forced on, as before the free tier became the default.
+        assert!(selected(Some(provider), url, Some("1"), &keyed()));
+    }
+    // Any other credential shape is not the free tier.
+    for value in ["Bearer ", "Bearer publickey", "Basic public", "Bearer  public extra"] {
+        let mut h = Headers::new();
+        h.insert("authorization".into(), value.into());
+        assert!(!selected(Some("opencode"), "https://opencode.ai/v1", None, &h), "{value}");
     }
     for url in [
         "http://opencode.ai/v1",
@@ -134,10 +170,12 @@ fn selection_is_opt_in_and_checks_provider_and_real_https_host_boundaries() {
         "https://127.0.0.1/v1",
         "garbage",
     ] {
-        assert!(!selected(Some("opencode"), url, Some("1")), "{url}");
+        assert!(!selected(Some("opencode"), url, None, &bare), "{url}");
+        assert!(!selected(Some("opencode"), url, Some("1"), &bare), "{url}");
     }
     for provider in [None, Some("openai"), Some("custom"), Some("opencode-go-evil")] {
-        assert!(!selected(provider, "https://opencode.ai/v1", Some("1")));
+        assert!(!selected(provider, "https://opencode.ai/v1", None, &bare));
+        assert!(!selected(provider, "https://opencode.ai/v1", Some("1"), &bare));
     }
 }
 
