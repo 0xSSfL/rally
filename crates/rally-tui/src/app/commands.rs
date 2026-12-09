@@ -613,9 +613,14 @@ impl App {
                 if self.tabs.is_empty() {
                     return false;
                 }
-                let key = self.host.key();
-                let cur = sid.map(|s| self.store.root(&s));
-                let i = cur.and_then(|c| self.tabs.iter().position(|t| t.id == c && t.host.key() == key));
+                // The list is fleet-wide, so the current tab is found by both halves of its
+                // address and the cycle wraps over every machine's tabs: from the last tab of
+                // one machine, `next` is the first tab of the next.
+                let cur = match &self.route {
+                    Route::Session(h, s) => Some((h.key(), self.store_for(h).map(|st| st.root(s)).unwrap_or_else(|| s.clone()))),
+                    _ => None,
+                };
+                let i = cur.and_then(|(h, c)| self.tabs.iter().position(|t| t.host.key() == h && t.id == c));
                 let n = self.tabs.len() as isize;
                 let next = match i {
                     Some(i) => (((i as isize) + if id.ends_with("next") { 1 } else { -1 }) % n + n) % n,

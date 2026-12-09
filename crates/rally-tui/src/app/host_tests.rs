@@ -138,17 +138,16 @@ fn two_machines_tabs_coexist_and_survive_a_focus_change() {
     a.focus_host(&b, None, Some("/srv/scrape"));
     a.store.remember(session_on("ses_scr", "/srv/scrape", "scraping chat"));
     a.set_tabs(&["ses_scr"]);
-    a.tabs.extend([Tab::new(Host::local(fleet::LOCAL_MACHINE), "ses_work")]);
 
     assert_eq!(a.tabs.len(), 2, "both machines' tabs are open at once");
     // On scraping, only its own tab is "here".
-    assert_eq!(a.tab_ids(), vec!["ses_scr".to_string()]);
+    assert_eq!(a.focused_tab_ids(), vec!["ses_scr".to_string()]);
     assert!(a.has_tab("ses_scr"));
     assert!(!a.has_tab("ses_work"), "a work tab is not a tab of this machine");
 
     // Focus back to work: its tab is the one that resolves here, and scraping's is untouched.
     a.focus_host(&Host::local(fleet::LOCAL_MACHINE), None, None);
-    assert_eq!(a.tab_ids(), vec!["ses_work".to_string()]);
+    assert_eq!(a.focused_tab_ids(), vec!["ses_work".to_string()]);
     assert!(a.tabs.iter().any(|t| t.id == "ses_scr" && t.host.key() == b.key()), "scraping's tab is still listed");
 }
 
@@ -180,10 +179,8 @@ fn opening_a_remote_chat_leaves_the_other_machine_intact() {
     let work = a.store_for(&Host::local(fleet::LOCAL_MACHINE)).expect("work keeps its store");
     assert!(work.session("ses_work").is_some(), "work's store survived the open");
     let work_key = Host::local(fleet::LOCAL_MACHINE).key();
-    // The tab list is the focused machine's (`tabs` is one list), so work's tabs are held in work's
-    // own workspace — not cleared, just not this machine's.
-    let ws = a.fleet.workspaces.get(&work_key).expect("work's workspace was remembered");
-    assert!(ws.tabs.iter().any(|t| t.id == "ses_work"), "work's tab was kept in its workspace");
+    // The tab list is fleet-wide: work's tab is still in it, addressed to work, not swapped out.
+    assert!(a.tabs.iter().any(|t| t.host.key() == work_key && t.id == "ses_work"), "work's tab was kept in the one list");
     assert!(a.drafts.get(&(work_key.clone(), "ses_work".into())).is_some(), "work's draft was not thrown away");
     assert_eq!(a.views.get(&(work_key, "ses_work".into())).map(|v| v.scroll_from_bottom), Some(12), "work's scroll survived");
     // And scraping's chat became a tab of its own machine, not work's.
@@ -337,7 +334,7 @@ fn a_chat_opened_before_its_machines_list_opens_when_the_list_arrives() {
     // The rail drew the chat from the snapshot, but this machine's store is empty.
     a.stores.insert(b.key(), crate::store::Store::new("/srv/scrape"));
     a.enter_host(&b);
-    a.fleet.restore_open = Some("ses_late".into());
+    a.fleet.restore_open = Some((b.key(), "ses_late".into()));
     assert_eq!(a.route, Route::Home, "not routed before the list");
 
     // The peer's list lands and confirms the chat.
@@ -354,7 +351,7 @@ fn a_remembered_chat_the_peer_no_longer_has_is_reported_not_routed() {
     reachable(&mut a, &b);
     a.stores.insert(b.key(), crate::store::Store::new("/srv/scrape"));
     a.enter_host(&b);
-    a.fleet.restore_open = Some("ses_gone".into());
+    a.fleet.restore_open = Some((b.key(), "ses_gone".into()));
     a.adopt_switched_sessions(vec![session_on("ses_other", "/srv/scrape", "other")]);
     assert_eq!(a.route, Route::Home, "nothing routes to a chat the peer does not have");
 }
@@ -387,7 +384,7 @@ fn a_warm_machine_with_no_store_still_fetches_the_list_that_opens_the_chat() {
     // on the fetch having been *issued*, not on the store being empty.
     assert_eq!(a.host_session_fetches, 1, "the warm branch fetched the target's session list");
     assert_eq!(a.route, Route::Home, "not routed before the list confirms the id");
-    assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_late"), "the chat is remembered, not dropped");
+    assert_eq!(a.fleet.restore_open, Some((b.key(), "ses_late".to_string())), "the chat is remembered with its machine, not dropped");
     // The fetch's answer opens it.
     a.adopt_switched_sessions(vec![session_on("ses_late", "/srv/scrape", "late chat")]);
     assert_eq!(a.route, Route::Session(b.clone(), "ses_late".into()), "opened on its machine once the list lands");
@@ -414,8 +411,9 @@ fn opening_a_chat_the_store_already_has_asks_for_no_list() {
     assert!(a.fleet.restore_open.is_none(), "nothing was parked for a later list");
 }
 
-/// Tab persistence is per machine: saving on one host leaves the other's tabs in place, and a
-/// restart (a fresh `App` loading from the same store) puts back each machine's own list.
+/// Tab persistence is per machine but restores one fleet-wide list: saving writes each machine's
+/// slice to its own slot, and a restart (a fresh `App` loading from the same store) puts back both
+/// machines' tabs in one list.
 #[test]
 fn two_machines_tabs_survive_a_save_and_reload() {
     let dir = std::env::temp_dir().join(format!("rally-tabs-{}", crate::util::id_body(false)));
@@ -424,6 +422,9 @@ fn two_machines_tabs_survive_a_save_and_reload() {
     let make = |cfg: &crate::config::Config| {
         let mut a = App::headless(crate::app::TuiOptions { directory: "/work/proj".into(), ..Default::default() }, cfg.clone());
         a.keyed = crate::state::KeyedStore { dir: dir.clone() };
+        // Construction loaded the user's real list; start blank so the test owns every tab.
+        a.tabs.clear();
+        a.closed_tabs.clear();
         a
     };
 
@@ -431,30 +432,200 @@ fn two_machines_tabs_survive_a_save_and_reload() {
     // On this machine: one tab.
     a.set_tabs(&["ses_work"]);
     a.save_tabs();
-    // On a peer: another tab, saved from *its* slot.
+    // On a peer: another tab, saved from *its* slot while this machine's stays in the list.
     let b = scraping();
     reachable(&mut a, &b);
     a.enter_host(&b);
     a.opts.directory = "/srv/scrape".into();
     a.set_tabs(&["ses_scr"]);
     a.save_tabs();
-    // Back home: its own list is re-saved unchanged, and the peer's slot is untouched.
+    assert_eq!(a.tabs.len(), 2, "both machines' tabs are in the one list");
+    // Back home: its own slice is re-saved unchanged, and the peer's slot is untouched.
     a.enter_host(&Host::local(fleet::LOCAL_MACHINE));
     a.save_tabs();
 
-    // A "restart": a fresh app on each machine loads only its own list.
-    let mut work = make(&cfg);
-    work.load_tabs();
-    assert_eq!(work.tab_ids(), vec!["ses_work".to_string()], "this machine's tabs came back");
-
-    let mut peer = make(&cfg);
-    reachable(&mut peer, &b);
-    peer.enter_host(&b);
-    peer.load_tabs();
-    assert_eq!(peer.tab_ids(), vec!["ses_scr".to_string()], "the peer's tabs came back on the peer");
-    assert!(peer.tabs.iter().all(|t| t.host.key() == b.key()), "and they are still addressed to it");
+    // A "restart": one fresh app loads every machine's slice into the one list.
+    let mut again = make(&cfg);
+    again.load_tabs();
+    assert_eq!(again.tab_ids(), vec!["ses_work".to_string(), "ses_scr".to_string()], "both machines' tabs came back");
+    assert_eq!(again.focused_tab_ids(), vec!["ses_work".to_string()], "the local machine's are the ones open here");
+    assert!(again.tabs.iter().any(|t| t.host.key() == b.key() && t.id == "ses_scr"), "the peer's tab is still addressed to it");
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A save from before the fleet-wide list is still readable: one slot per machine, and the older
+/// `cwd` map as the fallback when this machine has no slot.
+#[test]
+fn old_saved_tab_slots_still_load() {
+    let dir = std::env::temp_dir().join(format!("rally-tabs-{}", crate::util::id_body(false)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = crate::config::Config::from_value(serde_json::json!({ "tabs": { "mode": "on", "scope": "cwd" }, "animations": false }));
+    let mut a = App::headless(crate::app::TuiOptions { directory: "/work/proj".into(), ..Default::default() }, cfg);
+    a.keyed = crate::state::KeyedStore { dir: dir.clone() };
+
+    // The pre-M7 save: hosts is a map of one machine's list each.
+    std::fs::write(
+        dir.join("tabs.json"),
+        serde_json::json!({
+            "hosts": {
+                "": { "tabs": [{ "sessionID": "ses_work" }] },
+                "dev_b": { "tabs": [{ "sessionID": "ses_scr", "host": "dev_b" }] },
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    a.load_tabs();
+    assert_eq!(a.tab_ids(), vec!["ses_work".to_string(), "ses_scr".to_string()], "both slots merged");
+    assert!(a.tabs[0].host.is_local(), "a slot with no host field belongs to the machine it was saved under");
+
+    // An even older save has only the `cwd` map, and it still loads when there is no host slot.
+    std::fs::write(
+        dir.join("tabs.json"),
+        serde_json::json!({ "cwd": { "/work/proj": { "tabs": [{ "sessionID": "ses_legacy" }] } } }).to_string(),
+    )
+    .unwrap();
+    a.load_tabs();
+    assert_eq!(a.tab_ids(), vec!["ses_legacy".to_string()], "the legacy cwd list is the fallback");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- M7: one fleet-wide tab list ------------------------------------------------------------
+
+/// Entering a machine is a focus change, never a swap: the tab list and the recently closed list
+/// are the app's, shared by every machine.
+#[test]
+fn entering_a_machine_leaves_the_tab_lists_untouched() {
+    let mut a = app();
+    a.store.remember(session_on("ses_work", "/work/proj", "work chat"));
+    a.set_tabs(&["ses_work"]);
+    a.closed_tabs = vec![Tab::new(a.host.clone(), "ses_closed")];
+    let before = a.tabs.clone();
+    let closed = a.closed_tabs.clone();
+
+    let b = scraping();
+    reachable(&mut a, &b);
+    a.enter_host(&b);
+    assert_eq!(a.tabs, before, "entering scraping did not swap the tab list");
+    assert_eq!(a.closed_tabs, closed, "nor the recently closed one");
+
+    a.enter_host(&Host::local(fleet::LOCAL_MACHINE));
+    assert_eq!(a.tabs, before, "and coming back does not swap it either");
+    assert_eq!(a.closed_tabs, closed);
+}
+
+/// A session list is one machine's: it prunes that machine's stale tabs and no other's.
+#[test]
+fn a_session_list_prunes_only_its_machines_tabs() {
+    let mut a = app();
+    let b = scraping();
+    reachable(&mut a, &b);
+    // The local machine is focused, with one live tab and one the server no longer has; the peer
+    // has a tab of its own, whose id this machine's store knows nothing about.
+    a.set_tabs(&["ses_here", "ses_stale"]);
+    a.tabs.push(Tab::new(b.clone(), "ses_peer"));
+    a.adopt_switched_sessions(vec![session_on("ses_here", "/work/proj", "here")]);
+    assert!(a.tabs.iter().any(|t| t.id == "ses_here"), "the live tab stays");
+    assert!(!a.tabs.iter().any(|t| t.id == "ses_stale"), "the stale one is pruned");
+    assert!(a.tabs.iter().any(|t| t.id == "ses_peer" && t.host.key() == b.key()), "scraping's tab is not pruned by work's list");
+}
+
+/// Closing another machine's tab from here removes it from that machine's slice, and the route it
+/// was on falls back to a neighbour on any machine.
+#[test]
+fn closing_a_foreign_tab_falls_back_to_a_neighbour_anywhere() {
+    let mut a = app();
+    let b = scraping();
+    reachable(&mut a, &b);
+    a.store.remember(session_on("ses_work", "/work/proj", "work chat"));
+    a.set_tabs(&["ses_work"]);
+    a.tabs.push(Tab::new(b.clone(), "ses_peer"));
+    // The route is the foreign tab, while this machine stays focused.
+    a.route = Route::Session(b.clone(), "ses_peer".into());
+
+    a.close_tab_on(&b, "ses_peer");
+    assert!(!a.tabs.iter().any(|t| t.id == "ses_peer" && t.host.key() == b.key()), "removed from scraping's slice");
+    assert!(a.tabs.iter().any(|t| t.id == "ses_work"), "work's tab is untouched");
+    assert_eq!(a.route, a.session_route("ses_work"), "the route fell back to the neighbour on another machine");
+    assert!(a.closed_tabs.iter().any(|t| t.id == "ses_peer" && t.host.key() == b.key()), "and it is reopenable");
+}
+
+// ---- M7b: the renderers and the mouse over the fleet-wide list --------------------------------
+
+/// A foreign tab's title comes from **its** store: the same session id on two machines can have
+/// two titles, and the tab that lives on the other machine shows that machine's.
+#[test]
+fn a_foreign_tabs_title_comes_from_its_own_store() {
+    let mut a = app();
+    let b = scraping();
+    a.store.remember(session_on("ses_same", "/work/proj", "work's title"));
+    let mut peer = crate::store::Store::new("/srv/scrape");
+    peer.remember(session_on("ses_same", "/srv/scrape", "scraping's title"));
+    a.stores.insert(b.key(), peer);
+    a.set_tabs(&["ses_same"]);
+    a.tabs.push(Tab::new(b.clone(), "ses_same"));
+
+    assert_eq!(a.tab_label(&a.tabs[0]), "work's title", "the focused tab keeps the plain title");
+    assert_eq!(a.tab_label(&a.tabs[1]), "scraping · scraping's title", "the foreign tab resolves its own store and names its machine");
+}
+
+/// With the same id open on two machines, only the focused machine's tab is active.
+#[test]
+fn the_active_tab_is_matched_by_machine_and_id() {
+    let mut a = app();
+    let b = scraping();
+    reachable(&mut a, &b);
+    a.store.remember(session_on("ses_same", "/work/proj", "work"));
+    let mut peer = crate::store::Store::new("/srv/scrape");
+    peer.remember(session_on("ses_same", "/srv/scrape", "scrape"));
+    a.stores.insert(b.key(), peer);
+    a.set_tabs(&["ses_same"]);
+    a.tabs.push(Tab::new(b.clone(), "ses_same"));
+
+    a.route = Route::Session(Host::local(fleet::LOCAL_MACHINE), "ses_same".into());
+    assert_eq!(a.active_tab_index(), Some(0), "on work, work's tab is the active one");
+    a.focus_host(&b, None, Some("/srv/scrape"));
+    a.route = Route::Session(b.clone(), "ses_same".into());
+    assert_eq!(a.active_tab_index(), Some(1), "on scraping, the same id selects scraping's tab, not the first match");
+}
+
+/// A click on a foreign tab's hit target opens it on its own machine.
+#[test]
+fn clicking_a_foreign_tab_opens_it_on_its_machine() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let mut a = app();
+    let b = scraping();
+    reachable(&mut a, &b);
+    a.tab_hits = vec![(ratatui::layout::Rect::new(0, 0, 5, 1), Some(Tab::new(b.clone(), "ses_peer")))];
+
+    let handled = a.tab_mouse(MouseEventKind::Up(MouseButton::Left), 1, 0);
+    assert!(handled, "the click is consumed by the tab under it");
+    assert_eq!(a.route, Route::Session(b.clone(), "ses_peer".into()), "navigated to the tab's host and id");
+    assert_eq!(a.host.key(), b.key(), "which focuses that machine");
+}
+
+/// `session.tab.next` walks the whole fleet-wide list: after the last tab of one machine comes
+/// the first tab of the next, and focus follows the tab.
+#[test]
+fn the_tab_cycle_crosses_machines_and_follows_the_tab() {
+    let mut a = app();
+    let b = scraping();
+    reachable(&mut a, &b);
+    a.store.remember(session_on("ses_a1", "/work/proj", "a1"));
+    let mut peer = crate::store::Store::new("/srv/scrape");
+    peer.remember(session_on("ses_b1", "/srv/scrape", "b1"));
+    a.stores.insert(b.key(), peer);
+    a.set_tabs(&["ses_a1"]);
+    a.tabs.push(Tab::new(b.clone(), "ses_b1"));
+    a.route = Route::Session(Host::local(fleet::LOCAL_MACHINE), "ses_a1".into());
+
+    assert!(a.run_command("session.tab.next", None));
+    assert_eq!(a.route, Route::Session(b.clone(), "ses_b1".into()), "next after work's last tab is scraping's first");
+    assert_eq!(a.host.key(), b.key(), "and scraping becomes the focused machine");
+    assert!(a.run_command("session.tab.next", None));
+    assert_eq!(a.route, Route::Session(Host::local(fleet::LOCAL_MACHINE), "ses_a1".into()), "the cycle wraps over the whole list");
 }
 
 // ---- M6: the chat you are in keeps its row ------------------------------------------------

@@ -24,6 +24,10 @@ pub(super) fn app() -> App {
     app.models = crate::state::ModelPrefs::default();
     app.pins = crate::state::SessionPins::default();
     app.keyed = crate::state::KeyedStore { dir: std::env::temp_dir().join(format!("rally-tui-keyed-{}", crate::util::id_body(false))) };
+    // `App::new` already loaded the user's real tab list before `keyed` was replaced, and the list
+    // is fleet-wide now (a `set_tabs` only replaces one machine's slice), so start from blank.
+    app.tabs.clear();
+    app.closed_tabs.clear();
     app.placeholder = 1;
     app.connection = crate::api::sse::ConnStatus::Connected;
     let loc = app.store.location_mut("/work/proj");

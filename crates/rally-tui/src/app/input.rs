@@ -1976,7 +1976,9 @@ impl App {
                 self.spawn(async move { c.session_delete(&id2).await }, move |app, r| match r {
                     Ok(_) => {
                         app.store.remove_session(&v);
-                        app.tabs.retain(|t| t.id != v);
+                        // The id belongs to the focused machine: only its tab goes.
+                        let key = app.host.key();
+                        app.tabs.retain(|t| t.host.key() != key || t.id != v);
                         app.save_tabs();
                         app.session_list_removed(&v);
                     }

@@ -11,7 +11,7 @@
 //! peer being down must never blank the rest of the rail.
 
 use super::tabs::{SESSION_CONTENT_MIN_WIDTH, SESSION_SIDEBAR_WIDTH, TabStatus, is_turn_running};
-use super::{App, Host, Route, Toast};
+use super::{App, Host, Route, Tab, Toast};
 use crate::api::types::{FactorySnapshot, FactoryTask, FactoryClaim, ModelRef, SessionInfo};
 use crate::theme::{Rgba, Theme, tint};
 use crate::ui::dialog::{Action, Body, Dialog, Opt, Select, Size, TextDialog};
@@ -633,14 +633,16 @@ pub struct Fleet {
     /// because a transition alert needs two snapshots: a machine whose turn finished while you
     /// were somewhere else is only visible by comparing this poll with the previous one.
     pub polled: Option<std::time::Instant>,
-    /// A chat a restored workspace wants opened, held until the post-switch session list arrives so
-    /// the id can be checked against *this* server before anything routes to it.
-    pub restore_open: Option<String>,
-    /// Each machine's own workspace, keyed by the host that addresses it. Focusing away saves the
-    /// view you were in and focusing back adopts it again, so tabs, the open chat, scroll positions
-    /// and drafts survive. Keyed by [`crate::api::HostKey`] rather than by the environment's name:
-    /// a peer that reports a new display name is still the same machine with the same open work.
-    pub workspaces: HashMap<crate::api::HostKey, Workspace>,
+    /// A chat a restored view wants opened, held until the post-switch session list arrives so the
+    /// id can be checked against *this* server before anything routes to it. It names its machine:
+    /// only that machine's list may consume it, never whichever one happens to answer first.
+    pub restore_open: Option<(crate::api::HostKey, String)>,
+    /// The chat each machine had in front when it was last left, so focusing back to it reopens the
+    /// same one instead of starting on Home. Keyed by [`crate::api::HostKey`] rather than by the
+    /// environment's name: a peer that reports a new display name is still the same machine with
+    /// the same open work. The tabs themselves are one fleet-wide list (`App::tabs`), not a
+    /// per-machine snapshot: this map only remembers what to route to.
+    pub last_open: HashMap<crate::api::HostKey, String>,
     /// Chats currently held on the rail, keyed by `(machine id, session id)`. A chat present here
     /// stays drawn after its turn ends, until it is read or opened here.
     ///
@@ -689,27 +691,6 @@ pub struct Fleet {
     pub prewarming: HashSet<(String, String)>,
 }
 
-/// What one environment's workspace remembers across a switch: the tabs open there, which chat was
-/// in front, where each transcript was scrolled, and the drafts typed but not sent.
-///
-/// Every id in here belongs to the server that environment runs. Restoring it is only ever safe on
-/// that same environment, which is why the map is keyed by name and a restore happens only after a
-/// switch back to it — never on a switch to a different machine.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Workspace {
-    /// Open tabs, in order (`App::tabs`). Each names its machine: a workspace is one environment's
-    /// view, but the tab still carries the host so anything that reads it stays addressable.
-    pub tabs: Vec<super::Tab>,
-    /// Recently closed tabs, so `ctrl+shift+t` still works after a return (`App::closed_tabs`).
-    pub closed_tabs: Vec<super::Tab>,
-    /// The chat in front, if any (`Route::Session`).
-    pub open: Option<String>,
-    /// Lines scrolled up from the bottom, per session (`App::views`).
-    pub scroll: HashMap<String, usize>,
-    /// Unsent prompts, per session (`App::drafts`).
-    pub drafts: HashMap<String, crate::state::PromptInfo>,
-}
-
 impl Clone for Fleet {
     /// A clone is a snapshot of the rail's state — the same snapshot pipe, the same fields — but it
     /// owns **no** live watch. Sharing the handle would make two `Fleet`s close one stream between
@@ -731,7 +712,7 @@ impl Clone for Fleet {
             env_id: self.env_id.clone(),
             polled: self.polled,
             restore_open: self.restore_open.clone(),
-            workspaces: self.workspaces.clone(),
+            last_open: self.last_open.clone(),
             rail_memory: self.rail_memory.clone(),
             rail_grace: self.rail_grace.clone(),
             rail_dismissed: self.rail_dismissed.clone(),
@@ -759,6 +740,7 @@ impl std::fmt::Debug for Fleet {
             .field("env_id", &self.env_id)
             .field("polled", &self.polled)
             .field("restore_open", &self.restore_open)
+            .field("last_open", &self.last_open)
             .field("rail_memory", &self.rail_memory)
             .field("rail_grace", &self.rail_grace)
             .field("rail_dismissed", &self.rail_dismissed)
@@ -1071,16 +1053,6 @@ impl App {
     }
 }
 
-/// The workspace key for a machine a switch is entering: the same name `apply_switch` writes into
-/// [`Fleet::env`], so saving on the way out and restoring on the way in always agree.
-fn workspace_key(machine: &RemoteMachine) -> String {
-    if machine.name.is_empty() {
-        LOCAL_MACHINE.to_string()
-    } else {
-        machine.name.clone()
-    }
-}
-
 impl App {
     /// The [`Host`] a fleet machine addresses.
     ///
@@ -1090,7 +1062,15 @@ impl App {
     /// hosts with two stores and two tab lists, and coming back would not find what was left here.
     pub(super) fn fleet_host(&self, machine: &RemoteMachine) -> Host {
         let name = if machine.name.is_empty() { LOCAL_MACHINE.to_string() } else { machine.name.clone() };
-        if machine.id.is_empty() || self.is_local_machine(machine) { Host::local(name) } else { Host::new(Some(machine.id.clone()), name) }
+        if machine.id.is_empty() {
+            // The first rail group is the server this TUI is connected to, and after a switch
+            // that is a peer: it is the focused host, not the machine the TUI launched on.
+            self.host.clone()
+        } else if self.is_local_machine(machine) {
+            Host::local(name)
+        } else {
+            Host::new(Some(machine.id.clone()), name)
+        }
     }
 }
 
@@ -1729,7 +1709,7 @@ impl App {
         FleetChat {
             id: id.to_string(),
             machine: None,
-            title: self.tab_title(id),
+            title: self.tab_title(&Tab::new(self.host.clone(), id)),
             model: s.and_then(|s| s.model.as_ref()).map(model_short),
             cost: s.map(|s| s.cost).unwrap_or(0.0),
             status,
@@ -2376,11 +2356,12 @@ impl App {
         );
     }
 
-    /// Focus `host`, remembering the view of the machine being left and adopting its own.
+    /// Focus `host`, restoring only what belongs to it: the chat it had in front, never the tab
+    /// list. `tabs` and `closed_tabs` are fleet-wide (`plan/control-plane/multi-env-tabs.md`, M7),
+    /// so entering a machine must leave both exactly as they are.
     ///
-    /// Every focus change goes through this pair, whether it came from an environment row or from
-    /// opening a chat on a peer: `tabs` and `closed_tabs` are one list for the app, so they belong
-    /// to whichever machine is focused, and the swap is what keeps each machine's own list.
+    /// The prompt typed but not sent belongs to the machine being left (it is not in `drafts` yet:
+    /// only a route change moves it there), so it is stashed under that machine's own key first.
     pub(super) fn enter_host(&mut self, host: &Host) {
         self.enter_host_with(host, None, None)
     }
@@ -2390,11 +2371,61 @@ impl App {
             self.focus_host(host, endpoint, dir);
             return;
         }
-        self.save_workspace();
-        self.focus_host(host, endpoint, dir);
-        let key = host.key();
+        let leaving = self.host.key();
+        if !self.editor.is_empty() {
+            let sid = self.session_id().unwrap_or("").to_string();
+            let info = self.editor.info();
+            self.drafts.insert((leaving.clone(), sid), info);
+            self.editor = Default::default();
+        }
+        let open = match &self.route {
+            Route::Session(h, id) if h.key() == leaving => Some(id.clone()),
+            _ => None,
+        };
+        self.remember_open(leaving, open);
+        // The route is the leaving machine's view. Until the target's is chosen there is none, and
+        // clearing it first also stops a later `navigate` from filing this prompt under the target.
         self.route = Route::Home;
-        self.restore_workspace(&key);
+        self.focus_host(host, endpoint, dir);
+        self.dirty = true;
+        let key = host.key();
+        // An explicit open parked before this machine's session list arrived is more specific than
+        // what was last in front there, so it wins. A request addressed to another machine is left
+        // for that machine's list.
+        let parked = match self.fleet.restore_open.take() {
+            Some((h, id)) if h == key => Some(id),
+            other => {
+                self.fleet.restore_open = other;
+                None
+            }
+        };
+        let Some(id) = parked.or_else(|| self.restore_open_for(&key)) else { return };
+        if self.store.session(&id).is_some() {
+            // Its store still has the chat: reopen it the normal way, which also brings its draft.
+            self.navigate(Route::Session(host.clone(), id));
+        } else {
+            // The list that will prove the id exists on this machine has not landed yet: park it
+            // for [`App::adopt_switched_sessions`] instead of routing blind.
+            self.fleet.restore_open = Some((key, id));
+        }
+    }
+
+    /// Remember which chat `key` had in front, so focusing back to it can reopen the same one.
+    /// `None` forgets it: a machine left on Home has nothing to reopen.
+    pub(super) fn remember_open(&mut self, key: crate::api::HostKey, id: Option<String>) {
+        match id {
+            Some(id) => {
+                self.fleet.last_open.insert(key, id);
+            }
+            None => {
+                self.fleet.last_open.remove(&key);
+            }
+        }
+    }
+
+    /// The chat `key` had in front, if any.
+    pub(super) fn restore_open_for(&self, key: &crate::api::HostKey) -> Option<String> {
+        self.fleet.last_open.get(key).cloned()
     }
 
     /// Route to `chat` on `host`, once that host is focused and its client exists.
@@ -2417,7 +2448,7 @@ impl App {
             // *remembered* instead: [`App::adopt_switched_sessions`] opens it once the list proves
             // it exists there, and says so if the peer no longer has it. A machine visited for the
             // first time is exactly this case — the row came from the fleet snapshot, not the store.
-            self.fleet.restore_open = Some(chat.to_string());
+            self.fleet.restore_open = Some((host.key(), chat.to_string()));
         }
     }
 
@@ -2581,70 +2612,6 @@ impl App {
         self.dirty = true;
     }
 
-    /// Remember the focused machine's view before focus moves: its tabs, the open chat, scroll
-    /// positions and unsent drafts, keyed by the host.
-    ///
-    /// This is a *snapshot of one machine*, not a teardown: the store, the other machines' tabs and
-    /// everything else stay exactly as they are. It exists so focus can be a cheap swap, and so the
-    /// view you left is the view you find when you come back.
-    pub(super) fn save_workspace(&mut self) {
-        let key = self.host.key();
-        // The prompt being typed is not in `drafts` yet (only `navigate` moves it there), so take a
-        // copy now: otherwise a draft typed and never sent is the one thing a focus change loses.
-        let mut drafts = self.focused_drafts();
-        if !self.editor.is_empty() {
-            let sid = self.session_id().unwrap_or("").to_string();
-            drafts.insert(sid, self.editor.info());
-        }
-        let workspace = Workspace {
-            tabs: self.tabs.clone(),
-            closed_tabs: self.closed_tabs.clone(),
-            open: self.session_id().map(|s| s.to_string()),
-            scroll: self.focused_views().into_iter().map(|(id, v)| (id, v.scroll_from_bottom)).collect(),
-            drafts,
-        };
-        // An empty workspace is the same as none: do not keep a growing map of blank entries for
-        // machines visited once and never used.
-        if workspace == Workspace::default() {
-            self.fleet.workspaces.remove(&key);
-        } else {
-            self.fleet.workspaces.insert(key, workspace);
-        }
-    }
-
-    /// Adopt a machine's remembered view, after [`App::focus_host`] made it the focused one.
-    ///
-    /// Nothing was wiped to get here, so there is nothing to rebuild: this only puts back the tabs,
-    /// scroll and drafts that machine was left with. A machine visited for the first time has no
-    /// workspace and changes nothing — it stays on whatever route focus left it on (Home).
-    ///
-    /// The session list may not have landed yet, so the open chat is *remembered* rather than
-    /// routed: [`App::adopt_switched_sessions`] enters it once the ids can be checked against that
-    /// server. A tab or chat that no longer exists there is dropped rather than routed to.
-    pub(super) fn restore_workspace(&mut self, key: &crate::api::HostKey) {
-        let Some(w) = self.fleet.workspaces.get(key).cloned() else {
-            // A machine visited for the first time has no view of its own, and the tab list in hand
-            // belongs to the machine just left. Its view starts empty; its own list fills as it is
-            // used, and its sessions load from its store.
-            self.tabs.clear();
-            self.closed_tabs.clear();
-            self.fleet.restore_open = None;
-            self.dirty = true;
-            return;
-        };
-        self.tabs = w.tabs;
-        self.closed_tabs = w.closed_tabs;
-        for (id, scroll) in w.scroll {
-            self.views.insert((self.host.key(), id), super::SessionView { scroll_from_bottom: scroll, ..Default::default() });
-        }
-        self.drafts.retain(|(h, _), _| h != key);
-        for (id, d) in w.drafts {
-            self.drafts.insert((key.clone(), id), d);
-        }
-        self.fleet.restore_open = w.open;
-        self.dirty = true;
-    }
-
     /// Completion of the post-switch session fetch: put the new server's sessions in the store so
     /// the rail's first group and `ctrl+space l` show that machine's chats. Kept separate from the
     /// async call so the repopulation is exercised directly by tests without a runtime.
@@ -2652,30 +2619,43 @@ impl App {
         for s in sessions {
             self.store.remember(s);
         }
-        // A restored workspace asked for a chat before this server's list existed. Now that it
-        // does, drop whatever this server no longer has, then open the remembered chat only if it
-        // is really here — a tab, view or draft that was deleted on the machine while we were away
-        // must never be routed to. An id belongs to one machine's server, so this runs only for the
-        // environment the workspace was saved from.
-        let remembered = self.fleet.restore_open.take();
+        let key = self.host.key();
+        // A restore is addressed to one machine. Now that this server's list exists, its own
+        // request can be checked; a request for another machine is left parked for that machine.
+        let remembered = match self.fleet.restore_open.clone() {
+            Some((h, id)) if h == key => {
+                self.fleet.restore_open = None;
+                Some(id)
+            }
+            _ => None,
+        };
         let here = |id: &str| self.store.session(id).is_some();
-        // Only tabs of this server survive the move: their ids belong to it. A tab of another
-        // machine is keyed by that machine, and `here` only knows this store.
-        self.tabs.retain(|t| here(&t.id));
+        // Only tabs of this server are checked: a tab of another machine is addressed to it, and
+        // `here` only knows this store.
+        self.tabs.retain(|t| t.host.key() != key || here(&t.id));
         // Only this machine's entries are checked: the other machines' views and drafts are theirs,
         // and their ids are not in this store by definition.
-        let key = self.host.key();
         self.views.retain(|(h, id), _| *h != key || here(id));
         self.drafts.retain(|(h, id), _| *h != key || here(id));
-        if let Some(id) = remembered.filter(|id| here(id)) {
-            // B2: seed the transcript from the page prewarmed for the chat about to be shown, so it
-            // renders rows at once instead of opening empty and filling in. `apply_messages` marks
-            // the session's messages loaded, which is what tells `navigate`'s `sync_session` below
-            // not to re-fetch — the prewarm replaces the first read rather than preceding it. A
-            // chat with no prewarmed page (a first visit, a failed fetch) simply falls through to
-            // the ordinary read.
-            self.seed_prewarmed(&id);
-            self.navigate(self.session_route(id));
+        match remembered {
+            Some(id) if here(&id) => {
+                // B2: seed the transcript from the page prewarmed for the chat about to be shown, so
+                // it renders rows at once instead of opening empty and filling in. `apply_messages`
+                // marks the session's messages loaded, which is what tells `navigate`'s
+                // `sync_session` below not to re-fetch — the prewarm replaces the first read rather
+                // than preceding it. A chat with no prewarmed page (a first visit, a failed fetch)
+                // simply falls through to the ordinary read.
+                self.seed_prewarmed(&id);
+                self.navigate(self.session_route(id));
+            }
+            Some(id) => {
+                // The chat the restore asked for is gone from this machine. If it was the one in
+                // front, do not keep a route to an id no store has.
+                if matches!(&self.route, Route::Session(h, rid) if h.key() == key && *rid == id) {
+                    self.navigate(Route::Home);
+                }
+            }
+            None => {}
         }
         self.sync_fleet_selection_unfocused();
         self.dirty = true;
@@ -2776,10 +2756,10 @@ impl App {
                 self.dialogs.clear();
                 self.fleet.focus = false;
                 self.dirty = true;
-                // An explicitly requested chat wins over the one the workspace remembered; it is
+                // An explicitly requested chat wins over the one the view remembered; it is
                 // entered once this machine's session list confirms it.
                 if let Some(chat) = chat {
-                    self.fleet.restore_open = Some(chat.id.clone());
+                    self.fleet.restore_open = Some((target.key(), chat.id.clone()));
                 }
 
                 // The snapshot was taken on the old machine: refresh it so the group for the
@@ -3015,11 +2995,12 @@ impl App {
                     // below (`ChatMeta`), so the title is never squeezed by a second column.
                     let tw = (w as usize).saturating_sub(5);
                     put(buf, x + 2, y, &locale::take_width(&chat.title, tw), st, tw);
-                    // A local row also carries a tab id the mouse can open directly; a remote chat
-                    // has no such id here (it belongs to another server), so it is served only by
-                    // the `fleet_hits` entry above, which switches the environment and opens it.
+                    // A local row also carries a tab the mouse can open directly, addressed to the
+                    // machine that row belongs to (the connected group is the focused host, even
+                    // after a switch). A remote chat is served only by the `fleet_hits` entry
+                    // above, which switches the environment and opens it.
                     if chat.machine.is_none() {
-                        self.tab_hits.push((Rect::new(area.x, y, w, 1), Some(chat.id.clone())));
+                        self.tab_hits.push((Rect::new(area.x, y, w, 1), Some(Tab::new(self.fleet_host(&groups[g].machine), chat.id.clone()))));
                     }
                     // The chat the app is actually on keeps a marker, so a switch does not lose it.
                     if active_chat == Some(i) && !selected {

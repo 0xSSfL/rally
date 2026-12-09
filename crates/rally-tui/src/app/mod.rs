@@ -495,7 +495,11 @@ pub struct App {
     pub rail_scroll: u16,
     pub resizing: Option<tabs::Resizing>,
     pub last_handle_click: Option<Instant>,
-    pub tab_hits: Vec<(Rect, Option<String>)>,
+    /// Click targets of the tab renderers, in draw order: the rectangle and the tab it opens
+    /// (`None` for the "+" slot). A tab carries its machine, because the tab list is fleet-wide
+    /// (`plan/control-plane/multi-env-tabs.md`, M7): a click on a `scraping` tab has to navigate to
+    /// `(scraping, id)`, not to whichever machine is focused.
+    pub tab_hits: Vec<(Rect, Option<Tab>)>,
     /// The fleet rail's chat rows, for the mouse: the envelope, the row index and that row's chat
     /// id, all from the frame that drew it. A click writes the row's position into `fleet.selected`
     /// and runs the same activation `enter` does, so the row clicked is the row opened. The chat id
@@ -1227,59 +1231,116 @@ impl App {
         key.0.clone().unwrap_or_default()
     }
 
-    pub fn load_tabs(&mut self) {
-        let v = self.keyed.get(&self.tabs_key()).unwrap_or(Value::Null);
-        let slot = Self::tabs_slot(&self.host.key());
-        let state = if self.config.tabs_scope() == "global" {
-            v.get("global").cloned()
-        } else {
-            // This machine's own list, under its own slot. The older `cwd` map is read once as a
-            // fallback so a tab set saved before tabs were scoped by machine is not lost.
-            v.get("hosts")
-                .and_then(|h| h.get(&slot))
-                .cloned()
-                .or_else(|| v.get("cwd").and_then(|c| c.get(&self.opts.directory)).cloned())
-        };
-        let local = self.host.clone();
-        self.tabs = state
-            .and_then(|s| s.get("tabs").cloned())
-            .and_then(|t| t.as_array().cloned())
+    /// Parse one saved tab list. `slot_host` is the machine the slot stands for, used for a tab
+    /// saved before hosts were recorded; `here` is the machine this TUI is on, used for an
+    /// explicitly empty host (a local tab that was saved while a peer was focused). The slot
+    /// decides, never whichever machine happens to be focused at load time.
+    fn saved_tabs(state: Option<&Value>, slot_host: &crate::api::Host, here: &crate::api::Host) -> Vec<Tab> {
+        state
+            .and_then(|s| s.get("tabs"))
+            .and_then(|t| t.as_array())
             .map(|a| {
                 a.iter()
                     .filter_map(|t| {
                         let id = t.get("sessionID").and_then(|s| s.as_str())?.to_string();
-                        // A tab saved before machines were recorded, or one of this machine's own,
-                        // carries no host; it belongs to the machine the TUI opened on.
-                        let host = match t.get("host").and_then(|h| h.as_str()).filter(|h| !h.is_empty()) {
+                        let host = match t.get("host").and_then(|h| h.as_str()) {
+                            Some("") => here.clone(),
                             Some(hid) => crate::api::Host::new(Some(hid.to_string()), hid.to_string()),
-                            None => local.clone(),
+                            None => slot_host.clone(),
                         };
                         Some(Tab::new(host, id))
                     })
                     .collect()
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
     }
 
+    /// Load the fleet-wide tab list: every machine's saved slice, merged into one list.
+    ///
+    /// The slices are written per machine ([`App::save_tabs`]) but the list they restore is one, so
+    /// a restart puts back the tabs of every machine, not only those of the one it happens to be
+    /// on. Entries are deduplicated by `(host, id)`: a slot can be read twice when an old save and
+    /// a new one overlap, and the same tab must not appear twice.
+    pub fn load_tabs(&mut self) {
+        let v = self.keyed.get(&self.tabs_key()).unwrap_or(Value::Null);
+        // An entry with no host belongs to the machine its slot names. When a peer is focused, the
+        // empty slot still means the machine this TUI started on, not the focused one.
+        let here = if self.host.is_local() { self.host.clone() } else { crate::api::Host::local(crate::app::fleet::LOCAL_MACHINE) };
+        let mut tabs: Vec<Tab> = Vec::new();
+        let push = |list: Vec<Tab>, tabs: &mut Vec<Tab>| {
+            for t in list {
+                let key = t.host.key();
+                if !tabs.iter().any(|o| o.host.key() == key && o.id == t.id) {
+                    tabs.push(t);
+                }
+            }
+        };
+        if self.config.tabs_scope() == "global" {
+            // One list for the whole fleet, as it was saved.
+            push(Self::saved_tabs(v.get("global"), &here, &here), &mut tabs);
+        } else {
+            let slot = Self::tabs_slot(&self.host.key());
+            let mut focused_slot = false;
+            if let Some(hosts) = v.get("hosts").and_then(|h| h.as_object()) {
+                for (s, state) in hosts {
+                    let slot_host = if s.is_empty() { here.clone() } else { crate::api::Host::new(Some(s.clone()), s.clone()) };
+                    if *s == slot {
+                        focused_slot = true;
+                    }
+                    push(Self::saved_tabs(Some(state), &slot_host, &here), &mut tabs);
+                }
+            }
+            // The older `cwd` map is a fallback, read only when this machine has no slot of its
+            // own: a later save always writes the slot, and a stale `cwd` entry must not undo it.
+            if !focused_slot
+                && let Some(state) = v.get("cwd").and_then(|c| c.get(&self.opts.directory))
+            {
+                push(Self::saved_tabs(Some(state), &self.host, &here), &mut tabs);
+            }
+        }
+        self.tabs = tabs;
+    }
+
+    /// Write the fleet-wide tab list back, one slice per machine.
+    ///
+    /// Every machine with a tab gets its own slot, and the focused machine gets one even with no
+    /// tab (closing its last tab must persist as an empty list, not as its old one). Slots of
+    /// machines this save does not own are left exactly as they were, so saving on one machine
+    /// never erases what another has open. `tabs.scope == "global"` keeps the single list.
     pub fn save_tabs(&self) {
-        // Only the focused machine's tabs are being replaced; the other machines' slots are left
-        // exactly as they were, so saving on one machine never erases what another has open.
-        let tabs: Vec<Value> =
-            self.tabs.iter().map(|t| serde_json::json!({ "sessionID": t.id, "host": t.host.id.clone().unwrap_or_default() })).collect();
+        let entry = |t: &Tab| serde_json::json!({ "sessionID": t.id, "host": t.host.id.clone().unwrap_or_default() });
+        let all: Vec<Value> = self.tabs.iter().map(entry).collect();
+        let mut keys: Vec<crate::api::HostKey> = Vec::new();
+        for t in &self.tabs {
+            let k = t.host.key();
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        let focused = self.host.key();
+        if !keys.contains(&focused) {
+            keys.push(focused);
+        }
+        let mut slices: HashMap<crate::api::HostKey, Vec<Value>> = HashMap::new();
+        for t in &self.tabs {
+            slices.entry(t.host.key()).or_default().push(entry(t));
+        }
         let global = self.config.tabs_scope() == "global";
-        let slot = Self::tabs_slot(&self.host.key());
         self.keyed.update(&self.tabs_key(), move |v| {
             if !v.is_object() {
                 *v = serde_json::json!({});
             }
-            let state = serde_json::json!({ "tabs": tabs });
             if global {
-                v["global"] = state;
-            } else {
-                if !v.get("hosts").is_some_and(|h| h.is_object()) {
-                    v["hosts"] = serde_json::json!({});
-                }
-                v["hosts"][slot] = state;
+                v["global"] = serde_json::json!({ "tabs": all });
+                return;
+            }
+            if !v.get("hosts").is_some_and(|h| h.is_object()) {
+                v["hosts"] = serde_json::json!({});
+            }
+            for key in keys {
+                let slot = Self::tabs_slot(&key);
+                let tabs = slices.get(&key).cloned().unwrap_or_default();
+                v["hosts"][slot] = serde_json::json!({ "tabs": tabs });
             }
         });
     }
@@ -1297,17 +1358,29 @@ impl App {
         self.tabs.iter().find(|t| t.id == id && t.host.key() == key)
     }
 
-    /// Replace the tab list with `ids`, all on the focused machine. Used where the caller means "these
-    /// chats are open here" and has no machine to name — the tests that set a tab list directly, and
-    /// any code that opens a set of this machine's sessions at once.
+    /// Replace the focused machine's tabs with `ids`, leaving every other machine's tabs in place
+    /// (and in order). The list is fleet-wide now, so "set the tabs" can only ever mean "set this
+    /// machine's slice": a caller on `work` must not erase what is open on `scraping`.
     pub fn set_tabs(&mut self, ids: &[&str]) {
         let host = self.host.clone();
-        self.tabs = ids.iter().map(|id| Tab::new(host.clone(), *id)).collect();
+        let key = host.key();
+        // Replace in place: the first tab of this machine keeps its position, the rest go after it.
+        let at = self.tabs.iter().position(|t| t.host.key() == key);
+        self.tabs.retain(|t| t.host.key() != key);
+        let at = at.unwrap_or(self.tabs.len()).min(self.tabs.len());
+        for (n, id) in ids.iter().enumerate() {
+            self.tabs.insert(at + n, Tab::new(host.clone(), *id));
+        }
     }
 
-    /// The session ids of the open tabs on the focused machine — what a tab list is compared by when
-    /// the machine is already known.
+    /// The session ids of every open tab, in list order, whichever machine each lives on.
     pub fn tab_ids(&self) -> Vec<String> {
+        self.tabs.iter().map(|t| t.id.clone()).collect()
+    }
+
+    /// The session ids of the open tabs on the focused machine — the filtered view of
+    /// [`App::tab_ids`] for callers that mean "open here" rather than "open at all".
+    pub fn focused_tab_ids(&self) -> Vec<String> {
         let key = self.host.key();
         self.tabs.iter().filter(|t| t.host.key() == key).map(|t| t.id.clone()).collect()
     }
@@ -1371,14 +1444,33 @@ impl App {
     }
 
     pub fn close_tab(&mut self, id: &str) {
-        let key = self.host.key();
+        let host = self.host.clone();
+        self.close_tab_on(&host, id);
+    }
+
+    /// Close `id`'s tab on `host`, which may be another machine's while a different one is focused.
+    ///
+    /// The tab list is fleet-wide, so a close names the machine it means. If the closed tab was the
+    /// one in front, the fallback is the neighbouring tab **on any machine** (the list is one list),
+    /// and Home when there is none left.
+    pub fn close_tab_on(&mut self, host: &crate::api::Host, id: &str) {
+        let key = host.key();
         let Some(pos) = self.tabs.iter().position(|t| t.id == id && t.host.key() == key) else { return };
         let removed = self.tabs.remove(pos);
         self.prompt_pulses.remove(&removed.id);
         self.closed_tabs.push(removed);
+        // The chat this machine had in front is gone: do not remember it for the next focus.
+        if self.fleet.last_open.get(&key).is_some_and(|open| open == id) {
+            self.fleet.last_open.remove(&key);
+        }
         self.save_tabs();
-        let current_root = self.session_id().map(|s| self.store.root(s));
-        if current_root.as_deref() == Some(id) {
+        // The route may name any machine: compare the host too, and read the root id from that
+        // machine's own store (a child session's tab holds its root).
+        let route_root = match &self.route {
+            Route::Session(h, rid) if h.key() == key => self.store_for(host).map(|s| s.root(rid)).or_else(|| Some(rid.clone())),
+            _ => None,
+        };
+        if route_root.as_deref() == Some(id) {
             let next = self.tabs.get(pos).or_else(|| pos.checked_sub(1).and_then(|p| self.tabs.get(p))).cloned();
             match next {
                 Some(n) => self.navigate(Route::Session(n.host, n.id)),
