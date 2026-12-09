@@ -200,6 +200,13 @@ impl Agents {
                 rule("grep", "*", Allow),
                 rule("glob", "*", Allow),
                 rule("shell", "*", Allow),
+                // A team reviewer records its verdict on the shared board instead of repairing the
+                // code: exactly the coordination tools its role needs. Everything else in the team
+                // namespace (claim, message, create/update, open/close) stays behind the `*` deny.
+                rule("team_task_get", "*", Allow),
+                rule("team_task_list", "*", Allow),
+                rule("team_members", "*", Allow),
+                rule("team_review_update", "*", Allow),
                 rule("edit", "*", Deny),
                 rule("write", "*", Deny),
                 rule("patch", "*", Deny),
@@ -378,6 +385,49 @@ mod tests {
         assert_eq!(crate::permission::evaluate("subagent", "explore", &reviewer.permissions).effect, Deny);
         // The response to `.env` matches every other agent: ask, never silently read.
         assert_eq!(crate::permission::evaluate("read", "deploy.env", &reviewer.permissions).effect, Ask);
+    }
+
+    /// The reviewer's snapshot is what the model is actually offered. `Registry::snapshot` drops a
+    /// tool when `wholly_disabled` finds a `*` deny as its last matching rule, so that is the exact
+    /// filter asserted here: the coordination tools its role needs, and nothing that writes,
+    /// claims, messages or opens/closes the team.
+    #[test]
+    fn the_reviewer_is_offered_its_coordination_tools_but_no_write_claim_or_message_tools() {
+        let agents = Agents::builtin();
+        let reviewer = agents.items.get("reviewer").expect("a builtin reviewer");
+        for tool in [
+            "read",
+            "grep",
+            "glob",
+            "shell",
+            "team_task_get",
+            "team_task_list",
+            "team_members",
+            "team_review_update",
+        ] {
+            assert!(
+                !rally_tools::registry::wholly_disabled(tool, &reviewer.permissions),
+                "{tool} must be offered to the reviewer"
+            );
+        }
+        for tool in [
+            "write",
+            "edit",
+            "patch",
+            "claim",
+            "release",
+            "send_message",
+            "team_open",
+            "team_close",
+            "team_task_create",
+            "team_task_update",
+            "subagent",
+        ] {
+            assert!(
+                rally_tools::registry::wholly_disabled(tool, &reviewer.permissions),
+                "{tool} must stay denied to the reviewer"
+            );
+        }
     }
 
     /// The triage and staffing assets are loaded by `rally-tools`; reviewer.txt by this crate. All
