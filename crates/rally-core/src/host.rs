@@ -244,8 +244,8 @@ impl ToolHost for CoreHost {
         })
     }
 
-    /// The session's direct children that are still live (not archived). "Active" for the
-    /// subagent ceiling means exactly this: a child whose `time.archived` is unset.
+    /// Return the session's direct non-archived children. Historical idle sessions remain in this
+    /// list for inspection; the concurrency ceiling separately checks coordinator/job activity.
     async fn session_children(&self, session_id: &str) -> Result<Vec<SessionSummary>, String> {
         let children = self.app.sessions.children(session_id).map_err(|e| e.to_string())?;
         Ok(children
@@ -763,6 +763,12 @@ impl ToolHost for CoreHost {
                     Ok(())
                 }
             }
+            TeamToolCapability::OpaqueWrite
+                if team.role == "lead"
+                    && matches!(tool_name, "shell" | "execute" | "subagent" | "plugin.execute_hooks") =>
+            {
+                Ok(())
+            }
             TeamToolCapability::OpaqueWrite => Err(format!(
                 "TEAM_OPAQUE_WRITE_DENIED: {tool_name} is not safely constrained for an active team member"
             )),
@@ -831,14 +837,13 @@ impl ToolHost for CoreHost {
     }
 
     async fn subagent_running(&self, session_id: &str) -> bool {
-        self.app.coordinator.get().is_some_and(|c| c.is_active(session_id))
-            || self.app.jobs.get(session_id).is_some_and(|j| j.status == JobStatus::Running)
+        self.subagent_running_now(session_id)
     }
 
     async fn subagent_spawn_reserve(
         &self,
         parent_session_id: &str,
-        max_active: u64,
+        max_active: Option<u64>,
         generation_id: Option<&str>,
     ) -> Result<SubagentSpawnReservation, String> {
         let reservation_id = uuid::Uuid::new_v4().to_string();
@@ -848,7 +853,7 @@ impl ToolHost for CoreHost {
         let generation = generation_id.map(str::to_string);
         let key = spawn_reservation_key(&reservation_id);
         self.app.db.immediate(|conn| {
-            let (tree_root, active_count) = live_subagent_tree(conn, &parent)?;
+            let (tree_root, descendants) = live_subagent_tree(conn, &parent)?;
             let session = crate::team::session_details(conn, &parent)?
                 .ok_or_else(|| anyhow::anyhow!("SUBAGENT_SPAWN_DENIED: parent session does not exist"))?;
             if session.2 {
@@ -859,29 +864,45 @@ impl ToolHost for CoreHost {
             // serialized admission transaction as this new slot.
             let mut reserved_tree = 0u64;
             let mut reserved_generation = 0u64;
+            let mut admitted_children = std::collections::HashSet::new();
             for (reservation_key, reservation) in crate::team::kv_scan(conn, SPAWN_RESERVATION_PREFIX)? {
                 let expires = reservation.get("expires").and_then(Value::as_u64).unwrap_or(0);
                 if expires <= now {
                     crate::team::kv_remove(conn, &reservation_key)?;
                     continue;
                 }
-                if reservation.get("phase").and_then(Value::as_str) != Some("reserved") {
-                    continue;
+                let phase = reservation.get("phase").and_then(Value::as_str);
+                if phase == Some("reserved") || phase == Some("admitted") {
+                    if reservation.get("treeRootID").and_then(Value::as_str) == Some(tree_root.as_str()) {
+                        reserved_tree = reserved_tree.saturating_add(1);
+                        if phase == Some("admitted") {
+                            if let Some(child) = reservation.get("childSessionID").and_then(Value::as_str) {
+                                admitted_children.insert(child.to_string());
+                            }
+                        }
+                    }
                 }
-                if reservation.get("treeRootID").and_then(Value::as_str) == Some(tree_root.as_str()) {
-                    reserved_tree = reserved_tree.saturating_add(1);
-                }
-                if generation.as_deref().is_some_and(|generation_id| {
+                if phase == Some("reserved") && generation.as_deref().is_some_and(|generation_id| {
                     reservation.get("rootSessionID").and_then(Value::as_str) == Some(parent.as_str())
                         && reservation.get("generationID").and_then(Value::as_str) == Some(generation_id)
                 }) {
                     reserved_generation = reserved_generation.saturating_add(1);
                 }
             }
-            if active_count.saturating_add(reserved_tree) >= max_active {
-                anyhow::bail!(
-                    "SUBAGENT_LIMIT: {active_count} active descendants and {reserved_tree} reserved of {max_active}"
-                );
+            // No configured ceiling means unlimited: the reservation is still recorded so the
+            // spawn lifecycle (admit/finish/abort) stays atomic, but it never refuses a spawn.
+            if let Some(max_active) = max_active {
+                let active_ids: std::collections::HashSet<String> = descendants
+                    .iter()
+                    .filter(|id| self.subagent_running_now(id))
+                    .cloned()
+                    .collect();
+                let running_without_admission = active_ids.difference(&admitted_children).count() as u64;
+                if running_without_admission.saturating_add(reserved_tree) >= max_active {
+                    anyhow::bail!(
+                        "SUBAGENT_LIMIT: {running_without_admission} active descendants and {reserved_tree} reserved of {max_active}"
+                    );
+                }
             }
 
             if let Some(generation) = generation.as_deref() {
@@ -2107,12 +2128,13 @@ fn validate_spawn_reservation(
     Ok(())
 }
 
-/// Count active descendant sessions for the complete family tree rooted at this parent. Archived
-/// rows remain in the ancestry graph but do not consume the configured active-child ceiling.
+/// List non-archived descendants for the complete family tree rooted at this parent. Runtime
+/// activity is process state and is checked separately by CoreHost; historical idle sessions do
+/// not consume the configured active-child ceiling.
 fn live_subagent_tree(
     c: &rusqlite::Connection,
     session_id: &str,
-) -> anyhow::Result<(String, u64)> {
+) -> anyhow::Result<(String, Vec<String>)> {
     let mut statement = c.prepare("SELECT id, parent_id, time_archived FROM session_v2")?;
     let rows = statement.query_map([], |row| {
         Ok((
@@ -2146,7 +2168,7 @@ fn live_subagent_tree(
         root = parent.clone();
     }
 
-    let mut count = 0u64;
+    let mut descendants = Vec::new();
     let mut visited = std::collections::HashSet::from([root.clone()]);
     let mut queue = std::collections::VecDeque::from([root.clone()]);
     while let Some(parent) = queue.pop_front() {
@@ -2155,12 +2177,12 @@ fn live_subagent_tree(
                 continue;
             }
             if !sessions.get(*child).is_some_and(|(_, archived)| *archived) {
-                count = count.saturating_add(1);
+                descendants.push((*child).to_string());
             }
             queue.push_back((*child).to_string());
         }
     }
-    Ok((root, count))
+    Ok((root, descendants))
 }
 
 fn task_from_conn(c: &rusqlite::Connection, root: &str, id: u64) -> anyhow::Result<Option<Value>> {
@@ -2403,6 +2425,169 @@ mod collaboration_tests {
     }
 
     #[tokio::test]
+    async fn lead_orchestration_tools_are_role_scoped_and_other_opaque_tools_stay_denied() {
+        use rally_tools::host::{TeamToolCapability, ToolHost};
+
+        let (_directory, app, host, root, worker, _) = fixture().await;
+        let reviewer = app
+            .sessions
+            .create(crate::session::CreateInput {
+                parent_id: Some(root.clone()),
+                title: Some("Reviewer".into()),
+                agent: Some("reviewer".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("reviewer session")
+            .id;
+        let generation = open_team(&host, &root, &[worker.clone(), reviewer.clone()]).await;
+
+        for lead_tool in ["shell", "execute", "subagent", "plugin.execute_hooks"] {
+            host.team_tool_authorize(&root, lead_tool, TeamToolCapability::OpaqueWrite)
+                .await
+                .unwrap_or_else(|error| panic!("Lead must retain {lead_tool}: {error}"));
+        }
+        assert!(
+            host.team_tool_authorize(&root, "mcp", TeamToolCapability::OpaqueWrite)
+                .await
+                .is_err(),
+            "the Lead exception is limited to orchestration tools"
+        );
+        for (session, role) in [(&worker, "worker"), (&reviewer, "reviewer")] {
+            assert_eq!(
+                host.team_tool_authorize(session, "shell", TeamToolCapability::OpaqueWrite)
+                    .await
+                    .expect_err("non-Lead opaque writes are denied"),
+                format!("TEAM_OPAQUE_WRITE_DENIED: shell is not safely constrained for an active team member"),
+                "{role} retains the opaque-write denial"
+            );
+        }
+        assert!(
+            host.team_tool_authorize(&worker, "write", TeamToolCapability::ScopedWrite)
+                .await
+                .is_ok(),
+            "workers continue through scoped-write authorization"
+        );
+        assert_eq!(
+            host.team_tool_authorize(&reviewer, "write", TeamToolCapability::ScopedWrite)
+                .await
+                .expect_err("reviewer cannot write"),
+            "TEAM_REVIEWER_READ_ONLY: reviewer cannot modify team files"
+        );
+        assert_eq!(generation.status, "open");
+    }
+
+    #[tokio::test]
+    async fn historical_descendants_do_not_consume_spawn_capacity() {
+        use rally_tools::host::ToolHost;
+
+        let (_directory, app, host, root, _, _) = fixture().await;
+        for index in 0..53 {
+            app.sessions
+                .create(crate::session::CreateInput {
+                    parent_id: Some(root.clone()),
+                    title: Some(format!("Historical worker {index}")),
+                    ..Default::default()
+                })
+                .await
+                .expect("historical child session");
+        }
+
+        let first = host.subagent_spawn_reserve(&root, Some(24), None).await
+            .expect("53 idle historical children leave room for new workers");
+        let second = host.subagent_spawn_reserve(&root, Some(24), None).await
+            .expect("the second worker also fits the active cap");
+        host.subagent_spawn_abort(first, None).await.expect("release first pending slot");
+        host.subagent_spawn_abort(second, None).await.expect("release second pending slot");
+    }
+
+    #[tokio::test]
+    async fn no_configured_ceiling_allows_more_than_eight_pending_reservations() {
+        use rally_tools::host::ToolHost;
+
+        let (_directory, _app, host, root, _, _) = fixture().await;
+        let mut reservations = Vec::new();
+        for index in 0..12 {
+            reservations.push(
+                host.subagent_spawn_reserve(&root, None, None)
+                    .await
+                    .unwrap_or_else(|error| panic!("unlimited spawn {index} refused: {error}")),
+            );
+        }
+        for reservation in reservations {
+            host.subagent_spawn_abort(reservation, None).await.expect("release unlimited reservation");
+        }
+    }
+
+    #[tokio::test]
+    async fn active_worker_counts_against_cap_and_pending_admission_survives_until_start_or_abort() {
+        use rally_tools::host::ToolHost;
+
+        let (_directory, app, host, root, worker, _) = fixture().await;
+        let coordinator = crate::coordinator::Coordinator::new(Arc::new(HeldDrain));
+        assert!(app.coordinator.set(coordinator.clone()).is_ok());
+        coordinator.wake(&worker, crate::inbox::Scope::Input);
+        for _ in 0..100 {
+            if coordinator.is_draining(&worker) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(coordinator.is_draining(&worker), "test child is genuinely draining");
+        assert!(
+            host.subagent_spawn_reserve(&root, Some(1), None).await.is_err(),
+            "a running worker fills the one-slot cap"
+        );
+        // A stopping worker still owns its slot until it settles; wait for the settlement the
+        // interrupt started rather than assuming the cap is free the instant it is cancelled.
+        coordinator.interrupt(&worker, Some(Reason::User), true).await;
+
+        let reservation = host.subagent_spawn_reserve(&root, Some(1), None).await
+            .expect("reserve before creating child");
+        let unstarted = app.sessions
+            .create(crate::session::CreateInput {
+                parent_id: Some(root.clone()),
+                title: Some("Not started".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("unstarted child");
+        host.subagent_spawn_admit(&reservation, &unstarted.id).await
+            .expect("mark pending child admitted");
+        assert!(
+            host.subagent_spawn_reserve(&root, Some(1), None).await.is_err(),
+            "admitted-but-not-started child still holds its slot"
+        );
+        host.subagent_spawn_abort(reservation, Some(&unstarted.id)).await
+            .expect("abort and retire the unstarted child");
+        assert!(
+            app.sessions.get(&unstarted.id).expect("retired child").time.archived.is_some(),
+            "failed pre-prompt work does not leave a live ghost child"
+        );
+        let next = host.subagent_spawn_reserve(&root, Some(1), None).await
+            .expect("abort releases the pending capacity");
+        host.subagent_spawn_abort(next, None).await.expect("release final reservation");
+    }
+
+    #[tokio::test]
+    async fn concurrent_spawn_reservations_cannot_overbook_the_active_cap() {
+        use rally_tools::host::ToolHost;
+
+        let (_directory, _app, host, root, _, _) = fixture().await;
+        let results = futures::future::join_all((0..16).map(|_| {
+            let host = &host;
+            let root = &root;
+            async move { host.subagent_spawn_reserve(root, Some(2), None).await }
+        }))
+        .await;
+        let admitted = results.into_iter().filter_map(Result::ok).collect::<Vec<_>>();
+        assert_eq!(admitted.len(), 2, "serialized reservations enforce the cap under races");
+        for reservation in admitted {
+            host.subagent_spawn_abort(reservation, None).await.expect("release race-test reservation");
+        }
+    }
+
+    #[tokio::test]
     async fn generation_and_onboarding_survive_bus_recreation_without_replaying_consumed_items() {
         use rally_tools::host::ToolHost;
 
@@ -2589,6 +2774,14 @@ mod collaboration_tests {
 /// The ancestor at depth 0: claims and task worktrees are keyed by the root, not the caller, so
 /// every agent in one tree sees the same records.
 impl CoreHost {
+    fn subagent_running_now(&self, session_id: &str) -> bool {
+        // "Running" must match what `subagent_running` always meant: a drain owns the session, or it still
+        // has a background job to report. The stricter draining check alone would free a slot while a
+        // child is only settling — its report would then find no background work to name.
+        self.app.coordinator.get().is_some_and(|coordinator| coordinator.is_active(session_id))
+            || self.app.jobs.has_running(session_id)
+    }
+
     fn retire_unstarted_child(
         &self,
         reservation_key: &str,

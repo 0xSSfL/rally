@@ -534,11 +534,13 @@ fn unique_name(base: &str, taken: &[String]) -> Option<String> {
     None
 }
 
-/// The live sessions in `session_id`'s tree, excluding `session_id` itself.
+/// Count sessions actually running in `session_id`'s family tree, excluding the caller.
 ///
-/// `session_children` already drops archived children, so "active" and "live" are the same set.
-/// The walk goes to the root first — a caller can be anywhere in the tree — then breadth-first
-/// down, never counting the caller.
+/// Historical non-archived children remain in session history but do not consume the active
+/// concurrency cap. The walk goes to the root first — a caller can be anywhere in the tree — then
+/// breadth-first down. The caller is never counted: it is the one spawning, so its own busy turn
+/// is not "another active subagent" (and would otherwise trip the team-triage guard on a nested
+/// child's first spawn).
 async fn tree_size(host: &dyn ToolHost, session_id: &str) -> Result<u64, String> {
     let mut root = session_id.to_string();
     let mut seen = std::collections::HashSet::from([root.clone()]);
@@ -558,7 +560,7 @@ async fn tree_size(host: &dyn ToolHost, session_id: &str) -> Result<u64, String>
             if !visited.insert(child.id.clone()) {
                 continue;
             }
-            if child.id != session_id {
+            if child.id != session_id && host.subagent_running(&child.id).await {
                 count += 1;
             }
             queue.push_back(child.id);
@@ -793,17 +795,20 @@ impl Tool for SubagentTool {
                 }
             }
         }
-        // The ceiling counts live sessions across the caller's whole tree. Only a new child grows it: a
-        // follow-up reuses a child already in the count, so refusing it at the cap would strand the team.
+        // The ceiling counts running subagents across the caller's whole tree, and only when one is
+        // configured: `experimental.subagent_max_active` unset means no ceiling at all. Only a new child
+        // grows the count: a follow-up reuses a child already in it, so refusing it at the cap would
+        // strand the team.
         if existing.is_none() {
-            let limit = ctx.config.subagent_max_active.unwrap_or(8);
             let active = tree_size(host.as_ref(), &ctx.session_id)
                 .await
                 .map_err(|m| ToolError::with_cause("Unable to count active subagents", ErrorCause::Error(m)))?;
-            if active >= limit {
-                return Err(ToolError::new(format!(
-                    "Subagent limit reached ({active} active of {limit}). Wait for a child to finish, or raise \"experimental.subagent_max_active\"."
-                )));
+            if let Some(limit) = ctx.config.subagent_max_active {
+                if active >= limit {
+                    return Err(ToolError::new(format!(
+                        "Subagent limit reached ({active} active of {limit}). Wait for a child to finish, or raise \"experimental.subagent_max_active\"."
+                    )));
+                }
             }
             // A team is the expensive path: a second-or-later child of a task is only spawned when triage
             // says the task warrants helpers. A first child is never refused, and the guard is off when
@@ -886,7 +891,7 @@ impl Tool for SubagentTool {
         let spawn_reservation = if existing.is_none() {
             Some(host.subagent_spawn_reserve(
                 &ctx.session_id,
-                ctx.config.subagent_max_active.unwrap_or(8),
+                ctx.config.subagent_max_active,
                 input.generation_id.as_deref(),
             ).await.map_err(|m| ToolError::new(format!("SUBAGENT_SPAWN_DENIED: {m}")))?)
         } else {
@@ -1335,6 +1340,7 @@ mod tests {
     #[derive(Default)]
     struct GuardHost {
         children: std::sync::Mutex<Vec<SessionSummary>>,
+        running: std::sync::Mutex<std::collections::HashSet<String>>,
         guard_calls: std::sync::Mutex<Vec<(String, u64)>>,
         /// When set, the guard refuses with this string (the `TEAM_NOT_JUSTIFIED: …` the host returns).
         refuse: Option<String>,
@@ -1387,6 +1393,10 @@ mod tests {
             Ok(if session_id == "ses_test" { self.children.lock().unwrap().clone() } else { Vec::new() })
         }
 
+        async fn subagent_running(&self, session_id: &str) -> bool {
+            self.running.lock().unwrap().contains(session_id)
+        }
+
         async fn session_create(
             &self,
             _parent_id: &str,
@@ -1401,7 +1411,7 @@ mod tests {
         async fn subagent_spawn_reserve(
             &self,
             _parent_session_id: &str,
-            _max_active: u64,
+            _max_active: Option<u64>,
             generation_id: Option<&str>,
         ) -> Result<SubagentSpawnReservation, String> {
             self.lifecycle.lock().unwrap().push("reserve".into());
@@ -1562,6 +1572,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let host = Arc::new(GuardHost {
             children: std::sync::Mutex::new(vec![session("ses_child").unwrap()]),
+            running: std::sync::Mutex::new(std::collections::HashSet::from(["ses_child".into()])),
             refuse: Some("TEAM_NOT_JUSTIFIED: a single-file edit is solo work".into()),
             ..Default::default()
         });
@@ -1577,6 +1588,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let host = Arc::new(GuardHost {
             children: std::sync::Mutex::new(vec![session("ses_child").unwrap()]),
+            running: std::sync::Mutex::new(std::collections::HashSet::from(["ses_child".into()])),
             ..Default::default()
         });
         SubagentTool.execute(spawn_input(), guard_context(dir.path(), host.clone())).await.unwrap();
@@ -1590,6 +1602,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let host = Arc::new(GuardHost {
             children: std::sync::Mutex::new(vec![session("ses_child").unwrap()]),
+            running: std::sync::Mutex::new(std::collections::HashSet::from(["ses_child".into()])),
             refuse: Some("TEAM_NOT_JUSTIFIED: solo work".into()),
             ..Default::default()
         });
@@ -1607,6 +1620,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let host = Arc::new(GuardHost {
             children: std::sync::Mutex::new(vec![session("ses_child").unwrap()]),
+            running: std::sync::Mutex::new(std::collections::HashSet::from(["ses_child".into()])),
             refuse: Some("TEAM_NOT_JUSTIFIED: small task".into()),
             ..Default::default()
         });
@@ -1631,6 +1645,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let host = Arc::new(GuardHost {
             children: std::sync::Mutex::new(vec![session("ses_child").unwrap()]),
+            running: std::sync::Mutex::new(std::collections::HashSet::from(["ses_child".into()])),
             ..Default::default()
         });
         let mut ctx = guard_context(dir.path(), host.clone());
@@ -1644,6 +1659,86 @@ mod tests {
         );
         assert_eq!(*host.created.lock().unwrap(), 0, "a capped spawn creates nothing");
         assert!(host.guard_calls.lock().unwrap().is_empty(), "the ceiling refuses before the guard is asked");
+    }
+
+    #[tokio::test]
+    async fn historical_children_do_not_consume_active_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost {
+            children: std::sync::Mutex::new(
+                (0..53)
+                    .map(|i| SessionSummary {
+                        id: format!("ses_history_{i}"),
+                        parent_id: Some("ses_test".into()),
+                        agent: Some("general".into()),
+                        model: None,
+                        name: None,
+                        directory: "/mock".into(),
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        });
+        let mut ctx = guard_context(dir.path(), host.clone());
+        ctx.config = Arc::new(crate::tool::ToolConfig { subagent_max_active: Some(24), ..Default::default() });
+
+        SubagentTool.execute(spawn_input(), ctx.clone()).await.unwrap();
+        SubagentTool.execute(spawn_input(), ctx).await.unwrap();
+
+        assert_eq!(*host.created.lock().unwrap(), 2);
+        assert!(host.guard_calls.lock().unwrap().is_empty(), "idle historical children are not active teammates");
+    }
+
+    #[tokio::test]
+    async fn no_configured_ceiling_allows_more_than_eight_running_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut children = Vec::new();
+        let mut running = std::collections::HashSet::new();
+        for index in 0..9 {
+            let id = format!("ses_running_{index}");
+            children.push(SessionSummary {
+                id: id.clone(),
+                parent_id: Some("ses_test".into()),
+                agent: Some("general".into()),
+                model: None,
+                name: None,
+                directory: "/mock".into(),
+            });
+            running.insert(id);
+        }
+        let host = Arc::new(GuardHost {
+            children: std::sync::Mutex::new(children),
+            running: std::sync::Mutex::new(running),
+            ..Default::default()
+        });
+        // `ToolConfig::default()` leaves `subagent_max_active` unset: no ceiling.
+        SubagentTool.execute(spawn_input(), guard_context(dir.path(), host.clone())).await.unwrap();
+
+        assert_eq!(*host.created.lock().unwrap(), 1, "nine running children do not refuse a spawn with no ceiling");
+        assert_eq!(
+            *host.guard_calls.lock().unwrap(),
+            vec![("ses_test".to_string(), 9)],
+            "the triage guard still sees the running count (it is not the ceiling)"
+        );
+    }
+
+    #[tokio::test]
+    async fn follow_up_to_running_child_is_allowed_at_the_active_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost {
+            running: std::sync::Mutex::new(std::collections::HashSet::from(["ses_child".into()])),
+            ..Default::default()
+        });
+        let mut ctx = guard_context(dir.path(), host.clone());
+        ctx.config = Arc::new(crate::tool::ToolConfig { subagent_max_active: Some(1), ..Default::default() });
+        let mut input = spawn_input();
+        input["agent"] = json!("build");
+        input["sessionID"] = json!("ses_child");
+
+        SubagentTool.execute(input, ctx).await.unwrap();
+
+        assert_eq!(*host.created.lock().unwrap(), 0, "follow-up reuses the existing session");
+        assert_eq!(*host.lifecycle.lock().unwrap(), vec!["prompt"], "follow-ups do not reserve another slot");
     }
 
     /// A first child is delegation, never a team: `forceTeam` changes nothing and the guard stays unasked.
