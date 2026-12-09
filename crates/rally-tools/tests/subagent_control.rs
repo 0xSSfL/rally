@@ -385,14 +385,14 @@ fn output(result: &ToolResult) -> Value {
 }
 
 #[tokio::test]
-async fn list_agents_shows_the_callers_subtree_and_default_limit() {
+async fn list_agents_shows_the_callers_subtree_and_reports_no_default_limit() {
     let host = Arc::new(ControlHost::tree());
     host.running.lock().push("ses_a".into());
     let ctx = context(host, "ses_root", CancellationToken::new());
     let result = ListAgentsTool.execute(json!({}), ctx).await.unwrap();
     let out = output(&result);
     assert_eq!(out["running"], json!(1));
-    assert_eq!(out["limit"], json!(8), "the spawn tool's default ceiling");
+    assert_eq!(out["limit"], json!(null), "no configured ceiling is unlimited, not 8");
     let agents = out["agents"].as_array().unwrap();
     assert_eq!(agents.len(), 4, "three children plus one grandchild, no root, no outsider");
     assert_eq!(agents[0]["name"], json!("alpha"));
@@ -405,6 +405,15 @@ async fn list_agents_shows_the_callers_subtree_and_default_limit() {
         assert_ne!(a["sessionID"], json!("ses_root"));
         assert_ne!(a["sessionID"], json!("ses_other"));
     }
+}
+
+#[tokio::test]
+async fn list_agents_reports_an_explicit_ceiling() {
+    let host = Arc::new(ControlHost::tree());
+    let mut ctx = context(host, "ses_root", CancellationToken::new());
+    ctx.config = Arc::new(ToolConfig { subagent_max_active: Some(3), ..ToolConfig::default() });
+    let out = output(&ListAgentsTool.execute(json!({}), ctx).await.unwrap());
+    assert_eq!(out["limit"], json!(3), "an explicit cap is reported as-is");
 }
 
 #[tokio::test]

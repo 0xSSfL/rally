@@ -107,8 +107,8 @@ pub fn subagent_depth(entries: &[Entry]) -> u64 {
     experimental(entries).and_then(|e| e.subagent_depth).unwrap_or(1)
 }
 
-/// `experimental.subagent_max_active`: the caller's live-tree ceiling. `None` when no document sets it; the
-/// subagent tool applies the `8` default itself, as it does for `subagent_depth`.
+/// `experimental.subagent_max_active`: the caller's live-tree ceiling. `None` when no document sets
+/// it, which means no ceiling at all; an explicit number is the cap.
 pub fn subagent_max_active(entries: &[Entry]) -> Option<u64> {
     experimental(entries).and_then(|e| e.subagent_max_active)
 }
@@ -842,6 +842,23 @@ mod tests {
             Entry::Document { path: None, info: high, integration: None, wellknown: None },
         ];
         assert!(!subagent_triage(&entries));
+    }
+
+    /// `experimental.subagent_max_active` is `None` when no document sets it (no ceiling) and keeps
+    /// an explicit number as the cap.
+    #[test]
+    fn subagent_max_active_is_none_unset_and_keeps_an_explicit_number() {
+        let doc = |value: serde_json::Value| {
+            let info = Info::decode(&value).unwrap();
+            vec![Entry::Document { path: None, info, integration: None, wellknown: None }]
+        };
+        // Unset: unlimited.
+        assert_eq!(subagent_max_active(&[]), None);
+        assert_eq!(subagent_max_active(&doc(json!({ "experimental": { "subagent_depth": 2 } }))), None);
+        // An explicit number is the cap; zero is still an explicit value.
+        for limit in [0u64, 1, 24] {
+            assert_eq!(subagent_max_active(&doc(json!({ "experimental": { "subagent_max_active": limit } }))), Some(limit));
+        }
     }
 
     /// `experimental.subagent_models` is `None` when no document sets it (any model), decodes a list, and

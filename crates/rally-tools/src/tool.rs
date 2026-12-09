@@ -133,7 +133,8 @@ pub struct ToolConfig {
     pub formatter: crate::formatter::FormatterConfig,
     /// `experimental.subagent_depth`.
     pub subagent_depth: Option<u64>,
-    /// experimental.subagent_max_active.
+    /// `experimental.subagent_max_active`: an explicit active-subagent ceiling; `None` (the
+    /// default) means unlimited.
     pub subagent_max_active: Option<u64>,
     /// `experimental.subagent_triage`: when true, a second-or-later child of a task is only spawned
     /// when the host's triage says the task warrants a team (`None`/`false` → the guard is off).
