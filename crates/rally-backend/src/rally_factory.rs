@@ -12,7 +12,7 @@
 use rally_storage::Database;
 use rally_server::rally_api::{
     FactoryBoardTaskRow, FactoryClaimRow, FactoryReviewFindingRow, FactoryReviewRow, FactorySnapshot, FactoryTaskRow,
-    FactoryTeamBoardRow, FactoryTeamClaimRow,
+    FactoryTeamBoardRow, FactoryTeamClaimRow, FactoryTeamMessageRow,
 };
 use std::collections::HashMap;
 use serde_json::Value;
@@ -29,6 +29,11 @@ const PAGE: usize = 200;
 /// Most rows read per prefix. A floor with more than this is not a floor a human is reading; the cap keeps a
 /// corrupted table from making a read-only request allocate without limit.
 pub const MAX_ROWS: usize = 2_000;
+/// Delivery rows kept per generation. A generation's message budget is far smaller; the cap only
+/// keeps a corrupted table from making the projection allocate without bound.
+const MESSAGE_CAP: usize = 128;
+/// Synthetic messages read per member session when looking for delivered team messages.
+const MESSAGE_WINDOW: i64 = 256;
 
 /// The snapshot: this process's database, both prefixes, live claims only.
 ///
@@ -113,12 +118,23 @@ fn active_team_tasks(db: &Database) -> anyhow::Result<HashMap<String, Vec<Factor
 
 /// All generations, including closed history and roots without worktree task rows.
 pub fn team_boards(db: &Database, now: u64) -> anyhow::Result<Vec<FactoryTeamBoardRow>> {
-    let mut generations = HashMap::new();
+    // Status for the board, member sessions for the delivery projection (a retired member keeps
+    // its history in the generation state).
+    let mut generations: HashMap<(String, String), (String, Vec<String>)> = HashMap::new();
     for (key, value) in db.kv_scan_all("team-generation:", PAGE, MAX_ROWS)? {
         let Some((root, generation_id)) = split_key(&key, "team-generation:") else { continue };
         let status = value.get("status").and_then(Value::as_str).unwrap_or_default().to_string();
-        generations.insert((root, generation_id), status);
+        let members = value
+            .get("members")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|member| member.get("session_id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        generations.insert((root, generation_id), (status, members));
     }
+    let mut messages = team_message_rows(db, &generations)?;
     let mut tasks = team_task_rows(db)?;
     let mut claims: HashMap<(String, String), Vec<FactoryTeamClaimRow>> = HashMap::new();
     for (key, value) in db.kv_scan_all("team-claim:", PAGE, MAX_ROWS)? {
@@ -139,7 +155,7 @@ pub fn team_boards(db: &Database, now: u64) -> anyhow::Result<Vec<FactoryTeamBoa
         claims.entry((root, generation_id.to_string())).or_default().push(claim);
     }
     let mut rows = Vec::with_capacity(generations.len());
-    for ((root, generation_id), status) in generations {
+    for ((root, generation_id), (status, _members)) in generations {
         let revision = db.kv_get(&format!("team-board-revision:{root}"))?
             .and_then(|value| value.as_u64()).unwrap_or(0);
         let mut generation_claims = claims.remove(&(root.clone(), generation_id.clone())).unwrap_or_default();
@@ -149,12 +165,115 @@ pub fn team_boards(db: &Database, now: u64) -> anyhow::Result<Vec<FactoryTeamBoa
             generation_id: generation_id.clone(),
             status,
             revision,
-            tasks: tasks.remove(&(root, generation_id)).unwrap_or_default(),
+            tasks: tasks.remove(&(root.clone(), generation_id.clone())).unwrap_or_default(),
             claims: generation_claims,
+            messages: messages.remove(&(root, generation_id)).unwrap_or_default(),
         });
     }
     rows.sort_by(|a, b| a.root_session_id.cmp(&b.root_session_id).then(a.generation_id.cmp(&b.generation_id)));
     Ok(rows)
+}
+
+/// Delivery evidence for directed team messages, scoped to `(root, generation)`.
+///
+/// Only durable rows are used: a pending `session_inbox` row (its state is the stored delivery
+/// mode) and a delivered `session_message` that kept the trusted `metadata.teamMessage` envelope.
+/// A cancelled message leaves neither, so it is absent rather than being inferred as delivered.
+fn team_message_rows(
+    db: &Database,
+    generations: &HashMap<(String, String), (String, Vec<String>)>,
+) -> anyhow::Result<HashMap<(String, String), Vec<FactoryTeamMessageRow>>> {
+    // One entry per message id: a delivered message replaces its earlier pending row.
+    let mut found: HashMap<String, (String, String, FactoryTeamMessageRow)> = HashMap::new();
+    db.with(|c| {
+        let mut inbox = c.prepare(
+            "SELECT id, payload, delivery, time_created FROM session_inbox ORDER BY enqueued_seq DESC LIMIT ?1",
+        )?;
+        let rows = inbox.query_map([MAX_ROWS as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
+        })?;
+        for row in rows {
+            let (id, payload, delivery, created) = row?;
+            let Ok(payload) = serde_json::from_str::<Value>(&payload) else { continue };
+            let Some(metadata) = payload.get("metadata") else { continue };
+            let Some((root, generation, sender, target)) = team_envelope(metadata) else { continue };
+            found.insert(
+                id.clone(),
+                (
+                    root,
+                    generation,
+                    FactoryTeamMessageRow {
+                        id,
+                        sender_session_id: sender,
+                        target_session_id: target,
+                        state: if delivery == "queue" { "queued" } else { "steered" }.into(),
+                        created,
+                    },
+                ),
+            );
+        }
+        let mut messages = c.prepare(
+            "SELECT id, data, time_created FROM session_message WHERE session_id = ?1 AND type = 'synthetic' \
+             ORDER BY seq DESC LIMIT ?2",
+        )?;
+        for ((root, generation), (status, sessions)) in generations {
+            // Delivered history is only valuable for the open generation the floor renders.
+            if status != "open" {
+                continue;
+            }
+            for session in sessions {
+                let rows = messages.query_map(rusqlite::params![session, MESSAGE_WINDOW], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                })?;
+                for row in rows {
+                    let (id, data, created) = row?;
+                    let Ok(data) = serde_json::from_str::<Value>(&data) else { continue };
+                    let Some(metadata) = data.get("metadata") else { continue };
+                    let Some((message_root, message_generation, sender, target)) = team_envelope(metadata) else { continue };
+                    if &message_root != root || &message_generation != generation {
+                        continue;
+                    }
+                    found.insert(
+                        id.clone(),
+                        (
+                            root.to_string(),
+                            generation.to_string(),
+                            FactoryTeamMessageRow {
+                                id,
+                                sender_session_id: sender,
+                                target_session_id: target,
+                                state: "delivered".into(),
+                                created,
+                            },
+                        ),
+                    );
+                }
+            }
+        }
+        Ok(())
+    })?;
+    let mut out: HashMap<(String, String), Vec<FactoryTeamMessageRow>> = HashMap::new();
+    for (_, (root, generation, row)) in found {
+        out.entry((root, generation)).or_default().push(row);
+    }
+    for rows in out.values_mut() {
+        rows.sort_by(|a, b| b.created.cmp(&a.created).then(a.id.cmp(&b.id)));
+        rows.truncate(MESSAGE_CAP);
+    }
+    Ok(out)
+}
+
+/// The trusted team envelope `(root, generation, sender, target)` from a metadata object. Every
+/// field is required: a partial envelope is never attributed to a member.
+fn team_envelope(metadata: &Value) -> Option<(String, String, String, String)> {
+    let message = metadata.get("teamMessage")?;
+    let field = |name: &str| {
+        message
+            .get(name)
+            .and_then(Value::as_str)
+            .map(|value| redact(value).chars().take(128).collect::<String>())
+    };
+    Some((field("rootSessionID")?, field("generationID")?, field("senderSessionID")?, field("targetSessionID")?))
 }
 
 fn project_review(value: &Value) -> Option<FactoryReviewRow> {
@@ -428,6 +547,86 @@ mod tests {
         assert_eq!(historical.status, "closed");
         assert_eq!(historical.tasks.iter().map(|task| task.id).collect::<Vec<_>>(), vec![5]);
         assert_eq!(historical.claims.len(), 1);
+    }
+
+    #[test]
+    fn team_message_projection_reports_pending_and_delivered_without_inventing_success() {
+        let db = Database::memory().unwrap();
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT OR IGNORE INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 0, 0, '[]');
+                 INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES
+                 ('ses_root', 'global', 'lead', '/w', 'v', 1, 1),
+                 ('ses_worker', 'global', 'worker', '/w/wt/task', 'v', 1, 1);",
+            )?;
+            // Still in the recipient's inbox: the stored delivery mode is the state.
+            c.execute(
+                "INSERT INTO session_inbox (id, session_id, type, payload, delivery, enqueued_seq, time_created) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "msg_pending",
+                    "ses_worker",
+                    "synthetic",
+                    json!({"text":"question","metadata":{"teamMessage":{"rootSessionID":"ses_root","generationID":"gen","senderSessionID":"ses_root","targetSessionID":"ses_worker"}}}).to_string(),
+                    "queue",
+                    1i64,
+                    10i64
+                ],
+            )?;
+            // Delivered: the inbox row is consumed and the transcript keeps the envelope.
+            c.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "msg_delivered",
+                    "ses_worker",
+                    "synthetic",
+                    1i64,
+                    20i64,
+                    20i64,
+                    json!({"id":"msg_delivered","type":"synthetic","metadata":{"teamMessage":{"rootSessionID":"ses_root","generationID":"gen","senderSessionID":"ses_root","targetSessionID":"ses_worker"}}}).to_string()
+                ],
+            )?;
+            // A secret-shaped envelope is redacted, never forwarded.
+            c.execute(
+                "INSERT INTO session_inbox (id, session_id, type, payload, delivery, enqueued_seq, time_created) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "msg_secret",
+                    "ses_worker",
+                    "synthetic",
+                    json!({"metadata":{"teamMessage":{"rootSessionID":"ses_root","generationID":"gen","senderSessionID":"sk-live-api_key","targetSessionID":"ses_worker"}}}).to_string(),
+                    "steer",
+                    2i64,
+                    30i64
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        db.kv_set(
+            "team-generation:ses_root:gen",
+            &json!({"status":"open","members":[
+                {"session_id":"ses_root","role":"lead","active":true},
+                {"session_id":"ses_worker","role":"worker","active":true}
+            ]}),
+        )
+        .unwrap();
+
+        let snap = snapshot(&db, 0).unwrap();
+        let board = &snap.team_boards[0];
+        assert_eq!(board.messages.len(), 3);
+        let state = |id: &str| board.messages.iter().find(|message| message.id == id).map(|message| message.state.as_str());
+        assert_eq!(state("msg_pending"), Some("queued"));
+        assert_eq!(state("msg_delivered"), Some("delivered"));
+        assert_eq!(state("msg_secret"), Some("steered"));
+        assert_eq!(board.messages.iter().find(|m| m.id == "msg_secret").unwrap().sender_session_id, "[redacted]");
+        // Newest evidence first.
+        assert_eq!(board.messages[0].id, "msg_secret");
+        // No row means no claim: an unknown message is simply absent.
+        assert!(!board.messages.iter().any(|message| message.id == "msg_never_sent"));
+        let wire = serde_json::to_string(&snap).unwrap();
+        assert!(!wire.contains("sk-live"), "{wire}");
     }
 
     #[test]
