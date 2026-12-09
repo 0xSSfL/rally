@@ -1,6 +1,8 @@
 # Multi-environment tabs: stay on your machine, open any machine's chat
 
-> **Status: design.** Nothing here is built yet.
+> **Status: implemented.** M1–M7 are built; M7 is on `feat/cross-env-tabs`, being
+> validated. `program_status` remains focused-only, and the transcript cache,
+> `previous_route`, the panel and the diff view are still keyed globally.
 
 ## The problem, from the user
 
@@ -154,6 +156,28 @@ narrower `save_tabs` that persists `(host, session)` pairs.
 local `rally serve` directly. That logic stays, but "local" becomes just one
 entry in the `Host` map rather than the special global default.
 
+## 6. The final shape (M7)
+
+One tab list for the whole fleet. `App::tabs` is `Vec<Tab>` with `Tab { host, id }`: a
+tab's identity includes the machine, so the same session id open on two machines is
+two tabs, and every comparison (the active tab, a click target, the `ctrl+tab` cycle,
+persistence) uses `(host, id)`, never the id alone.
+
+Focus swaps the *addressing*, not the list: `focus_host` moves `App::client`,
+`App::store` and the working directory to the target machine, while the tab list, the
+recently closed list, views and drafts stay whole. `enter_host_with` stashes the
+leaving prompt under `(host, id)`, remembers that machine's open chat in
+`Fleet::last_open`, and reopens it on return when its store still has it. If it does
+not, the chat is parked in `Fleet::restore_open` *addressed to that machine* until its
+session list confirms it (or reports it gone). `Fleet::Workspace`, `save_workspace` and
+`restore_workspace` are gone.
+
+Each tab renders, titles and details from its own machine's store
+(`store_for(&tab.host)`), and a tab that is not the focused machine's is labelled
+`{machine} · {title}`. Persistence writes one slot per machine and reads every slot
+back into the one list (`tabs.scope == "global"` keeps a single list), so a restart
+restores tabs across all machines and an old save still loads.
+
 ## Migration order (each step shippable)
 
 | step | what | proves |
@@ -164,18 +188,19 @@ entry in the `Host` map rather than the special global default.
 | **M4** | rail `enter`/`ctrl+tab` opens a tab on the peer instead of switching | staying on `work`, a `scraping` tab opens and streams |
 | **M5** | delete `clear_switched_state` + workspace save/restore for the switch path | no blank frame on open; no 3.7 s teardown |
 | **M6** | rail keeps the focused chat's row; dismiss on a *new* turn | the chat you are in stays on the rail |
+| **M7** | one fleet-wide tab list: a tab carries its machine, focus swaps client/store/directory only, persistence stays per host | entering a machine never swaps the tab list; a `scraping` tab shows scraping's title and stays clickable from `work` |
 
 M1–M3 are invisible refactors that must not change behaviour. M4 is the user
 visible win. M6 is the small fix from option A, folded in because it is the same
-complaint.
+complaint. M7 is what makes more than one machine's tabs usable at once.
 
 ## What must NOT break (B3-style constraints)
 
 - **Never route a foreign id.** `Route::Session(host, id)` is the rule: a tab
   renders only against `stores[host]`. A missing store reads as loading, never as
   another machine's transcript.
-- **Workspace restore stays meaningful.** Tabs, scroll, drafts persist per
-  machine; reopening the TUI restores tabs across all machines.
+- **Tab restore stays meaningful.** Tabs, scroll and drafts persist per machine;
+  reopening the TUI merges every machine's saved slice into one list.
 - **Sessions, files, shells stay on the server.** This plan moves *views*, not
   work. Executing a turn still happens on the machine that owns the session.
 - **The turn's provider config still travels** (`ChatOp::TurnConfig`) — a chat on
