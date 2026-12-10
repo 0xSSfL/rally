@@ -2,8 +2,9 @@
 //! resizing (`src/component/session-tabs.tsx`, `src/context/session-tabs-model.ts`).
 
 use super::fleet::{FleetRow, FLEET_RAIL_MIN_WIDTH, fleet_content_width, fleet_rows, selectable_rows};
-use super::{App, Route, Tab, Toast};
+use super::{App, Host, Route, Tab, Toast};
 use crate::api::types::SessionInfo;
+use crate::store::Store;
 use crate::theme::{Rgba, Theme, tint};
 use crate::ui::text::*;
 use crate::util::locale::{self, width as sw};
@@ -200,29 +201,49 @@ impl App {
     /// `active` starts empty and stays empty until that server's first active sync lands. Without it
     /// a genuinely running tab in the new environment would draw the idle dot forever.
     fn is_session_busy(&self, id: &str) -> bool {
-        self.store.is_running(id)
-            || self.store.pending.get(id).is_some_and(|p| p.iter().any(|i| i.kind != "synthetic"))
-            || self.store.session(id).is_some_and(is_turn_running)
+        Self::session_busy_in(&self.store, id)
+    }
+
+    /// The busy half of a tab's status, against one machine's store.
+    fn session_busy_in(store: &Store, id: &str) -> bool {
+        store.is_running(id)
+            || store.pending.get(id).is_some_and(|p| p.iter().any(|i| i.kind != "synthetic"))
+            || store.session(id).is_some_and(is_turn_running)
     }
 
     pub fn tab_status(&self, root: &str) -> TabStatus {
-        let mut fam = self.store.family_of(root);
+        let current = self.session_id().map(|s| self.store.root(s));
+        Self::tab_status_in(&self.store, root, current.as_deref())
+    }
+
+    /// One machine's tab status, read from **its** store. `None` when that machine has no store
+    /// yet: its ids cannot be resolved here, and falling back to the focused store would report
+    /// another machine's state as its own.
+    pub fn tab_status_on(&self, host: &Host, root: &str) -> Option<TabStatus> {
+        let store = self.store_for(host)?;
+        // Only the focused machine can be "the session you are in": a route always names the
+        // focused host, so a tab elsewhere is never current.
+        let current = if host.key() == self.host.key() { self.session_id().map(|s| store.root(s)) } else { None };
+        Some(Self::tab_status_in(store, root, current.as_deref()))
+    }
+
+    fn tab_status_in(store: &Store, root: &str, current: Option<&str>) -> TabStatus {
+        let mut fam = store.family_of(root);
         if !fam.iter().any(|f| f == root) {
             fam.push(root.to_string());
         }
-        let attention = if fam.iter().any(|id| self.store.permissions.get(id).is_some_and(|p| !p.is_empty())) {
+        let attention = if fam.iter().any(|id| store.permissions.get(id).is_some_and(|p| !p.is_empty())) {
             Some("permission")
-        } else if fam.iter().any(|id| self.store.forms.get(id).is_some_and(|p| !p.is_empty())) {
+        } else if fam.iter().any(|id| store.forms.get(id).is_some_and(|p| !p.is_empty())) {
             Some("question")
         } else {
             None
         };
         // Parked synthetic context (user shells, plan reminders) stays pending without execution; only work counts as busy.
-        let busy = fam.iter().any(|id| self.is_session_busy(id));
-        let current = self.session_id().map(|s| self.store.root(s));
-        let unread = self.store.session(root).and_then(|s| {
+        let busy = fam.iter().any(|id| Self::session_busy_in(store, id));
+        let unread = store.session(root).and_then(|s| {
             let idle = s.time.idle?;
-            if current.as_deref() == Some(root) || idle <= s.time.viewed.unwrap_or(0) {
+            if current == Some(root) || idle <= s.time.viewed.unwrap_or(0) {
                 return None;
             }
             Some(if s.outcome.as_deref() == Some("failed") { "error" } else { "activity" })
@@ -376,7 +397,7 @@ impl App {
         let (start, widths) = tab_layout(n, active, avail);
         let num_w = 2.max(n.to_string().len());
         // Only the visible tabs are mounted.
-        let shown: Vec<String> = items[start..start + widths.len()].iter().filter_map(|(tab, _)| tab.as_ref().map(|t| t.id.clone())).collect();
+        let shown: Vec<String> = items[start..start + widths.len()].iter().filter_map(|(tab, _)| tab.as_ref().map(|t| self.fx_key(&t.host, &t.id))).collect();
         self.strip_fx.retain(|id, _| shown.contains(id));
         self.strip_shimmer.retain(|id, _| shown.contains(id));
         let mut x = area.x;
@@ -398,11 +419,11 @@ impl App {
             if let Some(tab) = target.as_ref() {
                 let id = tab.id.as_str();
                 // The pulse paints under the tab's text (`zIndex` 0); the number brightens with its sweep.
-                let look = self.strip_tab_fx(buf, t, x, area.y, *wdt as u16, id, selected, bgc, delta);
+                let look = self.strip_tab_fx(buf, t, x, area.y, *wdt as u16, &tab.host, id, selected, bgc, delta);
                 if !self.shows_unread_color(id, selected) {
                     num_c = look.number;
                 }
-                glow = self.strip_glow_color(t, id, selected, bgc);
+                glow = self.strip_glow_color(t, &tab.host, id, selected, bgc);
             }
             let ind = format!("{label:>num_w$} ");
             put(buf, x, area.y, &ind, fg(num_c), *wdt);
@@ -412,7 +433,7 @@ impl App {
                 st = st.add_modifier(Modifier::BOLD);
             }
             // A title being generated is dimmed instead of shimmering when animations are off.
-            if target.as_ref().is_some_and(|tab| self.title_generating.contains(&tab.id)) && !self.config.animations() {
+            if target.as_ref().is_some_and(|tab| self.title_generating.contains(&self.fx_key(&tab.host, &tab.id))) && !self.config.animations() {
                 st = fg(fgc).add_modifier(Modifier::DIM);
             }
             let title = if target.is_none() { NEW_SESSION_TAB_TITLE.to_string() } else { title.clone() };
@@ -431,7 +452,7 @@ impl App {
                 }
             }
             if let Some(tab) = target.as_ref() {
-                self.tab_title_shimmer(buf, false, &tab.id, x + (num_w + 1) as u16, area.y, tw, bgc, delta);
+                self.tab_title_shimmer(buf, false, &tab.host, &tab.id, x + (num_w + 1) as u16, area.y, tw, bgc, delta);
             }
             self.tab_hits.push((rect, target.clone()));
             x += *wdt as u16;
@@ -492,8 +513,11 @@ impl App {
             self.rail_fx.clear();
             self.rail_shimmer.clear();
         } else {
-            self.rail_fx.retain(|id, _| tabs.iter().any(|t| &t.id == id));
-            self.rail_shimmer.retain(|id, _| tabs.iter().any(|t| &t.id == id));
+            // Animation state is keyed by machine and session (`fx_key`), so the same id on two
+            // machines keeps two entries; drop only keys no open tab has any more.
+            let keys: std::collections::HashSet<String> = tabs.iter().map(|t| self.fx_key(&t.host, &t.id)).collect();
+            self.rail_fx.retain(|id, _| keys.contains(id));
+            self.rail_shimmer.retain(|id, _| keys.contains(id));
         }
         // Pulses stay inside the scrollbox (from the first tab row down).
         let clip = (y, area.bottom());
@@ -530,8 +554,8 @@ impl App {
                 }
             } else {
                 // The pulses paint under the tab's text (`zIndex` 0), over its background.
-                let prev = i.checked_sub(1).map(|p| tabs[p].id.clone());
-                let look = self.rail_tab_fx(buf, t, area.x, ty, w, id, prev.as_deref(), i + 1 == n, selected, rowbg, delta, clip);
+                let prev = i.checked_sub(1).map(|p| tabs[p].clone());
+                let look = self.rail_tab_fx(buf, t, area.x, ty, w, &tab.host, id, prev.as_ref(), i + 1 == n, selected, rowbg, delta, clip);
                 let num_c = if self.shows_unread_color(id, selected) { num_c } else { look.number };
                 // `TabIndicator` (`numberWidth + 1` wide: the label right-aligned before a 1-cell padding), then the title
                 // up to 1 cell before the edge; the detail row starts at the same column (`prefixWidth`).
@@ -545,7 +569,7 @@ impl App {
                 if selected {
                     st = st.add_modifier(Modifier::BOLD);
                 }
-                if self.title_generating.contains(id.as_str()) && !self.config.animations() {
+                if self.title_generating.contains(&self.fx_key(&tab.host, id)) && !self.config.animations() {
                     st = fg(title_fg).add_modifier(Modifier::DIM);
                 }
                 let shown = title_fade(&self.tab_label(tab), tw);
@@ -560,7 +584,7 @@ impl App {
                     put(buf, tx, ty, &shown, st, tw);
                 }
                 let backdrop = tint(t.background.raised.base, rowbg, rowbg.a as f64 / 255.0);
-                self.tab_title_shimmer(buf, true, id, tx, ty, tw, backdrop, delta);
+                self.tab_title_shimmer(buf, true, &tab.host, id, tx, ty, tw, backdrop, delta);
                 let detail = self.tab_detail(tab);
                 let dw = (w as usize).saturating_sub(num_w + 1 + 2);
                 put(buf, tx, ty + 1, &locale::take_width(&detail, dw), fg(tint(t.text.muted, effective_bg, 0.35)), dw);
