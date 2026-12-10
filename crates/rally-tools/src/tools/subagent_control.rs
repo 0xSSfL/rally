@@ -39,10 +39,6 @@ pub const INTERRUPT_DESCRIPTION: &str =
 pub const WAIT_DESCRIPTION: &str =
     "Wait for a message delivered to your own inbox (a child's completion notice or a steer). Returns the notice or a timeout result, never an error, so you can decide to end your turn. Cancellable.";
 
-/// The default active-agent ceiling, the same one `subagent` uses when
-/// `experimental.subagent_max_active` is unset.
-const DEFAULT_LIMIT: u64 = 8;
-
 /// `wait_agent` bounds, mirrored in `schemas/subagent_control_wait_agent.json`.
 const TIMEOUT_MIN_MS: u64 = 10_000;
 const TIMEOUT_MAX_MS: u64 = 3_600_000;
@@ -323,7 +319,8 @@ impl Tool for ListAgentsTool {
 
     async fn execute(&self, _input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let list = descendants(ctx.host.as_ref(), &ctx.session_id).await?;
-        let limit = ctx.config.subagent_max_active.unwrap_or(DEFAULT_LIMIT);
+        // `null` means no ceiling: the default is unlimited, an explicit number is the cap.
+        let limit = ctx.config.subagent_max_active;
         let running_futures = list.iter().map(|d| ctx.host.subagent_running(&d.summary.id));
         let running_flags = futures::future::join_all(running_futures).await;
         let root = root_session(ctx.host.as_ref(), &ctx.session_id).await?;

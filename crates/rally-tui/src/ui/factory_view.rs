@@ -448,6 +448,9 @@ fn agent_card(
         if agent.delivery != MISSING {
             meta.push(seg(format!(" · inbox {}", clean(&agent.delivery)), fg(t.text.muted)));
         }
+        if let Some(receipt) = latest_receipt(task, &agent.session_id) {
+            meta.push(seg(format!(" · msg {}", clean(receipt.state)), fg(t.text.muted)));
+        }
         out.push(card_row(body_gutter, outer, meta, border));
     }
     out.push(card_bottom(body_gutter, outer, border));
@@ -483,14 +486,16 @@ pub fn board_lines(
                 fg(t.text.formfield.base),
                 width,
             ));
+            let inbox = if agent.delivery == MISSING { String::new() } else { format!(" · inbox {}", agent.delivery) };
+            let receipt = latest_receipt(task, &agent.session_id).map(|r| format!(" · msg {}", clean(r.state))).unwrap_or_default();
             let row = if agent.tool != MISSING {
-                format!("        > {} {}{}", agent.tool, agent.target, if agent.delivery == MISSING { String::new() } else { format!(" · inbox {}", agent.delivery) })
+                format!("        > {} {}{inbox}{receipt}", agent.tool, agent.target)
             } else if agent.activity != MISSING {
-                format!("        # {}{}", agent.activity, if agent.delivery == MISSING { String::new() } else { format!(" · inbox {}", agent.delivery) })
+                format!("        # {}{inbox}{receipt}", agent.activity)
             } else if agent.delivery != MISSING {
-                format!("        # inbox {}", agent.delivery)
+                format!("        # inbox {}{receipt}", agent.delivery)
             } else {
-                format!("        # {}", agent.status)
+                format!("        # {}{receipt}", agent.status)
             };
             out.push(line(row, fg(t.text.muted), width));
         }
@@ -538,6 +543,7 @@ fn detail_lines(factory: &crate::app::factory::Factory, task: &Task, now: i64, w
         TeamPlan::Missing(reason) => out.push(line(format!("      {MISSING}  {reason}"), fg(t.text.muted), width)),
     }
     out.extend(team_task_lines(task, width, t));
+    out.extend(team_message_lines(task, width, t));
     out.push(line("    Agents", bold(fg(t.text.base)), width));
     out.extend(board_lines(factory, task, now, width, t));
     out.push(line("    Claims", bold(fg(t.text.base)), width));
@@ -638,6 +644,37 @@ fn team_task_lines(task: &Task, width: usize, t: &Theme) -> Vec<SLine> {
         }
     }
     out
+}
+
+/// Directed team messages with the strongest delivery evidence observed for each. The state is
+/// printed verbatim; nothing is upgraded to "delivered" from absence.
+fn team_message_lines(task: &Task, width: usize, t: &Theme) -> Vec<SLine> {
+    let mut out = vec![line("    Team messages  (delivery evidence, read-only)", bold(fg(t.text.base)), width)];
+    if task.receipts.is_empty() {
+        out.push(line(format!("      {MISSING}  no team message delivery observed"), fg(t.text.muted), width));
+        return out;
+    }
+    for receipt in task.receipts.iter().take(8) {
+        let at = if receipt.created > 0 { crate::util::locale::time(receipt.created) } else { MISSING.to_string() };
+        let route = format!("{} → {}", short(&clean(&receipt.sender), 14), short(&clean(&receipt.target), 14));
+        let detail = if receipt.detail.is_empty() { String::new() } else { format!(" · {}", short(&receipt.detail, 64)) };
+        let color = match receipt.state {
+            "delivered" => t.text.feedback.success.base,
+            "failed" | "cancelled" => t.text.feedback.error.base,
+            "queued" | "steered" | "resumed" => t.text.feedback.warning.base,
+            _ => t.text.formfield.base,
+        };
+        out.push(line(format!("      {at}  {route} · {}{detail}", clean(receipt.state)), fg(color), width));
+    }
+    if task.receipts.len() > 8 {
+        out.push(line(format!("      … {} more messages", task.receipts.len() - 8), fg(t.text.muted), width));
+    }
+    out
+}
+
+/// The strongest receipt involving one agent, for the card meta line.
+fn latest_receipt<'a>(task: &'a Task, session_id: &str) -> Option<&'a crate::app::factory::DeliveryReceipt> {
+    task.receipts.iter().find(|receipt| receipt.sender == session_id || receipt.target == session_id)
 }
 
 /// The single chronological stream. The timestamp is local time, the kind is a plain label, and

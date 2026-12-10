@@ -45,6 +45,9 @@ struct MockHost {
     /// Whether `subagent_spawn_allowed` denies. `#[derive(Default)]` makes this false: a spawn is
     /// allowed unless a test says otherwise, matching the trait's deferring default.
     spawn_denied: Mutex<bool>,
+    /// The child sessions that are running right now. Only these consume the active ceiling;
+    /// a child listed in `children` without an entry here is finished history.
+    running: Mutex<std::collections::HashSet<String>>,
 }
 
 /// The transcript `MockHost` serves for any session.
@@ -149,7 +152,7 @@ impl ToolHost for MockHost {
     async fn subagent_spawn_reserve(
         &self,
         _parent_session_id: &str,
-        _max_active: u64,
+        _max_active: Option<u64>,
         generation_id: Option<&str>,
     ) -> Result<SubagentSpawnReservation, String> {
         Ok(SubagentSpawnReservation {
@@ -194,6 +197,10 @@ impl ToolHost for MockHost {
 
     async fn session_children(&self, _session_id: &str) -> Result<Vec<SessionSummary>, String> {
         Ok(self.children.lock().clone())
+    }
+
+    async fn subagent_running(&self, session_id: &str) -> bool {
+        self.running.lock().contains(session_id)
     }
 
     async fn session_set_name(&self, session_id: &str, name: &str) -> Result<(), String> {
@@ -576,8 +583,10 @@ async fn subagent_rejects_a_duplicate_sibling_name() {
 async fn subagent_rejects_past_the_ceiling() {
     let dir = tempfile::tempdir().unwrap();
     let host = Arc::new(MockHost::default());
-    // One live child already under the caller, and the ceiling is 1.
+    // One *running* child already under the caller, and the ceiling is 1. A finished child does
+    // not consume a slot — `historical_children_do_not_consume_active_slots` covers that.
     *host.children.lock() = vec![MockHost::session("ses_child").unwrap()];
+    host.running.lock().insert("ses_child".into());
     let mut ctx = context(dir.path(), host.clone());
     ctx.config = Arc::new(ToolConfig { subagent_max_active: Some(1), ..ToolConfig::default() });
     let err = run(
