@@ -46,7 +46,7 @@ use crate::api::types::*;
 use crate::api::{Client, error_message};
 use crate::config::Config;
 use crate::keymap::{Keybinds, Stroke};
-use crate::state::{History, KeyedStore, ModelPrefs, SessionPins, Stash};
+use crate::state::{History, KeyedStore, ModelPrefs, RecentDirs, SessionPins, Stash};
 use crate::store::{Catalog, Effect, Store};
 use crate::theme::{Mode, Rgba, SyntaxStyle, ThemeManager};
 use crate::ui::dialog::Dialog;
@@ -421,6 +421,8 @@ pub struct App {
     pub models: ModelPrefs,
     pub pins: SessionPins,
     pub keyed: KeyedStore,
+    /// The `/cd ` MRU list (`recent-directories.jsonl`): what the directory autocomplete offers first.
+    pub recent_dirs: RecentDirs,
     pub agent_current: Option<String>,
     pub agent_drafts: HashMap<String, String>,
     pub model_selection: HashMap<String, ModelRef>,
@@ -643,6 +645,7 @@ impl App {
             models: ModelPrefs::load(state.join("model.json")),
             pins: SessionPins::load(state.join("session.json")),
             keyed: KeyedStore::new(&state, &channel),
+            recent_dirs: RecentDirs::load(state.join(crate::state::RECENT_DIRS_FILE)),
             agent_current: opts.agent.clone(),
             agent_drafts: HashMap::new(),
             model_selection: HashMap::new(),
