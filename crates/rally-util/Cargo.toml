@@ -36,6 +36,7 @@ des = "0.8"
 md5 = { package = "md-5", version = "0.10" }
 uuid = { version = "1", features = ["v4"] }
 qrcodegen = "1.8"
+flate2 = { version = "1", features = ["zlib-rs"] }
 
 [dev-dependencies]
 rcgen.workspace = true

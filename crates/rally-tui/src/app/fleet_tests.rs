@@ -470,11 +470,15 @@ fn after_switching_the_rail_has_one_group_and_loads_the_new_servers_sessions() {
 
     // The focused store is scraping's, and it holds none of the old server's sessions: no stale
     // tab can route to a laptop session, and no stale transcript can be drawn under a new id. The
-    // machine we left keeps its own store — it is simply not the one being read.
+    // machine we left keeps its own store and its own tabs — they are simply not the ones being
+    // read here.
     assert!(a.store.session("ses_test").is_none());
     assert!(a.store.session("ses_laptop").is_none());
-    assert!(a.tabs.is_empty(), "scraping has no tab of its own yet");
-    assert!(a.closed_tabs.is_empty());
+    assert!(a.focused_tab_ids().is_empty(), "scraping has no tab of its own yet");
+    // M7: the tab list is fleet-wide. Entering scraping does not swap laptop's tabs out.
+    assert_eq!(a.tabs.len(), 2, "laptop's tabs are still listed");
+    assert!(a.tabs.iter().all(|t| t.host.key() == Host::local("laptop").key()), "and still addressed to laptop");
+    assert_eq!(a.closed_tabs.len(), 1, "its recently closed tab is kept too");
     assert!(a.view_of("ses_test").is_none(), "and none of laptop's view state");
     assert!(a.store_for(&Host::local("laptop")).is_some(), "laptop's store was kept, not wiped");
 
@@ -1956,40 +1960,44 @@ fn switch_to(a: &mut App, name: &str) {
 #[test]
 fn switching_away_and_back_restores_tabs_the_open_chat_scroll_and_drafts() {
     let (mut a, _) = switcher();
-    // The local workspace: two tabs, one in front, scrolled up, with an unsent draft.
+    // The local view: two tabs, one in front, scrolled up, with an unsent draft.
     a.set_tabs(&["ses_test", "ses_l1"]);
     a.route = a.session_route("ses_test");
     a.view_mut_of("ses_test").scroll_from_bottom = 42;
     a.put_draft("ses_l1", crate::state::PromptInfo { text: "half a thought".into(), ..Default::default() });
 
     // Away to scraping: the focused view is its own, which is empty on a first visit. The local
-    // machine's work is untouched and waiting in its own store and workspace.
+    // machine's work is untouched and waiting in its own store, and its tabs stay in the one
+    // fleet-wide list (M7: entering a machine never swaps the list).
     switch_to(&mut a, "scraping");
     assert_eq!(a.fleet.env.as_deref(), Some("scraping"));
-    assert!(a.tabs.is_empty(), "scraping starts with no tab of its own");
+    assert!(a.focused_tab_ids().is_empty(), "scraping has no tab of its own");
+    assert_eq!(a.tabs.len(), 2, "laptop's tabs are still listed");
+    assert!(a.tabs.iter().all(|t| t.host.key() == Host::local("laptop").key()), "and still addressed to laptop");
     assert!(a.view_of("ses_test").is_none(), "laptop's scroll is not scraping's");
     assert!(a.draft("ses_l1").is_none(), "nor its draft");
     assert_eq!(a.route, Route::Home, "a first visit has nothing to reopen");
     let laptop = a.store_for(&Host::local("laptop")).expect("laptop keeps its store");
     assert!(laptop.session("ses_test").is_some(), "and its sessions are still loaded");
 
-    // ...and back to this machine: tabs, the chat in front, its scroll and the draft all return.
+    // ...and back to this machine: the chat in front reopens, and its scroll and draft are there.
     switch_to(&mut a, "laptop");
     assert_eq!(a.fleet.env.as_deref(), Some("laptop"));
-    assert_eq!(a.tab_ids(), vec!["ses_test".to_string(), "ses_l1".to_string()], "the tabs we left open");
+    assert_eq!(a.focused_tab_ids(), vec!["ses_test".to_string(), "ses_l1".to_string()], "the tabs we left open");
+    assert_eq!(a.route, a.session_route("ses_test"), "the chat we left in front");
     assert_eq!(a.view_of("ses_test").map(|v| v.scroll_from_bottom), Some(42), "the scroll position");
     assert_eq!(a.draft("ses_l1").map(|d| d.text.as_str()), Some("half a thought"), "the unsent draft");
 }
 
 #[test]
-fn two_environments_keep_separate_workspaces() {
+fn two_environments_keep_separate_views() {
     let (mut a, _) = switcher();
     a.set_tabs(&["ses_test"]);
     a.route = a.session_route("ses_test");
     a.view_mut_of("ses_test").scroll_from_bottom = 7;
     a.put_draft("ses_test", crate::state::PromptInfo { text: "local draft".into(), ..Default::default() });
 
-    // Scraping gets its own workspace, on a session id that exists over there.
+    // Scraping gets its own view, on a session id that exists over there.
     switch_to(&mut a, "scraping");
     a.adopt_switched_sessions(vec![SessionInfo {
         id: "ses_scrape".into(),
@@ -2001,19 +2009,20 @@ fn two_environments_keep_separate_workspaces() {
     a.view_mut_of("ses_scrape").scroll_from_bottom = 300;
     a.put_draft("ses_scrape", crate::state::PromptInfo { text: "remote draft".into(), ..Default::default() });
 
-    // Back home: the local workspace, not scraping's.
+    // Back home: the local view, not scraping's. Both machines' tabs share one list.
     switch_to(&mut a, "laptop");
-    assert_eq!(a.tab_ids(), vec!["ses_test".to_string()]);
+    assert_eq!(a.focused_tab_ids(), vec!["ses_test".to_string()]);
+    assert_eq!(a.tabs.len(), 2, "scraping's tab was not dropped by the move");
     assert_eq!(a.view_of("ses_test").map(|v| v.scroll_from_bottom), Some(7));
     assert!(a.view_of("ses_scrape").is_none(), "scraping's view state did not follow us here");
-    assert_eq!(a.draft("ses_test").map(|d| d.text.as_str()), Some("local draft"));
-    assert!(a.draft("ses_scrape").is_none(), "nor its draft");
+    assert_eq!(a.editor.info().text, "local draft", "the local draft is back in the prompt");
+    assert!(a.draft("ses_scrape").is_none(), "nor is scraping's draft here");
 
     // And scraping still has its own when we go back.
     switch_to(&mut a, "scraping");
     assert_eq!(a.view_of("ses_scrape").map(|v| v.scroll_from_bottom), Some(300));
-    assert_eq!(a.draft("ses_scrape").map(|d| d.text.as_str()), Some("remote draft"));
-    assert_eq!(a.tab_ids(), vec!["ses_scrape".to_string()], "scraping's own tab list");
+    assert_eq!(a.editor.info().text, "remote draft", "scraping's own draft is back in its prompt");
+    assert_eq!(a.focused_tab_ids(), vec!["ses_scrape".to_string()], "scraping's own tab list");
 }
 
 #[test]
@@ -2025,12 +2034,12 @@ fn a_restored_tab_that_no_longer_exists_on_the_server_is_dropped() {
     a.view_mut_of("ses_test").scroll_from_bottom = 12;
 
     switch_to(&mut a, "scraping");
-    // The workspace comes back when we return...
+    // The chat in front comes back when we return...
     switch_to(&mut a, "laptop");
-    assert_eq!(a.tab_ids(), vec!["ses_test".to_string()], "restored before the list arrives");
+    assert_eq!(a.focused_tab_ids(), vec!["ses_test".to_string()], "restored from the store");
 
     // ...but the server has since dropped that chat, so the restored tab must not stay routable.
-    a.fleet.restore_open = Some("ses_test".to_string());
+    a.fleet.restore_open = Some((a.host.key(), "ses_test".to_string()));
     // The returned tab is laptop's again, and its `adopt_switched_sessions` prunes to *laptop's*
     // store; the list therefore has to describe laptop, not scraping.
     a.store = crate::store::Store::new("/work/proj");
@@ -2052,12 +2061,14 @@ fn the_open_chat_is_only_entered_once_the_server_confirms_it() {
     a.route = a.session_route("ses_test");
 
     switch_to(&mut a, "scraping");
+    // The chat disappears from laptop's store while we are away (deleted elsewhere, or a restart
+    // with an older page): returning must not route to an id the server does not prove it has.
+    a.stores.get_mut(&Host::local("laptop").key()).expect("laptop's store").sessions.clear();
     switch_to(&mut a, "laptop");
     // Home until the session list proves the id exists: a restore must never route blind.
-    assert_eq!(a.fleet.restore_open.as_deref(), Some("ses_test"));
+    assert_eq!(a.fleet.restore_open, Some((Host::local("laptop").key(), "ses_test".to_string())), "the chat is parked, not routed");
     assert_eq!(a.route, Route::Home, "still not routed before the list");
 
-    a.route = Route::Home;
     a.adopt_switched_sessions(vec![SessionInfo {
         id: "ses_test".into(),
         title: Some("Fix parser bug".into()),
@@ -2069,15 +2080,15 @@ fn the_open_chat_is_only_entered_once_the_server_confirms_it() {
 }
 
 #[test]
-fn an_empty_workspace_is_not_remembered() {
+fn an_empty_view_is_not_remembered() {
     let (mut a, _) = switcher();
     a.tabs.clear();
     a.route = Route::Home;
     switch_to(&mut a, "scraping");
     assert!(
-        !a.fleet.workspaces.contains_key(&Host::local("laptop").key()),
+        !a.fleet.last_open.contains_key(&Host::local("laptop").key()),
         "a machine visited and left untouched keeps no blank entry: {:?}",
-        a.fleet.workspaces.keys().collect::<Vec<_>>()
+        a.fleet.last_open.keys().collect::<Vec<_>>()
     );
 }
 
@@ -2423,7 +2434,7 @@ fn click_rail(a: &mut App, y: u16) {
 
 /// Everything a left click on the rail could change, as a comparable snapshot: so "opened
 /// nothing" is proved against the state the click found, rather than against an assumed blank one.
-type ClickEffects = (Route, String, Option<String>, Option<String>, Option<String>, usize, Option<String>);
+type ClickEffects = (Route, String, Option<String>, Option<String>, Option<(crate::api::HostKey, String)>, usize, Option<String>);
 
 fn click_effects(a: &App) -> ClickEffects {
     (a.route.clone(), a.client.base().to_string(), a.fleet.env.clone(), a.fleet.env_id.clone(), a.fleet.restore_open.clone(), a.dialogs.len(), a.toast.as_ref().map(|t| t.message.clone()))

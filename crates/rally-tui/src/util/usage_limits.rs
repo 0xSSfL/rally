@@ -197,6 +197,20 @@ pub fn retry_reset(error: Option<&SessionError>, base: i64) -> Option<f64> {
     Some(base as f64 + delay)
 }
 
+/// The free tier's refusal in the user's words, and when it lifts if the server said.
+///
+/// `FreeUsageLimitError` comes back for two different reasons — an exhausted free allowance and a
+/// client the gateway does not consider eligible for the free tier — and only the gateway knows
+/// which one it is. So the wording is the gateway's own message; when it carries none, a neutral
+/// sentence says what the refusal means without asserting the allowance was used. The time is
+/// likewise only what the server named (`resetsAt`), never a reset guessed from `retry-after`.
+pub fn free_limit_text(error: &SessionError, base: i64) -> (String, Option<String>) {
+    let reset = refusal_reset(Some(error)).filter(|at| at.is_finite()).map(|at| format_reset_at(at, base));
+    let said = error.message.trim();
+    let text = if said.is_empty() { "The free tier refused this request.".to_string() } else { said.to_string() };
+    (text, reset)
+}
+
 /// Which Go limit refused a request (5 hour, weekly or monthly).
 pub fn go_limit_name(error: Option<&SessionError>) -> Option<String> {
     capture(r#""limitName"\s*:\s*"([^"]+)""#, body(error))

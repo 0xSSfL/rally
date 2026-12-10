@@ -271,20 +271,59 @@ impl App {
         (label, color)
     }
 
-    pub(super) fn tab_title(&self, id: &str) -> String {
-        self.store.session(id).and_then(|s| s.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| NEW_SESSION_TAB_TITLE.into())
+    /// The title of a tab, read from **that tab's** store: a `scraping` tab shows scraping's
+    /// session title even while `work` is focused (its id may mean something else, or nothing, in
+    /// the focused store).
+    pub(super) fn tab_title(&self, tab: &Tab) -> String {
+        self.store_for(&tab.host)
+            .and_then(|s| s.session(&tab.id))
+            .and_then(|s| s.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| NEW_SESSION_TAB_TITLE.into())
     }
 
-    fn tab_detail(&self, id: &str) -> String {
-        let Some(s) = self.store.session(id) else { return String::new() };
+    /// The detail line under a tab's title (project and branch), from that tab's own store.
+    fn tab_detail(&self, tab: &Tab) -> String {
+        let Some(store) = self.store_for(&tab.host) else { return String::new() };
+        let Some(s) = store.session(&tab.id) else { return String::new() };
         let dir = s.location.directory.clone();
-        let loc = self.store.locations.get(&dir);
+        let loc = store.locations.get(&dir);
         let project = loc.and_then(|l| l.info.as_ref()).map(|i| locale::basename(&i.project.canonical).to_string()).unwrap_or_else(|| locale::basename(&dir).to_string());
         let vcs = loc.and_then(|l| l.vcs.as_ref());
         let current = vcs.and_then(|v| v.pointer("/branch/current")).and_then(|b| b.as_str());
         let default = vcs.and_then(|v| v.pointer("/branch/default")).and_then(|b| b.as_str());
         let worktree = loc.and_then(|l| l.info.as_ref()).is_some_and(|i| i.project.directory != i.project.canonical);
         session_tab_detail(&project, current, default, worktree)
+    }
+
+    /// What a tab is called in the renderers: the plain title on the focused machine, and
+    /// `{machine} · {title}` for one that lives elsewhere, because two tabs with the same id can
+    /// now be open at once and the title alone would not say which is which.
+    pub(super) fn tab_label(&self, tab: &Tab) -> String {
+        let title = self.tab_title(tab);
+        if tab.host.key() == self.host.key() { title } else { format!("{} · {}", tab.host.name, title) }
+    }
+
+    /// The address of the tab in front, if any: the focused machine and the routed session's root.
+    /// A tab is active only when **both** halves match, so the same id open on two machines
+    /// highlights exactly the focused one.
+    fn active_address(&self) -> Option<(crate::api::HostKey, String)> {
+        self.session_id().map(|s| (self.host.key(), self.store.root(s)))
+    }
+
+    fn tab_matches(tab: &Tab, active: &(crate::api::HostKey, String)) -> bool {
+        tab.host.key() == active.0 && tab.id == active.1
+    }
+
+    fn is_active_tab(tab: &Tab, active: &Option<(crate::api::HostKey, String)>) -> bool {
+        active.as_ref().is_some_and(|a| Self::tab_matches(tab, a))
+    }
+
+    /// Index in the fleet-wide list of the tab in front, if any. The renderers take their active
+    /// position from here, so "which tab is active" has one owner and one test.
+    pub(super) fn active_tab_index(&self) -> Option<usize> {
+        let active = self.active_address()?;
+        self.tabs.iter().position(|tab| Self::tab_matches(tab, &active))
     }
 
     /// Draw tabs (strip or rail) and return the remaining content area.
@@ -325,20 +364,19 @@ impl App {
     }
 
     fn draw_strip(&mut self, buf: &mut Buffer, area: Rect, t: &Theme, delta: f64) {
-        let current_root = self.session_id().map(|s| self.store.root(s));
-        let mut items: Vec<(Option<String>, String)> = self.tabs.iter().map(|t| (Some(t.id.clone()), self.tab_title(&t.id))).collect();
-        let new_tab = current_root.is_none();
+        let current = self.active_address();
+        let mut items: Vec<(Option<Tab>, String)> = self.tabs.iter().map(|tab| (Some(tab.clone()), self.tab_label(tab))).collect();
+        let new_tab = current.is_none();
         if new_tab {
             items.push((None, "+".into()));
         }
         let n = items.len();
-        let active = items.iter().position(|(id, _)| *id == current_root).unwrap_or(n - 1);
-        let show_plus = !new_tab;
+        let active = self.active_tab_index().unwrap_or(n - 1);        let show_plus = !new_tab;
         let avail = (area.width as usize).saturating_sub(if show_plus { 3 } else { 0 });
         let (start, widths) = tab_layout(n, active, avail);
         let num_w = 2.max(n.to_string().len());
         // Only the visible tabs are mounted.
-        let shown: Vec<String> = items[start..start + widths.len()].iter().filter_map(|(id, _)| id.clone()).collect();
+        let shown: Vec<String> = items[start..start + widths.len()].iter().filter_map(|(tab, _)| tab.as_ref().map(|t| t.id.clone())).collect();
         self.strip_fx.retain(|id, _| shown.contains(id));
         self.strip_shimmer.retain(|id, _| shown.contains(id));
         let mut x = area.x;
@@ -349,15 +387,16 @@ impl App {
         }
         for (k, wdt) in widths.iter().enumerate() {
             let i = start + k;
-            let (id, title) = &items[i];
+            let (target, title) = &items[i];
             let selected = i == active;
             let bgc = if selected { t.dec(t.background.raised.base) } else { t.background.base };
             let fgc = if selected { t.text.base } else { t.text.muted };
             let rect = Rect::new(x, area.y, *wdt as u16, 1);
             fill(buf, rect, bgc.tui());
-            let (label, mut num_c) = self.tab_indicator(t, id.as_deref(), i, bgc, selected);
+            let (label, mut num_c) = self.tab_indicator(t, target.as_ref().map(|tab| tab.id.as_str()), i, bgc, selected);
             let mut glow = None;
-            if let Some(id) = id.as_deref() {
+            if let Some(tab) = target.as_ref() {
+                let id = tab.id.as_str();
                 // The pulse paints under the tab's text (`zIndex` 0); the number brightens with its sweep.
                 let look = self.strip_tab_fx(buf, t, x, area.y, *wdt as u16, id, selected, bgc, delta);
                 if !self.shows_unread_color(id, selected) {
@@ -373,10 +412,10 @@ impl App {
                 st = st.add_modifier(Modifier::BOLD);
             }
             // A title being generated is dimmed instead of shimmering when animations are off.
-            if id.as_deref().is_some_and(|i| self.title_generating.contains(i)) && !self.config.animations() {
+            if target.as_ref().is_some_and(|tab| self.title_generating.contains(&tab.id)) && !self.config.animations() {
                 st = fg(fgc).add_modifier(Modifier::DIM);
             }
-            let title = if id.is_none() { NEW_SESSION_TAB_TITLE.to_string() } else { title.clone() };
+            let title = if target.is_none() { NEW_SESSION_TAB_TITLE.to_string() } else { title.clone() };
             let shown = title_fade(&title, tw);
             match glow {
                 // Title characters over the glow tinge toward it (`glowTextColor`).
@@ -391,10 +430,10 @@ impl App {
                     put(buf, x + (num_w + 1) as u16, area.y, &shown, st, tw);
                 }
             }
-            if let Some(id) = id.as_deref() {
-                self.tab_title_shimmer(buf, false, id, x + (num_w + 1) as u16, area.y, tw, bgc, delta);
+            if let Some(tab) = target.as_ref() {
+                self.tab_title_shimmer(buf, false, &tab.id, x + (num_w + 1) as u16, area.y, tw, bgc, delta);
             }
-            self.tab_hits.push((rect, id.clone()));
+            self.tab_hits.push((rect, target.clone()));
             x += *wdt as u16;
         }
         let shown_end = start + widths.len();
@@ -421,8 +460,8 @@ impl App {
         fill(buf, area, bg.tui());
         let w = area.width;
         let compact = w < SESSION_TABS_COMPACT_BREAKPOINT;
-        let current_root = self.session_id().map(|s| self.store.root(s));
-        let new_tab = current_root.is_none();
+        let current = self.active_address();
+        let new_tab = current.is_none();
         let n = self.tabs.len();
         let num_w = 2.max(n.to_string().len());
         let selected_bg = t.background.action.primary.selected;
@@ -431,11 +470,12 @@ impl App {
         if compact {
             let x = area.x + (w.saturating_sub(1)) / 2;
             put(buf, x, y, "⌕", fg(t.text.action.secondary.base).bg(bg.tui()), 1);
-            self.tab_hits.push((Rect::new(area.x, y, w, 1), Some("__search__".into())));
+            // The search row is not a tab, but it keeps the sentinel id the click handler knows.
+            self.tab_hits.push((Rect::new(area.x, y, w, 1), Some(Tab::new(self.host.clone(), "__search__"))));
             y += 2;
         }
         // Keep the active tab in view.
-        let active = if new_tab { n } else { self.tabs.iter().position(|t| Some(&t.id) == current_root.as_ref()).unwrap_or(0) };
+        let active = if new_tab { n } else { self.active_tab_index().unwrap_or(0) };
         let visible_rows = area.bottom().saturating_sub(y);
         let height = if compact { 1 } else { 2 };
         let top = active as u16 * stride;
@@ -464,7 +504,7 @@ impl App {
             if ty + height > area.bottom() {
                 break;
             }
-            let selected = current_root.as_deref() == Some(id.as_str());
+            let selected = Self::is_active_tab(tab, &current);
             let rowbg = if selected { selected_bg } else { bg };
             let rect = Rect::new(area.x, ty, w, height);
             if rowbg.a > 0 {
@@ -474,7 +514,9 @@ impl App {
             let (label, num_c) = self.tab_indicator(t, Some(id), i, effective_bg, selected);
             if compact {
                 let label = if label.is_empty() {
-                    locale::graphemes(&self.tab_title(id)).first().map(|g| g.to_string()).unwrap_or_else(|| "U".into())
+                    // The compact rail has one cell for a name: the tab's own title, from its
+                    // own store (never the focused store's session with the same id).
+                    locale::graphemes(&self.tab_title(tab)).first().map(|g| g.to_string()).unwrap_or_else(|| "U".into())
                 } else {
                     label
                 };
@@ -506,7 +548,7 @@ impl App {
                 if self.title_generating.contains(id.as_str()) && !self.config.animations() {
                     st = fg(title_fg).add_modifier(Modifier::DIM);
                 }
-                let shown = title_fade(&self.tab_title(id), tw);
+                let shown = title_fade(&self.tab_label(tab), tw);
                 let (level, glow) = look.title_glow;
                 if level > 0.0 {
                     let mut cx = tx;
@@ -519,11 +561,11 @@ impl App {
                 }
                 let backdrop = tint(t.background.raised.base, rowbg, rowbg.a as f64 / 255.0);
                 self.tab_title_shimmer(buf, true, id, tx, ty, tw, backdrop, delta);
-                let detail = self.tab_detail(id);
+                let detail = self.tab_detail(tab);
                 let dw = (w as usize).saturating_sub(num_w + 1 + 2);
                 put(buf, tx, ty + 1, &locale::take_width(&detail, dw), fg(tint(t.text.muted, effective_bg, 0.35)), dw);
             }
-            self.tab_hits.push((rect, Some(id.clone())));
+            self.tab_hits.push((rect, Some(tab.clone())));
         }
         // Add slot.
         let ay = (n as u16 * stride).checked_sub(scroll).map(|o| y + o);
@@ -748,8 +790,8 @@ impl App {
             }
         }
         let hit = self.tab_hits.iter().find(|(r, _)| inside(r)).cloned();
-        let Some((rect, id)) = hit else {
-            // Nothing with a tab id under the pointer. A remote chat, whose id belongs to another
+        let Some((rect, target)) = hit else {
+            // Nothing with a tab under the pointer. A remote chat, whose id belongs to another
             // server and so has no `tab_hits` entry, is still a row `enter` acts on, so a left
             // click takes the same path — move the rail's cursor to it and run `fleet_switch`,
             // which switches the environment *and* opens the chat in one action. Never
@@ -798,22 +840,23 @@ impl App {
         };
         match kind {
             MouseEventKind::Down(MouseButton::Right) => {
-                if id.as_deref() != Some("__search__") {
-                    self.open_tab_menu(x, y, id);
+                if target.as_ref().is_none_or(|tab| tab.id != "__search__") {
+                    self.open_tab_menu(x, y, target.map(|tab| tab.id));
                 }
             }
             MouseEventKind::Down(MouseButton::Middle) => {
-                if let Some(id) = id.filter(|i| i != "__search__") {
-                    self.close_tab(&id);
+                if let Some(tab) = target.filter(|tab| tab.id != "__search__") {
+                    // The tab may be another machine's: close it where it lives.
+                    self.close_tab_on(&tab.host, &tab.id);
                 }
             }
-            MouseEventKind::Up(MouseButton::Left) => match id.as_deref() {
-                Some("__search__") => {
+            MouseEventKind::Up(MouseButton::Left) => match target {
+                Some(tab) if tab.id == "__search__" => {
                     self.run_command("session.list", None);
                 }
-                Some(id) => {
-                    let id = id.to_string();
-                    self.navigate(self.session_route(id));
+                Some(tab) => {
+                    // A tab names its machine: navigating to it focuses that machine first.
+                    self.navigate(Route::Session(tab.host, tab.id));
                 }
                 None => {
                     self.run_command("session.new", None);

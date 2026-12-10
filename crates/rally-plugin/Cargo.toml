@@ -19,7 +19,6 @@ hex.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 indexmap.workspace = true
-flate2 = "1"
 
 [dev-dependencies]
 tempfile = "3"

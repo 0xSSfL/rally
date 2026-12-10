@@ -1,7 +1,8 @@
 //! The free usage limit (`routes/session/index.tsx`, `component/dialog-go-upsell.tsx`): when a
 //! step fails with `provider.free-limit`, the prompt of that turn comes back into an empty
-//! composer and, at most once a day unless declined for good, the OpenCode Go offer opens. Its
-//! `subscribe` opens the Go page and signs in to the `opencode` integration with the device flow.
+//! composer and, at most once a day unless declined for good, the OpenCode Go offer opens with the
+//! gateway's own reason for the refusal. Its `subscribe` opens the Go page and signs in to the
+//! `opencode` integration with the device flow.
 
 use super::{App, Toast};
 use crate::api::types::*;
@@ -105,10 +106,10 @@ impl App {
                 }
             }
         }
-        let retry = ev.data.pointer("/error/retryAfterMs").and_then(|v| v.as_f64());
-        let created = ev.created;
+        // The gateway's own reason for the refusal; its message is what rally shows.
+        let reason = ev.data.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or_default().to_string();
         let Some(recalled) = recalled else {
-            self.free_limit_offer(&sid, go_limit, retry, created);
+            self.free_limit_offer(&sid, go_limit, reason);
             return;
         };
         self.restore_prompt(&recalled, true, move |app, r| {
@@ -122,12 +123,12 @@ impl App {
             app.history.reset();
             app.editor.set(&restored);
             app.editor.buffer_end();
-            app.free_limit_offer(&sid, go_limit, retry, created);
+            app.free_limit_offer(&sid, go_limit, reason);
         });
     }
 
     /// The rest of [`App::free_limit_hit`] once the prompt is back: the OpenCode Go offer, at most once a day.
-    fn free_limit_offer(&mut self, sid: &str, go_limit: bool, retry: Option<f64>, created: i64) {
+    fn free_limit_offer(&mut self, sid: &str, go_limit: bool, reason: String) {
         if go_limit || !self.dialogs.is_empty() {
             return;
         }
@@ -152,8 +153,9 @@ impl App {
             }
             v["lastSeenAt"] = json!(now);
         });
-        let reset = crate::util::locale::free_limit_reset(retry, created, now);
-        let mut d = Dialog::new("go-upsell", Body::GoUpsell(Box::new(GoUpsell::new(reset, self.config.animations()))));
+        // No reset time: the server named none in this event, and `retry-after` on a refusal is not a reset.
+        let reason = if reason.trim().is_empty() { "The free tier refused this request.".to_string() } else { reason };
+        let mut d = Dialog::new("go-upsell", Body::GoUpsell(Box::new(GoUpsell::new(reason, None, self.config.animations()))));
         d.data = json!({ "session": sid, "prompt": prompt_shape(&self.editor.info()) });
         self.open_dialog(d);
     }
