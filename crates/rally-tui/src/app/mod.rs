@@ -511,7 +511,10 @@ pub struct App {
     /// `tab_hits` entry to navigate to. Environment rows deliberately keep no entry here (a click
     /// on one opens nothing), and neither do headings, spend lines or the empty hint.
     pub fleet_hits: Vec<(Rect, usize, String)>,
-    pub previous_route: Option<Route>,
+    /// Where the factory floor was opened from, per machine: closing it returns to that
+    /// machine's route. Keyed by host because a floor opened on one machine must not send a
+    /// close on another back across the fleet (`navigate` would follow the route's host).
+    pub previous_route: HashMap<crate::api::HostKey, Route>,
     pub diff: Option<diffview::DiffViewer>,
     /// The session side panel (`/diff` inside a session) and its requested presentation.
     pub panel: Option<panel::PanelTarget>,
@@ -701,7 +704,7 @@ impl App {
             last_handle_click: None,
             tab_hits: Vec::new(),
             fleet_hits: Vec::new(),
-            previous_route: None,
+            previous_route: HashMap::new(),
             diff: None,
             panel: None,
             panel_requested: panel::Presentation::Panel,
@@ -910,6 +913,17 @@ impl App {
                 client.set_endpoint(endpoint);
             }
             return;
+        }
+        // A panel (and the diff it shows) belongs to the session it was opened on, and a session
+        // lives on exactly one machine: once focus moves elsewhere there is nothing valid to show,
+        // so the panel is closed rather than left pointing at an id the focused store lacks.
+        // Guarded on a panel being open: `close_panel` also clears `right_focus`, which a focused
+        // terminal shares, and a focus change must not steal the terminal's focus.
+        // The same-host branch above deliberately does none of this: re-pointing one machine's
+        // endpoint is not a focus change.
+        if self.panel.is_some() {
+            self.close_panel();
+            self.panel_requested = panel::Presentation::Panel;
         }
         // The directory and store of the machine we are leaving belong to it, not to the one we are
         // entering. Remember them before anything moves.
@@ -1234,6 +1248,13 @@ impl App {
         key.0.clone().unwrap_or_default()
     }
 
+    /// Key for per-tab animation state (pulses, shimmer, "title generating"): a tab is a session
+    /// **on a machine**, so the same id open on two machines must not share one animation.
+    /// `host_id:id`, with the empty id for the machine this TUI launched on.
+    pub fn fx_key(&self, host: &crate::api::Host, session: &str) -> String {
+        format!("{}:{session}", host.id.as_deref().unwrap_or(""))
+    }
+
     /// Parse one saved tab list. `slot_host` is the machine the slot stands for, used for a tab
     /// saved before hosts were recorded; `here` is the machine this TUI is on, used for an
     /// explicitly empty host (a local tab that was saved while a peer was focused). The slot
@@ -1460,7 +1481,7 @@ impl App {
         let key = host.key();
         let Some(pos) = self.tabs.iter().position(|t| t.id == id && t.host.key() == key) else { return };
         let removed = self.tabs.remove(pos);
-        self.prompt_pulses.remove(&removed.id);
+        self.prompt_pulses.remove(&self.fx_key(&removed.host, &removed.id));
         self.closed_tabs.push(removed);
         // The chat this machine had in front is gone: do not remember it for the next focus.
         if self.fleet.last_open.get(&key).is_some_and(|open| open == id) {
@@ -1980,7 +2001,9 @@ impl App {
                     let root = self.store.root(sid);
                     let current = self.session_id().map(|s| self.store.root(s));
                     if current.as_deref() != Some(root.as_str()) && self.has_tab(&root) {
-                        *self.prompt_pulses.entry(root).or_default() += 1;
+                        // The pulse belongs to the tab, i.e. to its machine and id.
+                        let key = self.fx_key(&self.host.clone(), &root);
+                        *self.prompt_pulses.entry(key).or_default() += 1;
                     }
                 }
             }

@@ -1033,7 +1033,9 @@ impl App {
     /// The session stays pending (its tab title shimmers) until the renamed session is synced here, since the
     /// HTTP answer can beat the rename event.
     pub fn generate_title(&mut self, sid: &str) {
-        if !self.title_generating.insert(sid.to_string()) {
+        // Keyed by the machine too: the same id on another machine is another tab.
+        let key = self.fx_key(&self.host, sid);
+        if !self.title_generating.insert(key.clone()) {
             return;
         }
         let c = self.client.clone();
@@ -1043,16 +1045,13 @@ impl App {
                 c.session_update(&s, json!({ "title": "" })).await?;
                 c.session_get(&s).await
             },
-            {
-                let sid = sid.to_string();
-                move |app, r| {
-                    app.title_generating.remove(&sid);
-                    match r {
-                        Ok(info) => app.store.remember(info),
-                        Err(e) => app.toast_error(&e),
-                    }
-                    app.dirty = true;
+            move |app, r| {
+                app.title_generating.remove(&key);
+                match r {
+                    Ok(info) => app.store.remember(info),
+                    Err(e) => app.toast_error(&e),
                 }
+                app.dirty = true;
             },
         );
     }
