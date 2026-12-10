@@ -980,15 +980,16 @@ impl App {
                 let c = self.client.clone();
                 let dir = self.location_dir();
                 let q = query.to_string();
-                let (parent, leaf) = match q.rfind('/') {
-                    Some(i) => (q[..=i].to_string(), q[i + 1..].to_string()),
-                    None => (String::new(), q.clone()),
-                };
+                let (parent, _) = split_dir_query(&q);
                 let path = if parent.starts_with('~') {
                     format!("{}{}", rally_util::global::os_home().to_string_lossy(), &parent[1..])
                 } else {
                     parent.clone()
                 };
+                // Recent directories show at once, in MRU order; the filesystem listing follows.
+                let recents = self.recent_dirs.entries.clone();
+                ac.items = recent_directory_items(&recents, &q, &dir);
+                let listed_dir = dir.clone();
                 self.spawn(async move { c.file_list(if path.is_empty() { None } else { Some(&path) }, Some(&dir)).await }, move |app, r| {
                     let Some(ac) = app.autocomplete.as_mut() else { return };
                     if ac.mode != "directory" || ac.query != q {
@@ -997,16 +998,8 @@ impl App {
                     ac.loading = false;
                     match r {
                         Ok((_, entries)) => {
-                            for e in entries.into_iter().filter(|e| e.kind == "directory") {
-                                let name = e.path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
-                                if name.starts_with('.') && leaf.is_empty() {
-                                    continue;
-                                }
-                                if !name.to_lowercase().starts_with(&leaf.to_lowercase()) {
-                                    continue;
-                                }
-                                ac.items.push(AcItem { display: format!("{parent}{name}/"), value: format!("{parent}{name}/"), kind: "directory".into(), directory: true, ..Default::default() });
-                            }
+                            let entries: Vec<String> = entries.into_iter().filter(|e| e.kind == "directory").map(|e| e.path).collect();
+                            ac.items = directory_rows(&recents, &q, &listed_dir, &listed_dir, &entries);
                         }
                         Err(_) => ac.error = true,
                     }
@@ -2745,6 +2738,94 @@ fn load_text(ui: &mut FormUi, f: Option<&Value>) {
     };
 }
 
+// ---- `/cd ` directory suggestions -------------------------------------------
+
+/// Split a `/cd ` query at its last `/` into (parent including the slash, leaf).
+fn split_dir_query(q: &str) -> (String, String) {
+    match q.rfind('/') {
+        Some(i) => (q[..=i].to_string(), q[i + 1..].to_string()),
+        None => (String::new(), q.to_string()),
+    }
+}
+
+/// A directory for comparison: its real path when it exists, the lexical resolution otherwise.
+fn canon_dir(dir: &str) -> String {
+    let expanded = match dir.strip_prefix('~') {
+        Some(rest) => format!("{}{}", rally_util::global::os_home().to_string_lossy(), rest),
+        None => dir.to_string(),
+    };
+    match rally_util::fs::canonicalize(&expanded) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(_) => crate::util::paths::resolve(&expanded),
+    }
+}
+
+/// Home shown as `~` for readability. Only the display is shortened: the inserted value stays the
+/// absolute path, so it works whether or not `change_directory`'s `~` expansion is involved.
+fn display_dir(path: &str) -> String {
+    let home = rally_util::global::os_home().to_string_lossy().trim_end_matches('/').to_string();
+    if path == home {
+        return "~".into();
+    }
+    match path.strip_prefix(&home).and_then(|rest| rest.strip_prefix('/')) {
+        Some(rest) => format!("~/{rest}"),
+        None => path.to_string(),
+    }
+}
+
+/// The recent-directory rows of the `/cd ` popup, in MRU order: filtered by `query` (case-insensitive,
+/// against both the shown `~` form and the raw path) and never the current directory.
+fn recent_directory_items(recents: &[String], query: &str, current: &str) -> Vec<AcItem> {
+    let q = query.trim().to_lowercase();
+    let current = canon_dir(current);
+    recents
+        .iter()
+        .map(|r| r.trim_end_matches('/'))
+        .filter(|r| !r.is_empty() && canon_dir(r) != current)
+        .filter(|r| q.is_empty() || display_dir(r).to_lowercase().contains(&q) || r.to_lowercase().contains(&q))
+        .map(|r| AcItem {
+            display: format!("{}/", display_dir(r)),
+            value: format!("{r}/"),
+            kind: "directory".into(),
+            directory: true,
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// The absolute form of a filesystem-listing entry, for comparing it with the recents.
+fn listed_dir_path(dir: &str, parent: &str, name: &str) -> String {
+    let joined = match parent.strip_prefix('~') {
+        Some(rest) => format!("{}{rest}{name}", rally_util::global::os_home().to_string_lossy()),
+        None if parent.starts_with('/') => format!("{parent}{name}"),
+        None => format!("{}/{parent}{name}", dir.trim_end_matches('/')),
+    };
+    canon_dir(&joined)
+}
+
+/// The `/cd ` rows: matching recent directories first (MRU order), then the filesystem listing of
+/// the query's parent. `current` is the location directory, never suggested; a directory already
+/// shown as a recent is not repeated from the listing.
+fn directory_rows(recents: &[String], query: &str, current: &str, dir: &str, entries: &[String]) -> Vec<AcItem> {
+    let (parent, leaf) = split_dir_query(query);
+    let mut items = recent_directory_items(recents, query, current);
+    let shown: Vec<String> = items.iter().map(|i| canon_dir(i.value.trim_end_matches('/'))).collect();
+    for e in entries {
+        let name = e.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        if name.is_empty() || (name.starts_with('.') && leaf.is_empty()) {
+            continue;
+        }
+        if !name.to_lowercase().starts_with(&leaf.to_lowercase()) {
+            continue;
+        }
+        if shown.contains(&listed_dir_path(dir, &parent, name)) {
+            continue;
+        }
+        items.push(AcItem { display: format!("{parent}{name}/"), value: format!("{parent}{name}/"), kind: "directory".into(), directory: true, ..Default::default() });
+    }
+    items
+}
+
 /// Wheel state of the transcript: OpenTUI's `MacOSScrollAccel` (`lib/scroll-acceleration.ts`) and
 /// the scroll box's fractional remainder.
 #[derive(Debug, Default)]
@@ -2823,6 +2904,70 @@ mod tests {
         assert_eq!(ac.items[0].display.trim(), "/open");
         a.on_key(Stroke::key("return"));
         assert_eq!(a.dialogs.last().map(|d| d.purpose.as_str()), Some("open"));
+    }
+
+    fn dirs(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// `/cd ` offers re-used directories before the filesystem listing, in MRU order, and never
+    /// the directory the user is already in.
+    #[test]
+    fn cd_autocomplete_lists_recent_directories_first() {
+        let recents = dirs(&["/work/proj/beta", "/work/alpha", "/work/proj"]);
+        let entries = dirs(&["beta", "gamma"]);
+        let items = super::directory_rows(&recents, "", "/work/proj", "/work/proj", &entries);
+        let values: Vec<&str> = items.iter().map(|i| i.value.as_str()).collect();
+        // beta and alpha are recents, the listing's beta is not repeated, gamma follows.
+        assert_eq!(values, vec!["/work/proj/beta/", "/work/alpha/", "gamma/"]);
+        assert!(items.iter().all(|i| i.kind == "directory" && i.directory));
+        // The current directory is not suggested, even if it is the only match.
+        let values: Vec<String> = super::directory_rows(&dirs(&["/work/proj"]), "proj", "/work/proj", "/work/proj", &[]).into_iter().map(|i| i.value).collect();
+        assert!(values.is_empty(), "{values:?}");
+    }
+
+    #[test]
+    fn cd_autocomplete_filters_recents_by_query() {
+        let recents = dirs(&["/work/beta", "/work/alpha"]);
+        let values = |q: &str| -> Vec<String> {
+            super::directory_rows(&recents, q, "/elsewhere", "/elsewhere", &[]).into_iter().map(|i| i.value).collect()
+        };
+        assert_eq!(values(""), vec!["/work/beta/", "/work/alpha/"]);
+        assert_eq!(values("alp"), vec!["/work/alpha/"]);
+        // Case-insensitive, and a partial path prefix works too.
+        assert_eq!(values("WORK/B"), vec!["/work/beta/"]);
+        assert_eq!(values("/work/al"), vec!["/work/alpha/"]);
+        assert!(values("nope").is_empty());
+    }
+
+    /// A recent entry that the listing would also return appears once, as the recent one.
+    #[test]
+    fn cd_autocomplete_does_not_repeat_a_recent_in_the_listing() {
+        let recents = dirs(&["/work/proj/foo", "/work/proj/bar"]);
+        let entries = dirs(&["foo", "baz", ".hidden"]);
+        let items = super::directory_rows(&recents, "/work/proj/", "/elsewhere", "/work/proj", &entries);
+        let values: Vec<&str> = items.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(values, vec!["/work/proj/foo/", "/work/proj/bar/", "/work/proj/baz/"]);
+        // The listing still hides dot directories until the leaf starts with a dot.
+        let items = super::directory_rows(&[], "", "/elsewhere", "/work/proj", &entries);
+        assert!(!items.iter().any(|i| i.value.contains(".hidden")));
+        let items = super::directory_rows(&[], ".h", "/elsewhere", "/work/proj", &entries);
+        assert!(items.iter().any(|i| i.value.contains(".hidden")));
+    }
+
+    /// Home is shown as `~`, but selecting the row inserts the absolute path, which
+    /// `change_directory` resolves end-to-end.
+    #[test]
+    fn cd_autocomplete_shows_home_as_tilde_but_inserts_an_absolute_path() {
+        let home = rally_util::global::os_home().to_string_lossy().trim_end_matches('/').to_string();
+        let recents = vec![format!("{home}/notes")];
+        let items = super::directory_rows(&recents, "~/no", "/elsewhere", "/elsewhere", &[]);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].display, "~/notes/");
+        assert_eq!(items[0].value, format!("{home}/notes/"));
+        // The absolute form finds it too.
+        let items = super::directory_rows(&recents, &format!("{home}/no"), "/elsewhere", "/elsewhere", &[]);
+        assert_eq!(items.len(), 1);
     }
 }
 

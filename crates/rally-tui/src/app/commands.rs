@@ -1171,16 +1171,17 @@ impl App {
         match self.session_id().map(|s| s.to_string()) {
             Some(s) => {
                 let d = dir.clone();
-                self.spawn(async move { c.session_move(&s, &d).await }, |app, r| {
-                    if let Err(e) = r {
-                        app.toast(Toast::new("error", crate::api::error_message(&e)).title("Failed to change directory"));
-                    }
+                let remember = dir.clone();
+                self.spawn(async move { c.session_move(&s, &d).await }, move |app, r| match r {
+                    Ok(()) => app.recent_dirs.touch(&remember),
+                    Err(e) => app.toast(Toast::new("error", crate::api::error_message(&e)).title("Failed to change directory")),
                 });
             }
             None => {
                 let d = dir.clone();
                 self.spawn(async move { c.location_get(Some(&d)).await }, |app, r| match r {
                     Ok(info) => {
+                        app.recent_dirs.touch(&info.directory);
                         app.opts.directory = info.directory.clone();
                         app.client.directory = info.directory.clone();
                         app.store.directory = info.directory.clone();
@@ -1752,4 +1753,93 @@ pub fn open_url(url: &str) {
     #[cfg_attr(test, allow(unreachable_code))]
     let cmd =if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" };
     let _ = std::process::Command::new(cmd).arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+}
+
+#[cfg(test)]
+mod recent_dir_tests {
+    use super::*;
+    use crate::app::AppMsg;
+    use crate::app::catchup225_tests::{Handler, flow};
+    use crate::app::tests::session;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn routes(status: u16) -> Handler {
+        Arc::new(move |method: &str, path: &str| match (method, path) {
+            ("GET", "/api/location") => (
+                status,
+                if status < 400 {
+                    json!({ "directory": "/srv/target", "project": { "id": "p", "directory": "/srv/target", "canonical": "/srv/target" } })
+                } else {
+                    json!({ "message": "no such directory" })
+                },
+            ),
+            ("POST", p) if p.ends_with("/move") => (status, json!({ "data": null })),
+            _ => (200, json!({ "data": null })),
+        })
+    }
+
+    fn recent_file() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("rally-cd-test-{}-{}", std::process::id(), crate::util::id_body(false)));
+        std::fs::create_dir_all(&d).unwrap();
+        d.join(crate::state::RECENT_DIRS_FILE)
+    }
+
+    fn isolated() -> crate::state::RecentDirs {
+        crate::state::RecentDirs { path: Some(recent_file()), entries: Vec::new() }
+    }
+
+    /// Wait for the spawned `/cd` request to apply its result to the app.
+    async fn settle(a: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppMsg>) {
+        if let Ok(Some(AppMsg::Apply(f))) = tokio::time::timeout(std::time::Duration::from_millis(3000), rx.recv()).await {
+            f(a);
+        }
+    }
+
+    const TARGET: &str = "/rally-cd-test-does-not-exist/target";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_successful_session_cd_is_remembered() {
+        let (mut a, mut rx, _) = flow(routes(200)).await;
+        a.recent_dirs = isolated();
+        session(&mut a);
+        a.change_directory(TARGET.into());
+        settle(&mut a, &mut rx).await;
+        assert_eq!(a.recent_dirs.entries, vec![TARGET.to_string()]);
+        // It is on disk too, so the next process offers it.
+        let saved = crate::state::RecentDirs::load(a.recent_dirs.path.clone().unwrap());
+        assert_eq!(saved.entries, vec![TARGET.to_string()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_session_cd_is_not_remembered() {
+        let (mut a, mut rx, _) = flow(routes(500)).await;
+        a.recent_dirs = isolated();
+        session(&mut a);
+        a.change_directory(TARGET.into());
+        settle(&mut a, &mut rx).await;
+        assert!(a.recent_dirs.entries.is_empty());
+        assert!(a.toast.is_some(), "the failure is still shown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_successful_home_cd_is_remembered() {
+        let (mut a, mut rx, _) = flow(routes(200)).await;
+        assert!(a.session_id().is_none(), "Home takes the location path");
+        a.recent_dirs = isolated();
+        a.change_directory("/srv/target".into());
+        settle(&mut a, &mut rx).await;
+        assert_eq!(a.recent_dirs.entries, vec!["/srv/target".to_string()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_home_cd_is_not_remembered() {
+        let (mut a, mut rx, _) = flow(routes(500)).await;
+        assert!(a.session_id().is_none());
+        a.recent_dirs = isolated();
+        a.change_directory("/srv/target".into());
+        settle(&mut a, &mut rx).await;
+        assert!(a.recent_dirs.entries.is_empty());
+        assert!(a.toast.is_some(), "the failure is still shown");
+    }
 }

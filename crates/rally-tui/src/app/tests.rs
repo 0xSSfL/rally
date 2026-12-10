@@ -23,6 +23,7 @@ pub(super) fn app() -> App {
     app.stash = crate::state::Stash::default();
     app.models = crate::state::ModelPrefs::default();
     app.pins = crate::state::SessionPins::default();
+    app.recent_dirs = crate::state::RecentDirs::default();
     app.keyed = crate::state::KeyedStore { dir: std::env::temp_dir().join(format!("rally-tui-keyed-{}", crate::util::id_body(false))) };
     app.placeholder = 1;
     app.connection = crate::api::sse::ConnStatus::Connected;

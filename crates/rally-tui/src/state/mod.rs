@@ -1,6 +1,6 @@
 //! TUI-local persistent state, file-compatible with upstream (spec §7.3):
 //! `<state>/model.json`, `session.json`, `prompt-history.jsonl`, `prompt-stash.jsonl`,
-//! `frecency.jsonl`, and the keyed store `<state>/<channel>/tui/<key>.json`.
+//! `frecency.jsonl`, `recent-directories.jsonl`, and the keyed store `<state>/<channel>/tui/<key>.json`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 pub const MAX_HISTORY: usize = 50;
 pub const MAX_STASH: usize = 50;
 pub const MAX_FRECENCY: usize = 1000;
+pub const MAX_RECENT_DIRS: usize = 20;
+/// The `/cd ` MRU list, in the TUI state directory.
+pub const RECENT_DIRS_FILE: &str = "recent-directories.jsonl";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PastedSource {
@@ -436,6 +439,42 @@ impl KeyedStore {
     }
 }
 
+/// The `/cd ` MRU list (`recent-directories.jsonl`): one canonical absolute directory per line as
+/// a JSON string, most recent first, at most [`MAX_RECENT_DIRS`] entries, no duplicates. A
+/// directory is recorded only after the server accepted the change, so a failed `/cd` never
+/// pollutes the list.
+#[derive(Clone, Debug, Default)]
+pub struct RecentDirs {
+    pub path: Option<PathBuf>,
+    pub entries: Vec<String>,
+}
+
+impl RecentDirs {
+    pub fn load(path: PathBuf) -> RecentDirs {
+        let mut entries: Vec<String> = read_lines(&path)
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter(|d| !d.is_empty())
+            .collect();
+        entries.truncate(MAX_RECENT_DIRS);
+        RecentDirs { path: Some(path), entries }
+    }
+
+    /// Move `dir` to the front (deduped, capped) and persist the list.
+    pub fn touch(&mut self, dir: &str) {
+        let dir = dir.trim_end_matches('/');
+        if dir.is_empty() {
+            return;
+        }
+        self.entries.retain(|d| d != dir);
+        self.entries.insert(0, dir.to_string());
+        self.entries.truncate(MAX_RECENT_DIRS);
+        if let Some(p) = &self.path {
+            write_lines(p, &self.entries);
+        }
+    }
+}
+
 /// `frecency.jsonl`: `{path, frequency, lastOpen}` lines, ≤1000.
 pub fn frecency_touch(path: &Path, file: &str) {
     let mut entries = read_lines(path);
@@ -470,6 +509,48 @@ mod tests {
 
     fn p(text: &str) -> PromptInfo {
         PromptInfo { text: text.into(), ..PromptInfo::empty() }
+    }
+
+    #[test]
+    fn recent_directories_are_deduped_most_recent_first_and_capped() {
+        let path = tmp("recent-directories.jsonl");
+        let mut r = RecentDirs::load(path);
+        for i in 0..25 {
+            r.touch(&format!("/w/{i}"));
+        }
+        assert_eq!(r.entries.len(), MAX_RECENT_DIRS);
+        assert_eq!(r.entries[0], "/w/24");
+        assert_eq!(r.entries[MAX_RECENT_DIRS - 1], "/w/5");
+        // Touching an old entry moves it to the front instead of adding a second copy.
+        r.touch("/w/10");
+        assert_eq!(r.entries.len(), MAX_RECENT_DIRS);
+        assert_eq!(r.entries[0], "/w/10");
+        assert_eq!(r.entries.iter().filter(|d| *d == "/w/10").count(), 1);
+        // A trailing slash is the same directory, and an empty one is ignored.
+        r.touch("/w/10/");
+        r.touch("/");
+        assert_eq!(r.entries[0], "/w/10");
+        assert_eq!(r.entries.len(), MAX_RECENT_DIRS);
+    }
+
+    #[test]
+    fn recent_directories_roundtrip_through_the_file() {
+        let path = tmp("recent-directories.jsonl");
+        let mut r = RecentDirs::load(path.clone());
+        r.touch("/a");
+        r.touch("/b");
+        let reloaded = RecentDirs::load(path);
+        assert_eq!(reloaded.entries, vec!["/b".to_string(), "/a".to_string()]);
+        // A list longer than the cap (an old file) is cut to the newest entries on load.
+        let mut text = String::new();
+        for i in 0..25 {
+            text.push_str(&format!("\"/w/{i}\"\n"));
+        }
+        let path = reloaded.path.unwrap();
+        std::fs::write(&path, text).unwrap();
+        let cut = RecentDirs::load(path);
+        assert_eq!(cut.entries.len(), MAX_RECENT_DIRS);
+        assert_eq!(cut.entries[0], "/w/0");
     }
 
     #[test]
