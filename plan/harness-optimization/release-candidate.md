@@ -115,3 +115,25 @@ The old Baseline B ran on `450874db`, not on the final binary. This proposal re-
 - Independent verification: the fixture verifiers for every trial; cost/token attribution per trial.
 - C is an experiment: it enables several mechanisms at once, so it cannot attribute an effect to one feature. Per-feature attribution stays with deterministic ablations.
 - The owner must re-confirm the free model's availability; a quota-blocked attempt is classified separately from a model failure.
+
+## 13. Draft PR description
+
+**Title:** `feat(harness): measurement foundation and harness optimization program`
+
+**Summary:** This branch adds the measurement foundation (per-request accounting, auxiliary spend attribution, a reproducible evaluation framework and a paired A/B protocol) and the bounded optimization set built on it: context estimation and budgets, tool-output containment, deferred tool disclosure, cache metrics, compaction checkpoints and recovery, a repository map, rally-owned memory with a read-only notes bridge, skill lifecycle with human-approved authoring, and team budgets with a real review gate.
+
+**What is measured:** a deterministic workspace suite (see section 4) and two live campaigns (Baseline A, and an earlier Baseline B). No token saving has been proven yet; the combined build's A/B difference is +1.06% in equal-weight task means, which is not significant.
+
+**What is not claimed:** no individual feature is credited with a live improvement, and no benchmark result from another project is presented as Rally's.
+
+**Compatibility:** `assets/openapi.json` is unchanged (upstream's canonical document). New configuration is optional and disk-based; old sessions and events decode unchanged. Migrations are additive and idempotent.
+
+**Rollback:** see section 9 (per-feature configuration keys).
+
+**Testing:** `TMPDIR=/var/tmp/rally-tmp cargo test --workspace --no-fail-fast` plus targeted crate suites; TUI checked in tmux.
+
+**Identity:** see section 1.
+
+## 14. B/C campaign outcome (2026-12-14)
+
+Executed under the single authorization (18 trials, 1.6M tokens, $0, 1,600,000 ceiling untouched): **18 of 18 trials were quota-blocked** by the free tier (`provider.free-limit`, HTTP 429, retry hint ~72 minutes). Zero tokens were spent, zero trials passed the verifier, and no feature was exercised, so the campaign cannot validate B or C. The C profile was applied exactly; the two new fixtures (`repo-nav-01`, `vault-recall-01`) are frozen and verified and can be reused. Full record: [evaluation-v1-results.md](evaluation-v1-results.md).
