@@ -902,6 +902,10 @@ fn per_key_folds() {
             background: Some(false),
             buffer: Some(rally_config::schema::CompactionBuffer::Tokens(3)),
             keep: Some(10),
+            checkpoint_schema: None,
+            reload_contract: None,
+            prune_tool_results: None,
+            precompute: None,
         }
     );
     let image = fold::media_image(&entries);

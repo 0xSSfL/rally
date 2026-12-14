@@ -629,13 +629,21 @@ fn down_and_up_move_the_selection_and_enter_expands_the_row() {
     assert!(a.factory.expanded);
     let expanded = render(&mut a, 100, 24).join("\n");
     assert!(expanded.contains("Agents"), "{expanded}");
-    assert!(expanded.contains("Claims"), "{expanded}");
+    // The detail now opens with the Team plan section (and the board/message rows below it), so at
+    // 100x24 the Claims section sits below the fold. It must still be reachable: in Detail focus
+    // the pane scrolls with ↑↓.
+    assert!(expanded.contains("Team plan"), "{expanded}");
     // In Detail focus ↑↓ scrolls the expanded content; task selection is preserved until the row
     // is collapsed, then the same key moves to the adjacent task.
     a.on_key(Stroke::key("up"));
     assert_eq!(a.factory.selected, 2);
     assert_eq!(a.factory.detail_scroll, 0, "scroll is clamped at the top");
     assert!(a.factory.expanded);
+    for _ in 0..40 {
+        a.on_key(Stroke::key("down"));
+    }
+    let scrolled = render(&mut a, 100, 24).join("\n");
+    assert!(scrolled.contains("Claims"), "Claims is reachable by scrolling: {scrolled}");
     a.on_key(Stroke::key("escape"));
     assert!(!a.factory.expanded);
     a.on_key(Stroke::key("up"));

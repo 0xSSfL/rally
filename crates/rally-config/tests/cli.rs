@@ -448,3 +448,23 @@ fn resolve_applies_defaults() {
     let auto = rally_config::cli::schema::resolve(&json!({}), true, Some("1"));
     assert_eq!(auto["tabs"]["enabled"], json!(false));
 }
+
+/// HO-35/HO-36: the price guard and quota switch are real `router` keys, not stripped by the
+/// cli.json whitelist.
+#[test]
+fn router_price_guard_and_quota_keys_survive_decoding() {
+    let tmp = Tmp::new();
+    tmp.write(
+        "cli.json",
+        r#"{"router":{"max_price_multiplier":2.5,"allow_expensive":true,"quota_model_switch":true}}"#,
+    );
+    let loaded = rt(service(&tmp, None).get());
+    assert_eq!(
+        loaded["router"],
+        json!({ "max_price_multiplier": 2.5, "allow_expensive": true, "quota_model_switch": true })
+    );
+    // Off values are kept too: an explicit `false` is not the same as absent.
+    let off = Tmp::new();
+    off.write("cli.json", r#"{"router":{"allow_expensive":false,"quota_model_switch":false}}"#);
+    assert_eq!(rt(service(&off, None).get())["router"], json!({ "allow_expensive": false, "quota_model_switch": false }));
+}

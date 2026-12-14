@@ -1298,6 +1298,79 @@ impl SkillLifecycle {
     }
 }
 
+/// `handoff`: the structured handoff artifact across context windows (HO-17).
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Handoff {
+    /// Write and reload the structured handoff. Default true; `false` is the rollback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+impl Decode for Handoff {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Handoff { enabled: opt(o, "enabled")? })
+    }
+}
+
+/// `models`: model choices that are not the session's own.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Models {
+    /// Per-role utility models (HO-34).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utility: Option<UtilityModels>,
+}
+
+impl Decode for Models {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Models { utility: opt(o, "utility")? })
+    }
+}
+
+/// `models.utility`: one optional model per auxiliary role, each `provider/model[#variant]`.
+/// Unset is today's behaviour: the call site's own choice, then the session model.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct UtilityModels {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warming: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+impl UtilityModels {
+    /// The pin for one role, if any.
+    pub fn get(&self, role: &str) -> Option<&str> {
+        match role {
+            "compaction" => self.compaction.as_deref(),
+            "title" => self.title.as_deref(),
+            "warming" => self.warming.as_deref(),
+            "vision" => self.vision.as_deref(),
+            "summary" => self.summary.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+impl Decode for UtilityModels {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(UtilityModels {
+            compaction: opt(o, "compaction")?,
+            title: opt(o, "title")?,
+            warming: opt(o, "warming")?,
+            vision: opt(o, "vision")?,
+            summary: opt(o, "summary")?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct Watcher {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1857,6 +1930,27 @@ pub struct Compaction {
     pub keep: Option<CompactionKeep>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buffer: Option<CompactionBuffer>,
+    /// HO-14: use the structured checkpoint schema. Default true; `false` restores the legacy
+    /// free-form summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_schema: Option<bool>,
+    /// HO-16: re-attach the post-compaction reload contract. Default true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reload_contract: Option<bool>,
+    /// HO-13: deterministic tool-result pruning before the summary. Default true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prune_tool_results: Option<bool>,
+    /// HO-18: background precompute policy. Default `guarded`; `legacy` skips the guards.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precompute: Option<CompactionPrecompute>,
+}
+
+literal_enum! {
+    /// `compaction.precompute`: the background-summary policy.
+    CompactionPrecompute {
+        Legacy = "legacy",
+        Guarded = "guarded",
+    }
 }
 
 impl Decode for Compaction {
@@ -1867,6 +1961,10 @@ impl Decode for Compaction {
             background: opt(o, "background")?,
             keep: opt(o, "keep")?,
             buffer: opt_with(o, "buffer", CompactionBuffer::decode)?,
+            checkpoint_schema: opt(o, "checkpoint_schema")?,
+            reload_contract: opt(o, "reload_contract")?,
+            prune_tool_results: opt(o, "prune_tool_results")?,
+            precompute: opt(o, "precompute")?,
         })
     }
 }
@@ -2703,6 +2801,10 @@ pub struct Experimental {
     /// spawned when triage says the task warrants helpers. On by default; a first child is never refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_triage: Option<bool>,
+    /// HO-33: without measured data, pick the cheapest eligible ladder rung instead of the parent.
+    /// Off by default. Maps to `ladder::SelectionPolicy::default_rung`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_default_rung: Option<bool>,
     /// Hard bound on the models a `subagent` may be spawned on. An entry is a model
     /// (`"providerID/modelID"`) or a provider prefix (`"providerID/"`, every model of that provider); a
     /// model outside the list is refused. Empty or unset means any model.
@@ -2773,6 +2875,7 @@ impl Decode for Experimental {
             subagent_claim_enforce: opt(o, "subagent_claim_enforce")?,
             subagent_claim_ttl_ms: opt_with(o, "subagent_claim_ttl_ms", non_negative_int)?,
             subagent_triage: opt(o, "subagent_triage")?,
+            subagent_default_rung: opt(o, "subagent_default_rung")?,
             subagent_models: opt(o, "subagent_models")?,
             subagent_ladders: opt_with(o, "subagent_ladders", ladder_map)?,
             worktree_parent: opt(o, "worktree_parent")?,
@@ -2840,6 +2943,9 @@ pub struct Info {
     /// Default primary agent to use when no session agent is selected
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_agent: Option<String>,
+    /// Model choices that are not the session's own (`models.utility.<role>`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<Models>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdatePolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2893,6 +2999,8 @@ pub struct Info {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skill_lifecycle: Option<SkillLifecycle>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<Handoff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_map: Option<RepoMap>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commands: Option<IndexMap<String, Command>>,
@@ -2922,6 +3030,7 @@ impl Decode for Info {
             shell: opt(o, "shell")?,
             model: opt(o, "model")?,
             default_agent: opt(o, "default_agent")?,
+            models: opt(o, "models")?,
             update: opt(o, "update")?,
             share: opt(o, "share")?,
             enterprise: opt(o, "enterprise")?,
@@ -2947,6 +3056,7 @@ impl Decode for Info {
             tools: opt(o, "tools")?,
             skills: opt(o, "skills")?,
             skill_lifecycle: opt(o, "skill_lifecycle")?,
+            handoff: opt(o, "handoff")?,
             repo_map: opt(o, "repo_map")?,
             commands: opt(o, "commands")?,
             instructions: opt(o, "instructions")?,
@@ -3254,5 +3364,34 @@ mod budget_tests {
         assert_eq!(reattach.total(), ReattachBudget::DEFAULT_TOTAL);
         assert_eq!(reattach.unit(), InstructionBudgetUnit::Tokens);
         assert!(SkillLifecycle::decode(&json!({ "trust": "maybe" })).is_none());
+    }
+}
+
+#[cfg(test)]
+mod integration_key_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The rollback keys that have delivered code behind them decode from the main config.
+    #[test]
+    fn compaction_handoff_and_rung_keys_decode() {
+        let info = Info::decode(&json!({
+            "compaction": {
+                "checkpoint_schema": false,
+                "reload_contract": false,
+                "prune_tool_results": false,
+                "precompute": "legacy"
+            },
+            "handoff": { "enabled": false },
+            "experimental": { "subagent_default_rung": true }
+        }))
+        .unwrap();
+        let c = info.compaction.unwrap();
+        assert_eq!(c.checkpoint_schema, Some(false));
+        assert_eq!(c.reload_contract, Some(false));
+        assert_eq!(c.prune_tool_results, Some(false));
+        assert_eq!(c.precompute, Some(CompactionPrecompute::Legacy));
+        assert_eq!(info.handoff.unwrap().enabled, Some(false));
+        assert_eq!(info.experimental.unwrap().subagent_default_rung, Some(true));
     }
 }

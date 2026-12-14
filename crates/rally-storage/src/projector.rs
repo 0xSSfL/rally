@@ -322,8 +322,9 @@ pub fn evicted_rollup(c: &Connection, key: &str) -> rusqlite::Result<Option<Evic
 /// Persist one `UsageRecorded` event so auxiliary spend stays explainable per source/provider/model.
 ///
 /// `session_v2` keeps the aggregate; this row is the detail behind it. The key carries the durable
-/// event id, so a replayed or retried projection cannot count the same request twice, and a row
-/// written before attribution existed has no provider and is later reported as unattributed.
+/// event id, so a replayed or retried projection cannot count the same request twice. Returns
+/// whether the row was inserted: the caller adds to the session totals only then, which makes the
+/// whole projection exactly-once instead of at-least-once.
 #[allow(clippy::too_many_arguments)]
 fn record_auxiliary_usage(
     c: &Connection,
@@ -335,7 +336,7 @@ fn record_auxiliary_usage(
     provider_id: Option<&str>,
     model_id: Option<&str>,
     credential_label: Option<&str>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let key = format!("{AUX_USAGE_PREFIX}{session}:{}", e.id);
     let value = serde_json::json!({
         "sessionID": session,
@@ -347,11 +348,11 @@ fn record_auxiliary_usage(
         "cost": cost,
         "tokens": tokens,
     });
-    c.execute(
+    let n = c.execute(
         "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO NOTHING",
         params![key, value.to_string(), e.created as i64, e.created as i64],
     )?;
-    Ok(())
+    Ok(n > 0)
 }
 
 fn fork_title(value: Option<String>) -> Option<String> {
@@ -463,10 +464,23 @@ fn project(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
         }
         E::MessageContentUpdated { .. } => run(c, e, seq)?,
         E::UsageRecorded { session_id, source, cost, tokens, provider_id, model_id, credential_label } => {
-            apply_usage(c, session_id, *cost, tokens, None)?;
-            record_auxiliary_usage(c, e, session_id, source, *cost, tokens, provider_id.as_deref(), model_id.as_deref(), credential_label.as_deref())?;
-            if let Some(evicted) = prune_kv_prefix(c, AUX_USAGE_PREFIX, AUX_USAGE_MAX_ROWS)? {
-                merge_evicted(c, AUX_USAGE_ROLLUP_KEY, &evicted)?;
+            // Exactly once: the ledger row's durable event id is the idempotency key. A replayed
+            // or duplicated event inserts nothing, so the session totals are not added again.
+            if record_auxiliary_usage(
+                c,
+                e,
+                session_id,
+                source,
+                *cost,
+                tokens,
+                provider_id.as_deref(),
+                model_id.as_deref(),
+                credential_label.as_deref(),
+            )? {
+                apply_usage(c, session_id, *cost, tokens, None)?;
+                if let Some(evicted) = prune_kv_prefix(c, AUX_USAGE_PREFIX, AUX_USAGE_MAX_ROWS)? {
+                    merge_evicted(c, AUX_USAGE_ROLLUP_KEY, &evicted)?;
+                }
             }
         }
         E::Forked { .. } => project_fork(c, e, seq)?,
@@ -1830,9 +1844,8 @@ mod tests {
         assert_eq!(rollup.tokens.get("input"), Some(&(30 + more.tokens["input"])));
     }
 
-    /// A replayed auxiliary event writes one ledger row (its durable event id is the key), so a
-    /// duplicate projection cannot double count the ledger. Session totals keep their own
-    /// at-least-once semantics, which this test does not claim to change.
+    /// A replayed auxiliary event writes one ledger row (its durable event id is the key) and
+    /// adds to the session totals exactly once.
     #[test]
     fn a_duplicate_auxiliary_event_writes_one_ledger_row() {
         let db = crate::Database::memory().unwrap();
@@ -1856,6 +1869,41 @@ mod tests {
             db.commit_session_event(Committing { id: "evt_dup", created: 5, metadata: None, event: &event, media: false, part_rows: false })
                 .unwrap();
         }
+        assert_eq!(db.kv_scan_all(AUX_USAGE_PREFIX, 100, 100).unwrap().len(), 1);
+        let (cost, _) = db.session_usage("ses_d").unwrap().unwrap();
+        assert!((cost - 0.1).abs() < 1e-12, "the duplicate projection must not add again: {cost}");
+    }
+
+    /// The durable event id, not the payload, is the idempotency key: a second projection of the
+    /// same id with different content changes neither the ledger nor the session totals.
+    #[test]
+    fn a_replayed_usage_event_does_not_double_add_session_totals() {
+        let db = crate::Database::memory().unwrap();
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 0, 0, '[]');
+                 INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('ses_r', 'global', 's', '/r', 'v', 1, 1);",
+            )
+        })
+        .unwrap();
+        let event = |cost: f64, input: u64| SessionEvent::UsageRecorded {
+            session_id: "ses_r".into(),
+            source: "title".into(),
+            cost,
+            tokens: TokenUsage { input, ..Default::default() },
+            provider_id: Some("p".into()),
+            model_id: Some("m".into()),
+            credential_label: None,
+        };
+        let first = event(0.1, 5);
+        let second = event(0.9, 50);
+        for (created, e) in [(5u64, &first), (6u64, &second)] {
+            db.commit_session_event(Committing { id: "evt_same", created, metadata: None, event: e, media: false, part_rows: false })
+                .unwrap();
+        }
+        let (cost, tokens) = db.session_usage("ses_r").unwrap().unwrap();
+        assert!((cost - 0.1).abs() < 1e-12, "{cost}");
+        assert_eq!(tokens.input, 5, "the first projection wins");
         assert_eq!(db.kv_scan_all(AUX_USAGE_PREFIX, 100, 100).unwrap().len(), 1);
     }
 }

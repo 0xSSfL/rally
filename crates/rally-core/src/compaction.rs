@@ -417,13 +417,8 @@ pub fn finish_checkpoint(reply: &str, verbatim: &str) -> String {
     format!("{reply}\n\n{verbatim}")
 }
 
-/// `RALLY_COMPACTION_CHECKPOINT=legacy` restores the free-form template and validation. The config
-/// rollback `compaction.checkpoint_schema` is not in rally's config schema yet.
-pub const CHECKPOINT_ENV: &str = "COMPACTION_CHECKPOINT";
-
-pub fn checkpoint_structured() -> bool {
-    rally_util::variable::env_var(CHECKPOINT_ENV).is_none_or(|value| value.trim() != "legacy")
-}
+/// `compaction.checkpoint_schema` (default on): whether the structured checkpoint schema or the
+/// legacy free-form template is used. See [`Settings::checkpoint_schema`].
 
 // ---------------------------------------------------------------------------------------------
 // HO-15: compaction as an event with a shadowed range, and a crash-detectable lock
@@ -611,10 +606,16 @@ pub struct Settings {
     pub keep: u64,
     /// Background summaries (`compaction.background`, default true).
     pub background: bool,
-    /// HO-18: whether the precompute guards apply. Config wiring
-    /// (`compaction.precompute = "legacy" | "guarded"`) is left for integration; the
-    /// in-code default is the guarded behaviour.
+    /// HO-18: whether the precompute guards apply (`compaction.precompute`, default guarded).
     pub precompute: PrecomputeMode,
+    /// HO-14: the structured checkpoint schema (`compaction.checkpoint_schema`, default on;
+    /// `false` is the legacy free-form template).
+    pub checkpoint_schema: bool,
+    /// HO-16: the post-compaction reload contract (`compaction.reload_contract`, default on).
+    pub reload_contract: bool,
+    /// HO-13: deterministic tool-result pruning of the summary request
+    /// (`compaction.prune_tool_results`, default on).
+    pub prune_tool_results: bool,
 }
 
 /// HO-18: the precompute policy. `Legacy` starts a background summary wherever the size
@@ -629,7 +630,16 @@ pub enum PrecomputeMode {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { auto: true, buffer: None, keep: DEFAULT_KEEP, background: true, precompute: PrecomputeMode::Guarded }
+        Settings {
+            auto: true,
+            buffer: None,
+            keep: DEFAULT_KEEP,
+            background: true,
+            precompute: PrecomputeMode::Guarded,
+            checkpoint_schema: true,
+            reload_contract: true,
+            prune_tool_results: true,
+        }
     }
 }
 
@@ -641,7 +651,13 @@ impl Settings {
             buffer: c.buffer,
             keep: c.keep.unwrap_or(DEFAULT_KEEP),
             background: c.background.unwrap_or(true),
-            precompute: PrecomputeMode::Guarded,
+            precompute: match c.precompute {
+                Some(rally_config::schema::CompactionPrecompute::Legacy) => PrecomputeMode::Legacy,
+                _ => PrecomputeMode::Guarded,
+            },
+            checkpoint_schema: c.checkpoint_schema.unwrap_or(true),
+            reload_contract: c.reload_contract.unwrap_or(true),
+            prune_tool_results: c.prune_tool_results.unwrap_or(true),
         }
     }
 }
@@ -1283,16 +1299,8 @@ pub const PRUNE_KEEP_CHARS: usize = 2_000;
 /// Share of the kept text taken from the head; the rest is the tail.
 pub const PRUNE_HEAD_SHARE: f64 = 0.6;
 
-/// `RALLY_COMPACTION_PRUNE_TOOL_RESULTS=false` (or `0`) restores the unpruned summary request.
-/// The config rollback `compaction.prune_tool_results` is not in rally's config schema yet.
-pub const PRUNE_ENV: &str = "COMPACTION_PRUNE_TOOL_RESULTS";
-
-pub fn prune_enabled() -> bool {
-    rally_util::variable::env_var(PRUNE_ENV).is_none_or(|value| {
-        let value = value.trim();
-        value != "false" && value != "0" && value != "off"
-    })
-}
+/// `compaction.prune_tool_results` (default on): whether the summary request sees the pruned view.
+/// See [`Settings::prune_tool_results`].
 
 /// One tool result replaced in the pruned view (never in storage).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2293,15 +2301,17 @@ impl Run<'_> {
     ///
     /// The model is sent the whole conversation, including the tail kept beside the summary, then the summary
     /// prompt, so the summary reuses the normal request's prompt cache.
-    async fn summarize(&self, budget: i64, keep: u64) -> Result<Res, Fail> {
+    async fn summarize(&self, budget: i64, settings: &Settings) -> Result<Res, Fail> {
         let messages = self.messages();
-        let Some(split) = split_conversation(messages, keep) else {
+        let Some(split) = split_conversation(messages, settings.keep) else {
             return Err(failure("compaction.unavailable", "Nothing to compact yet"));
         };
         // A background summary covers all of its messages; what follows them is kept when it is swapped in.
         let keep_id = if self.background.is_some() { None } else { split.keep_id };
         let previous = previous_compaction(messages).and_then(previous_summary);
-        let structured = checkpoint_structured();
+        // `compaction.checkpoint_schema`: the structured schema by default, the legacy free-form
+        // template when it is turned off (HO-14).
+        let structured = settings.checkpoint_schema;
         let legacy = previous.is_some_and(|s| s.contains(LEGACY_HEADING));
         let prompt = if structured {
             build_checkpoint_prompt(previous.is_some(), legacy)
@@ -2310,7 +2320,11 @@ impl Run<'_> {
         };
         // HO-13: the summary request sees a deterministic pruned view of old tool results. The
         // stored messages are untouched, and the same view feeds the flatten path in `deliver`.
-        let (pruned, pruned_cuts) = if prune_enabled() { prune_tool_results(messages) } else { (messages.to_vec(), Vec::new()) };
+        let (pruned, pruned_cuts) = if settings.prune_tool_results {
+            prune_tool_results(messages)
+        } else {
+            (messages.to_vec(), Vec::new())
+        };
         let prepared = self.prepare(&pruned, budget).await?;
         // Size the unchanged request with the number that decided to compact: the last response's count plus an
         // estimate of what came after it. Characters overstate a conversation whose old reasoning the provider drops.
@@ -2532,7 +2546,14 @@ impl Engine {
 
     async fn compaction_model(&self, loaded: &Loaded) -> Option<ResolvedModel> {
         let agent = loaded.sel.agents.items.get("compaction")?;
-        let m = agent.model.as_ref()?;
+        // HO-34: the summary model follows the documented utility precedence (explicit agent
+        // model, `models.utility.compaction`, the session model, the catalog default), validated
+        // against this turn's catalog. With no agent model and no profile this keeps today's
+        // path (the session model); an unfit named model is refused, never silently downgraded.
+        let profile = crate::ladder::utility_profile(&loaded.sel.location.entries);
+        if agent.model.is_none() && profile.is_empty() {
+            return None;
+        }
         // Same catalog the turn itself resolved against: a compaction resolves inside the turn, so a
         // provider the driver carried must be there too, or the summary would run on another model.
         let catalog = self
@@ -2540,9 +2561,30 @@ impl Engine {
             .catalog_for_session(&loaded.sel.location.entries, Some(&loaded.sel.location.key), &loaded.sel.session.id)
             .await
             .ok()?;
-        catalog.model(&m.provider_id, &m.id)?;
+        let explicit = agent.model.as_ref().map(crate::ladder::model_key);
+        let session = crate::ladder::model_key(&loaded.resolved.model_ref());
+        let default = catalog.default_model().map(|m| m.key());
+        let resolution = match crate::ladder::resolve_utility(
+            crate::ladder::UtilityRole::Compaction,
+            explicit.as_deref(),
+            &profile,
+            Some(session.as_str()),
+            default.as_deref(),
+            catalog.models(),
+            // A summary model smaller than the main window is supported: the summarized range
+            // shrinks to fit it (HO-18), so the context-fit check is deliberately not applied.
+            None,
+        ) {
+            Ok(resolution) => resolution,
+            Err(error) => {
+                tracing::warn!(%error, "compaction summary model is unfit; using the session model");
+                return None;
+            }
+        };
+        crate::ladder::log_utility(&resolution);
+        let target = crate::ladder::model_ref(&resolution.model)?;
         self.models
-            .resolve_selected(Some(&loaded.sel.location.key), &catalog, &loaded.sel.session.id, m, crate::plugin_request::Kind::Compaction, &agent.id)
+            .resolve_selected(Some(&loaded.sel.location.key), &catalog, &loaded.sel.session.id, &target, crate::plugin_request::Kind::Compaction, &agent.id)
             .await
             .ok()
     }
@@ -2650,7 +2692,7 @@ impl Engine {
             {
                 return Ok(res);
             }
-            if native { run.compact_natively(budget).await } else { run.summarize(budget, settings.keep).await }
+            if native { run.compact_natively(budget).await } else { run.summarize(budget, &settings).await }
         };
         let result = tokio::select! {
             biased;
@@ -2890,7 +2932,7 @@ impl Engine {
         let background = Background { messages: messages[..summary_index].to_vec(), usage: usage.clone() };
         // Owned before the spawn: `anchor` borrows `loaded`, which may borrow `reloaded`.
         let anchor_id = summary_id;
-        let (engine, context, keep, done) = (self.clone(), loaded.clone(), settings.keep, state.clone());
+        let (engine, context, settings, done) = (self.clone(), loaded.clone(), settings.clone(), state.clone());
         // Forked inside the `SessionCompaction.precompute` span: the drain's trace, and that span is the parent of the
         // summary's requests.
         let task = tokio::spawn(rally_util::trace::inherit(rally_util::trace::span(async move {
@@ -2909,7 +2951,7 @@ impl Engine {
                 reused: Mutex::new(None),
                 sends: Mutex::new(0),
             };
-            let result = run.summarize(cap, keep).await;
+            let result = run.summarize(cap, &settings).await;
             run.finish_accounting(if result.is_ok() {
                 crate::publisher::RequestStatus::Completed
             } else {

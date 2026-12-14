@@ -249,6 +249,15 @@ pub static INFO: LazyLock<Spec> = LazyLock::new(|| {
                 // Cooldowns are milliseconds; `0` is valid and means "no cooldown".
                 ("cooldown_ms", Spec::Finite(Some(0.0), None)),
                 ("max_cooldown_ms", Spec::Finite(Some(0.0), None)),
+                // HO-36 experiment switch (off by default). Read by
+                // `rally_core::router::quota_model_switch_enabled`; until the consumer reads this
+                // key it falls back to the RALLY_QUOTA_MODEL_SWITCH env var.
+                ("quota_model_switch", Spec::Bool),
+                // HO-35 price guard. `max_price_multiplier` caps how much dearer a switch target
+                // may be (default 1.0 = never upward); `allow_expensive` lifts the cap entirely.
+                // A zero or negative multiplier is treated as unset by the router.
+                ("allow_expensive", Spec::Bool),
+                ("max_price_multiplier", Spec::Finite(Some(0.0), None)),
             ]),
         ),
         ("experimental", Spec::Record(Box::new(Spec::Bool))),

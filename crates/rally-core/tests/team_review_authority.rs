@@ -117,8 +117,9 @@ impl Fixture {
             .expect("task id")
     }
 
-    /// Claim and complete the task as its owner, returning the authoritative board revision.
-    async fn claim_and_complete(&self, id: u64, expected_revision: u64) -> rally_tools::host::TeamTaskMutation {
+    /// Claim the task as its owner and submit it for review (HO-30: `complete` needs an
+    /// approved review or a recorded waiver, so a review test prepares a `submitted` task).
+    async fn claim_and_submit(&self, id: u64, expected_revision: u64) -> rally_tools::host::TeamTaskMutation {
         let claimed = self
             .host
             .team_task_claim(&self.lead, &self.generation, id, &self.owner, expected_revision)
@@ -130,10 +131,10 @@ impl Fixture {
                 &self.generation,
                 id,
                 &self.owner,
-                json!({"expectedRevision": claimed.task["revision"], "status": "complete"}),
+                json!({"expectedRevision": claimed.task["revision"], "status": "submitted"}),
             )
             .await
-            .expect("complete task")
+            .expect("submit task for review")
     }
 
     async fn review(
@@ -168,8 +169,8 @@ impl Fixture {
 async fn a_blocking_review_persists_its_findings_and_returns_the_task_to_the_queue() {
     let f = fixture().await;
     let id = f.create_task().await;
-    let done = f.claim_and_complete(id, 0).await;
-    let board = done.board_revision;
+    let submitted = f.claim_and_submit(id, 0).await;
+    let board = submitted.board_revision;
 
     let stale = f
         .review(id, board - 1, TeamReviewStatus::ChangesRequested, "Not done", vec![finding("src/quote.rs", 42, "the limiter is never consulted")])
@@ -211,7 +212,7 @@ async fn a_blocking_review_persists_its_findings_and_returns_the_task_to_the_que
 async fn a_task_owner_cannot_review_its_own_task_even_through_owner_history() {
     let f = fixture().await;
     let id = f.create_task().await;
-    let done = f.claim_and_complete(id, 0).await;
+    let done = f.claim_and_submit(id, 0).await;
 
     let denied = f
         .review_as(&f.owner, id, done.board_revision, TeamReviewStatus::Approved, "Mine", vec![])
@@ -249,7 +250,7 @@ fn forge_owner_history(app: &App, key: &str, session: &str) {
 async fn correction_rounds_are_bounded_and_a_terminal_review_closes_the_task() {
     let f = fixture().await;
     let id = f.create_task().await;
-    let mut done = f.claim_and_complete(id, 0).await;
+    let mut done = f.claim_and_submit(id, 0).await;
     for round in 1..=3u64 {
         let reviewed = f
             .review(id, done.board_revision, TeamReviewStatus::ChangesRequested, &format!("Round {round}"), vec![finding("src/quote.rs", round, "still wrong")])
@@ -258,7 +259,7 @@ async fn correction_rounds_are_bounded_and_a_terminal_review_closes_the_task() {
         assert_eq!(reviewed.task["review"]["correctionRounds"].as_u64(), Some(round));
         assert_eq!(reviewed.task["review"]["round"].as_u64(), Some(round));
         let revision = reviewed.task["revision"].as_u64().expect("task revision");
-        done = f.claim_and_complete(id, revision).await;
+        done = f.claim_and_submit(id, revision).await;
     }
 
     let refused = f

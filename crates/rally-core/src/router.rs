@@ -282,6 +282,10 @@ pub struct Config {
     pub cooldown_ms: f64,
     /// Upper bound for that exponential backoff.
     pub max_cooldown_ms: f64,
+    /// HO-36 experiment: when every credential of the model in effect is unusable, switch to a
+    /// same-provider model whose own pool has a usable key (`router.quota_model_switch`, off by
+    /// default).
+    pub quota_model_switch: bool,
     /// A `policy` value that could not be decoded. `decode` drops the whole file for an invalid
     /// `policy` (so this is only reachable through `RALLY_CLI_CONFIG_CONTENT` or a future lenient
     /// decode), but the decoder must never silently accept a typo, so the failure is kept here for
@@ -306,6 +310,7 @@ impl Default for Config {
             account_limits: Default::default(),
             cooldown_ms: DEFAULT_COOLDOWN_MS,
             max_cooldown_ms: DEFAULT_MAX_COOLDOWN_MS,
+            quota_model_switch: false,
             policy_error: None,
         }
     }
@@ -361,7 +366,8 @@ impl Config {
         let account_limits = object.get("account_limits").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         let cooldown_ms = milliseconds(object.get("cooldown_ms")).unwrap_or(DEFAULT_COOLDOWN_MS);
         let max_cooldown_ms = milliseconds(object.get("max_cooldown_ms")).unwrap_or(DEFAULT_MAX_COOLDOWN_MS);
-        Config { enabled, chain, on, policy, rotate_accounts, max_price_multiplier, allow_expensive, account_scheduler, account_limits, cooldown_ms, max_cooldown_ms, policy_error }
+        let quota_model_switch = object.get("quota_model_switch").and_then(Value::as_bool).unwrap_or(false);
+        Config { enabled, chain, on, policy, rotate_accounts, max_price_multiplier, allow_expensive, account_scheduler, account_limits, cooldown_ms, max_cooldown_ms, quota_model_switch, policy_error }
     }
 
     /// Load `router` from the global `cli.json` (and `RALLY_CLI_CONFIG_CONTENT`).
@@ -518,6 +524,22 @@ impl Router {
             self.tried.insert((model.provider_id.clone(), model.id.clone(), None));
             self.model = Some(model);
         }
+    }
+
+    /// The model in effect, whatever the failover switch says: the account scheduler may make a
+    /// quota-driven switch while `router.enabled` is off (HO-36).
+    pub fn model_in_effect(&self) -> Option<&ModelRef> {
+        self.model.as_ref()
+    }
+
+    /// HO-36: make a quota-driven model switch the model in effect, with the credential chosen
+    /// for it. Unlike [`Router::set_model`] this applies when a model is already set: it is a
+    /// switch, not the turn's starting point.
+    pub fn apply_quota_switch(&mut self, model: ModelRef, account: Option<String>) {
+        self.tried.insert((model.provider_id.clone(), model.id.clone(), account.clone()));
+        self.current_account = account;
+        self.model = Some(model);
+        self.failed_here.clear();
     }
 
     /// Record which account label the model in effect is running as, so a failure is charged to the
@@ -1128,12 +1150,10 @@ pub struct QuotaCandidate {
     pub schedule: crate::scheduler::Schedule,
 }
 
-/// HO-36: whether the experiment is on. Off by default. The intended key is
-/// `router.quota_model_switch` in `cli.json`; its schema lives in `rally-config` (owned
-/// elsewhere), so the flag is read from `RALLY_QUOTA_MODEL_SWITCH` (or the upstream
-/// `OPENCODE_` name) until that key is wired.
-pub fn quota_model_switch_enabled() -> bool {
-    rally_util::variable::env_flag("QUOTA_MODEL_SWITCH")
+/// HO-36: whether the experiment is on. Off by default; `router.quota_model_switch` in
+/// `cli.json` turns it on.
+pub fn quota_model_switch_enabled(config: &Config) -> bool {
+    config.quota_model_switch
 }
 
 /// HO-36 (experiment): when the experiment is on and **every** key of `current` is unusable, the

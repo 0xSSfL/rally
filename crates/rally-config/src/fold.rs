@@ -293,6 +293,10 @@ pub struct CompactionSettings {
     pub background: Option<bool>,
     pub buffer: Option<crate::schema::CompactionBuffer>,
     pub keep: Option<u64>,
+    pub checkpoint_schema: Option<bool>,
+    pub reload_contract: Option<bool>,
+    pub prune_tool_results: Option<bool>,
+    pub precompute: Option<crate::schema::CompactionPrecompute>,
 }
 
 pub fn compaction(entries: &[Entry]) -> CompactionSettings {
@@ -311,8 +315,52 @@ pub fn compaction(entries: &[Entry]) -> CompactionSettings {
         if let Some(t) = c.keep.as_ref().and_then(|k| k.tokens) {
             out.keep = Some(t);
         }
+        if c.checkpoint_schema.is_some() {
+            out.checkpoint_schema = c.checkpoint_schema;
+        }
+        if c.reload_contract.is_some() {
+            out.reload_contract = c.reload_contract;
+        }
+        if c.prune_tool_results.is_some() {
+            out.prune_tool_results = c.prune_tool_results;
+        }
+        if c.precompute.is_some() {
+            out.precompute = c.precompute;
+        }
     }
     out
+}
+
+/// `handoff.enabled`: the rollback for HO-17. Unset means enabled.
+pub fn handoff_enabled(entries: &[Entry]) -> bool {
+    latest(entries, |i| i.handoff.as_ref().and_then(|h| h.enabled.as_ref())).copied().unwrap_or(true)
+}
+
+/// `models.utility`: per-role utility model pins (HO-34), folded per role so a project override
+/// of one role keeps the global pins of the others. Unset leaves today's behaviour.
+pub fn utility_models(entries: &[Entry]) -> crate::schema::UtilityModels {
+    let mut out = crate::schema::UtilityModels::default();
+    for (_, info) in documents(entries) {
+        let Some(utility) = info.models.as_ref().and_then(|m| m.utility.as_ref()) else { continue };
+        for (target, value) in [
+            (&mut out.compaction, &utility.compaction),
+            (&mut out.title, &utility.title),
+            (&mut out.warming, &utility.warming),
+            (&mut out.vision, &utility.vision),
+            (&mut out.summary, &utility.summary),
+        ] {
+            if value.is_some() {
+                *target = value.clone();
+            }
+        }
+    }
+    out
+}
+
+/// `experimental.subagent_default_rung`: whether the host recommends the cheapest eligible rung
+/// for a helper (HO-33). Off by default: the measured policy has no outcome data yet.
+pub fn subagent_default_rung(entries: &[Entry]) -> bool {
+    experimental(entries).and_then(|e| e.subagent_default_rung).unwrap_or(false)
 }
 
 /// Image settings overlaid field-wise (defaults `true`, `2000`, `2000`, `5242880`).
@@ -1307,5 +1355,29 @@ mod tests {
         let off = doc(json!({ "team": { "require_review": false, "review_independence": "off" } }));
         assert!(!team_require_review(&off));
         assert_eq!(team_review_independence(&off), ReviewIndependence::Off);
+    }
+}
+
+#[cfg(test)]
+mod integration_key_fold_tests {
+    use super::*;
+    use crate::decode::Decode;
+    use serde_json::json;
+
+    fn doc(value: serde_json::Value) -> Vec<Entry> {
+        let info = Info::decode(&value).unwrap();
+        vec![Entry::Document { path: None, info, integration: None, wellknown: None }]
+    }
+
+    #[test]
+    fn handoff_and_compaction_keys_fold() {
+        assert!(handoff_enabled(&[]), "unset means enabled");
+        assert!(!handoff_enabled(&doc(json!({ "handoff": { "enabled": false } }))));
+        let settings = compaction(&doc(json!({
+            "compaction": { "precompute": "legacy", "prune_tool_results": false, "reload_contract": false }
+        })));
+        assert_eq!(settings.precompute, Some(crate::schema::CompactionPrecompute::Legacy));
+        assert_eq!(settings.prune_tool_results, Some(false));
+        assert_eq!(settings.reload_contract, Some(false));
     }
 }

@@ -123,11 +123,11 @@ impl Script {
                     return call(
                         "finish",
                         "team_task_update",
-                        json!({"id": self.task, "expectedRevision": owned["revision"], "status": "complete"}),
+                        json!({"id": self.task, "expectedRevision": owned["revision"], "status": "submitted"}),
                     );
                 }
             }
-            if task_result(messages, "finish").is_some_and(|t| t["status"] == "complete") && result(messages, "handoff").is_none() {
+            if task_result(messages, "finish").is_some_and(|t| t["status"] == "submitted") && result(messages, "handoff").is_none() {
                 return send("handoff", &self.generation, &self.lead, "Artifact ready for review.");
             }
         }
@@ -155,12 +155,27 @@ impl Script {
                 return call(
                     "refinish",
                     "team_task_update",
-                    json!({"id": self.task, "expectedRevision": owned["revision"], "status": "complete"}),
+                    json!({"id": self.task, "expectedRevision": owned["revision"], "status": "submitted"}),
                 );
             }
-            if task_result(messages, "refinish").is_some_and(|t| t["status"] == "complete") && result(messages, "renotify").is_none() {
-                return send("renotify", &self.generation, &self.lead, "Artifact corrected and re-completed.");
+            if task_result(messages, "refinish").is_some_and(|t| t["status"] == "submitted") && result(messages, "renotify").is_none() {
+                return send("renotify", &self.generation, &self.lead, "Artifact corrected and re-submitted.");
             }
+        }
+
+        if session == self.owner && received("The review was approved") {
+            if result(messages, "finalread").is_none() {
+                return call("finalread", "team_task_get", json!({"id": self.task}));
+            }
+            let row = task_result(messages, "finalread").expect("task row");
+            if result(messages, "finalize").is_none() {
+                return call(
+                    "finalize",
+                    "team_task_update",
+                    json!({"id": self.task, "expectedRevision": row["revision"], "status": "complete"}),
+                );
+            }
+            return say("Task completed after the approved review.");
         }
 
         if session == self.reviewer && received(REVIEW) && !received(REREVIEW) {
@@ -215,16 +230,19 @@ impl Script {
 
         if session == self.lead {
             if received("REVIEWER_BLOCKED") && result(messages, "route").is_none() {
-                if result(messages, "look").is_none() {
-                    return call("look", "team_task_get", json!({"id": self.task}));
-                }
-                let row = task_result(messages, "look").expect("task row");
-                let summary = row["review"]["summary"].as_str().unwrap_or("findings").to_string();
+                // Relay the reviewer's own report rather than a board row that may have been
+                // read on an earlier turn.
+                let report = messages
+                    .iter()
+                    .filter_map(|m| m["content"].as_str())
+                    .find(|text| text.contains("REVIEWER_BLOCKED"))
+                    .unwrap_or_default();
+                let detail = report.split("REVIEWER_BLOCKED").nth(1).unwrap_or_default().trim().to_string();
                 return send(
                     "route",
                     &self.generation,
                     &self.owner,
-                    &format!("Reviewer blocked: {summary} Re-claim task {}, fix it and complete it again.", self.task),
+                    &format!("Reviewer blocked: {detail} Re-claim task {}, fix it and submit it again.", self.task),
                 );
             }
             return say("Standing by.");
@@ -382,7 +400,7 @@ async fn a_reviewer_blocks_a_defect_routes_it_and_approves_the_corrected_artifac
     settled(coordinator, &owner).await;
     assert_eq!(fs::read_to_string(project.join(ARTIFACT)).unwrap(), format!("header\n{DEFECT}\n"));
     let row = task_row(&app, &lead, task_id);
-    assert_eq!(row["status"].as_str(), Some("complete"), "the task is ready for review");
+    assert_eq!(row["status"].as_str(), Some("submitted"), "the task is ready for review");
 
     // 2. The reviewer records a blocking finding through the real review tool.
     let board = board_revision(&app, &lead);
@@ -420,12 +438,12 @@ async fn a_reviewer_blocks_a_defect_routes_it_and_approves_the_corrected_artifac
     assert_eq!(metadata["teamMessage"]["senderSessionID"].as_str(), Some(lead.as_str()));
     assert_eq!(metadata["teamMessage"]["trusted"].as_bool(), Some(true));
 
-    // 4. The owner consumes the finding, re-claims, corrects its scoped file and re-completes.
+    // 4. The owner consumes the finding, re-claims, corrects its scoped file and re-submits.
     coordinator.wake(&owner, Scope::Input);
     settled(coordinator, &owner).await;
     assert_eq!(fs::read_to_string(project.join(ARTIFACT)).unwrap(), format!("header\n{FIXED}\n"));
     let row = task_row(&app, &lead, task_id);
-    assert_eq!(row["status"].as_str(), Some("complete"));
+    assert_eq!(row["status"].as_str(), Some("submitted"), "the corrected artifact is back in review");
     assert_eq!(completed_tool_input(&app, &owner, "fix", "write")["path"].as_str(), Some(ARTIFACT));
 
     // 5. The reviewer re-reviews and approves; the board is terminal.
@@ -441,6 +459,15 @@ async fn a_reviewer_blocks_a_defect_routes_it_and_approves_the_corrected_artifac
     assert_eq!(row["review"]["status"].as_str(), Some("approved"));
     assert_eq!(row["review"]["round"].as_u64(), Some(2));
     assert_eq!(row["review"]["correctionRounds"].as_u64(), Some(1));
+
+    // 6. With the review approved, the owner completes the task.
+    app.sessions
+        .prompt(&owner, PromptInput { text: "The review was approved. Complete the task.".into(), ..Default::default() })
+        .await
+        .unwrap();
+    coordinator.wake(&owner, Scope::Input);
+    settled(coordinator, &owner).await;
+    let row = task_row(&app, &lead, task_id);
     assert_eq!(row["status"].as_str(), Some("complete"));
     let approve = completed_tool_input(&app, &reviewer, "approve", "team_review_update");
     assert_eq!(approve["review"]["status"].as_str(), Some("approved"));

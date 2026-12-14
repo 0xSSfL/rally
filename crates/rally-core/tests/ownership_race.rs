@@ -343,9 +343,23 @@ async fn one_exclusive_owner_through_a_claim_and_write_race() {
 
     let base_claim = bounded("claim the base task", host.team_task_claim(&lead, &generation, base, &worker_a, 0)).await.unwrap();
     let base_revision = base_claim.task["revision"].as_u64().unwrap();
+    // HO-30: completion needs an approved review or a recorded Lead waiver. This test is about
+    // dependency authorization, not review, so the Lead records the waiver explicitly.
+    let waived = bounded(
+        "waive the base review",
+        host.team_task_update(
+            &lead,
+            &generation,
+            base,
+            &lead,
+            json!({"expectedRevision": base_revision, "review": "waived", "reviewReason": "dependency fixture: no reviewer in this test"}),
+        ),
+    )
+    .await
+    .unwrap();
     bounded(
         "complete the base task",
-        host.team_task_update(&lead, &generation, base, &worker_a, json!({"expectedRevision": base_revision, "status": "complete"})),
+        host.team_task_update(&lead, &generation, base, &worker_a, json!({"expectedRevision": waived.task["revision"], "status": "complete"})),
     )
     .await
     .unwrap();

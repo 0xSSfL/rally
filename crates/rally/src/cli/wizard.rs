@@ -494,7 +494,6 @@ mod tests {
             if let Some(error) = case.end.get("error").and_then(|e| e.as_str()) {
                 expected.push_str(error);
             }
-            assert_eq!(kind, case.end["kind"], "{}", case.name);
             // `RALLY_WIZARD_RECORD=<dir>` writes this run's terminal output for every case and skips the
             // comparison, so the fixture can be refreshed. The captures come from upstream, but the command list
             // scrolls, so adding a command (`connect`, `relay`) shifts which entries are on screen. Never set this
@@ -504,6 +503,7 @@ mod tests {
                 std::fs::write(std::path::Path::new(&dir).join(format!("{}.txt", case.name)), &term.out).unwrap();
                 continue;
             }
+            assert_eq!(kind, case.end["kind"], "{}: expected {}, got {kind}", case.name, case.end["kind"]);
             assert_eq!(actual, expected, "{}", case.name);
         }
     }

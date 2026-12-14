@@ -424,10 +424,11 @@ pub fn normalize(input: &Value) -> NormalizeResult {
     }
 
     type Atomic = fn(&Value, Vec<String>, &mut Diags) -> Option<Value>;
-    let native_atomic: [(&str, Atomic); 21] = [
+    let native_atomic: [(&str, Atomic); 23] = [
         ("$schema", |v, p, d| decode_encoded::<String>(v, p, d)),
         ("shell", |v, p, d| decode_encoded::<String>(v, p, d)),
         ("default_agent", |v, p, d| decode_encoded::<String>(v, p, d)),
+        ("models", |v, p, d| decode_encoded::<crate::schema::Models>(v, p, d)),
         ("share", |v, p, d| decode_encoded::<Share>(v, p, d)),
         ("enterprise", |v, p, d| decode_encoded::<Enterprise>(v, p, d)),
         ("fleet", |v, p, d| decode_encoded::<Fleet>(v, p, d)),
@@ -446,6 +447,7 @@ pub fn normalize(input: &Value) -> NormalizeResult {
         ("warming", |v, p, d| decode_encoded::<Warming>(v, p, d)),
         ("skill_lifecycle", |v, p, d| decode_encoded::<crate::schema::SkillLifecycle>(v, p, d)),
         ("repo_map", |v, p, d| decode_encoded::<crate::schema::RepoMap>(v, p, d)),
+        ("handoff", |v, p, d| decode_encoded::<crate::schema::Handoff>(v, p, d)),
     ];
     for (key, f) in native_atomic {
         let Some(raw) = input.get(key) else { continue };
@@ -636,12 +638,17 @@ fn normalize_compaction(input: &Obj, encoded: &mut Obj, d: &mut Diags) {
     unsupported_if_present(c, "prune", p(&["compaction", "prune"]), d);
     let mut result = Obj::new();
     // 2.3.1: `background` decodes like `auto`, right after it.
-    for key in ["auto", "background"] {
+    for key in ["auto", "background", "checkpoint_schema", "reload_contract", "prune_tool_results"] {
         if let Some(v) = c.get(key)
             && let Some(value) = decode_encoded::<bool>(v, p(&["compaction", key]), d)
         {
             result.insert(key.into(), value);
         }
+    }
+    if let Some(v) = c.get("precompute")
+        && let Some(value) = decode_encoded::<crate::schema::CompactionPrecompute>(v, p(&["compaction", "precompute"]), d)
+    {
+        result.insert("precompute".into(), value);
     }
     let legacy_tokens = c
         .get("preserve_recent_tokens")

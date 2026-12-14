@@ -5,6 +5,7 @@ pub mod connect;
 pub mod mcp;
 pub mod plugin;
 pub mod session;
+pub mod skills;
 pub mod stats;
 pub mod upgrade;
 pub mod usage;
@@ -97,6 +98,9 @@ pub async fn dispatch(global: &Global, inv: &Invocation) -> anyhow::Result<i32> 
         "plugin check" => plugin::check(global, input).await,
         "plugin update" => plugin::update(global, input).await,
         "plugin remove" => plugin::remove(global, input).await,
+        "skills pending" => skills::pending(global),
+        "skills approve" => skills::approve(global, input),
+        "skills reject" => skills::reject(global, input),
         other => anyhow::bail!("Unknown command: {other}"),
     }
 }

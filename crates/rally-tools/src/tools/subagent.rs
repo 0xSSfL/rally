@@ -1689,6 +1689,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let host = Arc::new(GuardHost {
             children: std::sync::Mutex::new(vec![session("ses_child").unwrap()]),
+            running: std::sync::Mutex::new(std::collections::HashSet::from(["ses_child".into()])),
             refuse: Some("TEAM_NOT_JUSTIFIED: small task".into()),
             ..Default::default()
         });

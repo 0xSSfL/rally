@@ -255,7 +255,36 @@ impl Engine {
             }
             None => None,
         };
-        let Some(selected) = preferred.clone().or(primary.clone()) else { return Ok(()) };
+        let Some(mut selected) = preferred.clone().or(primary.clone()) else { return Ok(()) };
+        // HO-34: validate (and, once `models.utility` is wired, override) the title model through
+        // the documented precedence. The heuristic above is this role's default level, so an
+        // empty profile resolves to exactly the model it already chose.
+        let profile = crate::ladder::utility_profile(&location.entries);
+        let explicit = agent.model.as_ref().map(crate::ladder::model_key);
+        let heuristic = crate::ladder::model_key(&selected.model_ref());
+        match crate::ladder::resolve_utility(
+            crate::ladder::UtilityRole::Title,
+            explicit.as_deref(),
+            &profile,
+            None,
+            Some(heuristic.as_str()),
+            catalog.models(),
+            None,
+        ) {
+            Ok(resolution) => {
+                crate::ladder::log_utility(&resolution);
+                if resolution.model != heuristic
+                    && let Some(target) = crate::ladder::model_ref(&resolution.model)
+                    && let Ok(model) = self
+                        .models
+                        .resolve_selected(Some(&location.key), &catalog, session_id, &target, crate::plugin_request::Kind::Title, &agent.id)
+                        .await
+                {
+                    selected = model;
+                }
+            }
+            Err(error) => tracing::warn!(%error, "title utility model is unfit"),
+        }
         let agent_model = agent.model.is_some();
         // Accounting is off by default only when configured off; the buffer is the same one
         // compaction uses to compute the ceiling.

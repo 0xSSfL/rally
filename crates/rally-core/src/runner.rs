@@ -890,7 +890,19 @@ impl Engine {
             .map_err(|e| crate::errors::StepFailed(SessionError::new("provider.no-route", e.to_string())))?;
         // The reload policy runs beside a checkpoint: re-attach what it keeps, report what it
         // dropped (HO-16). rally.db is only read; the model-visible view is what changes.
-        let (messages, reload) = history_for_runner_with_reload(&self.app.bus, &sel.session.id, &resolved.model_ref())?;
+        // `compaction.reload_contract` gates it: off restores the plain history read.
+        let settings = crate::compaction::Settings::from_entries(&sel.location.entries);
+        let (mut messages, reload) = if settings.reload_contract {
+            history_for_runner_with_reload(&self.app.bus, &sel.session.id, &resolved.model_ref())?
+        } else {
+            (history_for_runner(&self.app.bus, &sel.session.id, &resolved.model_ref())?, Default::default())
+        };
+        // `handoff.enabled` gates the handoff artifact on its own, inside the reload contract.
+        // The handoff is the synthetic message the reload inserts right after the checkpoint; it
+        // is dropped from the model-visible view here, and the stored rows are untouched.
+        if !rally_config::fold::handoff_enabled(&sel.location.entries) {
+            messages.retain(|message| !is_reloaded_handoff(message));
+        }
         if !reload.checkpoint.is_empty() && self.reload_reported.lock().insert(reload.checkpoint.clone()) {
             self.app.bus.publish_session_ephemeral(
                 &sel.session.id,
@@ -1188,7 +1200,8 @@ impl Engine {
         let bus = &self.app.bus;
         let locks = &self.app.sessions.locks;
         // One router per turn: a chain entry is tried at most once, and a mid-turn switch keeps the
-        // whole turn on the fallback model. Disabled by default (`cli.json` `router`).
+        // whole turn on the fallback model. The router is on by default (`cli.json` `router`);
+        // the per-credential account scheduler is the separate, off-by-default switch.
         let router_config = router::Config::load(&self.app.global);
         let policy_error = router_config.policy_error.clone();
         let mut router = Router::new(router_config);
@@ -1488,6 +1501,9 @@ impl Engine {
         // the integration's active row (which is an interactive default, not a session assignment).
         let binding = self.models.account_binding(session_id, &integration);
         router.set_account(binding.as_deref());
+        // HO-36: the quota-driven model switch is tried at most once per admission, and only when
+        // the current model's pool is exhausted.
+        let mut tried_quota_switch = false;
         loop {
             let health = health::Health::load(&self.app.global);
             let now = health::now_ms();
@@ -1500,6 +1516,14 @@ impl Engine {
             // Queue instead of sending with a full/exhausted/default key. Rechecks observe external
             // health changes; cancellation never spends a request.
             if schedule.choose(current_account.as_deref()).is_none() {
+                // HO-36 (experiment, off by default): every key of this model is unusable, so a
+                // same-provider model whose own pool has a usable key may serve instead.
+                if !tried_quota_switch {
+                    tried_quota_switch = true;
+                    if self.try_quota_model_switch(router, &catalog, &accounts, &health, current, now, &schedule, session_id)? {
+                        return Ok(true);
+                    }
+                }
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(DrainError::Interrupted),
@@ -1524,6 +1548,62 @@ impl Engine {
             self.models.bind_account(session_id, &integration, &label)?;
             return Ok(true);
         }
+    }
+
+    /// HO-36 (experiment, off by default, `router.quota_model_switch`): when every credential of
+    /// the current model is unusable, switch to a same-provider model whose own credential pool
+    /// has a usable key. The candidates are the same provider's text models, cheapest first and
+    /// bounded, each with the schedule its own pool would give it.
+    #[allow(clippy::too_many_arguments)]
+    fn try_quota_model_switch(
+        &self,
+        router: &mut Router,
+        catalog: &rally_ai::catalog::Catalog,
+        accounts: &[rally_ai::credentials::Credential],
+        health: &health::Health,
+        current: &ModelRef,
+        now_ms: f64,
+        schedule: &crate::scheduler::Schedule,
+        session_id: &str,
+    ) -> Result<bool, DrainError> {
+        if !crate::router::quota_model_switch_enabled(router.config()) {
+            return Ok(false);
+        }
+        let mut models: Vec<&rally_ai::catalog::ModelInfo> = catalog
+            .models()
+            .iter()
+            .filter(|m| m.provider_id == current.provider_id && m.enabled && m.supports_text())
+            .filter(|m| m.id != current.id)
+            .collect();
+        let price = |m: &rally_ai::catalog::ModelInfo| m.cost.first().map(|c| c.input).unwrap_or(f64::MAX);
+        models.sort_by(|a, b| price(a).total_cmp(&price(b)).then_with(|| a.id.cmp(&b.id)));
+        models.truncate(4);
+        let candidates: Vec<crate::router::QuotaCandidate> = models
+            .into_iter()
+            .filter_map(|m| {
+                let model = ModelRef { provider_id: m.provider_id.clone(), id: m.id.clone(), variant: None };
+                let schedule = self.account_schedule(router, catalog, accounts, health, &model, now_ms)?;
+                Some(crate::router::QuotaCandidate { model, schedule })
+            })
+            .collect();
+        // Owned before the arena: the arena borrows it, and the switch below needs `router` mutably.
+        let current_account = router.current_account().map(str::to_string);
+        let arena = crate::router::Arena {
+            catalog,
+            accounts,
+            health,
+            now_ms,
+            current_account: current_account.as_deref(),
+            schedule: Some(schedule),
+        };
+        let enabled = crate::router::quota_model_switch_enabled(router.config());
+        let Some(candidate) = crate::router::quota_model_switch(current, &arena, &candidates, enabled) else {
+            return Ok(false);
+        };
+        let label = candidate.schedule.choose(None).map(|choice| choice.entry.label.clone());
+        crate::router::log_quota_switch(&self.app.bus, session_id, current, &candidate.model).map_err(DrainError::Failed)?;
+        router.apply_quota_switch(candidate.model.clone(), label);
+        Ok(true)
     }
 
     /// The slot to hold for this step's provider request: the credential that will serve it, when the
@@ -1985,7 +2065,9 @@ impl Engine {
                 let current = router.model().cloned().unwrap_or_else(|| loaded.resolved.model_ref());
                 if self.router_schedule(router, &session_id, &loaded, &current, step > 1, &cancel).await? {
                     let mut sel = self.prepare_context(&session_id).await?;
-                    if let Some(model) = router.model() {
+                    // `model_in_effect`, not `model`: a quota-driven switch applies even when
+                    // the reactive failover router is off (HO-36).
+                    if let Some(model) = router.model_in_effect() {
                         sel.session.model = Some(model.clone());
                     }
                     initial = Some(self.load(sel).await?);
@@ -2378,6 +2460,13 @@ pub fn history_for_runner_with_reload(
     model: &ModelRef,
 ) -> anyhow::Result<(Vec<Message>, crate::history::ReloadReport)> {
     crate::history::load_with_reload(bus.db(), session, crate::history::Boundary::Model(model))
+}
+
+/// The handoff message the reload inserts after a checkpoint: a synthetic note with this id
+/// prefix. Matched by id because the reload lives in `history.rs` and the `handoff.enabled` gate
+/// is in the runner.
+pub fn is_reloaded_handoff(message: &Message) -> bool {
+    matches!(message, Message::Synthetic { id, .. } if id.starts_with("reload:handoff:"))
 }
 
 /// `settleStaleCompactions` + `settleStaleToolCalls`
@@ -3270,5 +3359,20 @@ mod freeform_tests {
         assert_eq!(prompt_cache_key_of("ses_parent"), "ses_parent");
         // Both policies are labelled for the accounting record.
         assert_eq!((CacheKeyPolicy::Parent.label(), CacheKeyPolicy::Own.label()), ("parent", "own"));
+    }
+
+    /// `handoff.enabled` drops the handoff the reload put back, and nothing else.
+    #[test]
+    fn the_handoff_gate_matches_only_the_reloaded_handoff() {
+        let message = |value: serde_json::Value| -> Message { serde_json::from_value(value).unwrap() };
+        let synthetic = |id: &str| {
+            message(serde_json::json!({"type": "synthetic", "id": id, "time": {"created": 0}, "text": "x"}))
+        };
+        assert!(is_reloaded_handoff(&synthetic("reload:handoff:msg_c")));
+        assert!(!is_reloaded_handoff(&synthetic("reload:recent-files")));
+        // The same id on another message type is not the handoff note.
+        assert!(!is_reloaded_handoff(&message(
+            serde_json::json!({"type": "user", "id": "reload:handoff:msg_c", "time": {"created": 0}, "text": "x"})
+        )));
     }
 }

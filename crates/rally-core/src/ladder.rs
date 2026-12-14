@@ -212,6 +212,14 @@ fn base_cost(model: &ModelInfo) -> Option<&Cost0> {
     model.cost.iter().find(|c| c.tier.is_none()).or_else(|| model.cost.first())
 }
 
+/// A model's base-tier price `(input, output)` per million tokens, when the catalog prices it:
+/// what [`decide`] bounds a rung against its parent with.
+pub fn model_price(catalog: &[ModelInfo], model: &str) -> Option<(f64, f64)> {
+    let entry = catalog.iter().find(|m| m.key() == model)?;
+    let cost = base_cost(entry)?;
+    Some((cost.input, cost.output))
+}
+
 /// Where a rung sits relative to its parent. A free parent cannot be ranked by price, so every
 /// rung is labelled as the strongest option it could be.
 fn label(cost: &Cost0, parent: &Cost0) -> Rung {
@@ -500,6 +508,54 @@ impl UtilityResolution {
             "reason": self.reason,
         })
     }
+}
+
+/// `models.utility` from the location's config documents, or the empty profile when none is
+/// declared (which resolves exactly as today: the call site's choice, then the session model).
+pub fn utility_profile(entries: &[rally_config::schema::Entry]) -> UtilityProfile {
+    let utility = rally_config::fold::utility_models(entries);
+    UtilityProfile {
+        compaction: utility.compaction,
+        title: utility.title,
+        warming: utility.warming,
+        vision: utility.vision,
+        summary: utility.summary,
+    }
+}
+
+/// `provider/model[#variant]`, the catalog key form the ladder and the utility resolver use.
+pub fn model_key(model: &rally_schema::types::ModelRef) -> String {
+    match &model.variant {
+        Some(variant) => format!("{}/{}#{variant}", model.provider_id, model.id),
+        None => format!("{}/{}", model.provider_id, model.id),
+    }
+}
+
+/// The inverse of [`model_key`]: the provider is the first segment, while the model id may
+/// itself contain slashes.
+pub fn model_ref(key: &str) -> Option<rally_schema::types::ModelRef> {
+    let (base, variant) = match key.split_once('#') {
+        Some((base, variant)) => (base, Some(variant.to_string())),
+        None => (key, None),
+    };
+    let (provider_id, id) = base.split_once('/')?;
+    (!provider_id.is_empty() && !id.is_empty()).then(|| rally_schema::types::ModelRef {
+        provider_id: provider_id.to_string(),
+        id: id.to_string(),
+        variant,
+    })
+}
+
+/// Record a utility resolution: the tuple HO-37 would persist (`role`, `model`, `source`,
+/// `reason`), logged until a request-accounting field exists for it.
+pub fn log_utility(resolution: &UtilityResolution) {
+    tracing::debug!(
+        role = resolution.role.as_str(),
+        model = %resolution.model,
+        source = resolution.source.as_str(),
+        reason = %resolution.reason,
+        "utility model resolved"
+    );
 }
 
 /// A named utility model that cannot serve its role. The source is kept so the message can say
@@ -881,6 +937,45 @@ mod tests {
         assert_eq!(suggested_rung(10, 60, 10), Rung::Bounded);
         assert_eq!(suggested_rung(70, 0, 0), Rung::Focused);
         assert_eq!(suggested_rung(0, 0, 60), Rung::Focused, "ambiguity needs the strongest option");
+    }
+
+    #[test]
+    fn model_keys_round_trip_and_the_utility_profile_is_empty_by_default() {
+        let model = rally_schema::types::ModelRef {
+            provider_id: "openai".into(),
+            id: "vendor/gpt".into(),
+            variant: Some("high".into()),
+        };
+        assert_eq!(model_key(&model), "openai/vendor/gpt#high");
+        assert_eq!(model_ref(&model_key(&model)), Some(model));
+        assert_eq!(model_ref("no-slash"), None);
+        assert_eq!(model_ref("p/"), None);
+        // `models.utility` is not in rally-config yet: the code default is an empty profile,
+        // which resolves exactly as today.
+        assert!(utility_profile(&[]).is_empty());
+        let catalog = vec![priced("p1", "big", 10.0, 30.0)];
+        assert_eq!(model_price(&catalog, "p1/big"), Some((10.0, 30.0)));
+        assert_eq!(model_price(&catalog, "p1/missing"), None);
+    }
+
+    #[test]
+    fn the_utility_profile_reads_models_utility_per_role() {
+        use rally_config::decode::Decode;
+        let entry = |value: serde_json::Value| {
+            let info = rally_config::schema::Info::decode(&value).expect("config");
+            rally_config::schema::Entry::document(None, info)
+        };
+        let global =
+            entry(serde_json::json!({"models": {"utility": {"title": "p/tiny", "compaction": "p/mid#low"}}}));
+        let profile = utility_profile(&[global.clone()]);
+        assert_eq!(profile.title.as_deref(), Some("p/tiny"));
+        assert_eq!(profile.compaction.as_deref(), Some("p/mid#low"));
+        assert_eq!(profile.vision, None);
+        // Folded per role: a project override of one role keeps the others.
+        let project = entry(serde_json::json!({"models": {"utility": {"title": "p/small"}}}));
+        let profile = utility_profile(&[global, project]);
+        assert_eq!(profile.title.as_deref(), Some("p/small"));
+        assert_eq!(profile.compaction.as_deref(), Some("p/mid#low"), "the global pin survives");
     }
 
     fn score(model: &str, requests: u64, success_rate: f64, tokens_per_success: Option<f64>) -> OutcomeScore {

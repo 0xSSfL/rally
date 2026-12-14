@@ -8,10 +8,13 @@
 
 ## Verification
 
-- Full workspace suite: **4,475 passed, 0 real failures**. One TUI perf-budget test (`perf_frame_cost_independent_of_transcript_length`) failed only inside the parallel run and passes in isolation (6.4 s) under load 8; the phase records already list it as load-sensitive.
+- Full workspace suite on the final tree: **4,510 passed, 1 failed** - `rally --test e2e :: run_stopped_by_a_signal_cancels_and_exits_at_once`, a documented load-sensitive timing test that passes alone (18.97 s under load 6.4).
+- Earlier runs in the program had the same family of load flakes (`upgrade` ETXTBSY, `local_providers` LM Studio, TUI perf budget), each proven by isolated passes; one earlier run compiled a mid-edit tree and is discarded.
+- TUI verified in a real tmux PTY with an isolated HOME: the usage dashboard renders with absent cache values shown as `—`, never zero.
 - Baseline A: 6/6 trials PASS, exact reconciliation, 330,178 tokens, $0.00 (`deepseek-v4.1-flash-free`; `debug-01` 60,316 / 60,791 / 60,020; `long-context-01` 44,488 / 44,486 / 60,077).
+- Baseline B: 5/6 valid trials (one free-tier 429), long-context 47,213 mean vs 49,684, debug-01 64,009 (2 runs) vs 60,376. Not significant; run on an earlier binary.
 - Frozen baseline binary: `/var/tmp/rally-baseline/rally-baseline`, sha256 `8fbd16e4…69ffc0`.
-- No live improvement is claimed for any single HO task: the suite is deterministic, and the one live campaign was Baseline A.
+- No live improvement is claimed for any single HO task: the suite is deterministic, and the live campaigns are A and B only.
 
 ## Tasks
 
@@ -26,7 +29,9 @@
 | 6 Skills | HO-26, HO-27 | Implemented, tested (human-approval gate) |
 | 7 Orchestration | HO-29, HO-30, HO-31, HO-32, HO-33, HO-34, HO-35, HO-36 | Implemented, tested (experiments behind off flags) |
 | 4 Memory / Obsidian | HO-21, HO-22, HO-23, HO-24, HO-41, HO-42, HO-43 | Implemented, tested (read-only bridge, proposals only) |
-| 4D feasibility | HO-44 | In progress (adapter conformance study) |
+| 4D feasibility | HO-44 | Implemented: conformance probe recorded in `docs/phases/106-obsidian-adapter-feasibility.md` |
+
+Final package: [release-candidate.md](release-candidate.md). Note: `main` moved to `b46d3c43` during the program; this branch is based on `cd02d1e` and needs a merge before a PR.
 
 ## Blocked or gated
 

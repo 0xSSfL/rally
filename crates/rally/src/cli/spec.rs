@@ -740,6 +740,20 @@ pub fn root() -> Cmd {
                 ],
             ),
         ),
+        // Appended after `usage` so the recorded transcripts' arrow counts do not shift.
+        group(
+            "skills",
+            "Manage skills and staged skill proposals",
+            vec![
+                cmd("pending", "List staged skill proposals awaiting a human decision", vec![]),
+                cmd(
+                    "approve",
+                    "Approve a staged skill proposal and install it",
+                    vec![arg("id", "id", "Skill id", ArgMode::Required)],
+                ),
+                cmd("reject", "Reject and discard a staged skill proposal", vec![arg("id", "id", "Skill id", ArgMode::Required)]),
+            ],
+        ),
     ];
     root
 }

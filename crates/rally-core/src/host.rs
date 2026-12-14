@@ -2004,6 +2004,20 @@ impl ToolHost for CoreHost {
         let override_rungs = rally_config::fold::subagent_ladders(&entries).and_then(|ladders| ladders.get(model));
         // No reliable per-session reasoning-effort accessor exists yet: pass `None` rather than guess one.
         let ladder = crate::ladder::ladder(catalog.models(), model, None, allowlist, override_rungs.map(Vec::as_slice));
+        // HO-33: the advisory selection over that ladder. Off by default (measured selection and
+        // the default rung are both off), so nothing is recommended unless the experiment is
+        // turned on; the allowlist above stays a hard bound inside `decide`.
+        let policy = crate::ladder::SelectionPolicy {
+            default_rung: rally_config::fold::subagent_default_rung(&entries),
+            allow_paid: true,
+            ..Default::default()
+        };
+        let parent_price = crate::ladder::model_price(catalog.models(), model).unwrap_or((0.0, 0.0));
+        // Phase one records no outcomes yet, so the measured policy has nothing to read.
+        let selection = crate::ladder::decide(&ladder, parent_price, allowlist, &[], policy);
+        if let Some(rung) = &selection.chosen {
+            lines.push(format!("recommended rung: {} ({})", rung.model, selection.reason));
+        }
         lines.extend(ladder_lines(&ladder.rungs));
         Ok(lines)
     }

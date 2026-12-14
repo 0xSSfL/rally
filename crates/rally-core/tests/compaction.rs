@@ -50,6 +50,13 @@ fn model_ref() -> ModelRef {
     ModelRef { id: "m1".into(), provider_id: "mock".into(), variant: None }
 }
 
+/// One decoded config document, for reading a folded setting directly.
+fn config_entry(value: serde_json::Value) -> rally_config::schema::Entry {
+    use rally_config::decode::Decode;
+    let info = rally_config::schema::Info::decode(&value).expect("a valid config document");
+    rally_config::schema::Entry::document(None, info)
+}
+
 /// An assistant message with one completed tool call and its result.
 fn tool_assistant(id: &str, call: &str, name: &str, output: &str) -> Message {
     msg(json!({
@@ -436,6 +443,37 @@ fn the_structured_prompt_keeps_the_schema_and_the_nudge_recognizes_it() {
     assert!(!checkpoint_has_heading("## Objective\n- the legacy heading is not the schema"));
     assert!(!checkpoint_has_heading("Sure, here is what happened."));
     assert!(filled("## Objective\n- the legacy validator still accepts the old template"));
+}
+
+#[test]
+fn compaction_settings_read_the_config_keys() {
+    // Defaults are today's behaviour: structured checkpoints, the reload contract and pruning on,
+    // the guarded precompute policy.
+    let defaults = Settings::from_entries(&[]);
+    assert!(defaults.checkpoint_schema && defaults.reload_contract && defaults.prune_tool_results);
+    assert_eq!(defaults.precompute, PrecomputeMode::Guarded);
+    // Every key is read, and the other settings keep their values.
+    let entries = [config_entry(json!({
+        "compaction": {
+            "checkpoint_schema": false,
+            "reload_contract": false,
+            "prune_tool_results": false,
+            "precompute": "legacy"
+        }
+    }))];
+    let settings = Settings::from_entries(&entries);
+    assert!(!settings.checkpoint_schema, "checkpoint_schema");
+    assert!(!settings.reload_contract, "reload_contract");
+    assert!(!settings.prune_tool_results, "prune_tool_results");
+    assert_eq!(settings.precompute, PrecomputeMode::Legacy);
+    assert_eq!(
+        (settings.auto, settings.background, settings.keep),
+        (defaults.auto, defaults.background, defaults.keep),
+        "no other setting moves"
+    );
+    // The guarded policy is explicit too.
+    let guarded = Settings::from_entries(&[config_entry(json!({"compaction": {"precompute": "guarded"}}))]);
+    assert_eq!(guarded.precompute, PrecomputeMode::Guarded);
 }
 
 #[test]

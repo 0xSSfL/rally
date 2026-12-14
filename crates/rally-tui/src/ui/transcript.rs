@@ -1518,6 +1518,25 @@ fn rule_line(ctx: &RCtx, center: Vec<Seg>, color: Rgba) -> SLine {
     SLine::new(segs)
 }
 
+/// The degraded marker of a checkpoint message with its reasons, or `None` when the
+/// checkpoint is complete. The reasons are rally's own metadata, shown verbatim.
+fn checkpoint_degraded(m: &Message) -> Option<String> {
+    let meta = m.metadata.as_ref()?;
+    if !meta.get("degraded").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let reasons = meta
+        .get("degradedReasons")
+        .and_then(Value::as_array)
+        .map(|r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "))
+        .unwrap_or_default();
+    Some(if reasons.is_empty() {
+        "⚠ checkpoint degraded: some earlier detail may be missing".into()
+    } else {
+        format!("⚠ checkpoint degraded: {reasons}")
+    })
+}
+
 fn render_message(ctx: &RCtx, id: &str, light: bool) -> Vec<SLine> {
     let Some(m) = ctx.message(id) else { return vec![] };
     let th = ctx.t();
@@ -1637,6 +1656,7 @@ fn render_message(ctx: &RCtx, id: &str, light: bool) -> Vec<SLine> {
             let status = m.status.as_deref().unwrap_or("running");
             let cancelled = status == "failed" && m.error.as_ref().is_some_and(|e| e.kind == "aborted");
             let color = if status == "failed" && !cancelled { th.text.feedback.error.base } else { th.text.muted };
+            let degraded = checkpoint_degraded(m);
             let mut center = Vec::new();
             if status == "running" {
                 center.push(s(format!("{} ", ctx.spinner()), color));
@@ -1644,6 +1664,9 @@ fn render_message(ctx: &RCtx, id: &str, light: bool) -> Vec<SLine> {
                 center.push(s("✗ ", color));
             }
             center.push(s(if status == "completed" && m.native.as_ref().is_some_and(|n| n.get("messages").is_some_and(|w| !w.is_null())) { "Provider compaction" } else { "Compaction" }, color));
+            if degraded.is_some() {
+                center.push(s(" · degraded", th.text.feedback.warning.base));
+            }
             if cancelled {
                 center.push(s(" · cancelled", color));
             }
@@ -1662,6 +1685,14 @@ fn render_message(ctx: &RCtx, id: &str, light: bool) -> Vec<SLine> {
             if !content.is_empty() {
                 out.push(SLine::blank());
                 out.extend(md_lines(ctx, content, w.saturating_sub(3), false).into_iter().map(|l| l.prefixed(&[pad(3)])));
+            }
+            if let Some(note) = degraded {
+                out.push(SLine::blank());
+                out.extend(
+                    wrap(&[s(note, th.text.feedback.warning.base)], w.saturating_sub(3), Wrap::Word)
+                        .into_iter()
+                        .map(|l| SLine::new(l).prefixed(&[pad(3)])),
+                );
             }
             out
         }
@@ -2193,6 +2224,66 @@ mod tests {
     fn failed_compaction(reason: &str, kind: &str, message: &str) -> serde_json::Value {
         serde_json::json!({ "type": "compaction", "id": "compaction", "status": "failed", "reason": reason,
             "error": { "type": kind, "message": message }, "time": { "created": 2 } })
+    }
+
+    /// Render one message into plain lines.
+    fn rendered(msg: serde_json::Value) -> Vec<String> {
+        let messages: Vec<Message> = serde_json::from_value(serde_json::json!([msg])).unwrap();
+        let theme = Theme::default();
+        let syntax = SyntaxStyle::from_theme(&theme);
+        let config = Config::from_value(serde_json::json!({}));
+        let (models, agent_colors, expanded, pending, shells, output, running) = (vec![], HashMap::new(), HashMap::new(), HashMap::new(), HashSet::new(), HashMap::new(), HashSet::new());
+        let ctx = RCtx {
+            theme: &theme,
+            syntax: &syntax,
+            thinking_syntax: &syntax,
+            config: &config,
+            width: 120,
+            term_width: 120,
+            models: &models,
+            messages: &messages,
+            session_agent: None,
+            agent_colors: &agent_colors,
+            default_agent_color: Rgba::default(),
+            expanded: &expanded,
+            permission_tool: None,
+            pending_inputs: &pending,
+            now: 0,
+            animations: false,
+            redo_key: String::new(),
+            running_shells: &shells,
+            shell_output: &output,
+            running_sessions: &running,
+            home: None,
+            index: None,
+            legacy: Some(false),
+            providers: &[],
+            usage: None,
+            models_key: "models".into(),
+            links: None,
+        };
+        render_message(&ctx, "msg_c", false).iter().map(|l| l.text()).collect()
+    }
+
+    /// HO-14/HO-16: a degraded checkpoint is marked on the transcript row, with its reasons.
+    #[test]
+    fn a_degraded_checkpoint_is_marked_with_its_reasons() {
+        let lines = rendered(serde_json::json!({
+            "id": "msg_c", "type": "compaction", "status": "completed", "reason": "auto",
+            "summary": "Earlier work.",
+            "metadata": {"degraded": true, "degradedReasons": ["missing headings: Done", "3 older user messages omitted from the verbatim section"]},
+            "time": {"created": 1}
+        }));
+        let text = lines.join("\n");
+        assert!(text.contains("degraded"), "{text}");
+        assert!(text.contains("missing headings: Done"), "{text}");
+        assert!(text.contains("3 older user messages omitted"), "{text}");
+        // A complete checkpoint shows no marker.
+        let lines = rendered(serde_json::json!({
+            "id": "msg_c", "type": "compaction", "status": "completed", "reason": "auto",
+            "summary": "Earlier work.", "time": {"created": 1}
+        }));
+        assert!(!lines.join("\n").contains("degraded"), "{:?}", lines);
     }
 
     #[test]
