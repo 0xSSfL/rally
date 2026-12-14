@@ -181,6 +181,9 @@ pub struct TranscriptCache {
     /// Every row is rendered and the line starts and marks are valid.
     complete: bool,
     sid: String,
+    /// The machine `sid` lives on: an id alone is not a session, so the cache is valid only for
+    /// the host it was synced on (`plan/control-plane/multi-env-tabs.md`, M7).
+    host: crate::api::HostKey,
     width: usize,
     /// Labels of every session ID a rendered row mentions, as of the last sync (`used` in
     /// `ui/session-link.ts`): a change re-renders only the rows that mention that ID (#63247).
@@ -410,7 +413,7 @@ impl App {
     /// Finish rendering the current session's transcript (line count and marks become valid).
     pub fn transcript_complete(&mut self) {
         if let Some(sid) = self.session_id().map(str::to_string)
-            && self.tcache.sid == sid
+            && self.tcache.is_for(&self.host.key(), &sid)
         {
             if !self.tcache.complete {
                 let w = self.tcache.width;
@@ -422,7 +425,7 @@ impl App {
 
     /// The current session's transcript still has rows to render (keep drawing frames).
     pub fn transcript_pending(&self) -> bool {
-        !self.tcache.complete && !self.tcache.sid.is_empty() && self.session_id() == Some(self.tcache.sid.as_str())
+        !self.tcache.complete && !self.tcache.sid.is_empty() && self.session_id().is_some_and(|sid| self.tcache.is_for(&self.host.key(), sid))
     }
 
     /// Marks of the last synced transcript: (line, message id, user).
@@ -459,7 +462,7 @@ impl App {
     /// `None` when the transcript is (or became) complete, where the top-based marks apply.
     pub(super) fn find_mark_from_bottom<T>(&mut self, mut pick: impl FnMut(&[(usize, String, bool)]) -> Option<T>) -> Option<T> {
         let sid = self.session_id()?.to_string();
-        if self.tcache.sid != sid {
+        if !self.tcache.is_for(&self.host.key(), &sid) {
             return None;
         }
         let width = self.tcache.width;
@@ -484,6 +487,12 @@ impl TranscriptCache {
     #[cfg(test)]
     pub(crate) fn from_lines(lines: Vec<SLine>) -> TranscriptCache {
         TranscriptCache { extra: lines, complete: true, sid: "test".into(), ..Default::default() }
+    }
+
+    /// Is this cache the transcript of `sid` **on `host`**? The reuse check every caller compares
+    /// against: the same id on another machine is a different session.
+    pub fn is_for(&self, host: &crate::api::HostKey, sid: &str) -> bool {
+        self.host == *host && self.sid == sid
     }
 
     /// Number of transcript lines (valid when [`TranscriptCache::is_complete`]).
@@ -584,10 +593,11 @@ impl TranscriptCache {
     pub(super) fn sync(&mut self, app: &App, sid: &str, width: usize, need: Option<usize>) {
         self.stats.syncs += 1;
         let now = app.now();
+        let host = app.host.key();
         let style = app.transcript_style(sid, width);
-        if self.style != Some(style) {
+        if self.style != Some(style) || !self.is_for(&host, sid) {
             let (stats, budget) = (self.stats, self.budget);
-            *self = TranscriptCache { style: Some(style), stats, budget, sid: sid.to_string(), width, ..Default::default() };
+            *self = TranscriptCache { style: Some(style), stats, budget, sid: sid.to_string(), host, width, ..Default::default() };
         }
         // Session links whose label changed since the last sync.
         let mut relabeled: HashSet<String> = HashSet::new();

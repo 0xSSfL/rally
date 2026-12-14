@@ -633,10 +633,11 @@ impl Factory {
 }
 
 impl App {
-    /// Open the floor from any route; `esc` returns to the route it was opened from.
+    /// Open the floor from any route; `esc` returns to the route it was opened from **on the
+    /// machine it was opened on**.
     pub fn open_factory(&mut self) {
         if !matches!(self.route, crate::Route::Factory) {
-            self.previous_route = Some(self.route.clone());
+            self.previous_route.insert(self.host.key(), self.route.clone());
         }
         self.factory = Factory { loading: true, ..Default::default() };
         self.navigate(crate::Route::Factory);
@@ -644,7 +645,9 @@ impl App {
     }
 
     pub fn close_factory(&mut self) {
-        let back = self.previous_route.take().unwrap_or(crate::Route::Home);
+        // Only this machine's entry: a floor opened on A and closed on B returns to B's own
+        // route (Home if it has none), never to A's.
+        let back = self.previous_route.remove(&self.host.key()).unwrap_or(crate::Route::Home);
         self.navigate(back);
     }
 

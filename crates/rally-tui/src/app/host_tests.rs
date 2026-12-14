@@ -628,6 +628,150 @@ fn the_tab_cycle_crosses_machines_and_follows_the_tab() {
     assert_eq!(a.route, Route::Session(Host::local(fleet::LOCAL_MACHINE), "ses_a1".into()), "the cycle wraps over the whole list");
 }
 
+// ---- view state that belongs to one machine -------------------------------------------------
+
+/// A panel (and the diff it shows) belongs to the machine its session lives on: focusing another
+/// machine closes it, focusing back does not reopen it, and re-pointing the same machine's
+/// endpoint is not a focus change.
+#[test]
+fn a_panel_does_not_follow_focus_to_another_machine() {
+    let mut a = app();
+    a.store.remember(session_on("ses_work", "/work/proj", "work chat"));
+    a.route = a.session_route("ses_work");
+    a.open_diff();
+    assert!(a.panel.is_some(), "the diff panel is open");
+    assert!(a.diff.is_some());
+
+    let b = scraping();
+    reachable(&mut a, &b);
+    a.focus_host(&b, None, Some("/srv/scrape"));
+    assert!(a.panel.is_none(), "the panel was A's session's, not B's");
+    assert!(a.diff.is_none(), "and its diff went with it");
+    assert_eq!(a.panel_requested, super::panel::Presentation::Panel, "presentation is back to its default");
+
+    a.focus_host(&Host::local(fleet::LOCAL_MACHINE), None, None);
+    assert!(a.panel.is_none(), "focusing back does not reopen a closed panel");
+    assert!(a.diff.is_none());
+
+    // Re-pointing the same machine's endpoint is not a focus change: an open panel stays open.
+    a.open_diff();
+    assert!(a.panel.is_some());
+    let here = a.host.clone();
+    let endpoint = crate::api::Endpoint { url: "http://127.0.0.1:2".into(), password: None };
+    a.focus_host(&here, Some(&endpoint), None);
+    assert!(a.panel.is_some(), "the same host key with a new endpoint keeps the panel");
+    assert!(a.diff.is_some());
+}
+
+/// The factory floor remembers where it was opened per machine: closing it on B returns to B's
+/// own route and leaves A's entry alone.
+#[test]
+fn closing_the_factory_returns_on_the_machine_it_closes_on() {
+    let mut a = app();
+    let b = scraping();
+    reachable(&mut a, &b);
+    let work = Host::local(fleet::LOCAL_MACHINE);
+    a.store.remember(session_on("ses_work", "/work/proj", "work chat"));
+    a.route = a.session_route("ses_work");
+    let opened = a.session_route("ses_work");
+    a.open_factory();
+    assert_eq!(a.previous_route.get(&work.key()), Some(&opened), "A recorded where the floor was opened from");
+
+    a.focus_host(&b, None, Some("/srv/scrape"));
+    a.close_factory();
+    assert_eq!(a.route, Route::Home, "B had nothing open before the floor, so it lands on Home");
+    assert_eq!(a.previous_route.get(&work.key()), Some(&opened), "A's entry was left alone");
+
+    // Back on A, from its own chat: open and close returns to it.
+    a.focus_host(&work, None, None);
+    a.navigate(opened.clone());
+    a.open_factory();
+    a.close_factory();
+    assert_eq!(a.route, opened, "A's own remembered route");
+}
+
+/// A focused terminal shares `right_focus` with the panel: a focus change with no panel open must
+/// not steal it, while closing a real panel still releases it.
+#[test]
+fn focusing_another_machine_keeps_a_terminals_focus_when_no_panel_is_open() {
+    let mut a = app();
+    let b = scraping();
+    reachable(&mut a, &b);
+    a.right_focus = true;
+    a.focus_host(&b, None, Some("/srv/scrape"));
+    assert!(a.right_focus, "the terminal keeps the keyboard across a focus change when no panel is open");
+
+    // With a panel open the same move closes it and gives the focus back.
+    a.store.remember(session_on("ses_scr", "/srv/scrape", "scraping chat"));
+    a.route = Route::Session(b.clone(), "ses_scr".into());
+    a.open_diff();
+    assert!(a.panel.is_some());
+    a.right_focus = true;
+    a.focus_host(&Host::local(fleet::LOCAL_MACHINE), None, None);
+    assert!(a.panel.is_none(), "the panel belonged to the other machine's session");
+    assert!(!a.right_focus, "closing the panel releases the focus it held");
+}
+
+/// Program status covers every machine's tabs: a peer's busy session and pending permission are
+/// reported with the peer's titles while this machine stays focused, and a host with no store
+/// contributes nothing rather than being read from the focused store.
+#[test]
+fn program_status_covers_every_machines_tabs() {
+    use super::program_status::Pending;
+    let mut a = app();
+    a.config = crate::config::Config::from_value(serde_json::json!({ "tabs": { "mode": "on" }, "animations": false }));
+    a.store.remember(session_on("ses_local", "/work/proj", "Local chat"));
+    if let Some(s) = a.store.sessions.get_mut("ses_local") {
+        s.time = crate::api::types::SessionTime { updated: 5, idle: Some(4), busy: Some(5), ..Default::default() };
+    }
+    a.set_tabs(&["ses_local"]);
+
+    let b = scraping();
+    reachable(&mut a, &b);
+    let mut peer = crate::store::Store::new("/srv/scrape");
+    peer.remember(session_on("ses_peer_busy", "/srv/scrape", "Peer busy"));
+    if let Some(s) = peer.sessions.get_mut("ses_peer_busy") {
+        s.time = crate::api::types::SessionTime { updated: 9, idle: Some(8), busy: Some(9), ..Default::default() };
+    }
+    peer.remember(session_on("ses_peer_perm", "/srv/scrape", "Peer permission"));
+    peer.permissions.insert("ses_peer_perm".into(), vec![crate::api::types::PermissionRequest::default()]);
+    a.stores.insert(b.key(), peer);
+    a.tabs.push(Tab::new(b.clone(), "ses_peer_busy"));
+    a.tabs.push(Tab::new(b.clone(), "ses_peer_perm"));
+    // A machine with no store yet, carrying an id that *does* exist here: it must be skipped,
+    // never resolved against the focused store.
+    a.tabs.push(Tab::new(Host::new(Some("dev_ghost".into()), "ghost"), "ses_local"));
+
+    let pending = a.program_status_sessions();
+    assert!(
+        pending.iter().any(|p| matches!(p, Pending::Working { id, title } if id == "ses_peer_busy" && title.as_deref() == Some("Peer busy"))),
+        "the peer's busy tab is reported with its own title: {pending:?}"
+    );
+    assert!(
+        pending.iter().any(|p| matches!(p, Pending::Blocked { id, title, kind, .. } if id == "ses_peer_perm" && title.as_deref() == Some("Peer permission") && kind == "permission")),
+        "the peer's pending permission is reported: {pending:?}"
+    );
+    assert!(
+        pending.iter().any(|p| matches!(p, Pending::Working { id, title } if id == "ses_local" && title.as_deref() == Some("Local chat"))),
+        "this machine's own entry is unchanged: {pending:?}"
+    );
+    let locals = pending.iter().filter(|p| matches!(p, Pending::Working { id, .. } | Pending::Blocked { id, .. } if id == "ses_local")).count();
+    assert_eq!(locals, 1, "the storeless host added no entry: {pending:?}");
+}
+
+/// Animation state is per tab, and a tab is a session on a machine: the same id elsewhere is not
+/// marked "title generating".
+#[test]
+fn tab_animation_state_is_keyed_by_machine() {
+    let mut a = app();
+    let b = scraping();
+    a.generate_title("ses_same");
+    let here = a.fx_key(&a.host.clone(), "ses_same");
+    let there = a.fx_key(&b, "ses_same");
+    assert!(a.title_generating.contains(&here), "this machine's tab is marked");
+    assert!(!a.title_generating.contains(&there), "the same id on another machine is a different tab");
+}
+
 // ---- M6: the chat you are in keeps its row ------------------------------------------------
 
 /// A peer `RemoteSession` that is **read**: idle == viewed, so it is not busy and not unread.

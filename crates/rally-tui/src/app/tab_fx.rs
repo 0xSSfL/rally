@@ -246,13 +246,14 @@ impl TitleShimmer {
 impl App {
     /// The title shimmer of a tab (`rail` or strip), after its title was drawn.
     #[allow(clippy::too_many_arguments)]
-    pub fn tab_title_shimmer(&mut self, buf: &mut Buffer, rail: bool, id: &str, x: u16, y: u16, width: usize, backdrop: Rgba, delta: f64) {
+    pub fn tab_title_shimmer(&mut self, buf: &mut Buffer, rail: bool, host: &crate::api::Host, id: &str, x: u16, y: u16, width: usize, backdrop: Rgba, delta: f64) {
         let title = self.store.session(id).and_then(|s| s.title.clone()).unwrap_or_default();
-        let pending = self.title_generating.contains(id);
+        let key = self.fx_key(host, id);
+        let pending = self.title_generating.contains(&key);
         let enabled = self.config.animations();
         let map = if rail { &mut self.rail_shimmer } else { &mut self.strip_shimmer };
-        let fresh = !map.contains_key(id);
-        let s = map.entry(id.to_string()).or_insert_with(TitleShimmer::new);
+        let fresh = !map.contains_key(&key);
+        let s = map.entry(key).or_insert_with(TitleShimmer::new);
         s.set(&title, pending, enabled);
         s.render(buf, x, y, width, backdrop, if fresh { 0.0 } else { delta });
     }
@@ -285,7 +286,7 @@ impl App {
     }
 
     /// The status `session-tabs.tsx` computes for a tab (`statuses()`), `active` being the routed tab.
-    pub fn fx_status(&self, id: &str, active: Option<&str>) -> FxStatus {
+    pub fn fx_status(&self, host: &crate::api::Host, id: &str, active: Option<&str>) -> FxStatus {
         let st = self.tab_status(id);
         let attention = st.attention.is_some();
         // `isUnread` reads the root session only, also for the routed one.
@@ -300,7 +301,7 @@ impl App {
             attention,
             unread,
             busy: st.busy,
-            prompt_pulse: self.prompt_pulses.get(id).copied().unwrap_or(0),
+            prompt_pulse: self.prompt_pulses.get(&self.fx_key(host, id)).copied().unwrap_or(0),
             complete: unread == Some("activity") && !st.busy,
             runs: st.busy && !attention,
             glows: attention || (Some(id) != active && !st.busy && unread.is_some()),
@@ -361,18 +362,19 @@ impl App {
     /// One rail tab: update its motion, paint its pulses, and return its colors. `y` is the title row; the separator
     /// above is drawn when `above` is inside the rail, the one below only for the last tab.
     #[allow(clippy::too_many_arguments)]
-    pub fn rail_tab_fx(&mut self, buf: &mut Buffer, t: &Theme, x: u16, y: u16, width: u16, id: &str, prev: Option<&str>, last: bool, selected: bool, tab_bg: Rgba, delta: f64, clip: (u16, u16)) -> RailLook {
+    pub fn rail_tab_fx(&mut self, buf: &mut Buffer, t: &Theme, x: u16, y: u16, width: u16, host: &crate::api::Host, id: &str, prev: Option<&super::Tab>, last: bool, selected: bool, tab_bg: Rgba, delta: f64, clip: (u16, u16)) -> RailLook {
         let animations = self.config.animations();
         let active = self.session_id().map(|s| self.store.root(s));
-        let st = self.fx_status(id, active.as_deref());
-        let pst = prev.map(|p| self.fx_status(p, active.as_deref())).unwrap_or_default();
-        let prev_selected = prev.is_some() && prev == active.as_deref();
+        let st = self.fx_status(host, id, active.as_deref());
+        let pst = prev.map(|p| self.fx_status(&p.host, &p.id, active.as_deref())).unwrap_or_default();
+        let prev_selected = prev.is_some_and(|p| p.host.key() == self.host.key() && active.as_deref() == Some(p.id.as_str()));
         let now = self.fx_now();
-        let fresh = !self.rail_fx.contains_key(id);
+        let key = self.fx_key(host, id);
+        let fresh = !self.rail_fx.contains_key(&key);
         // OpenTUI's solid renderer constructs an element with its id only and then applies each prop through its
         // setter, so a tab mounting while it runs starts its sweep with the edge flash, and a glowing one ignites.
         // `createNumberIgnition` starts from the mount state; the title and number glows ease in from 0.
-        let fx = self.rail_fx.entry(id.to_string()).or_insert_with(|| RailFx {
+        let fx = self.rail_fx.entry(key).or_insert_with(|| RailFx {
             above: TabPulse::new(Some(Edge::Above), true, Voice::default(), Voice::default()),
             below: TabPulse::new(Some(Edge::Below), true, Voice::default(), Voice::default()),
             title: TabPulse::new(None, true, Voice::default(), Voice::default()),
@@ -463,13 +465,14 @@ impl App {
 
     /// One strip tab: update its motion, paint its pulse under the tab, and return the number color.
     #[allow(clippy::too_many_arguments)]
-    pub fn strip_tab_fx(&mut self, buf: &mut Buffer, t: &Theme, x: u16, y: u16, width: u16, id: &str, selected: bool, background: Rgba, delta: f64) -> StripLook {
+    pub fn strip_tab_fx(&mut self, buf: &mut Buffer, t: &Theme, x: u16, y: u16, width: u16, host: &crate::api::Host, id: &str, selected: bool, background: Rgba, delta: f64) -> StripLook {
         let animations = self.config.animations();
         let active = self.session_id().map(|s| self.store.root(s));
-        let st = self.fx_status(id, active.as_deref());
+        let st = self.fx_status(host, id, active.as_deref());
         let now = self.fx_now();
-        let fresh = !self.strip_fx.contains_key(id);
-        let fx = self.strip_fx.entry(id.to_string()).or_insert_with(|| StripFx {
+        let key = self.fx_key(host, id);
+        let fresh = !self.strip_fx.contains_key(&key);
+        let fx = self.strip_fx.entry(key).or_insert_with(|| StripFx {
             pulse: TabPulse::new(None, true, Voice::default(), Voice::default()),
             glow_level: Tween::new(glow_target(selected && st.attention), 0.2),
             ignition: Tween::new(0.0, 0.7),
@@ -503,14 +506,14 @@ impl App {
     }
 
     /// The strip's glow color for title characters (`glowColor()`), when the tab glows.
-    pub fn strip_glow_color(&self, t: &Theme, id: &str, selected: bool, background: Rgba) -> Option<Rgba> {
+    pub fn strip_glow_color(&self, t: &Theme, host: &crate::api::Host, id: &str, selected: bool, background: Rgba) -> Option<Rgba> {
         let active = self.session_id().map(|s| self.store.root(s));
-        let st = self.fx_status(id, active.as_deref());
+        let st = self.fx_status(host, id, active.as_deref());
         let glows = st.attention || (!selected && !st.busy && st.unread.is_some());
         if !glows {
             return None;
         }
-        let level = self.strip_fx.get(id).map(|f| f.glow_level.value(self.fx_now())).unwrap_or(1.0);
+        let level = self.strip_fx.get(&self.fx_key(host, id)).map(|f| f.glow_level.value(self.fx_now())).unwrap_or(1.0);
         Some(tint(background, feedback_color(&st, t).unwrap_or(t.accent(200)), level))
     }
 }

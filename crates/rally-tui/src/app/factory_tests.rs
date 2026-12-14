@@ -591,7 +591,7 @@ fn leader_shift_f_opens_and_escape_returns_to_the_prior_route() {
     a.on_key(leader);
     a.on_key(Stroke { name: "f".into(), shift: true, ..Default::default() });
     assert_eq!(a.route, Route::Factory);
-    assert!(matches!(a.previous_route, Some(Route::Session(_, ref id)) if id == "root"));
+    assert!(matches!(a.previous_route.get(&a.host.key()), Some(Route::Session(_, id)) if id == "root"));
     // The request cannot resolve in a headless test; the floor renders its loading state.
     a.factory.loading = false;
     install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![],
@@ -601,7 +601,7 @@ fn leader_shift_f_opens_and_escape_returns_to_the_prior_route() {
     assert!(joined.contains("task-0"), "{joined}");
     a.on_key(Stroke::key("escape"));
     assert_eq!(a.route, a.session_route("root"));
-    assert!(a.previous_route.is_none());
+    assert!(a.previous_route.is_empty());
 }
 
 #[test]

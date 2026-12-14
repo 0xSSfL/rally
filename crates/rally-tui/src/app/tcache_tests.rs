@@ -362,3 +362,27 @@ fn navigation_without_the_full_render_matches_the_complete_one() {
     assert!(!app.tcache.is_complete());
     assert!(app.tcache.stats.rendered < 20, "rendered {} rows", app.tcache.stats.rendered);
 }
+
+/// The cache identity is the machine plus the session: the same id on another host is another
+/// transcript and must not be reused, while staying on one host keeps the cache valid.
+#[test]
+fn the_cache_belongs_to_one_machines_session() {
+    let mut a = perf_app();
+    let sid = long_session(&mut a, 4);
+    a.transcript_sync(&sid, 100);
+    let here = a.host.key();
+    assert!(a.tcache.is_for(&here, &sid), "the cache is for the focused machine's session");
+    // Staying on the same host keeps it.
+    a.transcript_sync(&sid, 100);
+    assert!(a.tcache.is_for(&here, &sid));
+
+    // The same session id on another machine is not this cache.
+    let b = crate::api::Host::new(Some("dev_b".into()), "scraping");
+    a.clients.insert(b.key(), crate::api::Client::new("http://127.0.0.1:1", None, ""));
+    a.stores.insert(b.key(), crate::store::Store::new("/srv/app"));
+    a.focus_host(&b, None, Some("/srv/app"));
+    assert!(!a.tcache.is_for(&a.host.key(), &sid), "another machine's session with the same id is not reused");
+    // A sync there re-identifies the cache to that machine.
+    a.transcript_sync(&sid, 100);
+    assert!(a.tcache.is_for(&a.host.key(), &sid));
+}

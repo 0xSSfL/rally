@@ -6,7 +6,7 @@
 //! the order `state`, `id`, `kind`, `app`, `title`, `msg`; `title` and `msg` are base64. The
 //! terminal is asked once at startup with `ESC ] 7501 ; ? ESC \`.
 
-use super::App;
+use super::{App, Host};
 use base64::Engine;
 use indexmap::IndexMap;
 
@@ -177,25 +177,27 @@ impl ProgramStatus {
 
 impl App {
     /// Pending open tabs plus the viewed session (`createProgramStatus` in `session-tabs.tsx`).
+    ///
+    /// Every machine's tabs are covered: after M7 the tab list is fleet-wide and each host has its
+    /// own store, so a peer's tab is resolved through that peer's store (and titled from it) rather
+    /// than filtered out. A host with no store yet contributes nothing for its tabs.
     pub fn program_status_sessions(&self) -> Vec<Pending> {
-        let viewed = self.session_id().filter(|s| *s != "dummy").map(|s| self.store.root(s));
-        // Only this machine's tabs: a peer's session id is not in this store, so its status would
-        // be computed from nothing (and the program status is this process's own).
-        let key = self.host.key();
-        let mut ids: Vec<String> = if self.config.tabs_enabled() {
-            self.tabs.iter().filter(|t| t.host.key() == key).map(|t| t.id.clone()).collect()
+        let viewed = self.session_id().filter(|s| *s != "dummy").map(|s| (self.host.clone(), self.store.root(s)));
+        let mut addresses: Vec<(Host, String)> = if self.config.tabs_enabled() {
+            self.tabs.iter().map(|t| (t.host.clone(), t.id.clone())).collect()
         } else {
             vec![]
         };
-        if let Some(v) = viewed
-            && !ids.contains(&v)
+        if let Some((host, v)) = viewed
+            && !addresses.iter().any(|(h, id)| h.key() == host.key() && *id == v)
         {
-            ids.push(v);
+            addresses.push((host, v));
         }
-        ids.into_iter()
-            .filter_map(|id| {
-                let st = self.tab_status(&id);
-                let title = self.store.session(&id).map(|s| s.display_title());
+        addresses
+            .into_iter()
+            .filter_map(|(host, id)| {
+                let st = self.tab_status_on(&host, &id)?;
+                let title = self.store_for(&host).and_then(|s| s.session(&id)).map(|s| s.display_title());
                 match st.attention {
                     Some(kind) => {
                         let message = if kind == "permission" { "Permission needs input" } else { "Input needs response" };

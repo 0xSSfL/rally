@@ -361,8 +361,10 @@ fn a_running_tab_pulses_across_the_whole_rail() {
     assert!((0..w).all(|x| buf[(x, y)].symbol() == "▄"));
     assert!(a.animating());
     // A prompt queued into a background tab bumps its pulse counter; the routed one does not.
+    let here = a.host.clone();
     a.on_event(crate::api::HostKey::local(), event("session.inbox.enqueued", json!({ "sessionID": "ses_two", "inboxID": "msg_x", "item": { "type": "user", "payload": { "text": "hi" }, "delivery": "steer" } })));
     a.on_event(crate::api::HostKey::local(), event("session.inbox.enqueued", json!({ "sessionID": sid, "inboxID": "msg_y", "item": { "type": "user", "payload": { "text": "hi" }, "delivery": "steer" } })));
-    assert_eq!(a.prompt_pulses.get("ses_two"), Some(&1));
-    assert_eq!(a.prompt_pulses.get("ses_test"), None);
+    // Pulses are keyed by machine and session: the same id elsewhere is another tab.
+    assert_eq!(a.prompt_pulses.get(&a.fx_key(&here, "ses_two")), Some(&1));
+    assert_eq!(a.prompt_pulses.get(&a.fx_key(&here, &sid)), None);
 }
