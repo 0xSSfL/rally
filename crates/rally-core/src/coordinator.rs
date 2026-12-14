@@ -95,6 +95,15 @@ impl Coordinator {
         self.inner.executions.lock().contains_key(key)
     }
 
+    /// Whether an execution for `key` currently owns its drain and is not settling/stopping.
+    pub fn is_draining(&self, key: &str) -> bool {
+        let Some(execution) = self.inner.executions.lock().get(key).cloned() else {
+            return false;
+        };
+        let execution = execution.lock();
+        execution.owner_alive && !execution.stopping
+    }
+
     /// Why the key's execution is being stopped, once [`Coordinator::interrupt`] stopped it; `None` while it runs, for
     /// teardown, and once it settled (`interruption`, 2.3.0). The step reads it to let tools stop on their own.
     pub fn interruption(&self, key: &str) -> Option<Reason> {

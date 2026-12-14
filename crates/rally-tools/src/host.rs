@@ -726,13 +726,15 @@ pub trait ToolHost: Send + Sync {
         false
     }
 
-    /// Atomically reserve one child slot after counting live descendants plus outstanding
-    /// reservations. For a generation spawn, also validate the active root Lead and reserve member
-    /// capacity. Follow-ups do not call this method.
+    /// Atomically reserve one child slot. When `max_active` is `Some`, the host counts live
+    /// running descendants plus outstanding reservations against that ceiling; `None` means no
+    /// ceiling (the reservation still participates in the spawn lifecycle). For a generation
+    /// spawn, also validate the active root Lead and reserve member capacity. Follow-ups do not
+    /// call this method.
     async fn subagent_spawn_reserve(
         &self,
         _parent_session_id: &str,
-        _max_active: u64,
+        _max_active: Option<u64>,
         _generation_id: Option<&str>,
     ) -> Result<SubagentSpawnReservation, String> {
         Err(unsupported("atomic subagent spawn reservation"))
@@ -779,8 +781,8 @@ pub trait ToolHost: Send + Sync {
 
     /// Whether a **team** spawn is justified for the caller's current task. The guard is about teams,
     /// not delegation: a first child is always allowed, and only a second-or-later child of the same
-    /// task can be refused. `active` is the live size of the caller's tree, counted the way the
-    /// `subagent_max_active` ceiling does.
+    /// task can be refused. `active` is the number of running subagents in the caller's tree,
+    /// excluding the caller itself.
     ///
     /// The default allows everything, so every existing host keeps working; `CoreHost` applies triage.
     async fn subagent_team_allowed(&self, _session_id: &str, _active: u64) -> Result<(), String> {

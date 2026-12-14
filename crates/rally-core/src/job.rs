@@ -480,6 +480,15 @@ impl Jobs {
         cancelled
     }
 
+    /// Whether `session` still holds a running job, foreground or background. This is the job half of
+    /// "the subagent is still working"; `running_background` only sees jobs that carry a recovery.
+    pub fn has_running(&self, session: &str) -> bool {
+        self.jobs
+            .lock()
+            .get(session)
+            .is_some_and(|job| job.info.status == JobStatus::Running)
+    }
+
     /// `runningBackground`: recovery records of the backgrounded jobs still running (not settling a report or
     /// already acknowledged).
     pub fn running_background(&self) -> Vec<JobRecovery> {

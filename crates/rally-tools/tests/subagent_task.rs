@@ -105,7 +105,7 @@ impl ToolHost for TeamHost {
     async fn subagent_spawn_reserve(
         &self,
         _parent_session_id: &str,
-        _max_active: u64,
+        _max_active: Option<u64>,
         generation_id: Option<&str>,
     ) -> Result<SubagentSpawnReservation, String> {
         Ok(SubagentSpawnReservation { id: "team-host-reservation".into(), generation_id: generation_id.map(str::to_string) })
@@ -670,7 +670,7 @@ impl ToolHost for GitHost {
     async fn subagent_spawn_reserve(
         &self,
         _parent_session_id: &str,
-        _max_active: u64,
+        _max_active: Option<u64>,
         generation_id: Option<&str>,
     ) -> Result<SubagentSpawnReservation, String> {
         Ok(SubagentSpawnReservation { id: "git-host-reservation".into(), generation_id: generation_id.map(str::to_string) })
