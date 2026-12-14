@@ -347,8 +347,31 @@ pub struct ReloadReport {
 /// `load`, plus the reload report for the checkpoint at its head (HO-16). The view may carry
 /// re-attached items; rally.db is only read.
 pub fn load_with_reload(db: &Database, session: &str, boundary: Boundary) -> anyhow::Result<(Vec<Message>, ReloadReport)> {
+    load_with_reload_options(db, session, boundary, ReloadOptions::default())
+}
+
+/// What the reload policy may re-attach, from the location's config (HO-16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReloadOptions {
+    /// `handoff.enabled`: re-attach the checkpoint's structured handoff.
+    pub handoff: bool,
+}
+
+impl Default for ReloadOptions {
+    fn default() -> Self {
+        ReloadOptions { handoff: true }
+    }
+}
+
+/// [`load_with_reload`] with the location's reload options.
+pub fn load_with_reload_options(
+    db: &Database,
+    session: &str,
+    boundary: Boundary,
+    options: ReloadOptions,
+) -> anyhow::Result<(Vec<Message>, ReloadReport)> {
     let mut messages = load(db, session, boundary)?;
-    let report = reattach(db, session, &mut messages)?;
+    let report = reattach_with(db, session, &mut messages, options)?;
     Ok((messages, report))
 }
 
@@ -376,6 +399,16 @@ fn shadowed(db: &Database, session: &str, before: i64) -> anyhow::Result<Vec<Mes
 /// invocation of each skill and a note naming the recent files, within their budgets. Reads
 /// rally.db, writes nothing: the checkpoint shadows the rows, it does not remove them.
 pub fn reattach(db: &Database, session: &str, view: &mut Vec<Message>) -> anyhow::Result<ReloadReport> {
+    reattach_with(db, session, view, ReloadOptions::default())
+}
+
+/// [`reattach`] with the location's reload options.
+pub fn reattach_with(
+    db: &Database,
+    session: &str,
+    view: &mut Vec<Message>,
+    options: ReloadOptions,
+) -> anyhow::Result<ReloadReport> {
     let Some(checkpoint) = view.first() else { return Ok(ReloadReport::default()) };
     if !matches!(checkpoint, Message::Compaction(_)) {
         return Ok(ReloadReport::default());
@@ -454,23 +487,28 @@ pub fn reattach(db: &Database, session: &str, view: &mut Vec<Message>) -> anyhow
     }
 
     // HO-17: the checkpoint's structured handoff goes back first, right after the checkpoint.
+    // `handoff.enabled` gates it: off, it is reported as dropped and the view stays as it was.
     let mut at = 1.min(view.len());
-    if let Some(handoff) = Handoff::of(checkpoint) {
-        let text = handoff.render();
-        if !text.is_empty() {
-            report.restored.push(format!("handoff: {} chars", text.chars().count()));
-            view.insert(
-                at,
-                Message::Synthetic {
-                    id: format!("reload:handoff:{}", checkpoint.id()),
-                    metadata: None,
-                    time: Created { created: 0 },
-                    text,
-                    description: Some("handoff reloaded after compaction".into()),
-                },
-            );
-            at += 1;
+    match Handoff::of(checkpoint) {
+        Some(_) if !options.handoff => report.dropped.push("handoff: disabled by handoff.enabled".into()),
+        Some(handoff) => {
+            let text = handoff.render();
+            if !text.is_empty() {
+                report.restored.push(format!("handoff: {} chars", text.chars().count()));
+                view.insert(
+                    at,
+                    Message::Synthetic {
+                        id: format!("reload:handoff:{}", checkpoint.id()),
+                        metadata: None,
+                        time: Created { created: 0 },
+                        text,
+                        description: Some("handoff reloaded after compaction".into()),
+                    },
+                );
+                at += 1;
+            }
         }
+        None => {}
     }
 
     // Oldest first, so the re-attached transcript reads in order right after the checkpoint.

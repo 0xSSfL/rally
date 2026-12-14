@@ -345,9 +345,6 @@ pub fn utility_models(entries: &[Entry]) -> crate::schema::UtilityModels {
         for (target, value) in [
             (&mut out.compaction, &utility.compaction),
             (&mut out.title, &utility.title),
-            (&mut out.warming, &utility.warming),
-            (&mut out.vision, &utility.vision),
-            (&mut out.summary, &utility.summary),
         ] {
             if value.is_some() {
                 *target = value.clone();
@@ -1308,16 +1305,15 @@ mod tests {
             vec![Entry::Document { path: None, info, integration: None, wellknown: None }]
         };
         assert_eq!(skill_lifecycle(&[]).trust(), crate::schema::SkillTrustPolicy::Ask);
-        // HO-27: approval is on by default, and a later document can only turn it off explicitly.
-        assert!(skill_lifecycle(&[]).write_approval());
+        // HO-27: a skill write is always staged for human approval; only staging itself is
+        // configurable. There is deliberately no key that could turn the approval off.
         assert!(skill_lifecycle(&[]).agent_authored());
         let mut entries = doc(json!({ "skill_lifecycle": { "reattach": { "per_skill": 1000 } } }));
         entries.extend(doc(json!({ "skill_lifecycle": { "trust": "deny" } })));
-        entries.extend(doc(json!({ "skill_lifecycle": { "write_approval": false, "agent_authored": false } })));
+        entries.extend(doc(json!({ "skill_lifecycle": { "agent_authored": false } })));
         let folded = skill_lifecycle(&entries);
         assert_eq!(folded.trust(), crate::schema::SkillTrustPolicy::Deny);
         assert_eq!(folded.reattach.as_ref().unwrap().per_skill(), 1000);
-        assert!(!folded.write_approval());
         assert!(!folded.agent_authored());
     }
 

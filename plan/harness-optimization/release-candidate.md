@@ -8,20 +8,20 @@
 
 | Field | Value |
 |---|---|
-| Source commit (`HEAD`) | `52b268bdb6c02dff5528683faf6b72c44e284683` (checkpoints + five HO-28 merges) |
+| Source commit (`HEAD`) | `6e5faf8f241d09a380b30f71e85b6f19c3d7486c` (checkpoints + HO-28 merges + main integration) |
 | Base commit | `cd02d1e0dd8032137c519df956a3dfd1287a1463` (the `main` this branch was started from) |
 | Current `main` | `b46d3c43627c68173791a48b6b93dd9069be0d26` - **main moved during the program**; the branch predates it and a merge is required before a PR |
-| Uncommitted tracked patch | sha256 `5fcbaae062391d507d3dae46b491769362496430b4c965848d3795fdecc63e1a` |
-| Uncommitted untracked snapshot | sha256 `fe82713048c72f20d330d0a08e8db161bcc8d5b177076b49b8e2a7bbcc86975f` (2 files) |
-| Validation binary | `wt/harness-optimization/target/debug/rally`, sha256 `cfaadd83f1196a2de7e5e4db15038b8cedf2acc883de7d7b593df2f225daf1ec` |
+| Uncommitted tracked patch | sha256 `167a731b37787a05deeab77d779aa7087e9feb7c3f05d0bb0dd111c64068fb66` |
+| Uncommitted untracked snapshot | sha256 `69e8505775dbaae12fd521a36f44886c43cc56581d0936fb740c2baa75c3f90d` (3 files) |
+| Validation binary | `wt/harness-optimization/target/debug/rally`, sha256 `a7c2d41b4ecc4ccab3a78a2e1eee8ecc61895befed828f440038e385e8cad2af` |
 | Evaluator binary | `target/debug/rally-eval`, sha256 `410d13a6ffb924916f42dd8c0b24fa714fcbe729b6e7b943d6d0677b24e44810` |
 | Toolchain / platform | rustc 1.100.1, Linux 7.3.7 x86_64 |
-| Config fingerprint | sha256 `4b20bb104a50f8f50c388d6aa36e42bb6d8c11aba8102b9376181d1751197f19` (rally.json + cli.json + providers.json, content never printed) |
+| Config fingerprint | sha256 `08613206f4ca45c9ef04cb6feb6f6b726f45da167e5dcc55597e67ef8665b14e` (point-in-time hash of rally.json + cli.json + providers.json; the files can change outside this program, content never printed) |
 | Dataset | `rally-tiny` 0.1.0, manifest sha256 `c6176703fc1d212b1e06924ec51f03ef0ef5b07fc78b674dcb36d59e8066fc4` |
 | Frozen Baseline A binary | `/var/tmp/rally-baseline/rally-baseline`, sha256 `8fbd16e4c5bc2246afe67559cec4428504f8ac92974256323ede3276b369ffc0` |
 | Baseline B binary | `/var/tmp/rally-baseline/rally-integrated`, sha256 `450874dbced372adefff445f4d0700cc569b7e011af8f9cf268a398bc7a76408` |
 
-The validation binary is newer than the Baseline B binary: the post-B integration fixes (usage replay exactly-once, degraded-checkpoint marker, rollback keys, utility/ladder/quota wiring, config-consumer wiring) landed after the B campaign. B's numbers belong to `450874db`, not to the final binary.
+The validation binary is newer than the Baseline B binary: the post-B integration fixes, the main integration and the reconciliation landed after the B campaign. B's numbers belong to `450874db`, not to the final binary.
 
 ## 2. Final HO status (46 tasks)
 
@@ -34,16 +34,17 @@ Several Experiment tasks are implemented behind off-by-default flags (HO-08 tool
 
 ## 3. Integration and independent review
 
-- **HO-28:** the five hardening branches (`feat/team-skill`, `fix/team-admission`, `fix/team-review-proof`, `fix/ownership-race`, `fix/factory-receipts`) were merged. Two conflicts (host.rs admission fix vs the budget/review work; rally_factory receipts vs the budget row) were resolved keeping both intents, then compiled and tested.
-- **Checkpoint commits:** `877b312` (plan/Phase 0 docs) and `71f8a9e` (code), authorized by the owner, plus the five merge commits.
+- **Main integration (2026-12-14):** current `main` (`b46d3c43`, five commits ahead of our base including PR #85 which landed the team-hardening content we had merged individually) was merged INTO `feat/harness-optimization` as `6e5faf8`, after a checkpoint commit of the RC fixes (`4323fd7`). Conflicts were in `host.rs` (our budget/review block vs main's admission fix - both kept), `rally_factory.rs` (our budget projection is a superset of main's receipt projection - ours kept after verifying the only difference was our additions) and three team test files (our post-gate versions kept). No destructive git operation was used.
+- **HO-28:** the five hardening branches were merged locally (commits `67e4bc8`, `026a0aa`, `e32d938`, `ed00338`, `52b268b`) and the same content also arrived through main's PR #85. Status corrected to **landed** (local merges + upstream main).
+- **Checkpoint commits:** `877b312` (plan/Phase 0 docs), `71f8a9e` (code), `4323fd7` (RC fixes), then the merge commits.
 - **Independent review** of `main...HEAD` found no blocking issue and confirmed accounting idempotency, context preservation, no permission bypass, path jails, no auto skill promotion, no paid fallback, team ownership and backward compatibility. It also found non-blocking gaps, now fixed: exactly-once usage projection, router price-guard keys stripped from `cli.json`, unwired HO-33/34/36 call sites, missing rollback keys, no human approval path for staged skills, and an unseen degraded checkpoint.
 - **Team review regressions** (real, not load): `team_review_authority` (3), `team_review_runtime` (1) and `ownership_race` (1) failed because tests still encoded the pre-gate flow. They now exercise submit → review → complete (or the documented waiver); no gate was weakened and no product code changed for them.
 - **`assets/openapi.json` / `generated.rs`:** NOT regenerated, deliberately. The document is upstream's normative one, kept byte-for-byte (docs/STATE.md:187), so Rally-specific config fields must not be added to it; and the current generator introduces unrelated drift (branding `oc-server`, `LitShell` order, `team.board.updated`) plus a header-branding regression. This needs the owner's decision. `generated.rs` remains as checked in.
 
 ## 4. Full regression results
 
-`TMPDIR=/var/tmp/rally-tmp cargo test --workspace --no-fail-fast` on the final tree: **4,510 tests passed; 1 failed**.
-- The single failure is `rally --test e2e :: run_stopped_by_a_signal_cancels_and_exits_at_once`, a documented load-sensitive timing test (its cap is 1.9 s). It passes alone: `test result: ok. 1 passed; 0 failed; finished in 18.97s` under load 6.4.
+`TMPDIR=/var/tmp/rally-tmp cargo test --workspace --no-fail-fast` on the final tree: **4,525 tests passed; 1 failed**.
+- The single failure is the TUI perf-budget test `perf_frame_cost_independent_of_transcript_length`, a documented load-sensitive test. It passes alone: `test result: ok. 1 passed; 0 failed; finished in 5.58s`. The earlier e2e cancellation failure also passes alone (18.97 s).
 - Earlier workspace runs in this program had the same family of load flakes (`upgrade` ETXTBSY, `local_providers` LM Studio, TUI perf budget), each proven by isolated passes. One earlier run was invalid (it compiled a mid-edit tree) and is not counted.
 - TUI verified in a real tmux PTY with an isolated HOME: the usage dashboard renders, with `Cached input` shown as an absent value (`—`) rather than zero.
 
@@ -57,9 +58,11 @@ Same model (`opencode/deepseek-v4.1-flash-free`), tasks, verifier and permission
 | `long-context-01` | 44,488 · 44,486 · 60,077 | 47,218 · 47,157 · 47,264 |
 | Total | 330,178 | 269,657 (one failed trial at 0) |
 
-- `long-context-01` is slightly lower in B (47,213 vs 49,684 mean) and much steadier.
-- `debug-01` is slightly higher in B (64,009 on its two valid runs vs 60,376).
-- Six trials cannot show significance, and B ran on a different binary from the final RC.
+- A task means: `debug-01` 60,376, `long-context-01` 49,684, equally weighted **55,030**.
+- B task means: `debug-01` 64,009 (2 valid runs), `long-context-01` 47,213, equally weighted **55,611**.
+- That is an observed **+1.06%**, not a proven regression. Six trials cannot show significance, and B ran on a different binary from the final RC.
+- Independent correctness: every completed trial in both arms passed its independent verifier (A 6/6, B 5/5 completed). The quota-blocked attempt is an infrastructure outcome, classified separately from a model task failure - it made no request and produced no answer.
+- Attribution caution: the final integrated binary also contains the newer main revision (TUI and team commits from PR #85/#86/#87) plus post-B fixes, so no difference between A and B can be attributed to the optimization program alone.
 
 ## 6. Active configuration
 
@@ -96,3 +99,19 @@ See [configuration-profiles.md](configuration-profiles.md): A (frozen baseline),
 ## 11. Recommendation
 
 Keep the release defaults conservative (profile B). Do not enable the Experiment flags in C without a paired evaluation on the final binary. `debug-01` shows a possible small token increase in B that is not significant; it should be re-measured, not acted on.
+
+## 12. Proposed B and C evaluation campaign (one consolidated authorization)
+
+The old Baseline B ran on `450874db`, not on the final binary. This proposal re-establishes B on the final build and adds one bounded experimental arm C. Free model only, no paid fallback, concurrency 1, every attempt preserved.
+
+| Arm | Configuration | Tasks | Repetitions | Max trials | Token cap | USD cap |
+|---|---|---|---|---|---|---|
+| B-final | Profile B (release defaults) | `debug-01`, `long-context-01` | 3 each | 6 | 600,000 | $0 |
+| C | Profile C (calibrated estimator, repo map, tool search, core tool preset, memory on a synthetic vault) | `multi-file-01`, `debug-01`, `long-context-01`, `review-01`, `team-01` | 3 each | 15 | 1,000,000 | $0 |
+| Combined | | | | **21** | **1,600,000** | **$0** |
+
+- Model: `opencode/deepseek-v4.1-flash-free` (verify free pricing immediately before launch; if quota is exhausted, record the coverage).
+- Deterministic verification (mock provider, fixtures `tool-output-01`, `memory-vault`, the repo-map and team tests) runs before and alongside, and needs no authorization.
+- Independent verification: the fixture verifiers for every trial; cost/token attribution per trial.
+- C is an experiment: it enables several mechanisms at once, so it cannot attribute an effect to one feature. Per-feature attribution stays with deterministic ablations.
+- The owner must re-confirm the free model's availability; a quota-blocked attempt is classified separately from a model failure.

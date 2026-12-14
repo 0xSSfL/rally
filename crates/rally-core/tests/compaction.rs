@@ -1422,6 +1422,8 @@ async fn compacts_against_mock_provider() {
     assert_eq!(shadowed["endSeq"], json!(second_seq), "the kept message starts the tail");
     assert!(shadowed["startSeq"].as_i64().unwrap() < second_seq);
     assert!(shadowed["tokenCount"].as_u64().unwrap() > 0);
+    // HO-17: the handoff is derived from the same checkpoint and stored beside the range.
+    assert!(c.metadata.as_ref().and_then(|m| m.get("handoff")).is_some(), "{:?}", c.metadata);
     // The shadowed exchange is retrievable on demand, and is not in the normal view.
     let (range, recovered) = rally_core::history::recover_shadowed(&app.db, &s.id).unwrap().expect("a recorded range");
     assert_eq!(range.end_seq, second_seq);

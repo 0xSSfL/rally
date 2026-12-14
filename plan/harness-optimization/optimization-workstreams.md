@@ -104,7 +104,7 @@ ASCII-ish prose and several places where the estimate describes a different requ
 | Acceptance criteria | Exactly one `estimate_prompt` invocation per step (instrumented counter); at most one history window decode per step; `select` runs once per step or is served from cache with an explicit invalidation key; MCP flush is skipped when no server is connecting. |
 | Required tests | Instrumented unit tests for call counts; history invalidation tests; an MCP test with a slow server proving the step does not block when nothing is connecting; `cargo test -p rally-core`. |
 | Benchmark method | A recorded-session replay timing step latency before/after with the same binary settings; report only measured latency, no claimed numbers until run. |
-| Rollback | Feature flag `runtime.memoize_context`, default off until the tests pass. |
+| Rollback | No flag is needed: the change only removes duplicate estimates of the same request (one assembly and one estimate per step). |
 | Priority | P1 |
 | Status | planned |
 | Classification | **Adapt** — keep rally's per-step snapshot semantics but memoise within a step. |
@@ -398,7 +398,7 @@ Compaction is where a long session is either continued faithfully or quietly los
 | Acceptance criteria | Every compaction row names its shadowed range; an interrupted compaction is detected and recoverable; a shadowed message is retrievable explicitly and never appears in the normal request. |
 | Required tests | Crash-simulation test (start without end), range-boundary tests at tool pairs, recovery test; `cargo test -p rally-core -p rally-storage`. |
 | Benchmark method | Correctness tests only; no performance claim. |
-| Rollback | Metadata is additive; the lock is behind `compaction.lock = true`. |
+| Rollback | Metadata is additive and the shadowed rows stay in rally.db; the compaction lock is unconditional (it only refuses a genuinely concurrent compaction and clears an orphan). |
 | Priority | P2 |
 | Status | planned |
 | Classification | **Adapt** — the event/log idea, implemented in rally's existing SQLite model rather than a JSONL log. |

@@ -2458,14 +2458,16 @@ impl Run<'_> {
                     Ok(shadowed) => {
                         // HO-17: the structured handoff is derived from the same checkpoint and
                         // stored beside the shadowed range. rally.db stays authoritative; the
-                        // original messages are untouched.
-                        let handoff = crate::history::Handoff::from_checkpoint(&res.text, &shadowed);
-                        if !handoff.is_empty() {
-                            match serde_json::to_value(&handoff) {
-                                Ok(value) => {
-                                    metadata.insert("handoff".into(), value);
+                        // original messages are untouched. `handoff.enabled` gates both sides.
+                        if rally_config::fold::handoff_enabled(&self.loaded.sel.location.entries) {
+                            let handoff = crate::history::Handoff::from_checkpoint(&res.text, &shadowed);
+                            if !handoff.is_empty() {
+                                match serde_json::to_value(&handoff) {
+                                    Ok(value) => {
+                                        metadata.insert("handoff".into(), value);
+                                    }
+                                    Err(error) => tracing::warn!(%error, "could not record the handoff"),
                                 }
-                                Err(error) => tracing::warn!(%error, "could not record the handoff"),
                             }
                         }
                         metadata.insert("shadowed".into(), shadowed);

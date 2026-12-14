@@ -424,17 +424,16 @@ impl UtilityRole {
 /// `models.utility`: the per-role model pins. Empty is today's behaviour (the session model,
 /// then the catalog default), so an absent block changes nothing.
 ///
-/// Integration (not wired in this round, the call sites are `title.rs`, `compaction.rs` and
-/// `warming.rs`): `models.utility.{compaction,title,warming,vision,summary}` in `rally.json` maps
-/// to these fields; each call site passes its explicit request model and the session model to
-/// [`resolve_utility`] and records [`UtilityResolution::telemetry`].
+/// Only roles with a request path and a config field are here. `Warming` is deliberately not
+/// configurable: a warming ping must run on the session model to keep *its* prompt cache warm,
+/// so a different model would warm a different cache. `Vision` has no request path yet, and
+/// `Summary` is reserved (it has no request path and no config key, so an accepted-but-unused
+/// `models.utility.summary` was removed); all three stay in [`UtilityRole`] for an explicit
+/// caller but resolve to no profile pin.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UtilityProfile {
     pub compaction: Option<String>,
     pub title: Option<String>,
-    pub warming: Option<String>,
-    pub vision: Option<String>,
-    pub summary: Option<String>,
 }
 
 impl UtilityProfile {
@@ -442,20 +441,8 @@ impl UtilityProfile {
         match role {
             UtilityRole::Compaction => self.compaction.as_deref(),
             UtilityRole::Title => self.title.as_deref(),
-            UtilityRole::Warming => self.warming.as_deref(),
-            UtilityRole::Vision => self.vision.as_deref(),
-            UtilityRole::Summary => self.summary.as_deref(),
-        }
-    }
-
-    pub fn set(&mut self, role: UtilityRole, model: impl Into<String>) {
-        let model = Some(model.into());
-        match role {
-            UtilityRole::Compaction => self.compaction = model,
-            UtilityRole::Title => self.title = model,
-            UtilityRole::Warming => self.warming = model,
-            UtilityRole::Vision => self.vision = model,
-            UtilityRole::Summary => self.summary = model,
+            // Reserved: see the type doc.
+            UtilityRole::Summary | UtilityRole::Warming | UtilityRole::Vision => None,
         }
     }
 
@@ -514,13 +501,7 @@ impl UtilityResolution {
 /// declared (which resolves exactly as today: the call site's choice, then the session model).
 pub fn utility_profile(entries: &[rally_config::schema::Entry]) -> UtilityProfile {
     let utility = rally_config::fold::utility_models(entries);
-    UtilityProfile {
-        compaction: utility.compaction,
-        title: utility.title,
-        warming: utility.warming,
-        vision: utility.vision,
-        summary: utility.summary,
-    }
+    UtilityProfile { compaction: utility.compaction, title: utility.title }
 }
 
 /// `provider/model[#variant]`, the catalog key form the ladder and the utility resolver use.
@@ -970,7 +951,10 @@ mod tests {
         let profile = utility_profile(&[global.clone()]);
         assert_eq!(profile.title.as_deref(), Some("p/tiny"));
         assert_eq!(profile.compaction.as_deref(), Some("p/mid#low"));
-        assert_eq!(profile.vision, None);
+        // Warming and vision have no config field: warming must keep the session model's cache,
+        // and there is no vision request path.
+        assert_eq!(profile.get(UtilityRole::Warming), None);
+        assert_eq!(profile.get(UtilityRole::Vision), None);
         // Folded per role: a project override of one role keeps the others.
         let project = entry(serde_json::json!({"models": {"utility": {"title": "p/small"}}}));
         let profile = utility_profile(&[global, project]);
@@ -1095,8 +1079,7 @@ mod tests {
             utility_model("session", 100_000, false),
             utility_model("default", 100_000, false),
         ];
-        let mut profile = UtilityProfile::default();
-        profile.set(UtilityRole::Title, "p1/profile");
+        let profile = UtilityProfile { title: Some("p1/profile".into()), ..UtilityProfile::default() };
         let resolve = |explicit: Option<&str>, session: Option<&str>, default: Option<&str>| {
             resolve_utility(UtilityRole::Title, explicit, &profile, session, default, &catalog, None).unwrap()
         };

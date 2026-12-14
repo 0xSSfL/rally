@@ -890,19 +890,15 @@ impl Engine {
             .map_err(|e| crate::errors::StepFailed(SessionError::new("provider.no-route", e.to_string())))?;
         // The reload policy runs beside a checkpoint: re-attach what it keeps, report what it
         // dropped (HO-16). rally.db is only read; the model-visible view is what changes.
-        // `compaction.reload_contract` gates it: off restores the plain history read.
+        // `compaction.reload_contract` gates it, and `handoff.enabled` gates the handoff item
+        // inside it: off restores the plain history read, or leaves the handoff out.
         let settings = crate::compaction::Settings::from_entries(&sel.location.entries);
-        let (mut messages, reload) = if settings.reload_contract {
-            history_for_runner_with_reload(&self.app.bus, &sel.session.id, &resolved.model_ref())?
+        let handoff = rally_config::fold::handoff_enabled(&sel.location.entries);
+        let (messages, reload) = if settings.reload_contract {
+            history_for_runner_with_reload(&self.app.bus, &sel.session.id, &resolved.model_ref(), handoff)?
         } else {
             (history_for_runner(&self.app.bus, &sel.session.id, &resolved.model_ref())?, Default::default())
         };
-        // `handoff.enabled` gates the handoff artifact on its own, inside the reload contract.
-        // The handoff is the synthetic message the reload inserts right after the checkpoint; it
-        // is dropped from the model-visible view here, and the stored rows are untouched.
-        if !rally_config::fold::handoff_enabled(&sel.location.entries) {
-            messages.retain(|message| !is_reloaded_handoff(message));
-        }
         if !reload.checkpoint.is_empty() && self.reload_reported.lock().insert(reload.checkpoint.clone()) {
             self.app.bus.publish_session_ephemeral(
                 &sel.session.id,
@@ -2450,23 +2446,23 @@ fn assistant_request_usage(db: &rally_storage::Database, session: &str, message:
 
 /// `SessionHistory.entriesForRunner`: messages from the latest completed compaction that `model` can replay.
 pub fn history_for_runner(bus: &Bus, session: &str, model: &ModelRef) -> anyhow::Result<Vec<Message>> {
-    history_for_runner_with_reload(bus, session, model).map(|(messages, _)| messages)
+    history_for_runner_with_reload(bus, session, model, true).map(|(messages, _)| messages)
 }
 
 /// [`history_for_runner`] plus the reload report for the checkpoint at its head (HO-16).
+/// `handoff` is `handoff.enabled`: the handoff item of the reload contract.
 pub fn history_for_runner_with_reload(
     bus: &Bus,
     session: &str,
     model: &ModelRef,
+    handoff: bool,
 ) -> anyhow::Result<(Vec<Message>, crate::history::ReloadReport)> {
-    crate::history::load_with_reload(bus.db(), session, crate::history::Boundary::Model(model))
-}
-
-/// The handoff message the reload inserts after a checkpoint: a synthetic note with this id
-/// prefix. Matched by id because the reload lives in `history.rs` and the `handoff.enabled` gate
-/// is in the runner.
-pub fn is_reloaded_handoff(message: &Message) -> bool {
-    matches!(message, Message::Synthetic { id, .. } if id.starts_with("reload:handoff:"))
+    crate::history::load_with_reload_options(
+        bus.db(),
+        session,
+        crate::history::Boundary::Model(model),
+        crate::history::ReloadOptions { handoff },
+    )
 }
 
 /// `settleStaleCompactions` + `settleStaleToolCalls`
@@ -3359,20 +3355,5 @@ mod freeform_tests {
         assert_eq!(prompt_cache_key_of("ses_parent"), "ses_parent");
         // Both policies are labelled for the accounting record.
         assert_eq!((CacheKeyPolicy::Parent.label(), CacheKeyPolicy::Own.label()), ("parent", "own"));
-    }
-
-    /// `handoff.enabled` drops the handoff the reload put back, and nothing else.
-    #[test]
-    fn the_handoff_gate_matches_only_the_reloaded_handoff() {
-        let message = |value: serde_json::Value| -> Message { serde_json::from_value(value).unwrap() };
-        let synthetic = |id: &str| {
-            message(serde_json::json!({"type": "synthetic", "id": id, "time": {"created": 0}, "text": "x"}))
-        };
-        assert!(is_reloaded_handoff(&synthetic("reload:handoff:msg_c")));
-        assert!(!is_reloaded_handoff(&synthetic("reload:recent-files")));
-        // The same id on another message type is not the handoff note.
-        assert!(!is_reloaded_handoff(&message(
-            serde_json::json!({"type": "user", "id": "reload:handoff:msg_c", "time": {"created": 0}, "text": "x"})
-        )));
     }
 }

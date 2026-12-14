@@ -900,4 +900,16 @@ fn a_handoff_reloads_after_compaction_and_no_row_is_removed() {
         .with(|c| c.query_row("SELECT count(*) FROM session_message WHERE id = ?", [&first], |r| r.get(0)))
         .unwrap();
     assert_eq!(exists, 1, "the shadowed original is still in rally.db");
+    // `handoff.enabled: false` leaves the handoff out of the model-visible view, and says so.
+    let (view, report) =
+        history::load_with_reload_options(&db, &sid, Boundary::Latest, history::ReloadOptions { handoff: false }).unwrap();
+    assert!(matches!(view[0], Message::Compaction(_)));
+    assert!(
+        !view.iter().any(|m| matches!(m, Message::Synthetic { id, .. } if id.starts_with("reload:handoff:"))),
+        "{view:?}"
+    );
+    assert!(report.dropped.iter().any(|r| r.contains("handoff.enabled")), "{report:?}");
+    // The checkpoint still stores the handoff: the gate is a view, not a deletion.
+    let stored = db.session_messages(&sid).unwrap();
+    assert!(stored.iter().any(|(_, m)| m.metadata().is_some_and(|md| md.contains_key("handoff"))));
 }

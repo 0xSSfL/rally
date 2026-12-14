@@ -1225,12 +1225,9 @@ pub struct SkillLifecycle {
     /// Report a skill as stale after this many days without a recorded load.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_after_days: Option<u64>,
-    /// Stage every agent-authored skill write for explicit human approval.
-    /// Default true: a write is never applied directly.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub write_approval: Option<bool>,
-    /// Whether agent-authored skills are allowed at all. Default true; the
-    /// approval gate still applies when it is on.
+    /// Whether agent-authored skills are allowed at all. Default true. This only
+    /// controls whether a proposal may be staged; approval itself is always a human
+    /// decision (`rally skills approve`) and is not configurable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_authored: Option<bool>,
 }
@@ -1244,7 +1241,6 @@ impl Decode for SkillLifecycle {
             trusted_dirs: opt(o, "trusted_dirs")?,
             effectiveness: opt(o, "effectiveness")?,
             stale_after_days: opt_with(o, "stale_after_days", positive_int)?,
-            write_approval: opt(o, "write_approval")?,
             agent_authored: opt(o, "agent_authored")?,
         })
     }
@@ -1263,11 +1259,8 @@ impl SkillLifecycle {
         self.trusted_dirs.as_deref().unwrap_or(&[])
     }
 
-    /// Agent-authored skill writes are staged unless this is explicitly off.
-    pub fn write_approval(&self) -> bool {
-        self.write_approval.unwrap_or(true)
-    }
-
+    /// Agent-authored skills are allowed unless this is explicitly off. Approval of a
+    /// staged proposal is always required and is not governed by configuration.
     pub fn agent_authored(&self) -> bool {
         self.agent_authored.unwrap_or(true)
     }
@@ -1288,9 +1281,6 @@ impl SkillLifecycle {
         }
         if other.stale_after_days.is_some() {
             self.stale_after_days = other.stale_after_days;
-        }
-        if other.write_approval.is_some() {
-            self.write_approval = other.write_approval;
         }
         if other.agent_authored.is_some() {
             self.agent_authored = other.agent_authored;
@@ -1330,18 +1320,17 @@ impl Decode for Models {
 
 /// `models.utility`: one optional model per auxiliary role, each `provider/model[#variant]`.
 /// Unset is today's behaviour: the call site's own choice, then the session model.
+///
+/// Only roles that a request path can use are listed. `warming` is deliberately absent: a
+/// warming ping exists to keep the *session model's* prompt cache alive, so a different model
+/// would warm a different cache and cost money for nothing. `vision` is absent too: rally has no
+/// vision request path (`UtilityRole::Vision` stays in the resolver for an explicit caller).
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct UtilityModels {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub warming: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub vision: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
 }
 
 impl UtilityModels {
@@ -1350,9 +1339,6 @@ impl UtilityModels {
         match role {
             "compaction" => self.compaction.as_deref(),
             "title" => self.title.as_deref(),
-            "warming" => self.warming.as_deref(),
-            "vision" => self.vision.as_deref(),
-            "summary" => self.summary.as_deref(),
             _ => None,
         }
     }
@@ -1361,13 +1347,7 @@ impl UtilityModels {
 impl Decode for UtilityModels {
     fn decode(value: &Value) -> Option<Self> {
         let o = record(value)?;
-        Some(UtilityModels {
-            compaction: opt(o, "compaction")?,
-            title: opt(o, "title")?,
-            warming: opt(o, "warming")?,
-            vision: opt(o, "vision")?,
-            summary: opt(o, "summary")?,
-        })
+        Some(UtilityModels { compaction: opt(o, "compaction")?, title: opt(o, "title")? })
     }
 }
 

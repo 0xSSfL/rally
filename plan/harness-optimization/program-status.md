@@ -8,11 +8,11 @@
 
 ## Verification
 
-- Full workspace suite on the final tree: **4,510 passed, 1 failed** - `rally --test e2e :: run_stopped_by_a_signal_cancels_and_exits_at_once`, a documented load-sensitive timing test that passes alone (18.97 s under load 6.4).
-- Earlier runs in the program had the same family of load flakes (`upgrade` ETXTBSY, `local_providers` LM Studio, TUI perf budget), each proven by isolated passes; one earlier run compiled a mid-edit tree and is discarded.
-- TUI verified in a real tmux PTY with an isolated HOME: the usage dashboard renders with absent cache values shown as `—`, never zero.
+- Main integrated INTO this branch on 2026-12-14 (`6e5faf8`): current main `b46d3c43` (PRs #85 team hardening, #86 `/cd` recent dirs, #87 per-machine view state). Conflicts resolved keeping both intents; no destructive git operation.
+- Reconciliation (2026-12-14): `handoff.enabled` gates both write and read; inert `models.utility.warming` and `.vision` keys removed (roles stay in the resolver); `models.utility.summary` flagged for a later decision. `rally-core` 540 lib, `rally-config` 188, compaction 33, history 28, team targets all green.
+- Full workspace suite on the final tree: see [release-candidate.md](release-candidate.md) for the latest recorded run and exit code.
 - Baseline A: 6/6 trials PASS, exact reconciliation, 330,178 tokens, $0.00 (`deepseek-v4.1-flash-free`; `debug-01` 60,316 / 60,791 / 60,020; `long-context-01` 44,488 / 44,486 / 60,077).
-- Baseline B: 5/6 valid trials (one free-tier 429), long-context 47,213 mean vs 49,684, debug-01 64,009 (2 runs) vs 60,376. Not significant; run on an earlier binary.
+- Baseline B: 5/6 valid trials (one free-tier 429), task means `debug-01` 64,009 and `long-context-01` 47,213; equally weighted 55,611 vs A's 55,030 = +1.06% observed, not a proven regression. B ran on an earlier binary (`450874db`), not the final build.
 - Frozen baseline binary: `/var/tmp/rally-baseline/rally-baseline`, sha256 `8fbd16e4…69ffc0`.
 - No live improvement is claimed for any single HO task: the suite is deterministic, and the live campaigns are A and B only.
 
