@@ -191,3 +191,38 @@ checks are all **not observable**: no step ran.
   rests on their recorded shape and the shared quota window.
 - No B-to-C difference is attributed to any individual feature, and no number above is a rally
   benchmark result.
+
+---
+
+## Replacement campaign (2026-12-14)
+
+- **Authorization:** replacement campaign under the same hard limits (18 trials, 1,600,000 tokens aggregate, $0, concurrency 1, 800,000 per arm). The 18 blocked outcomes above are preserved, not overwritten.
+- **Pre-flight:** at 18:59 UTC `rally api get /api/model --standalone` still listed `opencode/deepseek-v4.1-flash-free` as `enabled: true` with all-zero cost (context 200,000, output 32,000).
+- **Binary at run time:** `target/debug/rally`, sha256
+  `ee210c359d9ab8d60fd9bb667e399ac6efb15ab7bb01b22c9d775343a1936a0e`, version line
+  `rally v20261214.175015+35d1d01 (upstream 2.3.1)`, checkout `42394d6`, clean tree. This differs
+  from the V1 record's `a7c2d41b…` (`v20261214.144904+6e5faf8`, dirty): the candidate was rebuilt
+  after V1. It is recorded as required; the canary never reached the model, so the difference
+  does not affect the outcome.
+- **Canary (procedure step 2):** exactly one trial, `debug-01` under profile B, started 19:00 UTC.
+  Outcome: **quota-blocked** - `provider.free-limit`, HTTP 429, `retryAfterMs: 3756000`
+  (~62.6 minutes, so not before ~20:03 UTC), zero tokens, verifier fail (workspace unchanged).
+- **Trials run per arm:** B = 1 (the canary), C = 0.
+- **Tokens per arm:** B = 0, C = 0 (the 1,600,000 ceiling is untouched).
+- **Pass/fail:** 0 passed, 1 failed (quota-blocked).
+- **Quota-blocked count:** 1 of 1.
+- **Feature activation:** none - no step completed, so no targeted feature was exercised.
+- **Per-task matched results:**
+
+| Task | B | C |
+|---|---|---|
+| debug-01 | quota-blocked (canary) | not run (canary gate) |
+| long-context-01 | not scheduled | not scheduled |
+| tool-output-01 | not scheduled | not scheduled |
+| repo-nav-01 | not scheduled | not scheduled |
+| vault-recall-01 | not scheduled | not scheduled |
+
+- **Action taken:** per the procedure, no further live trials were scheduled after the canary
+  rejection, and no retry was attempted before the provider's hint. No paid fallback, account
+  rotation, provider substitution or quota bypass was used.
+- **Claim:** no rally benchmark improvement is claimed.
