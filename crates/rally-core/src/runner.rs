@@ -30,6 +30,10 @@ use crate::models::Models;
 use crate::permission::evaluate;
 use crate::retry::{Policy, MAX_STEPS_PROMPT};
 use crate::health;
+use crate::publisher::{
+    classify_cost, prompt_tokens, HookAccounting, Measurement, PromptEstimate, RequestAccounting, RequestPurpose,
+    RequestStatus, TokenAccounting,
+};
 use crate::router::{self, Reason as RouterReason, Router, Switch};
 use crate::step::{self, Outcome, StepError, ToolCall, ToolRun, ToolRunner};
 
@@ -39,6 +43,18 @@ pub const CONTINUE_AFTER_OUTPUT_LIMIT: &str = "Your last response hit the output
 /// the config is read from disk each turn, so without this a single typo would be repeated in every
 /// session's transcript forever.
 static POLICY_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Prompt assemblies and estimates in this process, for HO-03's acceptance test (one per step).
+/// Debug builds only, so a release binary carries no counter.
+#[cfg(debug_assertions)]
+static ESTIMATE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times a prompt was assembled and estimated. For tests: HO-03 requires one per step.
+#[doc(hidden)]
+#[cfg(debug_assertions)]
+pub fn estimate_calls() -> u64 {
+    ESTIMATE_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub struct Engine {
     pub app: Arc<App>,
@@ -65,6 +81,9 @@ pub struct Engine {
     /// Tools tests register in every location after the built-ins (a stand-in for a plugin's tool transform).
     #[doc(hidden)]
     pub extra_tools: Mutex<Vec<Arc<dyn rally_tools::Tool>>>,
+    /// Checkpoints whose reload report was already published, so the event fires once per
+    /// compaction instead of on every request that reloads the same checkpoint (HO-16).
+    reload_reported: Mutex<std::collections::HashSet<String>>,
     me: std::sync::Weak<Engine>,
 }
 
@@ -94,6 +113,19 @@ pub struct Loaded {
     /// The web search tool's context/compaction/generate hook: no tool while web search is disabled or policy
     /// removed every provider (2.2.7).
     pub websearch_disabled: bool,
+}
+
+/// The sizing decisions of one built request, kept beside the request so HO-37 can record them
+/// without recomputing them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RequestSize {
+    pub anchor_measured: u64,
+    pub remainder_estimated: u64,
+    /// The measured part came from a real provider response (otherwise it is a character estimate).
+    pub anchored: bool,
+    pub output_limit: u64,
+    pub context_limit: u64,
+    pub ceiling: Option<u64>,
 }
 
 /// `SessionRunnerModel.resolve` for a session without a model: the selected agent's configured model (and
@@ -140,6 +172,7 @@ impl Engine {
                 automations
             },
             extra_tools: Mutex::new(Vec::new()),
+            reload_reported: Mutex::new(Default::default()),
             me: me.clone(),
         })
     }
@@ -606,7 +639,12 @@ impl Engine {
         mcp.flush().await;
         let registry = self.artifact_registry(&location, self.base_registry(&location, &mcp).await).await;
         let registry = self.post_registry(&location.key, self.app.plugins.tools(&location.key, registry).await);
-        let snapshot = registry.snapshot(&permissions);
+        // HO-08: deferred MCP/plugin disclosure is opt-in. With `execute` advertised the CodeMode
+        // catalog is already the disclosure mechanism, so the bridge only applies to the direct case.
+        let search = rally_config::fold::tool_search(&location.entries).then(|| rally_tools::registry::ToolSearchConfig {
+            manifest_tokens: rally_config::fold::tool_search_manifest_tokens(&location.entries),
+        });
+        let snapshot = registry.snapshot_with(&permissions, search);
         let skills = self.app.plugins.skills(&location, &self.app.global, &self.app.version).await;
         // Skills listed by connected MCP servers join the directory/HTTP ones. The flag gates the whole feature,
         // including the handshake capability (set in `crate::mcp::manager`).
@@ -627,7 +665,11 @@ impl Engine {
         // MCP guidance comes first ("most to least shared"). A server that offers skills says what it needs in them.
         let summaries =
             instructions::mcp_summaries_with_servers(mcp.instructions(), &mcp.tools(), &permissions, &servers_with_skills);
-        sources.insert(0, instructions::mcp_source(summaries));
+        // `instructions.budget.mcp_instructions` applies per server; with no budget declared the
+        // source is exactly the unbudgeted one (HO-04).
+        let budgets = rally_config::fold::instruction_budget(&location.entries);
+        let (mcp_source, _) = instructions::mcp_source_budgeted(summaries, &budgets);
+        sources.insert(0, mcp_source);
         let references = self.app.plugins.references(&location, &self.app.global).await;
         sources.insert(1, crate::reference::source(&references));
         // CodeMode catalog is the most shared source.
@@ -705,6 +747,16 @@ impl Engine {
             let tool: Arc<dyn rally_tools::Tool> = crate::mcp_events::WatchMcpEvent::new(self.app.clone(), mcp.clone());
             crate::plugins::insert_tools(&mut registry, crate::mcp_events::PLUGIN_ID, vec![tool]);
         }
+        // `opencode.tool.skill` also offers staged skill proposals while agent-authored skills are on.
+        if rally_config::fold::skill_lifecycle(&location.entries).agent_authored()
+            && self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == "opencode.tool.skill"))
+        {
+            crate::plugins::insert_tools(
+                &mut registry,
+                "opencode.tool.skill",
+                vec![Arc::new(rally_tools::tools::skill::SkillManageTool)],
+            );
+        }
         // The OpenCode Console plugin's `console_watch` tools, while the location watches (`opencode-watches.ts`).
         if let Some((namespace, tools)) = crate::console_watches::tools(key) {
             // The provider plugins register before every tool plugin, whose namespaces follow.
@@ -769,9 +821,14 @@ impl Engine {
             Some(vec![])
         };
         let discovery = discovery.map(|files| console.into_iter().chain(files).collect());
+        // `instructions.budget`: per-source caps. With none declared every source is exactly the
+        // unbudgeted one, so a default configuration is unchanged (HO-04).
+        let budgets = rally_config::fold::instruction_budget(&location.entries);
+        let (skill, _) = instructions::skill_source_budgeted(skills, &budgets);
+        let (discovery, _) = instructions::discovery_source_budgeted(discovery, &budgets);
         let mut list = vec![
-            instructions::skill_source(skills),
-            instructions::discovery_source(discovery),
+            skill,
+            discovery,
             instructions::date_source(),
             instructions::environment_source(
                 &session.location.directory,
@@ -785,6 +842,25 @@ impl Engine {
             let r = s.query_map([&session.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
             r
         })?;
+        // HO-19/HO-20: the repository map is an optional, explicitly budgeted context item. It is
+        // an ordinary instruction source, so the single estimate counts it and the reload/epoch
+        // contract applies; it is off by default and never walks another project's directory.
+        let repo_map = rally_config::fold::repo_map(&location.entries);
+        if repo_map.enabled() {
+            let cap = budgets
+                .repo_map
+                .as_ref()
+                .filter(|b| matches!(b.unit.unwrap_or(rally_config::schema::InstructionBudgetUnit::Tokens), rally_config::schema::InstructionBudgetUnit::Tokens))
+                .map(|b| b.limit)
+                .unwrap_or(u64::MAX);
+            if let Some(source) = crate::discovery::repo_map_source(
+                std::path::Path::new(&session.location.directory),
+                &g.cache.join("repomap"),
+                repo_map.budget_tokens().min(cap),
+            ) {
+                list.push(source);
+            }
+        }
         for (key, value) in entries {
             list.push(instructions::entry_source(&key, value.and_then(|v| serde_json::from_str(&v).ok())));
         }
@@ -812,7 +888,16 @@ impl Engine {
             .resolve_for_session(Some(&sel.location.key), &catalog, &sel.session.id, session_model.as_ref(), config_model.as_ref(), kind, &sel.agent.id)
             .await
             .map_err(|e| crate::errors::StepFailed(SessionError::new("provider.no-route", e.to_string())))?;
-        let messages = history_for_runner(&self.app.bus, &sel.session.id, &resolved.model_ref())?;
+        // The reload policy runs beside a checkpoint: re-attach what it keeps, report what it
+        // dropped (HO-16). rally.db is only read; the model-visible view is what changes.
+        let (messages, reload) = history_for_runner_with_reload(&self.app.bus, &sel.session.id, &resolved.model_ref())?;
+        if !reload.checkpoint.is_empty() && self.reload_reported.lock().insert(reload.checkpoint.clone()) {
+            self.app.bus.publish_session_ephemeral(
+                &sel.session.id,
+                "session.compaction.reloaded",
+                serde_json::to_value(&reload).unwrap_or_default(),
+            );
+        }
         let rendered = crate::instruction_state::initial_keyed(&self.app.bus, &sel.session.id, &sel.sources)?;
         let initial = crate::instructions::join(&rendered);
         let websearch_disabled = self.websearch_disabled(&sel).await;
@@ -834,6 +919,22 @@ impl Engine {
         let sel = self.select(session_id).await?;
         crate::instruction_state::prepare(&self.app.bus, &sel.sources, session_id)?;
         Ok(sel)
+    }
+
+    /// HO-09: the advertised-tool preset of the running agent, if its definition declares one.
+    /// The agent documents are folded here because the resolved agent does not carry this field.
+    fn tool_selection(&self, loaded: &Loaded) -> Option<rally_tools::tool::ToolSelection> {
+        let documents = rally_config::sources::agent_documents(&loaded.sel.location.entries);
+        let folded = rally_config::fold::agents(&documents, &self.app.global.home, Default::default());
+        let tools = folded.agents.get(&loaded.sel.agent.id)?.tools.as_ref()?;
+        Some(rally_tools::tool::ToolSelection {
+            preset: match tools.preset.unwrap_or(rally_config::schema::ToolPreset::Full) {
+                rally_config::schema::ToolPreset::Full => rally_tools::tool::ToolPreset::Full,
+                rally_config::schema::ToolPreset::Core => rally_tools::tool::ToolPreset::Core,
+            },
+            include: tools.include.clone().unwrap_or_default(),
+            exclude: tools.exclude.clone().unwrap_or_default(),
+        })
     }
 
     fn definition_context(&self, loaded: &Loaded) -> DefinitionContext {
@@ -872,22 +973,26 @@ impl Engine {
         }
     }
 
-    /// The tool definitions `estimatePrompt` counts: the snapshot's (`context.tools.definitions`), as
-    /// registered, before the session hooks that drop or describe them for a request (the `patch` /
-    /// `edit` + `write` swap, the shell's name, the subagent list, a disabled web search), then `execute`.
-    pub fn estimate_tools(&self, loaded: &Loaded) -> Vec<ToolEntry> {
-        let snapshot = &loaded.sel.snapshot;
-        snapshot
-            .definitions(&DefinitionContext::default(), crate::codemode::execute_definition(snapshot))
-            .into_iter()
-            .map(|d| ToolEntry::Tool(ToolDefinition::new(d.name, d.description, d.input_schema)))
-            .collect()
+    /// Build the primary request (`baseTranscript` + `request.primary`).
+    /// The request plus what the builder knew when it sized it (HO-37 records the second part;
+    /// the request itself is unchanged).
+    pub fn request_with_size(&self, loaded: &Loaded, step_limit: bool) -> (LLMRequest, Vec<String>, RequestSize) {
+        self.request_with_size_for(loaded, step_limit, crate::compaction::AnchorPolicy::Request)
     }
 
-    /// Build the primary request (`baseTranscript` + `request.primary`).
-    pub fn request(&self, loaded: &Loaded, step_limit: bool) -> (LLMRequest, Vec<String>) {
+    /// [`Self::request_with_size`] with an explicit anchor policy: the request path is strict about
+    /// the measured response it trusts, the context-size checks are not.
+    pub fn request_with_size_for(
+        &self,
+        loaded: &Loaded,
+        step_limit: bool,
+        anchor: crate::compaction::AnchorPolicy,
+    ) -> (LLMRequest, Vec<String>, RequestSize) {
+        #[cfg(debug_assertions)]
+        ESTIMATE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let ctx = self.definition_context(loaded);
-        let defs = loaded.sel.snapshot.definitions(&ctx, crate::codemode::execute_definition(&loaded.sel.snapshot));
+        let selection = self.tool_selection(loaded);
+        let defs = loaded.sel.snapshot.definitions_selected(&ctx, crate::codemode::execute_definition(&loaded.sel.snapshot), selection.as_ref());
         let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let model = &loaded.resolved;
@@ -913,18 +1018,40 @@ impl Engine {
         if step_limit {
             req.tool_choice = Some(ToolChoice::from_str("none"));
         }
-        let estimate = crate::compaction::estimate_prompt(loaded, &self.estimate_tools(loaded));
+        // The estimate is the request itself (system parts, tools, messages, step-limit tail), so
+        // it cannot describe a different request than the one sent. `session.context` hooks run
+        // after this sizing and may still grow the request: `prompt::output_limit` keeps a 15%
+        // margin on the estimated remainder (plus the window headroom) for exactly that.
+        let (anchor_measured, remainder_estimated, anchored) =
+            crate::compaction::estimate_prompt_request_with(loaded, &req, self.estimator(loaded), anchor);
+        let estimate = (anchor_measured, remainder_estimated);
         let max = crate::prompt::output_limit(model.output_limit().max(0) as u64, model.context_limit().max(0) as u64, Some(estimate), crate::prompt::WINDOW_HEADROOM);
         req.generation = Some(GenerationOptions { max_tokens: Some(max as f64), ..Default::default() });
         self.session_http(&loaded.sel.session, &mut req);
         req.cache = request_cache(model);
-        (req, names)
+        let settings = crate::compaction::Settings::from_entries(&loaded.sel.location.entries);
+        let limit = model.limit();
+        let ceiling = crate::compaction::calculate_ceiling(limit.context, limit.input, settings.buffer.as_ref());
+        let size = RequestSize {
+            anchor_measured,
+            remainder_estimated,
+            anchored,
+            output_limit: max as u64,
+            context_limit: model.context_limit().max(0) as u64,
+            ceiling: ceiling.map(|c| c.max(0) as u64),
+        };
+        (req, names, size)
+    }
+
+    pub fn request(&self, loaded: &Loaded, step_limit: bool) -> (LLMRequest, Vec<String>) {
+        let (request, names, _) = self.request_with_size(loaded, step_limit);
+        (request, names)
     }
 
     /// The per-session request headers and prompt cache key every model request of a session carries
     /// (`SessionModelRequest.prepare`: primary, compaction, title and generate requests alike).
     pub(crate) fn session_http(&self, s: &SessionInfo, req: &mut LLMRequest) {
-        let affinity = s.parent_id.clone().or_else(|| s.fork.as_ref().map(|f| f.session_id.clone())).unwrap_or_else(|| s.id.clone());
+        let affinity = cache_affinity(s, cache_key_policy());
         let mut headers = indexmap::IndexMap::new();
         headers.insert("x-opencode-session-id".into(), s.id.clone());
         if let Some(p) = &s.parent_id {
@@ -944,8 +1071,7 @@ impl Engine {
         headers.insert("x-opencode-session".into(), affinity.clone());
         headers.insert("x-opencode-client".into(), rally_util::version::ARTIFACT.into());
         req.http = Some(HttpOptions { headers: Some(headers), ..Default::default() });
-        let re = regex::Regex::new(r"^ses_[0-9a-f]{64}$").unwrap();
-        req.prompt_cache_key = Some(if re.is_match(&affinity) { affinity[4..].to_string() } else { affinity });
+        req.prompt_cache_key = Some(prompt_cache_key_of(&affinity));
     }
 
     /// Runs the `session.context` (and `session.model.request`) plugin hooks on a primary request.
@@ -977,6 +1103,18 @@ impl Engine {
         let config = ToolConfig {
             tool_output_max_lines: rally_config::fold::tool_output(entries).and_then(|t| t.max_lines).map(|v| v as usize),
             tool_output_max_bytes: rally_config::fold::tool_output(entries).and_then(|t| t.max_bytes).map(|v| v as usize),
+            tool_output_grep_max_bytes: rally_config::fold::tool_output(entries).and_then(|t| t.grep_max_bytes).map(|v| v as usize),
+            tool_output_legacy_truncated: rally_config::fold::tool_output(entries).and_then(|t| t.legacy_truncated).unwrap_or(false),
+            skill_body_budget: rally_config::fold::instruction_budget(entries).skill_body.as_ref().map(|b| match b.unit() {
+                rally_config::schema::InstructionBudgetUnit::Chars => b.limit as usize,
+                rally_config::schema::InstructionBudgetUnit::Tokens => (b.limit as usize).saturating_mul(4),
+            }),
+            skill_trust: match rally_config::fold::skill_lifecycle(entries).trust() {
+                rally_config::schema::SkillTrustPolicy::Allow => rally_tools::tools::skill::SkillTrustPolicy::Allow,
+                rally_config::schema::SkillTrustPolicy::Ask => rally_tools::tools::skill::SkillTrustPolicy::Ask,
+                rally_config::schema::SkillTrustPolicy::Deny => rally_tools::tools::skill::SkillTrustPolicy::Deny,
+            },
+            skill_trusted_dirs: rally_config::fold::skill_lifecycle(entries).trusted_dirs().to_vec(),
             subagent_depth: Some(rally_config::fold::subagent_depth(entries)),
             subagent_max_active: rally_config::fold::subagent_max_active(entries),
             shell: rally_config::fold::shell(entries).map(str::to_string),
@@ -995,11 +1133,12 @@ impl Engine {
         // for models that edit with `edit`/`write`) fails with "Tool is not available for this request"
         // (core/src/tool.ts Snapshot.execute `input.definitions`).
         let ctx = self.definition_context(loaded);
+        let selection = self.tool_selection(loaded);
         let advertised: HashMap<String, String> = renamed.unwrap_or_else(|| {
             loaded
                 .sel
                 .snapshot
-                .definitions(&ctx, crate::codemode::execute_definition(&loaded.sel.snapshot))
+                .definitions_selected(&ctx, crate::codemode::execute_definition(&loaded.sel.snapshot), selection.as_ref())
                 .into_iter()
                 .map(|d| (d.name.clone(), d.name))
                 .collect()
@@ -1630,6 +1769,146 @@ impl Engine {
     }
 
     /// `runStep`
+    /// HO-37: whether request-accounting records are written for this location. On by default;
+    /// `telemetry.request_accounting: false` is the rollback.
+    fn request_accounting_enabled(loaded: &Loaded) -> bool {
+        rally_config::fold::request_accounting(&loaded.sel.location.entries)
+    }
+
+    /// HO-37: the request side of one primary attempt. Measurement only -- nothing here changes the
+    /// request that `request_with_size` built.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_request_accounting(
+        &self,
+        loaded: &Loaded,
+        size: RequestSize,
+        assistant: &str,
+        attempt: u32,
+        fallback_from: Option<&ModelRef>,
+        account: Option<&str>,
+        hooks: HookAccounting,
+        compaction_due: Option<String>,
+        precompute_trigger: bool,
+        created: u64,
+    ) -> RequestAccounting {
+        let model = &loaded.resolved;
+        let model_ref = model.model_ref();
+        let mut record = RequestAccounting::new(
+            format!("primary:{assistant}:{attempt}"),
+            loaded.sel.session.id.clone(),
+            loaded.sel.session.parent_id.clone(),
+            RequestPurpose::Primary,
+            model.model.provider_id.clone(),
+            model.model.id.clone(),
+            model_ref.variant.clone(),
+            created,
+        );
+        record.credential = account.map(|a| Measurement::Reported(a.to_string())).unwrap_or(Measurement::Missing);
+        record.agent = Measurement::Reported(loaded.sel.agent.id.clone());
+        // HO-11: which key the request carried and which policy chose it, so a paired eval can
+        // compare the two policies from the records alone.
+        let policy = cache_key_policy();
+        record.cache_key = Some(prompt_cache_key(&loaded.sel.session, policy));
+        record.cache_key_policy = Some(policy.label().to_string());
+        record.estimate = PromptEstimate {
+            // A measured anchor is provider-reported; without one there is nothing measured.
+            anchor_measured: if size.anchored {
+                Measurement::Reported(size.anchor_measured)
+            } else {
+                Measurement::Missing
+            },
+            remainder_estimated: Measurement::Estimated(size.remainder_estimated),
+            prompt: Measurement::Estimated(size.anchor_measured.saturating_add(size.remainder_estimated)),
+            measured_prompt: Measurement::Missing,
+            // rally computed these from the window and config: estimates, not provider reports.
+            output_limit: Measurement::Estimated(size.output_limit),
+            context_limit: Measurement::Reported(size.context_limit),
+            ceiling: size.ceiling.map(Measurement::Estimated).unwrap_or(Measurement::Missing),
+        };
+        record.compaction = crate::publisher::CompactionAccounting { due_reason: compaction_due, precompute_trigger };
+        record.hooks = hooks;
+        record.token_semantics = crate::publisher::token_semantics(
+            model.language_model.route.provider_metadata_key.as_deref().unwrap_or(&model.model.provider_id),
+        );
+        record.retry = crate::publisher::RetryAccounting {
+            attempt,
+            fallback_from: fallback_from.map(model_ref_label),
+            router_switch: fallback_from.is_some(),
+        };
+        record
+    }
+
+    /// HO-37: the response side plus persistence. `read_row` is false only while the assistant
+    /// message is still live (a retry that reuses it): the row's tokens then belong to a later
+    /// attempt and reading them now would count them twice.
+    fn finish_request_accounting(
+        &self,
+        mut record: RequestAccounting,
+        outcome: &Result<Outcome, StepError>,
+        assistant: &str,
+        read_row: bool,
+        costs: &[crate::usage::Cost],
+        enabled: bool,
+    ) {
+        let status = accounting_status(outcome, self.app.coordinator.get().and_then(|c| c.interruption(&record.session_id)));
+        if read_row {
+            match assistant_request_usage(self.app.bus.db(), &record.session_id, assistant) {
+                Some(row) => {
+                    if let Some(tokens) = &row.tokens {
+                        record.tokens = TokenAccounting::reported(tokens);
+                        record.estimate.measured_prompt = Measurement::Reported(prompt_tokens(tokens));
+                        let priced = costs
+                            .iter()
+                            .any(|c| c.input > 0.0 || c.output > 0.0 || c.cache_read > 0.0 || c.cache_write > 0.0);
+                        let catalog = priced.then(|| crate::usage::calculate_cost(costs, tokens));
+                        record.catalog_cost = catalog.map(Measurement::Estimated).unwrap_or(Measurement::Missing);
+                        let (cost, source) = classify_cost(row.cost, catalog);
+                        record.cost = cost;
+                        record.pricing = source;
+                    } else {
+                        // The request reached a terminal state with no usage row: UNKNOWN, never zero.
+                        record.tokens = TokenAccounting::unknown();
+                        let (cost, source) = classify_cost(row.cost, None);
+                        record.cost = cost;
+                        record.pricing = source;
+                    }
+                }
+                None => record.tokens = TokenAccounting::unknown(),
+            }
+        }
+        record.finish(status, rally_schema::id::now_ms());
+        if enabled {
+            crate::publisher::persist_request_accounting(self.app.bus.db(), &record);
+        }
+    }
+
+    /// HO-01: when calibration is enabled and this attempt finished its message, fold the ratio
+    /// of the provider's reported prompt to the estimate the request was sized with into the
+    /// stored per-model correction. The assistant id is the anchor, so a retried message is
+    /// counted once.
+    fn record_estimate_calibration(
+        &self,
+        loaded: &Loaded,
+        size: RequestSize,
+        outcome: &Result<Outcome, StepError>,
+        assistant: &str,
+    ) {
+        if !crate::compaction::calibration_enabled(&loaded.sel.location.entries) || !matches!(outcome, Ok(Outcome::Completed { .. })) {
+            return;
+        }
+        let Some(row) = assistant_request_usage(self.app.bus.db(), &loaded.sel.session.id, assistant) else { return };
+        let Some(tokens) = &row.tokens else { return };
+        let model = &loaded.resolved;
+        crate::compaction::record_calibration(
+            self.app.bus.db(),
+            &model.model.provider_id,
+            &model.model.id,
+            size.anchor_measured.saturating_add(size.remainder_estimated),
+            prompt_tokens(tokens),
+            Some(assistant),
+        );
+    }
+
     async fn run_step(
         self: &Arc<Self>,
         first: Loaded,
@@ -1660,6 +1939,12 @@ impl Engine {
         // Same, for the account dimension: the key chosen for this attempt is not re-chosen on a
         // retry of that same attempt (a retry backoff must not bounce between two idle keys).
         let mut scheduled = false;
+        // HO-37 accounting state: one record per attempt, keyed by (assistant message, attempt).
+        // A fresh assistant message resets the attempt counter; a router switch is remembered for
+        // exactly the next attempt.
+        let mut accounting_attempt = 0u32;
+        let mut accounting_fallback: Option<ModelRef> = None;
+        let mut accounting_compaction: Option<String> = None;
         loop {
             let loaded = match initial.take() {
                 Some(l) => l,
@@ -1681,6 +1966,7 @@ impl Engine {
                 preflighted = true;
                 let current = router.model().cloned().unwrap_or_else(|| loaded.resolved.model_ref());
                 if self.router_preflight(router, &session_id, &loaded, &current, step > 1).await? {
+                    accounting_fallback = Some(current.clone());
                     let mut sel = self.prepare_context(&session_id).await?;
                     if let Some(model) = router.model() {
                         sel.session.model = Some(model.clone());
@@ -1706,20 +1992,50 @@ impl Engine {
                     continue;
                 }
             }
-            match self.compact(&loaded, crate::compaction::Trigger::Auto, cancel.clone()).await {
-                Ok(crate::compaction::CompactOutcome::Failed(e)) => return Err(DrainError::Failed(crate::errors::StepFailed(e).into())),
-                Ok(crate::compaction::CompactOutcome::Completed) => {
-                    assistant = rally_schema::id::message();
-                    continue;
-                }
-                Ok(crate::compaction::CompactOutcome::Skipped) => {}
-                Err(e) if e.downcast_ref::<crate::compaction::Interrupted>().is_some() => return Err(DrainError::Interrupted),
-                Err(e) => return Err(DrainError::Failed(e)),
-            }
-            self.precompute(&loaded, false).await.map_err(DrainError::Failed)?;
+            // HO-03: one estimate per step. The request is assembled and estimated once, and
+            // that same size decides the output limit (it sizes `request.generation`), the
+            // auto-compaction trigger, the precompute trigger and the accounting record below.
+            // The context anchor is the conservative one the due and precompute checks have
+            // always used; for a session whose newest measured response is its own model's, it
+            // is the same anchor the request path uses.
             let step_limit = loaded.sel.agent.steps.is_some_and(|s| step >= s);
-            let (mut request, _) = self.request(&loaded, step_limit);
+            let (mut request, _, request_size) =
+                self.request_with_size_for(&loaded, step_limit, crate::compaction::AnchorPolicy::Context);
+            let estimate = (request_size.anchor_measured, request_size.remainder_estimated);
+            let settings = crate::compaction::Settings::from_entries(&loaded.sel.location.entries);
+            let due = settings.auto && {
+                let limit = loaded.resolved.limit();
+                let ceiling = crate::compaction::calculate_ceiling(limit.context, limit.input, settings.buffer.as_ref());
+                self.compaction_due_with(&loaded, ceiling, Some(estimate))
+            };
+            if due {
+                match self.compact_with_estimate(&loaded, crate::compaction::Trigger::Auto, cancel.clone(), Some(estimate)).await {
+                    Ok(crate::compaction::CompactOutcome::Failed(e)) => return Err(DrainError::Failed(crate::errors::StepFailed(e).into())),
+                    Ok(crate::compaction::CompactOutcome::Completed) => {
+                        accounting_compaction = Some("auto".into());
+                        assistant = rally_schema::id::message();
+                        continue;
+                    }
+                    Ok(crate::compaction::CompactOutcome::Skipped) => {}
+                    Err(e) if e.downcast_ref::<crate::compaction::Interrupted>().is_some() => return Err(DrainError::Interrupted),
+                    Err(e) => return Err(DrainError::Failed(e)),
+                }
+            }
+            let precompute_trigger = self.precompute_with_estimate(&loaded, false, Some(estimate)).await.map_err(DrainError::Failed)?;
+            let (tools_before, messages_before, system_before) = (request.tools.len(), request.messages.len(), request.system.len());
             let shaped = self.shape_primary(&loaded, &mut request).await.map_err(DrainError::Failed)?;
+            // What the hooks changed, in counts only (never content).
+            let hooks = HookAccounting {
+                tools_before,
+                tools_after: request.tools.len(),
+                messages_before,
+                messages_after: request.messages.len(),
+                system_parts_before: system_before,
+                system_parts_after: request.system.len(),
+                tools_remapped: shaped.tools.is_some(),
+                result_override: shaped.result.is_some(),
+                http_hook: shaped.http.is_some(),
+            };
             let key = loaded.sel.location.key.clone();
             let location_key = key.clone();
             // `webSocket: "session"` + `model.transport === "websocket"` (model-request.ts): the session's socket
@@ -1757,6 +2073,8 @@ impl Engine {
                     cache_write: c.cache.write,
                 })
                 .collect();
+            // Kept for the accounting record: `cost` moves into the step input below.
+            let accounting_costs = cost.clone();
             let resolved = &loaded.resolved;
             // The model this attempt actually sends. `router.model()` only holds a model once
             // *failover* has switched, so with failover disabled and only the account scheduler armed
@@ -1766,7 +2084,32 @@ impl Engine {
             // Read immediately before the attempt: a switch above changed the account, and the label
             // must be the one that serves THIS step, not the one the turn started with.
             let account = self.serving_account(router, &session_id, &location_key, &resolved.model_ref()).await;
+            let accounting_account = account.clone();
             let slots = self.step_slots(router, &location_key, &resolved.model_ref(), account.as_deref());
+            accounting_attempt += 1;
+            let accounting_enabled = Self::request_accounting_enabled(&loaded);
+            let accounting_fallback_now = accounting_fallback.take();
+            let accounting_record = accounting_enabled.then(|| {
+                self.begin_request_accounting(
+                    &loaded,
+                    request_size,
+                    &assistant,
+                    accounting_attempt,
+                    accounting_fallback_now.as_ref(),
+                    accounting_account.as_deref(),
+                    hooks.clone(),
+                    accounting_compaction.take(),
+                    precompute_trigger,
+                    rally_schema::id::now_ms(),
+                )
+            });
+            if let Some(start) = &accounting_record {
+                // The start row, so a process that dies mid-request leaves a visible `started`
+                // attempt instead of nothing. The terminal write below replaces it by request id.
+                let mut started = start.clone();
+                started.status = RequestStatus::Started;
+                crate::publisher::persist_request_accounting(self.app.bus.db(), &started);
+            }
             let outcome = step::attempt(step::Input {
                 bus: self.app.bus.clone(),
                 client: self.client.clone(),
@@ -1814,6 +2157,19 @@ impl Engine {
                 },
             })
             .await;
+            if let Some(record) = accounting_record {
+                // Read the assistant row only when this attempt is terminal for that message. A
+                // retry that reuses the message will overwrite it, so reading it now would count
+                // the next attempt's tokens here too.
+                let read_row = !matches!(
+                    &outcome,
+                    Ok(Outcome::Retry { fresh_assistant: false, .. }) | Ok(Outcome::RecoverFull)
+                );
+                self.finish_request_accounting(record, &outcome, &assistant, read_row, &accounting_costs, accounting_enabled);
+            }
+            // HO-01: fold this request's estimate against the provider's reported prompt into the
+            // stored per-model correction.
+            self.record_estimate_calibration(&loaded, request_size, &outcome, &assistant);
             match outcome {
                 Ok(Outcome::Completed { needs_continuation }) => {
                     // The model in effect answered: clear any cooldown it carried, so the registry
@@ -1842,12 +2198,17 @@ impl Engine {
                             // Each fallback target gets a fresh retry budget, and the step re-runs immediately:
                             // the alternative provider is the recovery, not another backoff on the broken one.
                             retry = Policy::default();
+                            accounting_fallback = Some(serving.clone());
                             // The fallback itself may be cooling down: check it before spending a request.
                             preflighted = false;
                             // A different model may be on another integration: choose its key afresh.
                             scheduled = false;
                             if fresh_assistant {
+                                // A new assistant message is a new record series. When the message is
+                                // reused (a pre-output failure), the attempt number keeps counting, so
+                                // the fallback's record cannot overwrite the failed attempt's.
                                 assistant = rally_schema::id::message();
+                                accounting_attempt = 0;
                             }
                             continue;
                         }
@@ -1865,6 +2226,7 @@ impl Engine {
                     // replays the failed one cut at its last local call that ran (no continuation prompt since 2.3.0).
                     if fresh_assistant {
                         assistant = rally_schema::id::message();
+                        accounting_attempt = 0;
                     }
                 }
                 Ok(Outcome::OutputLimit { needs_continuation }) => {
@@ -1888,10 +2250,13 @@ impl Engine {
                         metadata: None,
                     })?;
                     assistant = rally_schema::id::message();
+                    accounting_attempt = 0;
                 }
                 Ok(Outcome::Compacted) => {
                     recover_overflow = false;
+                    accounting_compaction = Some("overflow".into());
                     assistant = rally_schema::id::message();
+                    accounting_attempt = 0;
                 }
                 Ok(Outcome::RecoverFull) => recover_continuation = false,
                 Err(StepError::Interrupted) => return Err(DrainError::Interrupted),
@@ -1952,27 +2317,98 @@ impl Engine {
     }
 }
 
+/// HO-37: the terminal status of one attempt. Only a user-requested stop is `Cancelled`;
+/// shutdown, supersession and inactivity are `Interrupted`.
+fn accounting_status(outcome: &Result<Outcome, StepError>, reason: Option<crate::coordinator::Reason>) -> RequestStatus {
+    match outcome {
+        Ok(Outcome::Completed { .. }) | Ok(Outcome::OutputLimit { .. }) => RequestStatus::Completed,
+        Ok(_) => RequestStatus::Failed,
+        Err(StepError::Interrupted) => match reason {
+            Some(crate::coordinator::Reason::User) => RequestStatus::Cancelled,
+            Some(_) | None => RequestStatus::Interrupted,
+        },
+        Err(StepError::Failed(_)) | Err(StepError::Defect(_)) => RequestStatus::Failed,
+    }
+}
+
+/// `{providerID}/{modelID}[#variant]`, the label used in accounting records (never a credential).
+fn model_ref_label(m: &ModelRef) -> String {    match &m.variant {
+        Some(v) => format!("{}/{}#{}", m.provider_id, m.id, v),
+        None => format!("{}/{}", m.provider_id, m.id),
+    }
+}
+
+/// What the projected assistant row knows about one request's usage. `None` fields are missing,
+/// never zero.
+struct AssistantRequestUsage {
+    tokens: Option<rally_schema::types::TokenUsage>,
+    cost: Option<f64>,
+}
+
+/// Read the assistant message row's token and cost fields. The row is the event-sourced projection
+/// of `StepEnded`/`StepFailed`, so this is the same data the session footer shows.
+fn assistant_request_usage(db: &rally_storage::Database, session: &str, message: &str) -> Option<AssistantRequestUsage> {
+    use rusqlite::OptionalExtension;
+    let data: Option<String> = db
+        .with(|c| {
+            c.query_row(
+                "SELECT data FROM session_message WHERE id = ?1 AND session_id = ?2 AND type = 'assistant'",
+                rusqlite::params![message, session],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_str(&data?).ok()?;
+    Some(AssistantRequestUsage {
+        tokens: value.get("tokens").and_then(|t| serde_json::from_value(t.clone()).ok()),
+        cost: value.get("cost").and_then(serde_json::Value::as_f64),
+    })
+}
+
 /// `SessionHistory.entriesForRunner`: messages from the latest completed compaction that `model` can replay.
 pub fn history_for_runner(bus: &Bus, session: &str, model: &ModelRef) -> anyhow::Result<Vec<Message>> {
-    crate::history::load(bus.db(), session, crate::history::Boundary::Model(model))
+    history_for_runner_with_reload(bus, session, model).map(|(messages, _)| messages)
+}
+
+/// [`history_for_runner`] plus the reload report for the checkpoint at its head (HO-16).
+pub fn history_for_runner_with_reload(
+    bus: &Bus,
+    session: &str,
+    model: &ModelRef,
+) -> anyhow::Result<(Vec<Message>, crate::history::ReloadReport)> {
+    crate::history::load_with_reload(bus.db(), session, crate::history::Boundary::Model(model))
 }
 
 /// `settleStaleCompactions` + `settleStaleToolCalls`
 fn settle_stale(bus: &Bus, session: &str) -> anyhow::Result<()> {
+    // HO-15: a lock with no running compaction is a crash's leftover; a running row beside a
+    // lock is an interrupted compaction, and the lock names its trigger and age.
+    let lock = crate::compaction::lock_info(bus.db(), session);
     let msgs = bus.db().session_messages(session)?;
     for (_, m) in msgs.iter().rev() {
         if let Message::Compaction(c) = m {
             if let CompactionStatus::Running { reason, .. } = &c.status {
+                let error = match &lock {
+                    Some(info) => SessionError::new(
+                        "compaction.interrupted",
+                        format!("Compaction was interrupted ({} started at {}, pid {})", info.trigger, info.started, info.pid),
+                    ),
+                    None => SessionError::new("compaction.interrupted", "Compaction was interrupted"),
+                };
                 bus.commit_one(SessionEvent::CompactionFailed {
                     session_id: session.into(),
                     reason: *reason,
-                    error: SessionError::new("compaction.interrupted", "Compaction was interrupted"),
+                    error,
                     input_id: Some(c.id.clone()),
                     cost: None,
                     tokens: None,
                 })?;
             }
         }
+    }
+    if let Some(info) = crate::compaction::clear_orphaned_lock(bus.db(), session)? {
+        tracing::warn!(trigger = %info.trigger, started = info.started, pid = info.pid, "cleared an interrupted compaction's lock");
     }
     for (_, m) in &msgs {
         let Message::Assistant(a) = m else { continue };
@@ -2052,6 +2488,18 @@ impl Engine {
         let config = ToolConfig {
             tool_output_max_lines: rally_config::fold::tool_output(entries).and_then(|t| t.max_lines).map(|v| v as usize),
             tool_output_max_bytes: rally_config::fold::tool_output(entries).and_then(|t| t.max_bytes).map(|v| v as usize),
+            tool_output_grep_max_bytes: rally_config::fold::tool_output(entries).and_then(|t| t.grep_max_bytes).map(|v| v as usize),
+            tool_output_legacy_truncated: rally_config::fold::tool_output(entries).and_then(|t| t.legacy_truncated).unwrap_or(false),
+            skill_body_budget: rally_config::fold::instruction_budget(entries).skill_body.as_ref().map(|b| match b.unit() {
+                rally_config::schema::InstructionBudgetUnit::Chars => b.limit as usize,
+                rally_config::schema::InstructionBudgetUnit::Tokens => (b.limit as usize).saturating_mul(4),
+            }),
+            skill_trust: match rally_config::fold::skill_lifecycle(entries).trust() {
+                rally_config::schema::SkillTrustPolicy::Allow => rally_tools::tools::skill::SkillTrustPolicy::Allow,
+                rally_config::schema::SkillTrustPolicy::Ask => rally_tools::tools::skill::SkillTrustPolicy::Ask,
+                rally_config::schema::SkillTrustPolicy::Deny => rally_tools::tools::skill::SkillTrustPolicy::Deny,
+            },
+            skill_trusted_dirs: rally_config::fold::skill_lifecycle(entries).trusted_dirs().to_vec(),
             subagent_depth: Some(rally_config::fold::subagent_depth(entries)),
             subagent_max_active: rally_config::fold::subagent_max_active(entries),
             shell: rally_config::fold::shell(entries).map(str::to_string),
@@ -2116,6 +2564,7 @@ impl Engine {
             namespaces: env.registry.namespaces().to_vec(),
             execute_enabled: true,
             registered: env.registry.list(),
+            search: None,
         };
         let host: Arc<dyn rally_tools::ToolHost> = Arc::new(crate::host::CoreHost {
             app: self.app.clone(),
@@ -2233,7 +2682,7 @@ impl ToolRunner for LocalTools {
         };
         match result {
             Ok(result) => {
-                let result = rally_tools::tool_output::truncate(result, max_lines, max_bytes, &data);
+                let result = rally_tools::tool_output::truncate_with(result, max_lines, max_bytes, &data, self.config.tool_output_legacy_truncated);
                 ToolRun::Ok { content: result.content, metadata: result.metadata }
             }
             Err(e) => match e.kind {
@@ -2617,6 +3066,85 @@ pub(crate) fn request_cache(model: &rally_ai::catalog::ResolvedModel) -> Option<
     Some(rally_ai::CachePolicy::Object(rally_ai::CachePolicyObject { ttl: Some(ttl.to_string()), ..Default::default() }))
 }
 
+// ---------------------------------------------------------------------------------------------
+// HO-11: subagent prompt-cache-key policy
+// ---------------------------------------------------------------------------------------------
+
+/// How a session's prompt-cache key is chosen (HO-11). The planned config key is
+/// `subagent.cache_key`; until the rally-config schema carries it the mode reads the environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheKeyPolicy {
+    /// Every child shares its parent's key (today's behaviour): one cache for the whole family.
+    Parent,
+    /// A fresh child is keyed on itself; a forked or seeded child keeps the parent's key,
+    /// because its prefix is the parent's.
+    Own,
+}
+
+impl CacheKeyPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            CacheKeyPolicy::Parent => "parent",
+            CacheKeyPolicy::Own => "own",
+        }
+    }
+}
+
+/// `RALLY_SUBAGENT_CACHE_KEY=own` (or the OPENCODE_ fallback) selects the per-child policy.
+/// Unset keeps the current parent key, the documented default until a paired eval says otherwise.
+pub const CACHE_KEY_ENV: &str = "SUBAGENT_CACHE_KEY";
+
+pub fn cache_key_policy() -> CacheKeyPolicy {
+    match rally_util::variable::env_var(CACHE_KEY_ENV).as_deref().map(str::trim) {
+        Some("own") => CacheKeyPolicy::Own,
+        _ => CacheKeyPolicy::Parent,
+    }
+}
+
+/// The session a request's prompt cache is keyed on, under `policy`. Pure, so the rule is testable
+/// without a session: `parent` is the spawning session, `fork` the session a fork copied, `seed`
+/// the session a seed replays.
+pub(crate) fn cache_affinity_for(
+    id: &str,
+    parent: Option<&str>,
+    fork: Option<&str>,
+    seed: Option<&str>,
+    policy: CacheKeyPolicy,
+) -> String {
+    match policy {
+        // Today's behaviour, unchanged: a child shares its parent's (or fork's) key.
+        CacheKeyPolicy::Parent => parent.or(fork).unwrap_or(id).to_string(),
+        // A fork or a seed replays the parent's prefix, so it keeps that key; a fresh child has
+        // its own brief and system prompt, so it is keyed on itself and cannot evict the parent's
+        // cache entries.
+        CacheKeyPolicy::Own => fork.or(seed).unwrap_or(id).to_string(),
+    }
+}
+
+/// [`cache_affinity_for`] for one session.
+pub(crate) fn cache_affinity(session: &SessionInfo, policy: CacheKeyPolicy) -> String {
+    let fork = session.fork.as_ref().map(|f| f.session_id.as_str());
+    let seed = session
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("seed"))
+        .and_then(|seed| seed.get("from"))
+        .and_then(|from| from.as_str());
+    cache_affinity_for(&session.id, session.parent_id.as_deref(), fork, seed, policy)
+}
+
+/// The `prompt_cache_key` sent for a session: its affinity without the `ses_` prefix.
+pub(crate) fn prompt_cache_key(session: &SessionInfo, policy: CacheKeyPolicy) -> String {
+    prompt_cache_key_of(&cache_affinity(session, policy))
+}
+
+/// The `prompt_cache_key` for an affinity: the id without the `ses_` prefix, the provider-facing
+/// key form.
+pub(crate) fn prompt_cache_key_of(affinity: &str) -> String {
+    let re = regex::Regex::new(r"^ses_[0-9a-f]{64}$").unwrap();
+    if re.is_match(affinity) { affinity[4..].to_string() } else { affinity.to_string() }
+}
+
 /// A tool definition as the model request carries it: `freeform` only when the model lists that format
 /// (`SessionModelRequest.prepare`), so other models get the tool's JSON form.
 pub(crate) fn request_tool(definition: rally_tools::ToolDefinition, supported: &[rally_schema::FreeformFormat]) -> ToolDefinition {
@@ -2657,5 +3185,90 @@ mod freeform_tests {
         }
         // The shared definitions keep their encoding.
         assert!(definitions.iter().all(|d| d.freeform.is_some()));
+    }
+
+    /// HO-37: a reported outcome maps to one terminal status; only a user stop is cancelled.
+    #[test]
+    fn accounting_status_maps_terminal_outcomes() {
+        use crate::coordinator::Reason;
+        assert_eq!(
+            accounting_status(&Ok(Outcome::Completed { needs_continuation: false }), None),
+            RequestStatus::Completed
+        );
+        assert_eq!(
+            accounting_status(&Ok(Outcome::OutputLimit { needs_continuation: true }), None),
+            RequestStatus::Completed
+        );
+        assert_eq!(accounting_status(&Ok(Outcome::Compacted), None), RequestStatus::Failed);
+        assert_eq!(accounting_status(&Err(StepError::Interrupted), Some(Reason::User)), RequestStatus::Cancelled);
+        // Shutdown, supersession and inactivity are not a user cancellation.
+        assert_eq!(accounting_status(&Err(StepError::Interrupted), Some(Reason::Shutdown)), RequestStatus::Interrupted);
+        assert_eq!(accounting_status(&Err(StepError::Interrupted), None), RequestStatus::Interrupted);
+        assert_eq!(
+            accounting_status(&Err(StepError::Defect(anyhow::anyhow!("boom"))), None),
+            RequestStatus::Failed
+        );
+    }
+
+    /// HO-37: the accounting record reads the projected assistant row, and a missing row is `None`
+    /// (never a zero-usage row).
+    #[test]
+    fn assistant_request_usage_reads_the_projected_row() {
+        let db = rally_storage::Database::memory().unwrap();
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 0, 0, '[]');
+                 INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('ses_a', 'global', 's', '/tmp', 'v', 1, 1);",
+            )?;
+            c.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('msg_a','ses_a','assistant',1,1,1,?)",
+                rusqlite::params![
+                    r#"{"tokens":{"input":10,"output":2,"reasoning":1,"cache":{"read":3,"write":4}},"cost":0.25}"#
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let row = assistant_request_usage(&db, "ses_a", "msg_a").unwrap();
+        assert_eq!(row.tokens.unwrap().cache.read, 3);
+        assert_eq!(row.cost, Some(0.25));
+        // The row is absent, not zero.
+        assert!(assistant_request_usage(&db, "ses_a", "msg_missing").is_none());
+        // Another session's row is not readable through this session id.
+        assert!(assistant_request_usage(&db, "ses_b", "msg_a").is_none());
+    }
+
+    #[test]
+    fn model_ref_labels_are_provider_model_and_variant() {
+        let plain = ModelRef { provider_id: "openai".into(), id: "gpt-x".into(), variant: None };
+        assert_eq!(model_ref_label(&plain), "openai/gpt-x");
+        let variant = ModelRef { variant: Some("high".into()), ..plain };
+        assert_eq!(model_ref_label(&variant), "openai/gpt-x#high");
+    }
+
+    /// HO-11: the subagent cache-key rule, per policy and child kind.
+    #[test]
+    fn the_subagent_cache_key_policy_is_explicit() {
+        use super::{cache_affinity_for, prompt_cache_key_of, CacheKeyPolicy};
+        let (child, parent, forked, seed) = ("ses_child", Some("ses_parent"), Some("ses_forked"), Some("ses_seeded"));
+        // Default: every child shares its parent's key, exactly as before.
+        assert_eq!(cache_affinity_for(child, parent, None, None, CacheKeyPolicy::Parent), "ses_parent");
+        assert_eq!(cache_affinity_for(child, parent, forked, None, CacheKeyPolicy::Parent), "ses_parent");
+        assert_eq!(cache_affinity_for(child, None, forked, None, CacheKeyPolicy::Parent), "ses_forked");
+        // Per-child: a fresh child gets its own key...
+        assert_eq!(cache_affinity_for(child, parent, None, None, CacheKeyPolicy::Own), child);
+        // ...while a fork or a seed keeps the key of the session whose prefix it replays.
+        assert_eq!(cache_affinity_for(child, parent, forked, None, CacheKeyPolicy::Own), "ses_forked");
+        assert_eq!(cache_affinity_for(child, parent, None, seed, CacheKeyPolicy::Own), "ses_seeded");
+        // A root session is always its own key.
+        for policy in [CacheKeyPolicy::Parent, CacheKeyPolicy::Own] {
+            assert_eq!(cache_affinity_for("ses_root", None, None, None, policy), "ses_root");
+        }
+        // The provider-facing key drops the `ses_` prefix of a real id, and only that shape.
+        let real = format!("ses_{}", "a".repeat(64));
+        assert_eq!(prompt_cache_key_of(&real), "a".repeat(64));
+        assert_eq!(prompt_cache_key_of("ses_parent"), "ses_parent");
+        // Both policies are labelled for the accounting record.
+        assert_eq!((CacheKeyPolicy::Parent.label(), CacheKeyPolicy::Own.label()), ("parent", "own"));
     }
 }

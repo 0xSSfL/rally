@@ -145,6 +145,45 @@ async fn stream_reasoning_and_parallel_tools() {
     assert_eq!(provider_metadata.as_ref().unwrap()["openai"]["reasoningField"], "reasoning_content");
 }
 
+/// DeepSeek's documented usage shape (`api-docs.deepseek.com/api/create-chat-completion`):
+/// `prompt_tokens` is the prompt total (`prompt_cache_hit_tokens + prompt_cache_miss_tokens`),
+/// `prompt_tokens_details.cached_tokens` is the same cache hit, and
+/// `completion_tokens_details.reasoning_tokens` is part of `completion_tokens`. The mapping keeps
+/// the cache hit as cache read and never counts it twice.
+#[test]
+fn deepseek_usage_maps_cache_hits_without_double_counting() {
+    let deepseek = json!({
+        "prompt_tokens": 515,
+        "completion_tokens": 167,
+        "total_tokens": 682,
+        "prompt_cache_hit_tokens": 384,
+        "prompt_cache_miss_tokens": 131,
+        "completion_tokens_details": {"reasoning_tokens": 157}
+    });
+    let u = oc::map_usage(&deepseek, "deepseek").unwrap();
+    assert_eq!(u.input_tokens, Some(515));
+    assert_eq!(u.non_cached_input_tokens, Some(131));
+    assert_eq!(u.cache_read_input_tokens, Some(384));
+    assert_eq!(u.output_tokens, Some(167));
+    assert_eq!(u.reasoning_tokens, Some(157));
+    assert_eq!(u.to_token_usage().output, 10, "visible output is completion minus reasoning");
+
+    // The details object is read too, and wins over the legacy top-level name.
+    let details = json!({
+        "prompt_tokens": 100,
+        "completion_tokens": 3,
+        "prompt_tokens_details": {"cached_tokens": 40},
+        "prompt_cache_hit_tokens": 60
+    });
+    let u = oc::map_usage(&details, "deepseek").unwrap();
+    assert_eq!((u.non_cached_input_tokens, u.cache_read_input_tokens), (Some(60), Some(40)));
+
+    // No cache field at all is "unknown", not a zero cache: the whole prompt is non-cached.
+    let plain = json!({"prompt_tokens": 20, "completion_tokens": 5});
+    let u = oc::map_usage(&plain, "deepseek").unwrap();
+    assert_eq!((u.non_cached_input_tokens, u.cache_read_input_tokens), (Some(20), None));
+}
+
 #[tokio::test]
 async fn stream_errors() {
     let req = LLMRequest::new(openai("gpt-x"));

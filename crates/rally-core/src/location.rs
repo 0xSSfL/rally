@@ -81,6 +81,9 @@ fn to_state(a: &Agent) -> AgentState {
         color: a.color.clone(),
         steps: a.steps.map(u64::from),
         permissions: a.permissions.clone(),
+        // HO-09: the resolved agent does not carry the advertised-tool preset; the runner reads
+        // it from the folded agent documents.
+        tools: None,
     }
 }
 

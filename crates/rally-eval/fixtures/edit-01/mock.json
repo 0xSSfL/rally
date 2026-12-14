@@ -1,0 +1,4 @@
+{"responses": [
+  {"type": "tool_call", "tool": "write", "arguments": {"path": "add.sh", "content": "#!/bin/sh\n# Add two numbers.\necho $(( $1 + $2 ))\n"}},
+  {"type": "text", "text": "Fixed add.sh: it now adds instead of subtracting. `sh test.sh` passes."}
+]}

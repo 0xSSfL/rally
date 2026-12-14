@@ -387,6 +387,22 @@ pub fn to_llm_message(message: &SessionMessage, model: &ModelRef, key: &str) -> 
                 String::new(),
                 format!("<summary>\n{summary}\n</summary>"),
             ];
+            // A checkpoint that lost information says so, instead of looking complete: the
+            // original messages are still in the session store (HO-16).
+            if c.metadata.as_ref().and_then(|m| m.get("degraded")).and_then(Value::as_bool).unwrap_or(false) {
+                let reasons = c
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("degradedReasons"))
+                    .and_then(Value::as_array)
+                    .map(|reasons| reasons.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "))
+                    .unwrap_or_default();
+                lines.push(String::new());
+                lines.push(format!(
+                    "[checkpoint degraded{}: some earlier detail may be missing. The original messages remain in the session store.]",
+                    if reasons.is_empty() { String::new() } else { format!(": {reasons}") }
+                ));
+            }
             if !recent.is_empty() {
                 lines.push(String::new());
                 lines.push(format!("<recent-context>\n{recent}\n</recent-context>"));

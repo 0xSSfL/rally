@@ -1,0 +1,4 @@
+# generated fixture: tool-output-01 data/notes.txt
+NOTES is mentioned once, softly.
+a second line mentioning NOTES again
+a third line mentioning NOTES last

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::file_access;
 use crate::ripgrep::{GrepInput, Ripgrep, RipgrepError};
-use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
+use crate::tool::{DefinitionContext, ErrorCause, OutputBound, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
 use crate::util;
 use crate::validate::{Issue, PathSegment};
 
@@ -173,9 +173,26 @@ impl Tool for GrepTool {
                 text: m.text.clone(),
             });
         }
-        Ok(ToolResult::text(to_model_content(&display, truncated))
-            .with_output(Value::Array(output))
-            .with_metadata(meta(vec![("matches", json!(matches.len())), ("truncated", json!(truncated))])))
+        let full = to_model_content(&display, truncated);
+        let bound = crate::tool_output::bound_text(&full, crate::tool_output::search_max_bytes(&ctx.config), &ctx.global.data);
+        let mut metadata = meta(vec![("matches", json!(matches.len()))]);
+        if crate::tool_output::search_cap_disabled(&ctx.config) {
+            // The documented rollback keeps the legacy contract: the key is
+            // always present, so the generic bound still skips this result.
+            metadata.insert("truncated".into(), json!(truncated));
+        } else if truncated || bound.bounded {
+            // Set only when the tool actually bounded something: the result
+            // count or the byte budget.
+            metadata.insert("truncated".into(), json!(true));
+        }
+        if let Some(path) = &bound.output_path {
+            metadata.insert("outputPath".into(), json!(path.to_string_lossy()));
+        }
+        let mut result = ToolResult::text(bound.text).with_output(Value::Array(output)).with_metadata(metadata);
+        if bound.bounded {
+            result = result.with_bound(OutputBound::bounded("grep_max_bytes", bound.output_path.clone()));
+        }
+        Ok(result)
     }
 }
 
@@ -203,5 +220,66 @@ mod tests {
             texts,
             vec![("pattern".into(), "Pattern must not be empty".into()), ("limit".into(), "Expected a value greater than 0".into())]
         );
+    }
+
+    fn tool() -> Option<GrepTool> {
+        let rg = crate::util::which("rg", None)?;
+        let mut ripgrep = Ripgrep::new(std::env::temp_dir().join("rally-tools-rg"), reqwest::Client::new());
+        ripgrep.override_path = Some(rg);
+        Some(GrepTool::new(Arc::new(ripgrep)))
+    }
+
+    /// `files` files with `lines` matching lines each (about 80 bytes a line).
+    fn tree(files: usize, lines: usize) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for f in 0..files {
+            let body: String = (0..lines).map(|i| format!("needle {f}-{i} {}\n", "x".repeat(60))).collect();
+            std::fs::write(dir.path().join(format!("file-{f:02}.txt")), body).unwrap();
+        }
+        dir
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_large_search_is_bounded_and_the_full_result_is_saved() {
+        use crate::tool::ToolConfig;
+        let Some(tool) = tool() else { return };
+        let dir = tree(8, 10);
+        let ctx = crate::tool_output::test_support::context(dir.path(), ToolConfig { tool_output_grep_max_bytes: Some(600), ..Default::default() });
+        let result = tool.execute(json!({"pattern": "needle", "path": "."}), ctx).await.unwrap();
+        let text = result.text_content();
+        assert!(text.len() <= 600, "{}", text.len());
+        let metadata = result.metadata.as_ref().unwrap();
+        assert_eq!(metadata["truncated"], json!(true));
+        let saved = std::fs::read_to_string(metadata["outputPath"].as_str().unwrap()).unwrap();
+        assert_eq!(saved.matches("needle ").count(), 80, "every match is in the saved file");
+        let last = saved.lines().last().unwrap();
+        assert!(!text.contains(last), "a match beyond the boundary is still saved");
+        eprintln!("HO-05 grep: inline={} saved={} matches_saved={}", text.len(), saved.len(), saved.matches("needle ").count());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_small_search_sets_no_truncated_key_and_saves_nothing() {
+        use crate::tool::ToolConfig;
+        let Some(tool) = tool() else { return };
+        let dir = tree(1, 2);
+        let ctx = crate::tool_output::test_support::context(dir.path(), ToolConfig::default());
+        let result = tool.execute(json!({"pattern": "needle", "path": "."}), ctx).await.unwrap();
+        let metadata = result.metadata.as_ref().unwrap();
+        assert!(metadata.get("truncated").is_none(), "only an actual bound sets it: {metadata:?}");
+        assert!(metadata.get("outputPath").is_none());
+        assert!(result.text_content().len() < crate::tool_output::MAX_BYTES);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_zero_cap_restores_the_legacy_unbounded_metadata() {
+        use crate::tool::ToolConfig;
+        let Some(tool) = tool() else { return };
+        let dir = tree(8, 10);
+        let ctx = crate::tool_output::test_support::context(dir.path(), ToolConfig { tool_output_grep_max_bytes: Some(0), ..Default::default() });
+        let result = tool.execute(json!({"pattern": "needle", "path": "."}), ctx).await.unwrap();
+        let metadata = result.metadata.as_ref().unwrap();
+        assert_eq!(metadata["truncated"], json!(false), "the legacy contract always had the key");
+        assert!(metadata.get("outputPath").is_none());
+        assert!(result.text_content().len() > 600);
     }
 }

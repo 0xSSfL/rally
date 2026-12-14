@@ -1,0 +1,5 @@
+{"responses": [
+  {"type": "tool_call", "tool": "write", "arguments": {"path": "lib/util.sh", "content": "#!/bin/sh\n# helpers shared by the app\nupper() {\n  printf '%s' \"$1\" | tr '[:lower:]' '[:upper:]'\n}\n"}},
+  {"type": "tool_call", "tool": "write", "arguments": {"path": "lib/greet.sh", "content": "#!/bin/sh\ngreet() {\n  echo \"HELLO, $(upper \"$1\")!\"\n}\n"}},
+  {"type": "text", "text": "Done: `upper` lives in lib/util.sh and greet prints HELLO, WORLD!."}
+]}

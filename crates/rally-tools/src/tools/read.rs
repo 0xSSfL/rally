@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::file_access::{self, Target};
-use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
+use crate::tool::{DefinitionContext, ErrorCause, OutputBound, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
 use crate::util::{self, js};
 
 pub const MAX_READ_LINES: usize = 2_000;
@@ -22,7 +22,7 @@ const MAX_LINE_LENGTH: usize = 2_000;
 const MAX_LINE_SUFFIX: &str = "... (line truncated to 2000 chars)";
 pub const MEDIA_MIMES: [&str; 5] = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"];
 
-pub const DESCRIPTION: &str = "Read the contents of a file or directory. Supports text files, images, and PDFs. Each text line is prefixed by its 1-based line number as <line>: <content>. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections. Prefer one larger read over many small slices, and use grep to find specific content in large files.";
+pub const DESCRIPTION: &str = "Read the contents of a file or directory. Supports text files, images, and PDFs. Each text line is prefixed by its 1-based line number as <line>: <content>. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections; a negative offset counts back from the file's last line. A page is capped at 2000 lines or 50 KiB of text (line prefixes included), and a directory listing at 50 KiB. Prefer one larger read over many small slices, and use grep to find specific content in large files.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListType {
@@ -37,7 +37,10 @@ pub enum ListType {
 pub enum ReadOutput {
     /// Whole-file content keeps its final newline; a page's selected trailing blank line is an empty last line, so
     /// `line_count` decides which pieces are lines.
-    Text { content: String, offset: usize, line_count: usize, next: Option<usize> },
+    ///
+    /// `truncated_at_byte` is set when one line is longer than the clamp: it is the file byte offset where the
+    /// shown text stops, so the rest of the line is addressable without reading it all.
+    Text { content: String, offset: usize, line_count: usize, next: Option<usize>, truncated_at_byte: Option<u64> },
     Directory { entries: Vec<String>, next: Option<usize> },
     Media { uri: String, mime: String, name: String, bytes: Vec<u8> },
 }
@@ -46,10 +49,13 @@ impl ReadOutput {
     /// The tool's structured output; media leaves its bytes out.
     pub fn to_json(&self) -> Value {
         match self {
-            ReadOutput::Text { content, offset, line_count, next } => {
+            ReadOutput::Text { content, offset, line_count, next, truncated_at_byte } => {
                 let mut v = json!({"type": "text", "content": content, "offset": offset, "lineCount": line_count});
                 if let Some(next) = next {
                     v["next"] = json!(next);
+                }
+                if let Some(byte) = truncated_at_byte {
+                    v["truncatedAtByte"] = json!(byte);
                 }
                 v
             }
@@ -160,9 +166,24 @@ struct PageResult {
     offset: usize,
     next: Option<usize>,
     consumed: usize,
+    /// See [`ReadOutput::Text`].
+    truncated_at_byte: Option<u64>,
 }
 
-fn text_page(bytes: &[u8], eof: bool, page: Page) -> Option<PageResult> {
+/// Bytes the rendered prefix of a line takes (`"{n}: "`); it is charged to the page budget.
+fn line_prefix(line: usize) -> usize {
+    line.to_string().len() + 2
+}
+
+/// The byte budget for one page's entries: the 50 KiB cap minus a conservative header
+/// (`Read file <path>, lines a-b`, plus the past-end note or the directory header). The
+/// continuation marker is allowed on top of the cap.
+fn page_budget(resource: &str) -> usize {
+    // The floor keeps a page able to make progress even if a path were absurdly long.
+    MAX_READ_BYTES.saturating_sub(resource.len() + 128).max(1_024)
+}
+
+fn text_page(bytes: &[u8], eof: bool, page: Page, budget: usize) -> Option<PageResult> {
     let offset = page.start().max(1) as usize;
     let limit = page.lines();
     let decoded = text_decode(bytes);
@@ -181,25 +202,27 @@ fn text_page(bytes: &[u8], eof: bool, page: Page) -> Option<PageResult> {
         let from = available.len().saturating_sub(page.tail());
         for value in available[from..].iter().rev() {
             let text = clamp_line(value);
-            size += text.len() + usize::from(!entries.is_empty());
-            if size > MAX_READ_BYTES {
+            // The entries are inserted at the front, so this one's final number is known.
+            let line = available.len() - entries.len();
+            size += text.len() + line_prefix(line) + usize::from(!entries.is_empty());
+            if size > budget {
                 break;
             }
             entries.insert(0, text);
         }
         let offset = available.len() - entries.len() + 1;
-        return Some(PageResult { entries, offset, next: None, consumed: bytes.len() });
+        return Some(PageResult { entries, offset, next: None, consumed: bytes.len(), truncated_at_byte: None });
     }
     let mut next: Option<usize> = None;
     for (index, value) in available.iter().enumerate().skip(offset - 1) {
         let line = index + 1;
-        if entries.len() >= limit || size >= MAX_READ_BYTES {
+        if entries.len() >= limit || size >= budget {
             next = Some(line);
             break;
         }
         let text = clamp_line(value);
-        let line_size = text.len() + usize::from(!entries.is_empty());
-        if size + line_size > MAX_READ_BYTES {
+        let line_size = text.len() + line_prefix(line) + usize::from(!entries.is_empty());
+        if size + line_size > budget {
             next = Some(line);
             break;
         }
@@ -217,14 +240,20 @@ fn text_page(bytes: &[u8], eof: bool, page: Page) -> Option<PageResult> {
         Some(n) => n - 1,
     };
     let consumed = if consumed_lines == 0 { 0 } else { nth_newline(bytes, consumed_lines).unwrap_or(bytes.len()) };
-    Some(PageResult { entries, offset, next, consumed })
+    Some(PageResult { entries, offset, next, consumed, truncated_at_byte: None })
 }
 
 fn make_text_page(resource: &str, result: PageResult, binary: bool) -> Result<ReadOutput, ReadError> {
     if binary {
         return Err(ReadError::Binary { resource: resource.to_string() });
     }
-    Ok(ReadOutput::Text { content: result.entries.join("\n"), offset: result.offset, line_count: result.entries.len(), next: result.next })
+    Ok(ReadOutput::Text {
+        content: result.entries.join("\n"),
+        offset: result.offset,
+        line_count: result.entries.len(),
+        next: result.next,
+        truncated_at_byte: result.truncated_at_byte,
+    })
 }
 
 fn io_error(error: std::io::Error) -> ReadError {
@@ -251,8 +280,9 @@ pub fn list_dir(path: &Path) -> Result<Vec<(String, ListType)>, ReadError> {
     Ok(out)
 }
 
-/// `list(items, page, sep)`: directories end in `sep` (`path.sep`, or `/` for `skill://` files).
-fn list(items: Vec<(String, ListType)>, page: Page, sep: char) -> ReadOutput {
+/// `list(items, page, sep)`: directories end in `sep` (`path.sep`, or `/` for `skill://` files). The entries are
+/// byte-capped like a text page: the listing stops before the budget and `next` names the continuation.
+fn list(items: Vec<(String, ListType)>, page: Page, sep: char, budget: usize) -> ReadOutput {
     let offset = page.start().max(1) as usize;
     let limit = page.lines();
     let mut visible: Vec<(String, bool)> = items
@@ -264,9 +294,20 @@ fn list(items: Vec<(String, ListType)>, page: Page, sep: char) -> ReadOutput {
         .collect();
     visible.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| js::locale_compare(&a.0, &b.0)));
     let start = (offset - 1).min(visible.len());
-    let end = (offset - 1 + limit).min(visible.len());
-    let entries: Vec<String> = visible[start..end].iter().map(|(name, _)| name.clone()).collect();
-    let next = (offset - 1 + entries.len() < visible.len()).then_some(offset + entries.len());
+    let mut entries: Vec<String> = Vec::new();
+    let mut size = 0usize;
+    for (name, _) in &visible[start..] {
+        if entries.len() >= limit {
+            break;
+        }
+        let line = name.len() + usize::from(!entries.is_empty());
+        if size + line > budget {
+            break;
+        }
+        size += line;
+        entries.push(name.clone());
+    }
+    let next = (start + entries.len() < visible.len()).then_some(offset + entries.len());
     ReadOutput::Directory { entries, next }
 }
 
@@ -294,7 +335,7 @@ pub fn read(path: &Path, resource: &str, page: Page) -> Result<ReadOutput, ReadE
         if page.offset.is_some_and(|o| o < 0) {
             return Err(ReadError::DirectoryOffset { resource: resource.to_string() });
         }
-        return Ok(list(list_dir(path)?, page, std::path::MAIN_SEPARATOR));
+        return Ok(list(list_dir(path)?, page, std::path::MAIN_SEPARATOR, page_budget(resource)));
     }
     if !metadata.is_file() {
         return Err(ReadError::PathKind { resource: resource.to_string(), expected: "a file or directory" });
@@ -313,6 +354,7 @@ fn read_file(
     resource: &str,
     page: Page,
 ) -> Result<ReadOutput, ReadError> {
+    let budget = page_budget(resource);
     let first = read_range(&mut reader, FIRST_CHUNK).map_err(io_error)?;
     if let Some(media) = crate::mime::detect_media(&first).filter(|media| MEDIA_MIMES.contains(media)) {
         if size > MAX_MEDIA_INGEST_BYTES {
@@ -320,7 +362,7 @@ fn read_file(
         }
         return Ok(ReadOutput::Media { uri: name.uri, mime: media.to_string(), name: name.name, bytes: whole()? });
     }
-    let paged = size as usize > MAX_READ_BYTES || page.offset.is_some() || page.limit.is_some();
+    let paged = size as usize > budget || page.offset.is_some() || page.limit.is_some();
     if !paged {
         if first.contains(&0) {
             return Err(ReadError::Binary { resource: resource.to_string() });
@@ -331,9 +373,12 @@ fn read_file(
         let lines: Vec<&str> = decoded.split('\n').collect();
         let count = if lines.last() == Some(&"") { lines.len() - 1 } else { lines.len() };
         if count <= MAX_READ_LINES {
-            let content = lines.into_iter().map(clamp_line).collect::<Vec<_>>().join("\n");
-            if content.len() <= MAX_READ_BYTES {
-                return Ok(ReadOutput::Text { content, offset: 1, line_count: count, next: None });
+            let clamped: Vec<String> = lines.iter().map(|l| clamp_line(l)).collect();
+            // The line prefixes are part of what the model receives, so they are part of the budget too.
+            let shown = clamped.iter().take(count).enumerate().map(|(i, l)| l.len() + line_prefix(i + 1)).sum::<usize>()
+                + count.saturating_sub(1);
+            if shown <= budget {
+                return Ok(ReadOutput::Text { content: clamped.join("\n"), offset: 1, line_count: count, next: None, truncated_at_byte: None });
             }
         }
     }
@@ -354,7 +399,7 @@ fn read_file(
             // Decode from the newline ending the last skipped line, so a byte order mark starting the tail stays
             // content. That empty first line is never in the tail.
             let start = text_offset(&bytes, skipped).saturating_sub(1);
-            let Some(tail) = text_page(&bytes[start..], true, page) else {
+            let Some(tail) = text_page(&bytes[start..], true, page, budget) else {
                 return Err(ReadError::Failed("Read page did not settle for a complete file".into()));
             };
             let tail = PageResult { offset: skipped.saturating_sub(1) + tail.offset, ..tail };
@@ -367,15 +412,24 @@ fn read_file(
             // Decode only the requested lines plus one byte, enough to tell whether more follow.
             let end = bytes.len().min(text_offset(&bytes, from - 1 + limit) + 1);
             let eof_page = eof && end == bytes.len();
-            if let Some(result) = text_page(&bytes[start..end], eof_page, Page { offset: None, limit: Some(limit) }) {
+            if let Some(result) = text_page(&bytes[start..end], eof_page, Page { offset: None, limit: Some(limit) }, budget) {
                 let translated = PageResult {
                     next: result.next.map(|n| from + n - 1),
                     offset: from,
                     consumed: start + result.consumed,
                     entries: result.entries,
+                    truncated_at_byte: result.truncated_at_byte,
                 };
                 let binary = bytes[..translated.consumed.min(bytes.len())].contains(&0);
                 return make_text_page(resource, translated, binary);
+            }
+            // The wanted line is not complete yet. If it is already longer than the clamp, show
+            // its start and stop: reading a 1 GiB line to EOF only to clamp it is unbounded work.
+            if !eof_page
+                && let Some(result) = clamped_tail_page(&bytes[start..end], start, from, limit, budget)
+            {
+                let binary = bytes[..result.consumed.min(bytes.len())].contains(&0);
+                return make_text_page(resource, result, binary);
             }
         }
         let next = read_range(&mut reader, FIRST_CHUNK).map_err(io_error)?;
@@ -395,11 +449,67 @@ fn complete_page(resource: &str, bytes: &[u8], page: Page) -> Result<ReadOutput,
         Some(offset) if offset < 0 => Page { offset: Some((total as i64 + offset + 1).max(1)), ..page },
         _ => page,
     };
-    let Some(result) = text_page(bytes, true, page) else {
+    let Some(result) = text_page(bytes, true, page, page_budget(resource)) else {
         return Err(ReadError::Failed("Read page did not settle for a complete file".into()));
     };
     let binary = bytes[..result.consumed.min(bytes.len())].contains(&0);
     make_text_page(resource, result, binary)
+}
+
+/// The clamped start of an unterminated line longer than the clamp, and the raw bytes it covers.
+fn clamped_tail(rest: &[u8]) -> Option<(String, usize)> {
+    if rest.contains(&b'\n') {
+        return None;
+    }
+    let decoded = text_decode(rest);
+    if js::utf16_len(&decoded) <= MAX_LINE_LENGTH {
+        return None;
+    }
+    let prefix = js::utf16_prefix(&decoded, MAX_LINE_LENGTH);
+    let raw = match std::str::from_utf8(rest) {
+        Ok(valid) => js::utf16_prefix(valid, MAX_LINE_LENGTH).len(),
+        // Lossy decoding does not map 1:1 for invalid UTF-8: the byte offset is then a best effort.
+        Err(_) => prefix.len().min(rest.len()),
+    };
+    Some((format!("{prefix}{MAX_LINE_SUFFIX}"), raw))
+}
+
+/// The page for an unterminated line already over the clamp: the complete lines before it plus its clamped start,
+/// with the byte offset where the shown text stops. Reading the rest of the line only to clamp it is unbounded work.
+fn clamped_tail_page(bytes: &[u8], absolute_start: usize, from: usize, limit: usize, budget: usize) -> Option<PageResult> {
+    let tail_start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let (clamped, raw_prefix) = clamped_tail(&bytes[tail_start..])?;
+    let head = text_decode(&bytes[..tail_start]);
+    let mut available: Vec<&str> = head.split('\n').collect();
+    if available.last() == Some(&"") {
+        available.pop();
+    }
+    let mut entries: Vec<String> = Vec::new();
+    let mut size = 0usize;
+    for (index, value) in available.iter().enumerate() {
+        let line = from + index;
+        if entries.len() >= limit {
+            break;
+        }
+        let text = clamp_line(value);
+        let line_size = text.len() + line_prefix(line) + usize::from(!entries.is_empty());
+        if size + line_size > budget {
+            break;
+        }
+        entries.push(text);
+        size += line_size;
+    }
+    let line = from + entries.len();
+    if entries.len() >= limit {
+        return Some(PageResult { entries, offset: from, next: Some(line), consumed: absolute_start + tail_start, truncated_at_byte: None });
+    }
+    let line_size = clamped.len() + line_prefix(line) + usize::from(!entries.is_empty());
+    if size + line_size > budget {
+        return Some(PageResult { entries, offset: from, next: Some(line), consumed: absolute_start + tail_start, truncated_at_byte: None });
+    }
+    entries.push(clamped);
+    let consumed = absolute_start + tail_start + raw_prefix;
+    Some(PageResult { entries, offset: from, next: None, consumed, truncated_at_byte: Some(consumed as u64) })
 }
 
 /// The in-memory files a `skill://` read sees (upstream writes them to a memory driver): `SKILL.md` and the
@@ -453,7 +563,7 @@ impl VirtualFiles {
         if page.offset.is_some_and(|o| o < 0) {
             return Err(ReadError::DirectoryOffset { resource: resource.to_string() });
         }
-        Ok(list(items, page, '/'))
+        Ok(list(items, page, '/', page_budget(resource)))
     }
 }
 
@@ -482,7 +592,7 @@ pub fn to_model_content(path: &str, offset: Option<i64>, output: &ReadOutput) ->
             lines.extend(continuation(next));
             vec![ToolContent::Text { text: lines.join("\n") }]
         }
-        ReadOutput::Text { content, offset: start, line_count, next } => {
+        ReadOutput::Text { content, offset: start, line_count, next, truncated_at_byte } => {
             let start = *start;
             let items: Vec<&str> = if *line_count == 0 { Vec::new() } else { content.split('\n').take(*line_count).collect() };
             // A page that starts before the requested offset is the file's tail, returned for an offset past the end.
@@ -499,6 +609,11 @@ pub fn to_model_content(path: &str, offset: Option<i64>, output: &ReadOutput) ->
             }
             let mut lines = vec![header];
             lines.extend(items.iter().enumerate().map(|(i, l)| format!("{}: {l}", start + i)));
+            if let Some(byte) = truncated_at_byte {
+                lines.push(format!(
+                    "[Line {start} is longer than {MAX_LINE_LENGTH} characters; stopped at byte offset {byte}. Use grep or the shell to read the rest.]"
+                ));
+            }
             lines.extend(continuation(next));
             vec![ToolContent::Text { text: lines.join("\n") }]
         }
@@ -826,13 +941,15 @@ fn discover_agents(target: &Path, directory: &Path, listing: bool, claude: bool)
 fn result(shown: &str, offset: Option<i64>, output: ReadOutput) -> Result<ToolResult, ToolError> {
     let truncated = match &output {
         ReadOutput::Media { .. } => false,
-        ReadOutput::Text { next, .. } | ReadOutput::Directory { next, .. } => next.is_some(),
+        ReadOutput::Text { next, truncated_at_byte, .. } => next.is_some() || truncated_at_byte.is_some(),
+        ReadOutput::Directory { next, .. } => next.is_some(),
     };
-    Ok(ToolResult {
+    let result = ToolResult {
         content: to_model_content(shown, offset, &output),
         output: Some(output.to_json()),
         metadata: Some(meta(vec![("truncated", Value::Bool(truncated))])),
-    })
+    };
+    Ok(if truncated { result.with_bound(OutputBound::bounded("read", None)) } else { result })
 }
 
 impl ReadTool {
@@ -886,6 +1003,22 @@ impl Tool for ReadTool {
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         super::definition("read", DESCRIPTION, include_str!("../../schemas/read.json"))
+    }
+
+    /// The schema is the contract (`limit` is at least 1); the message for it is the tool's own.
+    fn validate(&self, input: &Value) -> Vec<crate::validate::Issue> {
+        let schema = self.definition(&DefinitionContext::default()).input_schema;
+        crate::validate::validate(&schema, input, crate::validate::Flavor::Effect)
+            .into_iter()
+            .map(|mut issue| {
+                if issue.path == [crate::validate::PathSegment::Key("limit".into())]
+                    && issue.message == "Expected a value greater than or equal to 1"
+                {
+                    issue.message = "Limit must be a positive integer".into();
+                }
+                issue
+            })
+            .collect()
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
@@ -1024,13 +1157,13 @@ mod tests {
             lines_of(d, "empty.txt", "", page(Some(5), None)),
             ["Read file empty.txt, 0 lines (offset 5 is past the end; the file has 0 lines)"]
         );
-        // The 50 KB cap keeps the last 51 of 100 tail lines, still ending at the last line.
+        // The 50 KB cap keeps the last 50 of 100 tail lines, still ending at the last line.
         let long = padded(1_800, 1_000, 'x');
         let tail = lines_of(d, "long.txt", long.join("\n"), page(Some(2_000), Some(2_000)));
         assert_eq!(
             [tail[0].clone(), tail.last().unwrap().clone()],
             [
-                "Read file long.txt, lines 1750-1800 (offset 2000 is past the end; the file has 1800 lines)".to_string(),
+                "Read file long.txt, lines 1751-1800 (offset 2000 is past the end; the file has 1800 lines)".to_string(),
                 format!("1800: {}", long.last().unwrap()),
             ]
         );
@@ -1118,11 +1251,11 @@ mod tests {
         window.push("[Output truncated. Continue reading with offset: 2961]".into());
         assert_eq!(lines_of(d, "window.txt", lines.join("\n") + "\n", page(Some(-50), Some(10))), window);
         assert_eq!(lines_of(d, "crlf.txt", lines.join("\r\n"), page(Some(-3), None)), with("Read file crlf.txt, lines 2998-3000", 2_998, 3_000));
-        // 3000 lines of 101 bytes exceed the 50 KB cap, so reading from line 1 stops after 506 like any read.
+        // 3000 lines of 101 bytes (prefixes included) exceed the 50 KB cap, so reading from line 1 stops after 482 like any read.
         let whole = lines_of(d, "whole.txt", lines.join("\n") + "\n", page(Some(-5_000), None));
         assert_eq!(
             [&whole[0], &whole[whole.len() - 2], &whole[whole.len() - 1]],
-            ["Read file whole.txt, lines 1-506", &format!("506: {}", lines[505]), "[Output truncated. Continue reading with offset: 507]"]
+            ["Read file whole.txt, lines 1-482", &format!("482: {}", lines[481]), "[Output truncated. Continue reading with offset: 483]"]
         );
         let wide = padded(200, 3_000, 'w');
         let clipped = lines_of(d, "wide.txt", wide.join("\n") + "\n", page(Some(-100), None));
@@ -1180,7 +1313,7 @@ mod tests {
         std::fs::write(&file, format!("{}\nselected\n\0\ntail", "x".repeat(256 * 1024))).unwrap();
         for offset in [2, -3] {
             match read(&file, "late-nul.txt", page(Some(offset), Some(1))).unwrap() {
-                other => assert_eq!(other, ReadOutput::Text { content: "selected".into(), offset: 2, line_count: 1, next: Some(3) }),
+                other => assert_eq!(other, ReadOutput::Text { content: "selected".into(), offset: 2, line_count: 1, next: Some(3), truncated_at_byte: None }),
             }
         }
         assert!(matches!(read(&file, "late-nul.txt", page(Some(5), Some(1))), Err(ReadError::Binary { .. })));
@@ -1194,8 +1327,8 @@ mod tests {
         // The first byte of the three-byte UTF-8 mark is the last byte of the first chunk.
         std::fs::write(&file, format!("{}\n\u{FEFF}selected", "x".repeat(256 * 1024 - 2))).unwrap();
         let page_of = |offset: i64| read(&file, "marked.txt", page(Some(offset), Some(1))).unwrap();
-        assert_eq!(page_of(3), ReadOutput::Text { content: "\u{FEFF}selected".into(), offset: 2, line_count: 1, next: None });
-        assert_eq!(page_of(-1), ReadOutput::Text { content: "selected".into(), offset: 2, line_count: 1, next: None });
+        assert_eq!(page_of(3), ReadOutput::Text { content: "\u{FEFF}selected".into(), offset: 2, line_count: 1, next: None, truncated_at_byte: None });
+        assert_eq!(page_of(-1), ReadOutput::Text { content: "selected".into(), offset: 2, line_count: 1, next: None, truncated_at_byte: None });
     }
 
     /// "rejects a negative offset for a directory".
@@ -1233,7 +1366,7 @@ mod tests {
         let out = read(&file, "long.txt", page(None, Some(1))).unwrap();
         assert_eq!(
             out,
-            ReadOutput::Text { content: format!("{}... (line truncated to 2000 chars)", "a".repeat(1_999)), offset: 1, line_count: 1, next: None }
+            ReadOutput::Text { content: format!("{}... (line truncated to 2000 chars)", "a".repeat(1_999)), offset: 1, line_count: 1, next: None, truncated_at_byte: None }
         );
     }
 
@@ -1486,15 +1619,15 @@ mod tests {
         for ending in ["last", "last\n", "last\r\n", "\n"] {
             let content = format!("{prefix}{ending}");
             std::fs::write(&file, &content).unwrap();
-            assert_eq!(read(&file, "dense.txt", Page::default()).unwrap(), ReadOutput::Text { content, offset: 1, line_count: 2_000, next: None });
+            assert_eq!(read(&file, "dense.txt", Page::default()).unwrap(), ReadOutput::Text { content, offset: 1, line_count: 2_000, next: None, truncated_at_byte: None });
         }
         std::fs::write(&file, format!("{prefix}\r\nlast")).unwrap();
         let out = read(&file, "dense.txt", Page::default()).unwrap();
-        assert_eq!(out, ReadOutput::Text { content: "x\n".repeat(1_999), offset: 1, line_count: 2_000, next: Some(2_001) });
+        assert_eq!(out, ReadOutput::Text { content: "x\n".repeat(1_999), offset: 1, line_count: 2_000, next: Some(2_001), truncated_at_byte: None });
         assert!(text(&out, "dense.txt", None).ends_with("2000: \n[Output truncated. Continue reading with offset: 2001]"));
         assert_eq!(
             read(&file, "dense.txt", page(Some(2_001), None)).unwrap(),
-            ReadOutput::Text { content: "last".into(), offset: 2_001, line_count: 1, next: None }
+            ReadOutput::Text { content: "last".into(), offset: 2_001, line_count: 1, next: None, truncated_at_byte: None }
         );
     }
 
@@ -1503,12 +1636,13 @@ mod tests {
     fn small_files_take_the_byte_limit() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("bytes.txt");
-        let exact = format!("{}x\n", "é".repeat(799)).repeat(32);
+        // 32 lines just under the page budget once the line prefixes are charged.
+        let exact = format!("{}x\n", "é".repeat(795)).repeat(32);
         std::fs::write(&file, &exact).unwrap();
-        assert_eq!(read(&file, "bytes.txt", Page::default()).unwrap(), ReadOutput::Text { content: exact, offset: 1, line_count: 32, next: None });
+        assert_eq!(read(&file, "bytes.txt", Page::default()).unwrap(), ReadOutput::Text { content: exact, offset: 1, line_count: 32, next: None, truncated_at_byte: None });
         // Each truncation marker takes more bytes than the one character it replaces.
         std::fs::write(&file, format!("{}\n", "x".repeat(2_001)).repeat(25) + &"é".repeat(500)).unwrap();
-        let ReadOutput::Text { content, offset, line_count, next } = read(&file, "bytes.txt", Page::default()).unwrap() else { panic!() };
+        let ReadOutput::Text { content, offset, line_count, next, truncated_at_byte: _ } = read(&file, "bytes.txt", Page::default()).unwrap() else { panic!() };
         assert_eq!((offset, line_count, next), (1, 25, Some(26)));
         assert_eq!(content.split('\n').count(), 25);
         assert!(content.len() <= MAX_READ_BYTES);
@@ -1613,5 +1747,110 @@ mod tests {
             other => panic!("expected text content, got {other:?}"),
         };
         assert!(text.contains("echo deploy"), "{text}");
+    }
+
+    /// A reader that yields one repeated byte up to `limit`, counting what was read.
+    struct Endless {
+        read: usize,
+        limit: usize,
+    }
+
+    impl std::io::Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.limit - self.read);
+            buf[..n].fill(b'a');
+            self.read += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn an_over_long_line_is_not_read_to_eof() {
+        let size = 1024u64 * 1024 * 1024;
+        let mut reader = Endless { read: 0, limit: size as usize };
+        let name = FileName { uri: "file:///huge.txt".into(), name: "huge.txt".into() };
+        let out = read_file(&mut reader, size, || Ok(Vec::new()), name, "huge.txt", Page::default()).unwrap();
+        let ReadOutput::Text { content, line_count, truncated_at_byte, .. } = &out else { panic!() };
+        assert_eq!(*line_count, 1);
+        assert_eq!(*truncated_at_byte, Some(2_000));
+        assert!(content.starts_with(&"a".repeat(2_000)));
+        assert!(content.ends_with(MAX_LINE_SUFFIX));
+        assert!(reader.read <= FIRST_CHUNK, "read {} bytes of a 1 GiB line", reader.read);
+        let text = text(&out, "huge.txt", None);
+        assert!(text.contains("byte offset 2000"), "{text}");
+    }
+
+    #[test]
+    fn line_prefixes_are_charged_to_the_page_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let lines = padded(560, 90, 'x');
+        let raw = lines.join("\n");
+        // The premise: the raw text alone fits the 50 KiB cap, the rendered page does not.
+        assert!(raw.len() <= MAX_READ_BYTES, "{}", raw.len());
+        let out = lines_of(d, "prefixed.txt", format!("{raw}\n"), Page::default());
+        let marker = out.last().unwrap();
+        assert!(marker.starts_with("[Output truncated. Continue reading with offset:"), "{marker}");
+        assert!(out.len() - 2 < 560, "the whole file must not fit: {}", out.len());
+        // The acceptance bound: the returned text, marker excluded, is within the cap.
+        assert!(out.join("\n").len() <= MAX_READ_BYTES + marker.len(), "{}", out.join("\n").len());
+        // Every shown entry is a whole original line (multibyte-safe by construction).
+        for entry in &out[1..out.len() - 1] {
+            let (_, line) = entry.split_once(": ").unwrap();
+            assert!(lines.iter().any(|l| l == line), "{entry}");
+        }
+    }
+
+    #[test]
+    fn a_directory_listing_respects_the_byte_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..500 {
+            std::fs::write(dir.path().join(format!("{i:03}-{}", "d".repeat(120))), "").unwrap();
+        }
+        let ReadOutput::Directory { entries, next } = read(dir.path(), "big", Page::default()).unwrap() else { panic!() };
+        assert!(next.is_some(), "the listing must be paged");
+        assert!(entries.len() < 500);
+        assert!(entries.join("\n").len() <= MAX_READ_BYTES, "{}", entries.join("\n").len());
+        // The continuation starts where this page stopped.
+        let ReadOutput::Directory { entries: rest, .. } = read(dir.path(), "big", Page { offset: next.map(|n| n as i64), limit: None }).unwrap() else { panic!() };
+        assert!(!rest.is_empty());
+        assert!(!entries.contains(&rest[0]));
+    }
+
+    #[test]
+    fn the_read_schema_and_execute_agree_on_the_limit() {
+        let tool = ReadTool;
+        let issues = tool.validate(&json!({"path": "a.txt", "limit": 0}));
+        assert_eq!(issues.first().map(|i| i.message.clone()), Some("Limit must be a positive integer".into()));
+        assert!(tool.validate(&json!({"path": "a.txt", "limit": 1})).is_empty());
+    }
+
+    #[test]
+    fn the_read_schema_documents_the_cap_the_negative_offset_and_the_continuation() {
+        let schema: Value = serde_json::from_str(include_str!("../../schemas/read.json")).unwrap();
+        let input = &schema["inputSchema"]["properties"];
+        assert_eq!(input["limit"]["minimum"], json!(1));
+        assert!(input["offset"]["description"].as_str().unwrap().contains("negative"));
+        assert!(DESCRIPTION.contains("50 KiB"), "{DESCRIPTION}");
+        assert!(schema["outputSchema"]["anyOf"][0]["properties"]["truncatedAtByte"].is_object());
+    }
+
+    /// The HO-06 byte measurements, printed with `--nocapture`.
+    #[test]
+    fn measured_read_byte_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let small = lines_of(d, "small.txt", "one\ntwo\nthree\n", Page::default());
+        eprintln!("HO-06 small: returned={}", small.join("\n").len());
+        let exact = format!("{}x\n", "é".repeat(795)).repeat(32);
+        let exact_out = lines_of(d, "bytes.txt", &exact, Page::default());
+        eprintln!("HO-06 exactly-at-limit: raw={} returned={} lines={}", exact.len(), exact_out.join("\n").len(), exact_out.len() - 1);
+        let lines = padded(560, 90, 'x');
+        let raw = format!("{}\n", lines.join("\n"));
+        let oversized = lines_of(d, "prefixed.txt", &raw, Page::default());
+        eprintln!("HO-06 oversized: raw={} returned={} shown_lines={}", raw.len(), oversized.join("\n").len(), oversized.len() - 2);
+        let mb: String = (1..=700).map(|i| format!("{}\n", "é".repeat(40 + i % 7))).collect();
+        let multibyte = lines_of(d, "multibyte.txt", &mb, Page::default());
+        eprintln!("HO-06 multibyte: raw={} returned={} shown_lines={}", mb.len(), multibyte.join("\n").len(), multibyte.len() - 2);
     }
 }

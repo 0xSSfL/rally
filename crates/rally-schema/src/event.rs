@@ -166,6 +166,15 @@ pub enum SessionEvent {
         source: String,
         cost: f64,
         tokens: TokenUsage,
+        /// The provider the auxiliary request ran on. Absent on rows written before attribution
+        /// existed; those stay unattributed rather than being guessed.
+        #[serde(rename = "providerID", default, skip_serializing_if = "Option::is_none")]
+        provider_id: Option<String>,
+        #[serde(rename = "modelID", default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+        /// The account label that served the request, when the writer knows it.
+        #[serde(rename = "accountLabel", default, skip_serializing_if = "Option::is_none")]
+        credential_label: Option<String>,
     },
     #[serde(rename = "session.deleted")]
     Deleted {
@@ -600,5 +609,50 @@ fn session_id_of(e: &SessionEvent) -> &str {
         | RevertStaged { session_id, .. }
         | RevertCleared { session_id }
         | RevertCommitted { session_id, .. } => session_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// HO-38: a `UsageRecorded` written before attribution existed decodes unchanged, and its
+    /// missing attribution stays missing instead of becoming an empty provider.
+    #[test]
+    fn usage_recorded_without_attribution_still_decodes() {
+        let old = serde_json::json!({
+            "type": "session.usage.recorded",
+            "sessionID": "ses_1",
+            "source": "compaction",
+            "cost": 0.25,
+            "tokens": {"input": 10, "output": 2, "reasoning": 1, "cache": {"read": 3, "write": 4}}
+        });
+        let event: SessionEvent = serde_json::from_value(old).unwrap();
+        match event {
+            SessionEvent::UsageRecorded { provider_id, model_id, credential_label, .. } => {
+                assert_eq!(provider_id, None);
+                assert_eq!(model_id, None);
+                assert_eq!(credential_label, None);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn usage_recorded_round_trips_attribution() {
+        let event = SessionEvent::UsageRecorded {
+            session_id: "ses_1".into(),
+            source: "title".into(),
+            cost: 0.1,
+            tokens: TokenUsage::default(),
+            provider_id: Some("p".into()),
+            model_id: Some("m".into()),
+            credential_label: Some("work".into()),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["providerID"], "p");
+        assert_eq!(json["modelID"], "m");
+        assert_eq!(json["accountLabel"], "work");
+        assert_eq!(serde_json::from_value::<SessionEvent>(json).unwrap(), event);
     }
 }

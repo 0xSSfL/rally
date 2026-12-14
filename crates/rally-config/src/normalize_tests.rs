@@ -1370,3 +1370,19 @@ fn subagent_claim_settings_fold_per_field() {
     assert!(!crate::fold::subagent_claim_enforce(&entries));
     assert_eq!(crate::fold::subagent_claim_ttl_ms(&entries), None);
 }
+
+/// HO-04: `instructions.budget` normalizes and round-trips, while the legacy list stays a list.
+#[test]
+fn normalizes_instruction_budgets() {
+    let (encoded, d) = normalized(json!({
+        "instructions": { "entries": ["AGENTS.md"], "budget": { "agents_md": { "limit": 4096 } } }
+    }));
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(encoded["instructions"], json!({ "entries": ["AGENTS.md"], "budget": { "agents_md": { "limit": 4096 } } }));
+    let info = Info::decode(&encoded).unwrap();
+    assert_eq!(info.instructions.as_ref().unwrap().budget.as_ref().unwrap().agents_md.as_ref().unwrap().limit, 4096);
+
+    let (encoded, d) = normalized(json!({ "instructions": ["AGENTS.md"] }));
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(encoded["instructions"], json!(["AGENTS.md"]));
+}

@@ -40,7 +40,7 @@ use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefiniti
 const MAX_TASKS: usize = 256;
 
 /// `status` values a task may hold. `pending` → `in_progress` → `complete`; `deleted` is terminal.
-const STATUSES: [&str; 4] = ["pending", "in_progress", "complete", "deleted"];
+const STATUSES: [&str; 5] = ["pending", "in_progress", "submitted", "complete", "deleted"];
 
 /// One board row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,6 +299,12 @@ struct UpdateInput {
     depends_on: Option<Vec<u64>>,
     #[serde(default)]
     write_scopes: Option<Vec<String>>,
+    /// `"waived"` records a Lead waiver instead of a review. It needs `reviewReason`.
+    #[serde(default)]
+    review: Option<String>,
+    /// Why a review was waived. Required with `review: "waived"`, visible on the board.
+    #[serde(default)]
+    review_reason: Option<String>,
 }
 
 pub struct UpdateTool;
@@ -580,8 +586,8 @@ impl Tool for ReviewTool {
 const CREATE_DESCRIPTION: &str = "Create a row on the team's shared task board. During an active collaboration generation, only the Lead may create/assign tasks; `writeScopes` become enforced path ownership, not documentation. A task created here starts pending; dependencies must be complete before a teammate can claim it. Updates use expectedRevision to avoid lost writes.";
 const LIST_DESCRIPTION: &str = "List the team's shared task board, oldest first. Deleted rows are omitted unless you ask for status \"deleted\". Read-only.";
 const GET_DESCRIPTION: &str = "Read one task board row by id, including its current revision. Read it before updating it: an update must present the revision it read. Read-only.";
-const UPDATE_DESCRIPTION: &str = "Update a task board row. `expectedRevision` must be the revision you read; a stale value is refused with TEAM_TASK_STALE_REVISION. In an active generation, claiming atomically assigns the task and all declared write scopes; blocked dependencies prevent eligibility and writes. Only the task owner may update or complete it, except Lead-authorized reassignment.";
-const REVIEW_DESCRIPTION: &str = "Submit an explicit review for a task in your active generation. Only an admitted reviewer may use this tool, and reviewers cannot review their own task. `expectedBoardRevision` is the root board revision returned by the last mutation, not the task row revision. Set `review.status` explicitly; an empty findings list never implies approval. Core bounds review/correction rounds and atomically publishes the updated board.";
+const UPDATE_DESCRIPTION: &str = "Update a task board row. `expectedRevision` must be the revision you read; a stale value is refused with TEAM_TASK_STALE_REVISION. In an active generation, claiming atomically assigns the task and all declared write scopes; blocked dependencies prevent eligibility and writes. Only the task owner may update or complete it, except Lead-authorized reassignment. `submitted` hands finished work to the reviewer and keeps the owner (it is not claimable); `complete` is a reviewed state: it is refused with TEAM_REVIEW_REQUIRED unless an approved review of the current revision or a recorded waiver is on the row (TEAM_REVIEW_STALE when the row changed after the review). The Lead waives a review with `review: \"waived\"` plus `reviewReason`; the waiver is a visible board row. Setting `review` to anything else is refused.";
+const REVIEW_DESCRIPTION: &str = "Submit an explicit review for a task in your active generation. Only an admitted reviewer may use this tool, and reviewers cannot review their own task. A task is reviewed after its owner submits it (`status: \"submitted\"`) or completes it; an approved verdict of the current revision is what lets the owner complete it. `expectedBoardRevision` is the root board revision returned by the last mutation, not the task row revision. Set `review.status` explicitly; an empty findings list never implies approval. The reviewer's and author's models are recorded, and a same-model review is warned about (or refused when team.review_independence is \"enforce\"). Core bounds review/correction rounds and atomically publishes the updated board; a changes-requested verdict is delivered to the task owner's inbox automatically.";
 
 pub fn tools() -> Vec<Arc<dyn Tool>> {
     vec![

@@ -123,6 +123,21 @@ impl Engine {
     /// `SessionGenerate.generate`: text from the session's context without mutating its history. Usage is
     /// reported like a step's (`session.usage.recorded`, source `generate`) and added to the session's totals.
     pub async fn session_generate(self: &Arc<Self>, session_id: &str, prompt: &str) -> anyhow::Result<SessionGenerated> {
+        self.session_generate_with_source(session_id, prompt, "generate").await
+    }
+
+    /// `source` labels the usage and accounting rows (`generate`, `warming`); it changes nothing
+    /// the model sees.
+    pub async fn session_generate_with_source(
+        self: &Arc<Self>,
+        session_id: &str,
+        prompt: &str,
+        source: &str,
+    ) -> anyhow::Result<SessionGenerated> {
+        use crate::publisher::{
+            begin_auxiliary_request, persist_request_accounting, HookAccounting, RequestPurpose, RequestStatus,
+        };
+        let created = rally_schema::id::now_ms();
         let sel = self.select(session_id).await?;
         let (_, update) = crate::instruction_state::preview(&self.app.bus, session_id, &sel.sources)?;
         let loaded = self.load_for(sel, crate::plugin_request::Kind::Generate).await?;
@@ -132,6 +147,7 @@ impl Engine {
             req.messages.push(LlmMessage::system(update));
         }
         req.messages.push(LlmMessage::user_text(prompt));
+        let (tools_before, messages_before, system_before) = (req.tools.len(), req.messages.len(), req.system.len());
         let shaped = crate::plugin_request::shape(
             &self.app.plugins,
             &loaded.sel.location.key,
@@ -145,14 +161,59 @@ impl Engine {
         )
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut record = rally_config::fold::request_accounting(&loaded.sel.location.entries).then(|| {
+            let limit = loaded.resolved.limit();
+            let settings = crate::compaction::Settings::from_entries(&loaded.sel.location.entries);
+            begin_auxiliary_request(
+                format!("generate:{session_id}:{source}:{created}"),
+                session_id.to_string(),
+                if source == "warming" { RequestPurpose::Warming } else { RequestPurpose::Generate },
+                &loaded.resolved.model_ref(),
+                Some(loaded.sel.agent.id.clone()),
+                &req,
+                Some(limit.context.max(0) as u64),
+                crate::compaction::calculate_ceiling(limit.context, limit.input, settings.buffer.as_ref())
+                    .map(|c| c.max(0) as u64),
+                HookAccounting {
+                    tools_before,
+                    tools_after: req.tools.len(),
+                    messages_before,
+                    messages_after: req.messages.len(),
+                    system_parts_before: system_before,
+                    system_parts_after: req.system.len(),
+                    tools_remapped: shaped.tools.is_some(),
+                    result_override: shaped.result.is_some(),
+                    http_hook: shaped.http.is_some(),
+                },
+            )
+        });
         tracing::info!(sessionID = session_id, providerID = %loaded.resolved.model.provider_id, modelID = %loaded.resolved.model.id, "sending session generation request");
-        let response = crate::retry::buffered(|| self.client.generate_with(req.clone(), CancellationToken::new(), shaped.http.clone())).await?;
-        let (cost, tokens) = crate::usage::record(response.usage.as_ref(), &crate::usage::costs(&loaded.resolved));
+        let response = match crate::retry::buffered(|| self.client.generate_with(req.clone(), CancellationToken::new(), shaped.http.clone())).await {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(mut record) = record.take() {
+                    record.finish_without_usage(RequestStatus::Failed);
+                    persist_request_accounting(self.app.bus.db(), &record);
+                }
+                return Err(error.into());
+            }
+        };
+        let costs = crate::usage::costs(&loaded.resolved);
+        let (cost, tokens) = crate::usage::record(response.usage.as_ref(), &costs);
+        if let Some(mut record) = record {
+            record.measure(&tokens, Some(cost), &costs);
+            record.finish(RequestStatus::Completed, rally_schema::id::now_ms());
+            persist_request_accounting(self.app.bus.db(), &record);
+        }
+        let model = loaded.resolved.model_ref();
         self.app.bus.commit_one(rally_schema::event::SessionEvent::UsageRecorded {
             session_id: session_id.to_string(),
-            source: "generate".into(),
+            source: source.into(),
             cost,
             tokens: tokens.clone(),
+            provider_id: Some(model.provider_id),
+            model_id: Some(model.id),
+            credential_label: None,
         })?;
         Ok(SessionGenerated { text: response.text(), cost, tokens })
     }

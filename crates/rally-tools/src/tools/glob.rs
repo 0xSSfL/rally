@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::grep::{DEFAULT_SEARCH_LIMIT, DEFAULT_SEARCH_TIMEOUT_MS, timeout_error};
 use crate::file_access::{self, Kind};
 use crate::ripgrep::{GlobInput, Ripgrep};
-use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
+use crate::tool::{DefinitionContext, ErrorCause, OutputBound, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
 use crate::util;
 
 pub const DESCRIPTION: &str = "Search file paths using a glob pattern (examples: \"**/*.ts\", \"src/**/*.tsx\").";
@@ -119,9 +119,28 @@ impl Tool for GlobTool {
         let relative: Vec<String> =
             entries.iter().take(limit).map(|e| util::relative(&ctx.directory, &util::resolve(&root, e))).collect();
         let absolute: Vec<String> = relative.iter().map(|r| util::resolve(&ctx.directory, r).to_string_lossy().into_owned()).collect();
-        Ok(ToolResult::text(to_model_content(&absolute, truncated))
+        let full = to_model_content(&absolute, truncated);
+        let bound = crate::tool_output::bound_text(&full, crate::tool_output::search_max_bytes(&ctx.config), &ctx.global.data);
+        let mut metadata = meta(vec![("count", json!(relative.len()))]);
+        if crate::tool_output::search_cap_disabled(&ctx.config) {
+            // The documented rollback keeps the legacy contract: the key is
+            // always present, so the generic bound still skips this result.
+            metadata.insert("truncated".into(), json!(truncated));
+        } else if truncated || bound.bounded {
+            // Set only when the tool actually bounded something: the result
+            // count or the byte budget.
+            metadata.insert("truncated".into(), json!(true));
+        }
+        if let Some(path) = &bound.output_path {
+            metadata.insert("outputPath".into(), json!(path.to_string_lossy()));
+        }
+        let mut result = ToolResult::text(bound.text)
             .with_output(Value::Array(relative.iter().map(|p| json!({"path": p, "type": "file"})).collect()))
-            .with_metadata(meta(vec![("count", json!(relative.len())), ("truncated", json!(truncated))])))
+            .with_metadata(metadata);
+        if bound.bounded {
+            result = result.with_bound(OutputBound::bounded("glob_max_bytes", bound.output_path.clone()));
+        }
+        Ok(result)
     }
 }
 
@@ -147,5 +166,45 @@ mod tests {
             [("path".to_string(), "Expected RelativePath".to_string()), ("hidden".to_string(), "Expected boolean".to_string())]
         );
         assert_eq!(messages(json!({"pattern": 5, "path": "."})), [("pattern".to_string(), "Expected string".to_string())]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_large_listing_is_bounded_and_the_full_result_is_saved() {
+        use crate::tool::ToolConfig;
+        let Some(rg) = crate::util::which("rg", None) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..80 {
+            std::fs::write(dir.path().join(format!("{i:03}-{}", "g".repeat(90))), "x").unwrap();
+        }
+        let mut ripgrep = Ripgrep::new(dir.path().join("bin"), reqwest::Client::new());
+        ripgrep.override_path = Some(rg);
+        let tool = GlobTool::new(Arc::new(ripgrep));
+        let ctx = crate::tool_output::test_support::context(dir.path(), ToolConfig { tool_output_grep_max_bytes: Some(400), ..Default::default() });
+        let result = tool.execute(json!({"pattern": "*"}), ctx).await.unwrap();
+        let text = result.text_content();
+        assert!(text.len() <= 400, "{}", text.len());
+        let metadata = result.metadata.as_ref().unwrap();
+        assert_eq!(metadata["truncated"], json!(true));
+        let saved = std::fs::read_to_string(metadata["outputPath"].as_str().unwrap()).unwrap();
+        assert_eq!(saved.lines().count(), 80, "every path is in the saved file");
+        let last = saved.lines().last().unwrap();
+        assert!(!text.contains(last), "a path beyond the boundary is still saved");
+        eprintln!("HO-05 glob: inline={} saved={} paths_saved={}", text.len(), saved.len(), saved.lines().count());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_small_listing_sets_no_truncated_key() {
+        use crate::tool::ToolConfig;
+        let Some(rg) = crate::util::which("rg", None) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let mut ripgrep = Ripgrep::new(dir.path().join("bin"), reqwest::Client::new());
+        ripgrep.override_path = Some(rg);
+        let tool = GlobTool::new(Arc::new(ripgrep));
+        let ctx = crate::tool_output::test_support::context(dir.path(), ToolConfig::default());
+        let result = tool.execute(json!({"pattern": "*"}), ctx).await.unwrap();
+        let metadata = result.metadata.as_ref().unwrap();
+        assert!(metadata.get("truncated").is_none(), "only an actual bound sets it: {metadata:?}");
+        assert!(metadata.get("outputPath").is_none());
     }
 }

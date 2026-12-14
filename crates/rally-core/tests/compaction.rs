@@ -10,9 +10,9 @@ use rally_ai::types::{ContentPart, Message as LlmMessage, ToolDefinition, ToolEn
 use rally_config::schema::CompactionBuffer;
 use rally_core::compaction::*;
 use rally_core::recent_text::*;
-use rally_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
+use rally_core::{app::App, inbox::Scope, runner::{Engine, Loaded}, session::{CreateInput, PromptInput}};
 use rally_schema::event::SessionEvent;
-use rally_schema::message::{CompactionReason, CompactionStatus};
+use rally_schema::message::{AssistantContent, CompactionReason, CompactionStatus, ToolState};
 use rally_schema::types::{LocationRef, ModelRef};
 use rally_schema::Message;
 use serde_json::json;
@@ -50,6 +50,48 @@ fn model_ref() -> ModelRef {
     ModelRef { id: "m1".into(), provider_id: "mock".into(), variant: None }
 }
 
+/// An assistant message with one completed tool call and its result.
+fn tool_assistant(id: &str, call: &str, name: &str, output: &str) -> Message {
+    msg(json!({
+        "type": "assistant", "id": id, "agent": "build",
+        "model": {"id": "m1", "providerID": "mock"},
+        "time": {"created": 1},
+        "content": [{
+            "type": "tool", "id": call, "name": name, "time": {"created": 1},
+            "state": {"status": "completed", "input": {}, "content": [{"type": "text", "text": output}]}
+        }]
+    }))
+}
+
+/// A completed checkpoint that keeps `keep` verbatim.
+fn compaction_with_keep(id: &str, summary: &str, keep: &str) -> Message {
+    msg(json!({
+        "type": "compaction", "id": id, "time": {"created": 1},
+        "status": "completed", "reason": "auto", "summary": summary,
+        "metadata": {"keepID": keep}
+    }))
+}
+
+/// The text of a stored tool result entry.
+fn tool_result_text(message: &Message) -> String {
+    let Message::Assistant(a) = message else { panic!() };
+    let AssistantContent::Tool { state, .. } = &a.content[0] else { panic!() };
+    let content = match state {
+        ToolState::Completed { content, .. } => content,
+        ToolState::Error { content, .. } => content.as_ref().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    content
+        .iter()
+        .filter_map(|item| match item {
+            rally_schema::types::ToolContent::Text { text } => Some(text.as_str()),
+            rally_schema::types::ToolContent::File { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+
 // ------------------------------------------------------------------------------------------
 // Token estimate, ceiling
 // ------------------------------------------------------------------------------------------
@@ -65,6 +107,335 @@ fn token_estimate_rounds_like_js() {
     // UTF-16 length: one astral char is 2 units.
     assert_eq!(token_estimate("😀"), 1);
     assert_eq!(token_estimate("é"), 0);
+}
+
+// ------------------------------------------------------------------------------------------
+// HO-01: script-aware estimation and calibration
+// ------------------------------------------------------------------------------------------
+
+#[test]
+fn script_estimate_reports_error_per_script_on_a_fixed_corpus() {
+    // (label, text, script-aware estimate, legacy estimate)
+    let corpus: [(&str, &str, u64, u64); 5] = [
+        ("ASCII", "The quick brown fox jumps over the lazy dog.", 11, 11),
+        ("CJK", "你好世界，这是一个中文句子。", 14, 4),
+        ("emoji", "😀🎉🚀", 3, 2),
+        ("code", "fn main() { println!(\"hi\"); }", 8, 7),
+        ("mixed", "mixed 漢字 and ASCII 123", 7, 6),
+    ];
+    for (label, text, script, legacy) in corpus {
+        assert_eq!(token_estimate_script(text), script, "script estimate for {label}");
+        assert_eq!(token_estimate(text), legacy, "legacy estimate for {label}");
+    }
+    // CJK is never underestimated by the script-aware estimate: a real tokenizer produces about
+    // one token per character, and the calibrated correction only ever raises the estimate.
+    for text in ["你好世界，这是一个中文句子。", "こんにちは世界", "안녕하세요"] {
+        let chars = text.chars().count() as u64;
+        assert!(token_estimate_script(text) >= chars, "underestimated {text}: {}", token_estimate_script(text));
+        assert!(token_estimate(text) < chars, "the legacy estimate is the underestimate this fixes");
+    }
+    // The correction is applied to the sum and can only move the estimate toward the measured side.
+    let corrected = estimate_text(TokenEstimator::calibrated(1_500, 0), "你好世界");
+    assert_eq!(corrected, 6, "4 tokens raised by the 1.5x correction");
+    assert_eq!(estimate_text(TokenEstimator::calibrated(500, 0), "你好世界"), 2);
+    // The band clamps whatever was stored.
+    assert_eq!(TokenEstimator::calibrated(10_000, 0).correction, CALIBRATION_MAX);
+    assert_eq!(TokenEstimator::calibrated(1, 0).correction, CALIBRATION_MIN);
+}
+
+#[test]
+fn script_estimate_is_additive_within_one_token() {
+    let long = "x".repeat(1_000);
+    let corpus: Vec<&str> = vec![
+        "",
+        "a",
+        "hello world",
+        "你好世界",
+        "fn main() { println!(\"hi\"); }",
+        "😀🎉",
+        "Привет мир",
+        "日本語のテキスト",
+        "mixed 漢字 and ASCII 123",
+        &long,
+    ];
+    let calibrated = TokenEstimator::calibrated(1_500, 0);
+    for a in &corpus {
+        for b in &corpus {
+            let text = format!("{a}{b}");
+            let together = token_estimate_script(&text);
+            let summed = token_estimate_script(a) + token_estimate_script(b);
+            assert!(together.abs_diff(summed) <= 1, "script {a:?} + {b:?}: {together} vs {summed}");
+            let together = estimate_text(calibrated, &text);
+            let summed = estimate_text(calibrated, a) + estimate_text(calibrated, b);
+            assert!(together.abs_diff(summed) <= 1, "calibrated {a:?} + {b:?}: {together} vs {summed}");
+        }
+    }
+}
+
+#[test]
+fn media_estimate_scales_with_the_payload_and_clamps_to_the_cap() {
+    use rally_ai::media::{MediaAsset, MediaInfo};
+    use rally_ai::types::MediaPart;
+    let media = |bytes: usize, info: Option<MediaInfo>| {
+        let mut asset = MediaAsset::bytes(vec![0; bytes], Some("image/png"));
+        asset.info = info;
+        ContentPart::Media(MediaPart {
+            media: asset,
+            filename: None,
+            cache: None,
+            metadata: None,
+            provider_metadata: None,
+        })
+    };
+    let calibrated = TokenEstimator::calibrated(1_000, 0);
+    let small = media(1024, None);
+    let large = media(8 * 1024 * 1024, None);
+    assert_eq!(estimate_part_with(calibrated, &small), IMAGE_TOKEN_ESTIMATE);
+    assert!(
+        estimate_part_with(calibrated, &large) > estimate_part_with(calibrated, &small),
+        "a larger payload must estimate larger"
+    );
+    // Dimensions, when known, decide the size instead of the payload.
+    let huge = media(16, Some(MediaInfo { width: Some(2_000.0), height: Some(2_000.0), ..Default::default() }));
+    let expected = (2_000.0 * 2_000.0 / IMAGE_PIXELS_PER_TOKEN as f64).ceil() as u64;
+    assert_eq!(estimate_part_with(calibrated, &huge), expected);
+    // The model's declared input limit caps one attachment.
+    let capped = TokenEstimator::calibrated(1_000, 100);
+    assert_eq!(estimate_part_with(capped, &large), 100);
+    // Legacy is unchanged: the flat constants.
+    assert_eq!(estimate_part(&large), IMAGE_TOKEN_ESTIMATE);
+    assert_eq!(estimate_part(&huge), IMAGE_TOKEN_ESTIMATE);
+}
+
+#[test]
+fn calibration_survives_a_restart_and_clamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rally.db");
+    let previous;
+    {
+        let db = rally_storage::Database::open(&path, dir.path()).unwrap();
+        assert_eq!(load_calibration(&db, "mock", "m1"), None);
+        // A 4x underestimate is clamped to the 2x band.
+        let c = record_calibration(&db, "mock", "m1", 100, 400, Some("anchor-1")).unwrap();
+        assert_eq!((c.ratio, c.samples), (CALIBRATION_MAX, 1));
+        // The same measured response is not folded in twice.
+        assert_eq!(record_calibration(&db, "mock", "m1", 100, 100, Some("anchor-1")).unwrap(), c);
+        // A new sample is damped: (3 * 2000 + 500) / 4 = 1625.
+        let c = record_calibration(&db, "mock", "m1", 1_000, 500, Some("anchor-2")).unwrap();
+        assert_eq!((c.ratio, c.samples), (1_625, 2));
+        // A stored value outside the band is clamped on read.
+        db.kv_set(&calibration_key("mock", "m1"), &serde_json::json!({"ratio": 9_000, "samples": 3})).unwrap();
+        previous = load_calibration(&db, "mock", "m1").unwrap();
+        assert_eq!(previous.ratio, CALIBRATION_MAX);
+    }
+    // A new process (a reopened database) reads the stored ratio.
+    let db = rally_storage::Database::open(&path, dir.path()).unwrap();
+    assert_eq!(load_calibration(&db, "mock", "m1").map(|c| c.ratio), Some(previous.ratio));
+    assert_eq!(load_calibration(&db, "mock", "other"), None);
+}
+
+// ------------------------------------------------------------------------------------------
+// HO-13: deterministic tool-result pruning
+// ------------------------------------------------------------------------------------------
+
+#[test]
+fn prunes_only_old_oversized_tool_results_and_never_keep_id_ones() {
+    let large = "0123456789".repeat(1_000); // 10k code points
+    let messages = vec![
+        compaction_with_keep("c1", "summary", "a1"),
+        user("u1", "first"),
+        tool_assistant("a1", "call-1", "shell", &large),
+        user("u2", "second"),
+        tool_assistant("a2", "call-2", "grep", &large),
+        user("u3", "third"),
+        tool_assistant("a3", "call-3", "read", &large),
+    ];
+    // `a1` is referenced by the checkpoint's keepID, and the two newest user turns protect a2/a3.
+    let (pruned, cuts) = prune_tool_results(&messages);
+    assert!(cuts.is_empty(), "{cuts:?}");
+    assert_eq!(pruned, messages);
+
+    // Without the checkpoint, a1 is old enough and oversized: only it is pruned.
+    let (pruned, cuts) = prune_tool_results(&messages[1..]);
+    assert_eq!(cuts.len(), 1, "{cuts:?}");
+    assert_eq!(cuts[0].tool, "call-1");
+    assert_eq!(cuts[0].original, 10_000);
+    assert_eq!(cuts[0].kept, PRUNE_KEEP_CHARS);
+    // Pairing: the call entry survives under its id, with a result entry.
+    let text = tool_result_text(&pruned[1]);
+    assert!(text.contains("tool result pruned: shell"), "{text}");
+    assert!(text.starts_with("0123456789"), "the head is kept");
+    assert!(text.ends_with("0123456789"), "the tail is kept");
+    // Deterministic: the same input gives byte-identical output and cuts.
+    assert_eq!(prune_tool_results(&messages[1..]), (pruned.clone(), cuts.clone()));
+    // Nothing else changed.
+    assert_eq!(&pruned[..1], &messages[1..2]);
+    assert_eq!(&pruned[2..], &messages[3..]);
+}
+
+#[test]
+fn pruning_shrinks_the_summary_request() {
+    use rally_core::lower::to_llm_messages;
+    let large = "a line of tool output\n".repeat(10_000);
+    let messages = vec![user("u1", "q"), tool_assistant("a1", "c1", "shell", &large), user("u2", "q2"), user("u3", "q3")];
+    let (pruned, cuts) = prune_tool_results(&messages);
+    assert_eq!(cuts.len(), 1);
+    let before = estimate_request(&[], &[], &to_llm_messages(&messages, &model_ref(), None));
+    let after = estimate_request(&[], &[], &to_llm_messages(&pruned, &model_ref(), None));
+    assert!(after < before, "the summary request must shrink: {after} !< {before}");
+}
+
+#[test]
+fn a_pruned_result_cites_the_saved_output_path_and_keeps_file_parts() {
+    let marker = "[showing lines 1-2000 of 9000; full output saved to /data/tool-output/tool_abc.txt]";
+    let output = format!("{}{marker}", "x".repeat(5_000));
+    let mut message = tool_assistant("a1", "call-1", "shell", &output);
+    if let Message::Assistant(a) = &mut message {
+        if let AssistantContent::Tool { state, .. } = &mut a.content[0] {
+            if let ToolState::Completed { content, .. } = state {
+                content.push(rally_schema::types::ToolContent::File {
+                    uri: "file:///tmp/report.png".into(),
+                    mime: "image/png".into(),
+                    name: None,
+                });
+            }
+        }
+    }
+    let messages = vec![message, user("u2", "second"), user("u3", "third")];
+    let (pruned, cuts) = prune_tool_results(&messages);
+    assert_eq!(cuts.len(), 1);
+    assert_eq!(cuts[0].saved.as_deref(), Some("/data/tool-output/tool_abc.txt"));
+    let Message::Assistant(a) = &pruned[0] else { panic!() };
+    let AssistantContent::Tool { state, .. } = &a.content[0] else { panic!() };
+    let ToolState::Completed { content, .. } = state else { panic!() };
+    let text = match &content[0] {
+        rally_schema::types::ToolContent::Text { text } => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(text.contains("full output at /data/tool-output/tool_abc.txt"), "{text}");
+    assert!(matches!(&content[1], rally_schema::types::ToolContent::File { uri, .. } if uri == "file:///tmp/report.png"));
+}
+
+// ------------------------------------------------------------------------------------------
+// HO-14: structured checkpoint
+// ------------------------------------------------------------------------------------------
+
+const CHECKPOINT: &str = "## Goal
+- Ship the thing
+
+## Pending asks
+- [#2] do the thing
+
+## In progress
+- wiring
+
+## Next
+1. test
+
+## Done
+- (none)
+
+## Decisions
+- use sqlite
+
+## Constraints
+- no new deps
+
+## Exact identifiers
+- `crates/rally-core/src/compaction.rs`
+
+## Unverified
+- (none)";
+
+#[test]
+fn checkpoint_parses_each_heading_and_flags_missing_ones() {
+    let parsed = parse_checkpoint(CHECKPOINT);
+    assert!(parsed.missing.is_empty(), "{:?}", parsed.missing);
+    assert!(!parsed.degraded());
+    assert_eq!(parsed.section("Goal"), Some("- Ship the thing"));
+    // Headings match case-insensitively.
+    assert_eq!(parsed.section("exact identifiers"), Some("- `crates/rally-core/src/compaction.rs`"));
+    // An unknown heading is kept, and is not degradation.
+    let parsed = parse_checkpoint(&format!("{CHECKPOINT}\n\n## Notes\n- extra"));
+    assert!(!parsed.degraded());
+    assert_eq!(parsed.section("Notes"), Some("- extra"));
+    // A malformed reply is degraded and names every missing heading.
+    let parsed = parse_checkpoint("Sure, here is what happened.");
+    assert!(parsed.degraded());
+    assert!(parsed.sections.is_empty());
+    assert_eq!(parsed.missing.len(), CHECKPOINT_HEADINGS.len());
+    // A reply missing one heading is degraded and names exactly that one.
+    let parsed = parse_checkpoint(&CHECKPOINT.replace("## Done", "## Finished"));
+    assert!(parsed.degraded());
+    assert_eq!(parsed.missing, vec!["Done"]);
+}
+
+#[test]
+fn user_messages_are_kept_verbatim_and_carried_on_update() {
+    let awkward = "multi\nline 漢字 😀\nwith a trailing space ";
+    let messages = vec![user("u1", "first"), user("u2", awkward), user("u3", "newest")];
+    let block = verbatim_user_block(None, &messages, messages.len(), 10_000);
+    assert!(block.starts_with(&format!("## {CHECKPOINT_USER_HEADING}")), "{block}");
+    assert!(block.contains("### u2"), "{block}");
+    assert!(block.contains(awkward), "the user's text is byte-identical:\n{block}");
+    // The user section is opaque: a heading inside user text does not become a section.
+    let hostile = "## Goal\n- not a section";
+    let messages = vec![user("u1", hostile)];
+    let block = verbatim_user_block(None, &messages, messages.len(), 10_000);
+    let parsed = parse_checkpoint(&format!("{CHECKPOINT}\n\n{block}"));
+    assert!(!parsed.degraded());
+    assert_eq!(parsed.section("Goal"), Some("- Ship the thing"));
+    assert!(parsed.section(CHECKPOINT_USER_HEADING).unwrap().contains(hostile));
+    // A later compaction carries the previous checkpoint's entries forward, by id.
+    let messages = vec![user("u2", "second"), user("u4", "fourth")];
+    let updated = verbatim_user_block(Some(&format!("{CHECKPOINT}\n\n{block}")), &messages, messages.len(), 10_000);
+    for text in ["second", "fourth", hostile] {
+        assert!(updated.contains(text), "{text} missing:\n{updated}");
+    }
+    // The budget keeps the newest whole messages and says how many were dropped.
+    let many: Vec<Message> = (0..20).map(|i| user(&format!("u{i}"), &"x".repeat(1_000))).collect();
+    let block = verbatim_user_block(None, &many, many.len(), 5_000);
+    assert!(block.contains("### u19"));
+    assert!(!block.contains("### u0\n"));
+    assert!(block.contains("older user messages omitted"), "{block}");
+}
+
+#[test]
+fn finish_checkpoint_keeps_the_reply_and_never_duplicates_the_user_block() {
+    let verbatim = "## User messages (verbatim)\n### u1\nhi";
+    assert_eq!(finish_checkpoint("## Goal\n- x\n", verbatim), format!("## Goal\n- x\n\n{verbatim}"));
+    let already = format!("## Goal\n- x\n\n{verbatim}");
+    assert_eq!(finish_checkpoint(&already, verbatim), already);
+    assert_eq!(finish_checkpoint("## Goal\n- x", ""), "## Goal\n- x");
+    // A partly filled checkpoint is kept and flagged; a complete one is not flagged.
+    let partial = finish_checkpoint("## Goal\n- only the goal", verbatim);
+    assert_eq!(checkpoint_metadata(&partial, None, false).get("degraded"), Some(&json!(true)));
+    assert_eq!(checkpoint_metadata(CHECKPOINT, None, false).get("degraded"), None);
+    // A checkpoint whose harness part had to omit something is degraded too, and says why.
+    let plan = CheckpointPlan {
+        verbatim: verbatim.into(),
+        degraded: vec!["2 older user messages omitted from the verbatim section".into()],
+    };
+    let metadata = checkpoint_metadata(CHECKPOINT, Some(&plan), true);
+    let reasons = metadata.get("degradedReasons").unwrap().as_array().unwrap();
+    assert!(reasons.iter().any(|r| r.as_str().unwrap().contains("2 older user messages")), "{reasons:?}");
+    assert!(reasons.iter().any(|r| r.as_str().unwrap().contains("schema reminder")), "{reasons:?}");
+}
+
+#[test]
+fn the_structured_prompt_keeps_the_schema_and_the_nudge_recognizes_it() {
+    let prompt = build_checkpoint_prompt(false, false);
+    for heading in CHECKPOINT_HEADINGS {
+        assert!(prompt.contains(&format!("## {heading}")), "{heading} missing from the prompt");
+    }
+    let update = build_checkpoint_prompt(true, true);
+    assert!(update.contains("Update the existing checkpoint"));
+    assert!(update.contains("earlier format"));
+    assert!(checkpoint_has_heading(CHECKPOINT));
+    assert!(checkpoint_has_heading("## Goal\n- only one heading"));
+    assert!(!checkpoint_has_heading("## Objective\n- the legacy heading is not the schema"));
+    assert!(!checkpoint_has_heading("Sure, here is what happened."));
+    assert!(filled("## Objective\n- the legacy validator still accepts the old template"));
 }
 
 #[test]
@@ -205,25 +576,61 @@ fn estimate_prompt_anchors_on_measured_response() {
         });
     }
     let messages = vec![user("u1", "first question"), a1, user("u2", "hello world!")];
+    let system = [rally_ai::types::SystemPart::text("system prompt")];
+    let view = |model: ModelRef, agent: Option<&'static str>| PromptView {
+        messages: &messages,
+        model,
+        provider_metadata_key: "mock".into(),
+        input_modalities: &[],
+        system: &system,
+        tools: &[],
+        tail: &[],
+        agent,
+        anchor: AnchorPolicy::Request,
+        estimator: TokenEstimator::LEGACY,
+    };
+    // measured = input + cache.read + cache.write + output + reasoning; estimated = text since (anchor excluded)
+    assert_eq!(estimate_prompt_view(&view(model_ref(), Some("build"))), (118, 3));
+
+    // Everything estimated when the anchor is not the same provider, model, variant or agent.
+    let expected = token_estimate("system prompt")
+        + token_estimate("first question")
+        + token_estimate("first answer")
+        + token_estimate("hello world!");
+    // Another provider's count is not trusted.
+    assert_eq!(estimate_prompt_view(&view(ModelRef { id: "m1".into(), provider_id: "other".into(), variant: None }, Some("build"))), (0, expected));
+    // Same provider, another model: not trusted either.
+    assert_eq!(estimate_prompt_view(&view(ModelRef { id: "m2".into(), ..model_ref() }, Some("build"))), (0, expected));
+    // Same model, another agent: the request's system prompt and tools differ, so not trusted.
+    assert_eq!(estimate_prompt_view(&view(model_ref(), Some("plan"))), (0, expected));
+    // Same model and agent: anchored again.
+    assert_eq!(estimate_prompt_view(&view(model_ref(), Some("build"))), (118, 3));
+}
+
+#[test]
+fn estimate_prompt_counts_the_request_tail() {
+    let messages = vec![user("u1", "hello")];
+    let system = [rally_ai::types::SystemPart::text("sys")];
+    let tail = [LlmMessage::assistant(vec![ContentPart::text("step limit reached")])];
     let view = PromptView {
         messages: &messages,
         model: model_ref(),
         provider_metadata_key: "mock".into(),
         input_modalities: &[],
-        system: vec!["system prompt".into()],
+        system: &system,
         tools: &[],
+        tail: &tail,
+        agent: None,
+        anchor: AnchorPolicy::Request,
+        estimator: TokenEstimator::LEGACY,
     };
-    // measured = input + cache.read + cache.write + output + reasoning; estimated = text since (anchor excluded)
-    assert_eq!(estimate_prompt_view(&view), (118, 3));
-
-    // Another provider's count is not trusted: estimate everything.
-    let other = ModelRef { id: "m1".into(), provider_id: "other".into(), variant: None };
-    let view = PromptView { model: other, ..view };
-    let expected = token_estimate("system prompt")
-        + token_estimate("first question")
-        + token_estimate("first answer")
-        + token_estimate("hello world!");
-    assert_eq!(estimate_prompt_view(&view), (0, expected));
+    let (measured, estimated) = estimate_prompt_view(&view);
+    assert_eq!(measured, 0);
+    assert_eq!(
+        estimated,
+        token_estimate("sys") + token_estimate("hello") + token_estimate("step limit reached"),
+        "the tail is part of the request"
+    );
 }
 
 // ------------------------------------------------------------------------------------------
@@ -729,7 +1136,32 @@ fn text_reply(id: &str, text: &str, prompt: u64) -> Response {
     ])
 }
 
-const SUMMARY: &str = "## Objective\n- Answer questions about the project\n\n## Next Move\n1. (none)";
+const SUMMARY: &str = "## Goal
+- Answer questions about the project
+
+## Pending asks
+- (none)
+
+## In progress
+- (none)
+
+## Next
+1. (none)
+
+## Done
+- (none)
+
+## Decisions
+- (none)
+
+## Constraints
+- (none)
+
+## Exact identifiers
+- (none)
+
+## Unverified
+- (none)";
 
 struct NoStore;
 #[async_trait::async_trait]
@@ -749,6 +1181,21 @@ async fn prompt(app: &Arc<App>, session: &str, text: &str) {
     app.coordinator().wake(session, Scope::Input);
     tokio::time::sleep(Duration::from_millis(50)).await;
     tokio::time::timeout(Duration::from_secs(20), app.coordinator().await_idle(session)).await.unwrap();
+}
+
+/// HO-02: with no measured response, the estimate must be the request's own components, summed
+/// by the same size math the estimator uses.
+fn assert_estimate_is_the_request(engine: &Engine, loaded: &Loaded, step_limit: bool) -> rally_ai::LLMRequest {
+    let (request, _, size) = engine.request_with_size(loaded, step_limit);
+    assert!(!size.anchored, "no measured response in this context");
+    assert_eq!(size.anchor_measured, 0);
+    let estimator = engine.estimator(loaded);
+    assert_eq!(
+        size.remainder_estimated,
+        estimate_request_with(estimator, &request.system, &request.tools, &request.messages),
+        "the estimate is the request, component by component"
+    );
+    request
 }
 
 fn last_message(app: &Arc<App>, session: &str) -> Message {
@@ -851,14 +1298,50 @@ async fn compacts_against_mock_provider() {
     prompt(&app, &s.id, "first question").await;
     prompt(&app, &s.id, "second question").await;
 
+    // HO-02: the estimate is built from the request actually assembled, not from a parallel
+    // reconstruction. A session with no response yet has no anchor, so the estimate must equal the
+    // request's own components (system, tools, messages), step-limit message included.
+    let fresh = app
+        .sessions
+        .create(CreateInput { location: Some(LocationRef { directory: project.display().to_string(), workspace_id: None }), ..Default::default() })
+        .await
+        .unwrap();
+    app.sessions.prompt(&fresh.id, PromptInput { text: "estimate this".into(), ..Default::default() }).await.unwrap();
+    let selected = engine.select(&fresh.id).await.unwrap();
+    rally_core::instruction_state::prepare(&app.bus, &selected.sources, &fresh.id).unwrap();
+    let unanchored = engine.load(selected).await.unwrap();
+    let request = assert_estimate_is_the_request(&engine, &unanchored, true);
+    // The step-limit message is sent, so it is counted.
+    assert!(
+        matches!(request.messages.last().and_then(|m| m.content.last()), Some(ContentPart::Text(t)) if t.text == rally_core::retry::MAX_STEPS_PROMPT),
+        "the step-limit message is the request's tail"
+    );
+    // The request's tools, not the snapshot's pre-hook set: patch is not advertised for this model.
+    let names: Vec<&str> = request.tools.iter().map(ToolEntry::name).collect();
+    assert!(!names.contains(&"patch"), "{names:?}");
+    assert!(names.contains(&"edit") && names.contains(&"write"), "{names:?}");
+    let defaults = unanchored.sel.snapshot.definitions(&rally_tools::DefinitionContext::default(), None);
+    let default_description =
+        |name: &str| defaults.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("{name} in {defaults:?}")).description.clone();
+    let sent_description = |name: &str| match request.tools.iter().find(|t| t.name() == name).unwrap() {
+        ToolEntry::Tool(t) => t.description.clone(),
+        ToolEntry::Namespace(_) => panic!("{name} is a namespace"),
+    };
+    // The shell tool names the shell that will run, not the bare registered description.
+    assert!(sent_description("shell").contains("Commands run on"), "{}", sent_description("shell"));
+    assert_ne!(sent_description("shell"), default_description("shell"));
+    // The subagent tool lists the agents it can dispatch.
+    assert!(sent_description("subagent").contains("Available subagents:"), "{}", sent_description("subagent"));
+    assert_ne!(sent_description("subagent"), default_description("subagent"));
+    // A disabled web search is dropped from the request, and the estimate follows the request.
+    assert!(defaults.iter().any(|d| d.name == "websearch"), "web search is advertised by default");
+    let mut no_search = unanchored.clone();
+    no_search.websearch_disabled = true;
+    let request = assert_estimate_is_the_request(&engine, &no_search, false);
+    assert!(!request.tools.iter().any(|t| t.name() == "websearch"));
+
     // Auto: a small conversation in a 100k window is not due.
     let loaded = engine.load(engine.select(&s.id).await.unwrap()).await.unwrap();
-    // `estimatePrompt` counts the snapshot's definitions before the request's session hooks: `patch` too, which
-    // the request drops for this model, and the shell's registered description (core/src/session/runner/llm.ts).
-    let counted: Vec<String> = engine.estimate_tools(&loaded).iter().map(|t| t.name().to_string()).collect();
-    for name in ["edit", "patch", "shell", "write", "execute"] {
-        assert!(counted.iter().any(|n| n == name), "{name} not counted: {counted:?}");
-    }
     let (request, _) = engine.request(&loaded, false);
     assert!(!request.tools.iter().any(|t| t.name() == "patch"));
     let (measured, estimated) = engine.estimate_prompt(&loaded);
@@ -879,20 +1362,45 @@ async fn compacts_against_mock_provider() {
     match &c.status {
         CompactionStatus::Completed { reason, summary, model, tokens, cost, .. } => {
             assert_eq!(*reason, CompactionReason::Auto);
-            assert_eq!(summary, SUMMARY);
+            assert!(summary.starts_with(SUMMARY), "{summary}");
+            // HO-14: the user's own words ride along, verbatim. The kept tail starts at the
+            // second question, so the block carries what came before it.
+            assert!(summary.contains(&format!("## {CHECKPOINT_USER_HEADING}")), "{summary}");
+            assert!(summary.contains("first question"), "{summary}");
             assert_eq!(model.as_ref().map(|m| m.id.as_str()), Some("m1"));
             assert_eq!(tokens.as_ref().map(|t| t.input), Some(50));
             assert_eq!(*cost, Some(0.0));
         }
         other => panic!("{other:?}"),
     }
+    // HO-15: the checkpoint names the range it shadows, and the kept tail is its boundary.
+    let shadowed = c.metadata.as_ref().and_then(|m| m.get("shadowed")).expect("the shadowed range");
+    assert_eq!(shadowed["provider"], "mock");
+    assert_eq!(shadowed["model"], "m1");
+    let second_seq: i64 = app
+        .db
+        .with(|conn| conn.query_row("SELECT seq FROM session_message WHERE session_id = ? AND id = ?", [s.id.as_str(), second.as_str()], |r| r.get(0)))
+        .unwrap();
+    assert_eq!(shadowed["endSeq"], json!(second_seq), "the kept message starts the tail");
+    assert!(shadowed["startSeq"].as_i64().unwrap() < second_seq);
+    assert!(shadowed["tokenCount"].as_u64().unwrap() > 0);
+    // The shadowed exchange is retrievable on demand, and is not in the normal view.
+    let (range, recovered) = rally_core::history::recover_shadowed(&app.db, &s.id).unwrap().expect("a recorded range");
+    assert_eq!(range.end_seq, second_seq);
+    let recovered = recovered.into_iter().map(|(_, m)| m).collect::<Vec<_>>();
+    let recovered_text = serde_json::to_string(&recovered).unwrap();
+    assert!(recovered_text.contains("first question") && recovered_text.contains("answer 1"), "{recovered_text}");
+    assert!(!recovered_text.contains("second question"), "{recovered_text}");
+    let normal = rally_core::runner::history_for_runner(&app.bus, &s.id, &model_ref()).unwrap();
+    let normal_text = serde_json::to_string(&normal).unwrap();
+    assert!(!normal_text.contains("answer 1"), "the shadowed assistant text is not re-injected: {normal_text}");
     {
         let bodies = compactions.lock();
         assert_eq!(bodies.len(), 1);
         let messages = bodies[0]["messages"].as_array().unwrap();
         let last = messages.last().unwrap();
         assert_eq!(last["role"], "user");
-        assert_eq!(last["content"].as_str().map(str::to_string).unwrap_or_else(|| last["content"][0]["text"].as_str().unwrap().to_string()), build_prompt(false, false));
+        assert_eq!(last["content"].as_str().map(str::to_string).unwrap_or_else(|| last["content"][0]["text"].as_str().unwrap().to_string()), build_checkpoint_prompt(false, false));
         let raw = serde_json::to_string(messages).unwrap();
         assert!(raw.contains("first question") && raw.contains("answer 1"));
         assert!(!raw.contains("second question"), "{raw}");
@@ -901,25 +1409,44 @@ async fn compacts_against_mock_provider() {
 
     // History after it starts from the checkpoint, whose kept text is rebuilt from `keepID`.
     let history = rally_core::runner::history_for_runner(&app.bus, &s.id, &model_ref()).unwrap();
-    assert_eq!(history.len(), 1);
     assert!(matches!(&history[0], Message::Compaction(c) if matches!(c.status, CompactionStatus::Completed { .. })));
+    // HO-17: the structured handoff is re-attached right after the checkpoint, in memory only.
+    assert_eq!(history.len(), 2);
+    assert!(matches!(&history[1], Message::Synthetic { text, .. } if text.contains("<handoff")), "{:?}", history[1]);
     assert_eq!(kept(&history[0]), "[User]: second question\n\n[Assistant]: answer 2");
     // The completed compaction is the last message: auto is not due right after it.
+    // The reload event fires once per checkpoint and lists what came back and what was left out.
+    let mut events = app.bus.subscribe();
     let loaded = engine.load(engine.select(&s.id).await.unwrap()).await.unwrap();
+    let mut reloaded = None;
+    while let Ok(event) = events.try_recv() {
+        if event.kind == "session.compaction.reloaded" {
+            reloaded = Some(event.data.clone());
+        }
+    }
+    let reloaded = reloaded.expect("the reload event");
+    assert_eq!(reloaded["checkpoint"], json!(history[0].id()), "{reloaded}");
+    assert!(reloaded["restored"].is_array() && reloaded["dropped"].is_array(), "{reloaded}");
     assert_eq!(engine.compact(&loaded, Trigger::Auto, CancellationToken::new()).await.unwrap(), CompactOutcome::Skipped);
     // Nothing to compact yet: only the checkpoint is loaded.
     let out = engine.compact(&loaded, Trigger::Overflow, CancellationToken::new()).await.unwrap();
     assert_eq!(out, CompactOutcome::Failed(rally_schema::types::SessionError::new("compaction.unavailable", "Nothing to compact yet")));
 
     // The next request opens with the checkpoint.
+    // HO-03: one estimate per step. This turn is one step (the mock replies with text), and the
+    // end-of-turn precompute is guard-skipped when the session goes idle with no queued input.
+    let estimates_before = rally_core::runner::estimate_calls();
     prompt(&app, &s.id, "third question").await;
+    assert_eq!(rally_core::runner::estimate_calls() - estimates_before, 1, "one prompt assembly and estimate per step");
     {
         let bodies = primaries.lock();
         let body = bodies.last().unwrap();
         let raw = body["messages"].to_string();
         assert!(raw.contains("<conversation-checkpoint>"), "{raw}");
         assert!(raw.contains("<recent-context>\\n[User]: second question"), "{raw}");
-        assert!(!raw.contains("first question"), "{raw}");
+        // The summarized assistant text is gone; the user's asks survive verbatim in the checkpoint.
+        assert!(!raw.contains("answer 1"), "{raw}");
+        assert!(raw.contains("first question"), "{raw}");
     }
 
     // Manual compaction with a nudge: the update prompt is used, the reply is retried once.
@@ -947,12 +1474,17 @@ async fn compacts_against_mock_provider() {
     // One exchange after a summary that kept recent text: keep it all verbatim.
     let third = user_id(&app, &s.id, "third question");
     assert_eq!(c.metadata.as_ref().and_then(|m| m.get("keepID")), Some(&json!(third)));
+    // HO-15: every compaction row names its range, this update included.
+    assert!(c.metadata.as_ref().and_then(|m| m.get("shadowed")).is_some(), "{:?}", c.metadata);
     let history = rally_core::runner::history_for_runner(&app.bus, &s.id, &model_ref()).unwrap();
     assert_eq!(kept(&history[0]), "[User]: third question\n\n[Assistant]: answer 3");
     match &c.status {
         CompactionStatus::Completed { reason, summary, tokens, .. } => {
             assert_eq!(*reason, CompactionReason::Manual);
-            assert_eq!(summary, SUMMARY);
+            assert!(summary.starts_with(SUMMARY), "{summary}");
+            // The update carried the first checkpoint's user block forward. The kept tail starts
+            // at the third question, so that one is not in the block yet.
+            assert!(summary.contains("first question"), "{summary}");
             // both calls are billed on the compaction message
             assert_eq!(tokens.as_ref().map(|t| t.input), Some(100));
         }

@@ -1,10 +1,13 @@
 //! Recorded usage of every connected provider (`rally usage` and the TUI's `/usage` screen).
 //!
 //! Usage is always computed locally from rally's own SQLite store: each assistant message carries the
-//! provider/model it used, the credential label that served it, its tokens and its cost. Nothing here
-//! needs a network connection. Live quotas are a separate, best-effort addition through [`QuotaSource`]:
-//! a provider either really exposes one (OpenCode Console, through [`crate::usage_limits`]) or reports
-//! nothing — no quota API is invented or scraped.
+//! provider/model it used, the credential label that served it, its tokens and its cost. Auxiliary
+//! requests (compaction, warming/generate, title) are read from the projector's ledger and attributed
+//! to the provider/model their writer recorded; spend with no attribution stays in an explicit
+//! [`UNATTRIBUTED_PROVIDER`] bucket. Nothing here needs a network connection. Live quotas are a
+//! separate, best-effort addition through [`QuotaSource`]: a provider either really exposes one
+//! (OpenCode Console, through [`crate::usage_limits`]) or reports nothing — no quota API is invented
+//! or scraped.
 //!
 //! The flat [`UsageRecord`] / [`ProviderAccount`] inputs are shared by the CLI (which reads them from the
 //! database with [`query_records`] / [`query_accounts`]) and the TUI (which builds them from cached sessions
@@ -20,6 +23,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Token totals of a group. `reasoning` is kept separate from `output`, like `TokenUsage`.
+///
+/// Serialized under camelCase names (`cacheRead`, `cacheWrite`): consumers that read the
+/// `rally usage --json` document directly must use those keys, not the Rust field names.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenTotals {
@@ -59,6 +65,84 @@ pub struct UsageRecord {
     pub credential_label: Option<String>,
     pub tokens: TokenTotals,
     pub cost: f64,
+}
+
+/// The provider id of spend that cannot be attributed to a real provider: auxiliary requests
+/// recorded before attribution existed, or whose writer did not know the model. It is a bucket, not
+/// a provider, and nothing is ever silently assigned to a real provider instead.
+pub const UNATTRIBUTED_PROVIDER: &str = "unattributed";
+
+/// One source bucket of recorded spend (`primary`, `compaction`, `precompute`, `generate`, `title`,
+/// `unattributed`, or any other source string a writer used).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceTotals {
+    pub source: String,
+    pub requests: u64,
+    pub tokens: TokenTotals,
+    pub cost: f64,
+}
+
+/// Everything the usage surfaces read: the per-request rows and their source buckets.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageData {
+    pub records: Vec<UsageRecord>,
+    pub sources: Vec<SourceTotals>,
+    pub cache: CacheReport,
+}
+
+/// The cache fields of one group (a request, a session, a provider, a model or a day) with the
+/// hit ratio derived from them.
+///
+/// `hit_ratio` is `cache_read / (cache_read + non_cached_input)`. It is absent - never zero -
+/// when no cache token was reported at all, so a provider without cache fields shows nothing; a
+/// reported miss (a cache write with no read) is a real `0.0`. A zero denominator (nothing to
+/// divide by) is absent too. `estimated_savings` is absent when prices are unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheTotals {
+    pub read: u64,
+    pub write: u64,
+    pub uncached_input: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_savings: Option<f64>,
+}
+
+impl CacheTotals {
+    /// Whether any cache token was reported: the ratio is only meaningful then.
+    pub fn reported(&self) -> bool {
+        self.read > 0 || self.write > 0
+    }
+}
+
+/// One keyed [`CacheTotals`] entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheGroup {
+    pub key: String,
+    pub cache: CacheTotals,
+}
+
+/// Cache accounting of one usage read: the whole set and its groups by session, provider, model
+/// and day. Only groups that reported a cache token are listed; days with no activity between the
+/// first and last day stay in the series with no ratio, mirroring [`daily`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheReport {
+    pub overall: CacheTotals,
+    pub by_session: Vec<CacheGroup>,
+    pub by_provider: Vec<CacheGroup>,
+    pub by_model: Vec<CacheGroup>,
+    pub by_day: Vec<CacheGroup>,
+}
+
+impl CacheReport {
+    /// Whether any cache token was reported at all.
+    pub fn reported(&self) -> bool {
+        self.overall.reported()
+    }
 }
 
 /// One bucket of processed tokens: a local day ([`daily`]) or a local hour ([`hourly`]). Buckets with
@@ -543,7 +627,8 @@ fn fill(buckets: &mut [DayBucket], records: &[UsageRecord], from: i64, to: i64) 
     use std::collections::HashSet;
     let mut sessions: Vec<HashSet<&str>> = buckets.iter().map(|_| HashSet::new()).collect();
     for r in records {
-        if r.time_created < from || r.time_created >= to {
+        // Time 0 is the explicit "unknown" of a lifetime remainder: totals only, no day.
+        if r.time_created <= 0 || r.time_created < from || r.time_created >= to {
             continue;
         }
         let i = buckets.partition_point(|b| b.start <= r.time_created);
@@ -610,9 +695,170 @@ pub fn console_quota(info: &Value) -> Option<ProviderQuota> {
 
 const FORK_FILTER: &str = "(session.fork_session_id IS NULL OR message.time_created >= session.time_created)";
 
-/// Assistant-message usage rows from `session_message`, optionally limited to `time_created >= from`.
-/// Mirrors the message query behind `experimental.session.stats` in `rally-backend::stats`.
+/// Usage rows from `session_message` (assistant steps) plus the auxiliary requests the projector
+/// persisted, optionally limited to `time_created >= from`. Mirrors the message query behind
+/// `experimental.session.stats` in `rally-backend::stats`.
 pub fn query_records(db: &Database, from: Option<i64>, to: i64) -> anyhow::Result<Vec<UsageRecord>> {
+    Ok(query_usage(db, from, to)?.records)
+}
+
+/// The records plus their source buckets: assistant steps (`primary`) and every auxiliary
+/// `UsageRecorded` request (`compaction`, `precompute`, `generate`, `title`, …). Spend that cannot
+/// be attributed stays in the explicit [`UNATTRIBUTED_PROVIDER`] bucket.
+pub fn query_usage(db: &Database, from: Option<i64>, to: i64) -> anyhow::Result<UsageData> {
+    query_usage_filtered(db, from, to, None)
+}
+
+/// [`query_usage`] narrowed to one provider (case-insensitive; `unattributed` is a valid value).
+/// Both the records and the source buckets are filtered by the same rule, so they cannot disagree.
+pub fn query_usage_filtered(db: &Database, from: Option<i64>, to: i64, provider: Option<&str>) -> anyhow::Result<UsageData> {
+    let keep = |id: &str| provider.is_none_or(|p| id.eq_ignore_ascii_case(p));
+    let mut primary = query_primary(db, from, to)?;
+    primary.retain(|r| keep(&r.provider_id));
+    let mut auxiliary = query_auxiliary(db, from, to)?;
+    auxiliary.retain(|(r, _)| keep(&r.provider_id));
+    let mut records = primary.clone();
+    records.extend(auxiliary.iter().map(|(r, _)| r.clone()));
+    // Auxiliary spend recorded before the ledger existed has no row of its own. Its only trace is
+    // the difference between a session's lifetime totals and the rows attributable to it, which a
+    // range read cannot split. All-time reads report it as an explicit unattributed bucket.
+    let mut remainder = if from.is_none() { query_unattributed(db, &records)? } else { Vec::new() };
+    remainder.retain(|r| keep(&r.provider_id));
+    records.extend(remainder.iter().cloned());
+    records.sort_by(|a, b| {
+        a.time_created
+            .cmp(&b.time_created)
+            .then_with(|| a.provider_id.cmp(&b.provider_id))
+            .then_with(|| a.model_id.cmp(&b.model_id))
+    });
+
+    let mut sources: BTreeMap<String, SourceTotals> = BTreeMap::new();
+    for r in &primary {
+        add_source(&mut sources, "primary", r);
+    }
+    for (r, source) in &auxiliary {
+        add_source(&mut sources, source, r);
+    }
+    for r in &remainder {
+        add_source(&mut sources, UNATTRIBUTED_PROVIDER, r);
+    }
+    let mut sources: Vec<SourceTotals> = sources.into_values().collect();
+    sources.sort_by(|a, b| source_rank(&a.source).cmp(&source_rank(&b.source)).then_with(|| a.source.cmp(&b.source)));
+    let cache = cache_report(&records, None);
+    Ok(UsageData { records, sources, cache })
+}
+
+/// The cache accounting of `records`: raw read/write/uncached input plus the hit ratio, grouped by
+/// session, provider, model and (UTC) day.
+///
+/// `prices` is keyed `provider/model`. When it is given, a group's estimated savings are the cache
+/// read priced at `input - cache_read`; a group that reads cache for a model with no price gets no
+/// savings (absent, never zero). The CLI has no catalog prices and passes `None`; the TUI has them.
+pub fn cache_report(records: &[UsageRecord], prices: Option<&HashMap<String, crate::usage::Cost>>) -> CacheReport {
+    let overall = cache_totals(records.iter(), prices);
+    let mut days = cache_groups(records.iter().filter(|r| r.time_created > 0), |r| utc_date(r.time_created), prices);
+    if overall.reported() {
+        expand_empty_days(&mut days);
+    } else {
+        days.clear();
+    }
+    CacheReport {
+        overall,
+        by_session: reported_groups(cache_groups(records.iter(), |r| r.session_id.clone(), prices)),
+        by_provider: reported_groups(cache_groups(records.iter(), |r| r.provider_id.clone(), prices)),
+        by_model: reported_groups(cache_groups(records.iter(), |r| format!("{}/{}", r.provider_id, r.model_id), prices)),
+        by_day: days.into_iter().map(|(key, cache)| CacheGroup { key, cache }).collect(),
+    }
+}
+
+fn cache_groups<'a>(
+    rows: impl Iterator<Item = &'a UsageRecord>,
+    key: impl Fn(&UsageRecord) -> String,
+    prices: Option<&HashMap<String, crate::usage::Cost>>,
+) -> BTreeMap<String, CacheTotals> {
+    let mut groups: BTreeMap<String, Vec<&UsageRecord>> = BTreeMap::new();
+    for r in rows {
+        groups.entry(key(r)).or_default().push(r);
+    }
+    groups.into_iter().map(|(key, rows)| (key, cache_totals(rows.into_iter(), prices))).collect()
+}
+
+fn reported_groups(groups: BTreeMap<String, CacheTotals>) -> Vec<CacheGroup> {
+    groups.into_iter().filter(|(_, cache)| cache.reported()).map(|(key, cache)| CacheGroup { key, cache }).collect()
+}
+
+/// One group's totals. The ratio comes from [`crate::usage::cache_hit_ratio`], so a group with no
+/// cache token has none; savings are only summed when every cache-reading model is priced.
+fn cache_totals<'a>(rows: impl Iterator<Item = &'a UsageRecord>, prices: Option<&HashMap<String, crate::usage::Cost>>) -> CacheTotals {
+    let mut out = CacheTotals::default();
+    let mut savings = prices.map(|_| 0.0f64);
+    for r in rows {
+        // A row that reported no cache token contributes nothing: its input is not part of the
+        // cache denominator, and a provider without cache fields must not read as a miss.
+        if r.tokens.cache_read == 0 && r.tokens.cache_write == 0 {
+            continue;
+        }
+        out.read += r.tokens.cache_read;
+        out.write += r.tokens.cache_write;
+        out.uncached_input += r.tokens.input;
+        if r.tokens.cache_read == 0 {
+            continue;
+        }
+        match (savings.as_mut(), prices.and_then(|p| p.get(&format!("{}/{}", r.provider_id, r.model_id)))) {
+            (Some(total), Some(price)) => *total += r.tokens.cache_read as f64 * (price.input - price.cache_read).max(0.0) / 1_000_000.0,
+            _ => savings = None,
+        }
+    }
+    out.hit_ratio = crate::usage::cache_hit_ratio(out.read, out.write, out.uncached_input);
+    out.estimated_savings = savings;
+    out
+}
+
+/// `YYYY-MM-DD` of a timestamp in UTC. The usage JSON has no timezone input, so its day groups
+/// are UTC; the chart's own buckets keep the caller's zone.
+fn utc_date(ms: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Utc.timestamp_millis_opt(ms).single().map(|t| t.date_naive().format("%Y-%m-%d").to_string()).unwrap_or_default()
+}
+
+/// Every day between the first and the last key, missing ones with no ratio (like [`daily`]).
+fn expand_empty_days(days: &mut BTreeMap<String, CacheTotals>) {
+    use chrono::NaiveDate;
+    let first = days.keys().next().and_then(|k| NaiveDate::parse_from_str(k, "%Y-%m-%d").ok());
+    let last = days.keys().next_back().and_then(|k| NaiveDate::parse_from_str(k, "%Y-%m-%d").ok());
+    let (Some(first), Some(last)) = (first, last) else { return };
+    let mut day = first;
+    loop {
+        days.entry(day.format("%Y-%m-%d").to_string()).or_default();
+        if day >= last {
+            break;
+        }
+        let Some(next) = day.succ_opt() else { break };
+        day = next;
+    }
+}
+
+fn add_source(sources: &mut BTreeMap<String, SourceTotals>, source: &str, r: &UsageRecord) {
+    let e = sources.entry(source.to_string()).or_insert_with(|| SourceTotals { source: source.to_string(), ..Default::default() });
+    e.requests += 1;
+    e.tokens.add(&r.tokens);
+    e.cost += r.cost;
+}
+
+/// Display order of the source buckets; unknown sources sort together before `unattributed`.
+fn source_rank(source: &str) -> (u8, &str) {
+    match source {
+        "primary" => (0, source),
+        "compaction" => (1, source),
+        "precompute" => (2, source),
+        "generate" => (3, source),
+        "title" => (4, source),
+        UNATTRIBUTED_PROVIDER => (8, source),
+        _ => (5, source),
+    }
+}
+
+fn query_primary(db: &Database, from: Option<i64>, to: i64) -> anyhow::Result<Vec<UsageRecord>> {
     let sql = format!(
         "SELECT message.session_id, message.time_created,
                 json_extract(message.data, '$.model.providerID'), json_extract(message.data, '$.model.id'),
@@ -629,7 +875,7 @@ pub fn query_records(db: &Database, from: Option<i64>, to: i64) -> anyhow::Resul
         let mut s = c.prepare(&sql)?;
         s.query_map(rusqlite::params_from_iter(args.iter()), |r| {
             let num = |i: usize| -> Option<f64> { r.get(i).ok() };
-            let count = |i: usize| -> u64 {
+            let count = |i: usize| {
                 num(i).filter(|v| v.is_finite() && *v > 0.0).map(|v| v as u64).unwrap_or(0)
             };
             Ok(UsageRecord {
@@ -646,6 +892,255 @@ pub fn query_records(db: &Database, from: Option<i64>, to: i64) -> anyhow::Resul
         })?
         .collect()
     })
+}
+
+/// Auxiliary `UsageRecorded` rows, persisted by the projector as `kv` entries under
+/// [`rally_storage::projector::AUX_USAGE_PREFIX`], paired with their source. A row with no recorded
+/// provider is returned under [`UNATTRIBUTED_PROVIDER`], never under a guessed one.
+fn query_auxiliary(db: &Database, from: Option<i64>, to: i64) -> anyhow::Result<Vec<(UsageRecord, String)>> {
+    let prefix = rally_storage::projector::AUX_USAGE_PREFIX;
+    let end = format!("{prefix}\u{10FFFF}");
+    let rows: Vec<String> = db.with(|c| {
+        let mut s = c.prepare(
+            "SELECT value FROM kv WHERE key >= ?1 AND key < ?2
+               AND json_extract(value, '$.created') < ?3
+               AND (?4 IS NULL OR json_extract(value, '$.created') >= ?4)",
+        )?;
+        s.query_map(rusqlite::params![prefix, end, to, from], |r| r.get(0))?.collect()
+    })?;
+    let mut out = Vec::new();
+    for raw in rows {
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+        // A row without a time, a cost or tokens is malformed: skip it rather than report zeros.
+        let Some(created) = v.get("created").and_then(Value::as_i64) else { continue };
+        let Some(cost) = v.get("cost").and_then(Value::as_f64) else { continue };
+        let Some(tokens) = v.get("tokens") else { continue };
+        // Every component must be present: a malformed row is skipped, never reported as zero
+        // usage. Its spend still shows up in the all-time unattributed remainder below.
+        let n = |ptr: &str| tokens.pointer(ptr).and_then(Value::as_u64);
+        let (Some(input), Some(output), Some(reasoning), Some(cache_read), Some(cache_write)) =
+            (n("/input"), n("/output"), n("/reasoning"), n("/cache/read"), n("/cache/write"))
+        else {
+            tracing::debug!(key = %v.get("sessionID").and_then(|s| s.as_str()).unwrap_or(""), "skipping malformed auxiliary usage row");
+            continue;
+        };
+        let provider = v.get("providerID").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(UNATTRIBUTED_PROVIDER);
+        out.push((
+            UsageRecord {
+                provider_id: provider.to_string(),
+                model_id: v.get("modelID").and_then(Value::as_str).unwrap_or_default().to_string(),
+                session_id: v.get("sessionID").and_then(Value::as_str).unwrap_or_default().to_string(),
+                time_created: created,
+                credential_label: v.get("accountLabel").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
+                tokens: TokenTotals {
+                    input,
+                    output,
+                    reasoning,
+                    cache_read,
+                    cache_write,
+                },
+                cost,
+            },
+            v.get("source").and_then(Value::as_str).unwrap_or("unknown").to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Spend in `session_v2` totals that no attributable row explains: the historical auxiliary spend,
+/// reported as [`UNATTRIBUTED_PROVIDER`]. Only valid for an all-time read (no `from`), because a
+/// session total is a lifetime figure. Per-field negatives (a session whose rows exceed its total)
+/// are clamped and contribute nothing.
+fn query_unattributed(db: &Database, known: &[UsageRecord]) -> anyhow::Result<Vec<UsageRecord>> {
+    let mut seen: HashMap<&str, (TokenTotals, f64)> = HashMap::new();
+    for r in known {
+        let e = seen.entry(r.session_id.as_str()).or_default();
+        e.0.add(&r.tokens);
+        e.1 += r.cost;
+    }
+    #[allow(clippy::type_complexity)]
+    let totals: Vec<(String, f64, i64, i64, i64, i64, i64)> = db.with(|c| {
+        let mut s = c.prepare(
+            "SELECT id, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write FROM session_v2",
+        )?;
+        s.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        })?
+        .collect()
+    })?;
+    let mut out = Vec::new();
+    for (id, cost, input, output, reasoning, cache_read, cache_write) in totals {
+        let (spent_tokens, spent_cost) = seen.get(id.as_str()).copied().unwrap_or_default();
+        let total = TokenTotals {
+            input: input.max(0) as u64,
+            output: output.max(0) as u64,
+            reasoning: reasoning.max(0) as u64,
+            cache_read: cache_read.max(0) as u64,
+            cache_write: cache_write.max(0) as u64,
+        };
+        let left = TokenTotals {
+            input: total.input.saturating_sub(spent_tokens.input),
+            output: total.output.saturating_sub(spent_tokens.output),
+            reasoning: total.reasoning.saturating_sub(spent_tokens.reasoning),
+            cache_read: total.cache_read.saturating_sub(spent_tokens.cache_read),
+            cache_write: total.cache_write.saturating_sub(spent_tokens.cache_write),
+        };
+        let cost = (cost - spent_cost).max(0.0);
+        if cost > 1e-12 || left.total() > 0 {
+            out.push(UsageRecord {
+                provider_id: UNATTRIBUTED_PROVIDER.into(),
+                model_id: String::new(),
+                session_id: id,
+                // An explicit unknown time: a lifetime remainder cannot be placed on a day, so it
+                // stays in the totals and out of every time bucket.
+                time_created: 0,
+                credential_label: None,
+                tokens: left,
+                cost,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// One model's measured record on one task kind, aggregated from rally's own rows.
+///
+/// This is the phase-one (logging only) outcome ledger of H-AO4: it reads what rally already
+/// stores and changes no selection. Task kind is the agent that produced the work
+/// (`assistant.agent`) - the only per-task label stored today. `attempts` sums the retry numbers
+/// recorded on the rows (`1` when none was), `duration_ms` sums the wall time of completed rows,
+/// and `reviewer_defects` counts the findings of the latest review of team tasks owned by the same
+/// sessions. A field the store does not carry stays zero and is listed as a limit in the module
+/// docs rather than estimated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOutcome {
+    pub task_kind: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub requests: u64,
+    pub successes: u64,
+    pub attempts: u64,
+    pub tokens: TokenTotals,
+    pub cost: f64,
+    pub duration_ms: u64,
+    pub reviewer_defects: u64,
+}
+
+impl ModelOutcome {
+    /// Successful requests over all requests. Zero requests cannot occur in a group, but a
+    /// hand-built value returns 0 rather than dividing by zero.
+    pub fn success_rate(&self) -> f64 {
+        if self.requests == 0 { 0.0 } else { self.successes as f64 / self.requests as f64 }
+    }
+
+    /// Processed tokens per successful request, when anything succeeded: the efficiency number a
+    /// later policy would minimise.
+    pub fn tokens_per_success(&self) -> Option<f64> {
+        let total = self.tokens.total();
+        (self.successes > 0).then(|| total as f64 / self.successes as f64)
+    }
+}
+
+/// Read per-model outcomes by task kind from rally's own store: assistant rows for success,
+/// attempts, tokens, cost and duration, plus team board rows for reviewer findings.
+///
+/// No row is invented: a model with no assistant message has no entry, an agent field that is
+/// absent reads as `unknown`, and a session without a team task has zero reviewer defects.
+pub fn query_model_outcomes(db: &Database, from: Option<i64>, to: i64) -> anyhow::Result<Vec<ModelOutcome>> {
+    let defects = reviewer_defects_by_session(db)?;
+    let rows: Vec<(String, String)> = db.with(|c| {
+        let mut s = c.prepare(
+            "SELECT session_id, data FROM session_message
+             WHERE type = 'assistant' AND time_created < ?1 AND (?2 IS NULL OR time_created >= ?2)
+             ORDER BY time_created, seq",
+        )?;
+        s.query_map(rusqlite::params![to, from], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    })?;
+    let mut groups: BTreeMap<(String, String, String), ModelOutcome> = BTreeMap::new();
+    // Requests each session ran per model group, so its findings land on the model that did most
+    // of its work - not on every model it ever touched, and not once per request.
+    let mut served: HashMap<String, BTreeMap<(String, String, String), u64>> = HashMap::new();
+    for (session, raw) in rows {
+        let Ok(value) = serde_json::from_str::<Value>(&raw) else { continue };
+        let task_kind = value.get("agent").and_then(Value::as_str).unwrap_or("unknown").to_string();
+        let provider_id = value.pointer("/model/providerID").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(UNATTRIBUTED_PROVIDER).to_string();
+        let model_id = value.pointer("/model/id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let entry = groups.entry((task_kind.clone(), provider_id.clone(), model_id.clone())).or_insert_with(|| ModelOutcome {
+            task_kind,
+            provider_id,
+            model_id,
+            requests: 0,
+            successes: 0,
+            attempts: 0,
+            tokens: TokenTotals::default(),
+            cost: 0.0,
+            duration_ms: 0,
+            reviewer_defects: 0,
+        });
+        entry.requests += 1;
+        // An absent error is a success; a null one is the same field, empty.
+        if value.get("error").is_none_or(Value::is_null) {
+            entry.successes += 1;
+        }
+        entry.attempts += value.pointer("/retry/attempt").and_then(Value::as_u64).unwrap_or(1).max(1);
+        entry.tokens.add(&token_totals(&value["tokens"]));
+        entry.cost += value.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+        if let (Some(created), Some(completed)) = (
+            value.pointer("/time/created").and_then(Value::as_u64),
+            value.pointer("/time/completed").and_then(Value::as_u64),
+        ) {
+            entry.duration_ms += completed.saturating_sub(created);
+        }
+        *served.entry(session).or_default().entry((entry.task_kind.clone(), entry.provider_id.clone(), entry.model_id.clone())).or_default() += 1;
+    }
+    for (session, findings) in defects {
+        let Some(models) = served.get(&session) else { continue };
+        let Some((key, _)) = models.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))) else { continue };
+        if let Some(group) = groups.get_mut(key) {
+            group.reviewer_defects += findings;
+        }
+    }
+    Ok(groups.into_values().collect())
+}
+
+/// The token fields of a stored message, read as the store wrote them (missing = zero here,
+/// because this is a sum over durable rows, not a provenance record).
+fn token_totals(value: &Value) -> TokenTotals {
+    let n = |ptr: &str| value.pointer(ptr).and_then(Value::as_u64).unwrap_or(0);
+    TokenTotals {
+        input: n("/input"),
+        output: n("/output"),
+        reasoning: n("/reasoning"),
+        cache_read: n("/cache/read"),
+        cache_write: n("/cache/write"),
+    }
+}
+
+/// Open review findings per owning session: the latest review of every team task, joined by
+/// `ownerSession`. Findings are only ever written with status `open` (a new review round replaces
+/// the row), so every stored finding counts once.
+fn reviewer_defects_by_session(db: &Database) -> anyhow::Result<HashMap<String, u64>> {
+    let mut out: HashMap<String, u64> = HashMap::new();
+    for (key, value) in db.kv_scan_all("team:", 200, 2_000)? {
+        let Some(rest) = key.strip_prefix("team:") else { continue };
+        let Some((_, suffix)) = rest.split_once(':') else { continue };
+        if !suffix.starts_with("task:") {
+            continue;
+        }
+        let Some(owner) = value.get("ownerSession").and_then(Value::as_str) else { continue };
+        let findings = value
+            .get("review")
+            .and_then(|review| review.get("findings"))
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0) as u64;
+        if findings > 0 {
+            *out.entry(owner.to_string()).or_insert(0) += findings;
+        }
+    }
+    Ok(out)
 }
 
 /// Integrations that have at least one stored credential — the connected providers of the screen.
@@ -856,9 +1351,137 @@ mod tests {
         assert_eq!(report.providers[0].models[0].credential_label, None);
     }
 
+    /// HO-38: every `UsageRecorded` request is persisted with its attribution, so the provider
+    /// rows (primary + auxiliary + unattributed) sum back to the session's own totals.
     #[test]
-    fn query_records_reads_the_stamped_account_label() {
+    fn auxiliary_usage_reconciles_with_session_totals() {
+        use rally_schema::event::SessionEvent;
+        use rally_schema::types::{CacheUsage, TokenUsage};
+        use rally_storage::projector::{AUX_USAGE_PREFIX, Committing};
+
         let db = Database::memory().unwrap();
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 0, 0, '[]');
+                 INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('ses_r', 'global', 's', '/r', '2.3.0', 0, 0);",
+            )
+        })
+        .unwrap();
+        // A primary step: projected through the real event path, so the assistant row and the
+        // session totals are exactly what a live step writes (StepStarted creates the message and
+        // stamps the envelope's account label; StepEnded adds the usage).
+        let model = rally_schema::types::ModelRef { id: "m".into(), provider_id: "p".into(), variant: None };
+        let started = SessionEvent::StepStarted {
+            session_id: "ses_r".into(),
+            assistant_message_id: "msg_r".into(),
+            agent: "build".into(),
+            model: model.clone(),
+            snapshot: None,
+            started: 10,
+        };
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("accountLabel".into(), Value::String("work".into()));
+        db.commit_session_event(Committing { id: "evt_start", created: 10, metadata: Some(&metadata), event: &started, media: false, part_rows: false })
+            .unwrap();
+        let ended = SessionEvent::StepEnded {
+            session_id: "ses_r".into(),
+            assistant_message_id: "msg_r".into(),
+            finish: rally_schema::types::FinishReason::Stop,
+            raw_finish: None,
+            native: None,
+            cost: 0.5,
+            tokens: TokenUsage { input: 100, output: 10, reasoning: 2, cache: CacheUsage { read: 5, write: 1 } },
+            snapshot: None,
+            files: None,
+        };
+        db.commit_session_event(Committing { id: "evt_end", created: 11, metadata: None, event: &ended, media: false, part_rows: false })
+            .unwrap();
+        // Two auxiliary requests: one attributed, one written before attribution existed.
+        let attributed = SessionEvent::UsageRecorded {
+            session_id: "ses_r".into(),
+            source: "compaction".into(),
+            cost: 0.25,
+            tokens: TokenUsage { input: 20, output: 3, reasoning: 1, cache: CacheUsage { read: 2, write: 0 } },
+            provider_id: Some("p".into()),
+            model_id: Some("m".into()),
+            credential_label: None,
+        };
+        let historical = SessionEvent::UsageRecorded {
+            session_id: "ses_r".into(),
+            source: "title".into(),
+            cost: 0.05,
+            tokens: TokenUsage { input: 4, ..Default::default() },
+            provider_id: None,
+            model_id: None,
+            credential_label: None,
+        };
+        for (id, created, event) in [("evt_1", 20u64, &attributed), ("evt_2", 30u64, &historical)] {
+            db.commit_session_event(Committing { id, created, metadata: None, event, media: false, part_rows: false }).unwrap();
+        }
+
+        let data = query_usage(&db, None, i64::MAX).unwrap();
+        let mut summed = TokenTotals::default();
+        let mut cost = 0.0;
+        for r in &data.records {
+            summed.add(&r.tokens);
+            cost += r.cost;
+        }
+        assert!((cost - 0.8).abs() < 1e-12, "{cost}");
+        assert_eq!(summed.input, 124);
+        assert_eq!(summed.output, 13);
+        assert_eq!(summed.reasoning, 3);
+        assert_eq!(summed.cache_read, 7);
+        assert_eq!(summed.cache_write, 1);
+        // The attributed row carries its provider; the historical one is explicit, never guessed.
+        assert!(data.records.iter().any(|r| r.provider_id == "p" && (r.cost - 0.25).abs() < 1e-12));
+        assert!(data.records.iter().any(|r| r.provider_id == UNATTRIBUTED_PROVIDER && (r.cost - 0.05).abs() < 1e-12));
+
+        // The acceptance criterion: session totals equal the summed provider rows, auxiliary included.
+        let (session_cost, session_tokens) = db.session_usage("ses_r").unwrap().unwrap();
+        assert!((session_cost - cost).abs() < 1e-12);
+        assert_eq!(session_tokens.input, summed.input);
+        assert_eq!(session_tokens.output, summed.output);
+        assert_eq!(session_tokens.reasoning, summed.reasoning);
+        assert_eq!(session_tokens.cache.read, summed.cache_read);
+        assert_eq!(session_tokens.cache.write, summed.cache_write);
+
+        // Each source bucket appears once, and each request is in exactly one ledger row.
+        assert_eq!(data.sources.iter().map(|s| s.source.as_str()).collect::<Vec<_>>(), ["primary", "compaction", "title"]);
+        let ledger = db.kv_scan_all(AUX_USAGE_PREFIX, 100, 100).unwrap();
+        assert_eq!(ledger.len(), 2);
+        // One row per request: the primary step message plus the two auxiliary events, no duplicates.
+        assert_eq!(data.records.len(), 3, "{:?}", data.records);
+        let unique: std::collections::HashSet<String> = ledger.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(unique.len(), 2);
+
+        // Spend with no ledger row at all (a total written before HO-38 existed) is the only thing
+        // the unattributed bucket can hold, and only an all-time read can report it.
+        db.with(|c| c.execute("UPDATE session_v2 SET cost = cost + 0.4, tokens_input = tokens_input + 7 WHERE id = 'ses_r'", [])).unwrap();
+        let data = query_usage(&db, None, i64::MAX).unwrap();
+        assert!(data.sources.iter().any(|s| s.source == UNATTRIBUTED_PROVIDER && (s.cost - 0.4).abs() < 1e-12));
+        assert!(data.records.iter().any(|r| r.provider_id == UNATTRIBUTED_PROVIDER && (r.cost - 0.4).abs() < 1e-12));
+        // The lifetime remainder has no time, so a historical spend cannot chart on today's day.
+        let remainder = data
+            .records
+            .iter()
+            .find(|r| r.provider_id == UNATTRIBUTED_PROVIDER && (r.cost - 0.4).abs() < 1e-12)
+            .unwrap();
+        assert_eq!(remainder.time_created, 0);
+        let mut summed = TokenTotals::default();
+        let mut cost = 0.0;
+        for r in &data.records {
+            summed.add(&r.tokens);
+            cost += r.cost;
+        }
+        let (session_cost, _) = db.session_usage("ses_r").unwrap().unwrap();
+        assert!((session_cost - cost).abs() < 1e-12, "the remainder keeps the totals reconciled");
+        // A ranged read cannot split a lifetime remainder, so it does not invent one.
+        let ranged = query_usage(&db, Some(0), i64::MAX).unwrap();
+        assert!(!ranged.sources.iter().any(|s| s.source == UNATTRIBUTED_PROVIDER));
+    }
+
+    #[test]
+    fn query_records_reads_the_stamped_account_label() {        let db = Database::memory().unwrap();
         db.with(|c| {
             c.execute_batch(
                 "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 0, 0, '[]');
@@ -884,6 +1507,140 @@ mod tests {
         assert_eq!(records[0].credential_label.as_deref(), Some("work"));
         assert_eq!(records[0].provider_id, "p");
         assert_eq!(records[0].model_id, "m");
+    }
+
+    /// The token fields of `rally usage --json` are the `TokenTotals` wire names (`cacheRead`,
+    /// `cacheWrite`). A consumer that looks for the Rust field name `cache_read` reads a silent
+    /// zero, which is exactly how the Phase 0 pilot's cache-read delta was misreported.
+    #[test]
+    fn usage_report_token_fields_are_camel_case_on_the_wire() {
+        let tokens = TokenTotals { input: 1, output: 2, reasoning: 3, cache_read: 4, cache_write: 5 };
+        let value = serde_json::to_value(tokens).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"input": 1, "output": 2, "reasoning": 3, "cacheRead": 4, "cacheWrite": 5})
+        );
+        // The struct accepts exactly what it writes.
+        assert_eq!(serde_json::from_value::<TokenTotals>(value).unwrap(), tokens);
+    }
+
+    /// HO-10: the cache report aggregates per session, provider, model and day; a provider that
+    /// reported no cache fields has no entry, and empty days keep their place without a ratio.
+    #[test]
+    fn cache_report_aggregates_and_keeps_absence() {
+        let mut hit = rec("p", "m", "s1", 100, 0, 0.0);
+        hit.time_created = 1_000;
+        hit.tokens.cache_read = 300;
+        let mut miss = rec("p", "m", "s1", 50, 0, 0.0);
+        miss.time_created = 4 * 86_400_000;
+        miss.tokens.cache_read = 0;
+        miss.tokens.cache_write = 20;
+        let mut nocache = rec("q", "n", "s2", 500, 0, 0.0);
+        nocache.time_created = 1_000;
+        nocache.tokens.cache_read = 0;
+
+        let report = cache_report(&[hit, miss, nocache], None);
+        // Only the cache-reporting rows are in the denominator: 300 / (300 + 150).
+        assert_eq!(report.overall.read, 300);
+        assert_eq!(report.overall.write, 20);
+        assert_eq!(report.overall.uncached_input, 150);
+        assert!((report.overall.hit_ratio.unwrap() - 300.0 / 450.0).abs() < 1e-12);
+        assert_eq!(report.overall.estimated_savings, None, "no prices: absent, not zero");
+        // The provider that reported nothing has no entry at all.
+        assert_eq!(report.by_provider.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(), ["p"]);
+        assert_eq!(report.by_session.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(), ["s1"]);
+        assert_eq!(report.by_model.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(), ["p/m"]);
+        // Days: 01-01 (hit), 01-02..01-04 empty, 01-05 (a reported miss = 0 %).
+        let days: Vec<(&str, Option<f64>)> = report.by_day.iter().map(|g| (g.key.as_str(), g.cache.hit_ratio)).collect();
+        assert_eq!(days.len(), 5, "{days:?}");
+        assert!((days[0].1.unwrap() - 0.75).abs() < 1e-12);
+        assert_eq!(days[1..4].iter().map(|d| d.1).collect::<Vec<_>>(), vec![None, None, None]);
+        assert_eq!(days[4].1, Some(0.0), "a write-only request is a real miss");
+
+        // Nothing reported: no ratio anywhere, and no day series.
+        let mut plain = rec("q", "n", "s2", 500, 0, 0.0);
+        plain.tokens.cache_read = 0;
+        let none = cache_report(&[plain], None);
+        assert_eq!(none, CacheReport::default());
+    }
+
+    /// HO-10: savings are priced where the model has a price and stay absent otherwise; a zero
+    /// cache price is a known zero, not a missing one.
+    #[test]
+    fn cache_report_prices_savings_only_when_known() {
+        let mut r = rec("p", "m", "s1", 100, 0, 0.0);
+        r.tokens.cache_read = 1_000_000;
+        let mut prices = HashMap::new();
+        prices.insert("p/m".to_string(), crate::usage::Cost { input: 3.0, cache_read: 0.3, ..Default::default() });
+        let report = cache_report(&[r.clone()], Some(&prices));
+        assert_eq!(report.overall.estimated_savings, Some(2.7));
+        // An unpriced model that reads cache makes the figure unknown.
+        let unpriced = cache_report(&[r], Some(&HashMap::new()));
+        assert_eq!(unpriced.overall.estimated_savings, None);
+    }
+
+    /// HO-33/H-AO4: the outcome ledger groups by task kind and model, sums attempts, tokens,
+    /// cost and duration, and joins reviewer findings by the task's owning session once.
+    #[test]
+    fn model_outcomes_group_by_task_kind_and_model() {
+        let db = Database::memory().unwrap();
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global','/',0,0,'[]');
+                 INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('ses_o','global','s','/o','v',0,0);",
+            )
+        })
+        .unwrap();
+        let assistant = |agent: &str, model: &str, input: u64, cache: u64, cost: f64, created: u64, completed: u64, error: Option<&str>, retry: Option<u64>| {
+            json!({
+                "agent": agent,
+                "model": {"providerID": "p", "id": model},
+                "tokens": {"input": input, "output": 2, "reasoning": 1, "cache": {"read": cache, "write": 0}},
+                "cost": cost,
+                "time": {"created": created, "completed": completed},
+                "error": error,
+                "retry": retry.map(|attempt| json!({"attempt": attempt, "at": 0, "error": {"type":"provider", "message":"x"}})),
+            })
+            .to_string()
+        };
+        let rows = [
+            assistant("build", "m1", 10, 5, 0.5, 100, 250, None, None),
+            assistant("build", "m1", 3, 0, 0.1, 300, 400, Some("boom"), Some(2)),
+            assistant("plan", "m2", 7, 0, 0.2, 500, 550, None, None),
+        ];
+        for (i, row) in rows.into_iter().enumerate() {
+            db.with(|c| {
+                c.execute(
+                    "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?1,'ses_o','assistant',?2,?3,?3,?4)",
+                    rusqlite::params![format!("msg_{i}"), i as i64 + 1, 10 * (i as i64 + 1), row],
+                )
+            })
+            .unwrap();
+        }
+        // One team task owned by the session, with two findings.
+        db.kv_set(
+            "team:ses_root:task:7",
+            &json!({
+                "id": 7, "generationID": "team_1", "ownerSession": "ses_o", "status": "in_progress",
+                "review": {"status": "changes_requested", "findings": [{"id":"f1","status":"open"},{"id":"f2","status":"open"}]}
+            }),
+        )
+        .unwrap();
+        let outcomes = query_model_outcomes(&db, None, i64::MAX).unwrap();
+        let build = outcomes.iter().find(|o| o.task_kind == "build" && o.model_id == "m1").unwrap();
+        assert_eq!((build.requests, build.successes, build.attempts), (2, 1, 3));
+        assert_eq!(build.tokens, TokenTotals { input: 13, output: 4, reasoning: 2, cache_read: 5, cache_write: 0 });
+        assert!((build.cost - 0.6).abs() < 1e-12);
+        assert_eq!(build.duration_ms, 250);
+        // The two findings are counted once for the model, not once per request.
+        assert_eq!(build.reviewer_defects, 2);
+        assert!((build.success_rate() - 0.5).abs() < 1e-12);
+        assert!((build.tokens_per_success().unwrap() - 24.0).abs() < 1e-12);
+        let plan = outcomes.iter().find(|o| o.task_kind == "plan").unwrap();
+        assert_eq!((plan.requests, plan.successes, plan.reviewer_defects), (1, 1, 0));
+        // A ranged read keeps only rows in range.
+        let ranged = query_model_outcomes(&db, Some(20), i64::MAX).unwrap();
+        assert_eq!(ranged.iter().map(|o| o.requests).sum::<u64>(), 2);
     }
 
     #[test]

@@ -228,6 +228,19 @@ fn label(cost: &Cost0, parent: &Cost0) -> Rung {
     }
 }
 
+/// The cheapest rung that can still do a helper's share of a task with this profile (HO-31): a
+/// clear, small ask is a lookup; a risky or ambiguous one needs the strongest option. Pure and
+/// catalog-independent: it labels the staffing plan's budget, not an actual model.
+pub fn suggested_rung(risk: u32, length: u32, ambiguity: u32) -> Rung {
+    if risk >= 70 || ambiguity >= 60 {
+        Rung::Focused
+    } else if risk >= 35 || length >= 50 {
+        Rung::Bounded
+    } else {
+        Rung::Lookup
+    }
+}
+
 /// The parent's own `#low` variant, offered only when the parent is running hard enough that
 /// lowering its effort is a real saving.
 fn low_variant_rung(parent: &ModelInfo, effort: Option<&str>) -> Option<LadderRung> {
@@ -254,6 +267,352 @@ fn allowed(model: &str, allowlist: &[String]) -> bool {
             entry == base
         }
     })
+}
+
+/// What measured outcomes say about one model, as the ladder reads them (H-AO4). Built from the
+/// outcome ledger ([`crate::provider_usage::ModelOutcome`]) by the caller.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutcomeScore {
+    pub model: String,
+    pub requests: u64,
+    /// Successful requests over all requests.
+    pub success_rate: f64,
+    /// Processed tokens per success, when anything succeeded.
+    pub tokens_per_success: Option<f64>,
+    pub reviewer_defects: u64,
+}
+
+/// How a rung may be chosen. The default changes nothing: every switch is off, so a caller that
+/// has not been wired for measured selection keeps the parent exactly as today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SelectionPolicy {
+    /// Order rungs by measured outcomes. Phase one is logging only, so the default is off.
+    pub measured: bool,
+    /// Without measured data, choose the cheapest rung instead of the parent. Maps to
+    /// `experimental.subagent_default_rung` (the plan's rollback key).
+    pub default_rung: bool,
+    /// Prefer rungs of one class (e.g. from [`suggested_rung`]), falling back to any eligible rung.
+    pub preferred: Option<Rung>,
+    /// Allow a rung dearer than the parent. The plan's default is no.
+    pub permit_above_parent: bool,
+    /// Allow a paid rung. The default is no: only a free rung is auto-selected.
+    pub allow_paid: bool,
+}
+
+/// The rung a child should get, or `None` to keep the parent, with the recorded reason.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Selection {
+    pub chosen: Option<LadderRung>,
+    pub reason: String,
+}
+
+impl Selection {
+    fn keep(parent: &str, reason: impl Into<String>) -> Self {
+        Selection { chosen: None, reason: format!("keep {parent}: {}", reason.into()) }
+    }
+}
+
+/// Choose a child's model from `ladder`, under hard bounds that cannot be configured away: the
+/// model must be allowlisted for this parent, must be on the parent's provider, and must not cost
+/// more than the parent (input or output) unless `permit_above_parent`.
+///
+/// Within those bounds a paid rung needs `allow_paid`, and then:
+/// - `measured` with outcome data picks the highest success rate (ties: fewer tokens per success,
+///   then lower price);
+/// - otherwise `default_rung` picks the cheapest eligible rung;
+/// - otherwise the parent is kept and the reason says the ladder was advisory.
+pub fn decide(
+    ladder: &Ladder,
+    parent: (f64, f64),
+    allowlist: &[String],
+    scores: &[OutcomeScore],
+    policy: SelectionPolicy,
+) -> Selection {
+    let (parent_input, parent_output) = parent;
+    let provider = ladder.parent.split('/').next().unwrap_or_default();
+    let mut eligible: Vec<&LadderRung> = ladder
+        .rungs
+        .iter()
+        .filter(|rung| allowed(&rung.model, allowlist))
+        .filter(|rung| rung.model.split('/').next() == Some(provider))
+        .filter(|rung| policy.permit_above_parent || (rung.input <= parent_input && rung.output <= parent_output))
+        .filter(|rung| policy.allow_paid || (rung.input == 0.0 && rung.output == 0.0))
+        .collect();
+    if let Some(preferred) = policy.preferred {
+        let matching: Vec<&LadderRung> = eligible.iter().copied().filter(|rung| rung.rung == preferred).collect();
+        if !matching.is_empty() {
+            eligible = matching;
+        }
+    }
+    eligible.sort_by(|a, b| a.input.total_cmp(&b.input).then(a.output.total_cmp(&b.output)).then_with(|| a.model.cmp(&b.model)));
+    if eligible.is_empty() {
+        return Selection::keep(&ladder.parent, "no rung within the allowlist, provider and price bounds");
+    }
+    if policy.measured {
+        let scored: Vec<(&LadderRung, &OutcomeScore)> = eligible
+            .iter()
+            .filter_map(|rung| scores.iter().find(|score| score.model == rung.model).map(|score| (*rung, score)))
+            .collect();
+        if let Some((rung, score)) = scored.into_iter().min_by(|a, b| {
+            b.1.success_rate
+                .total_cmp(&a.1.success_rate)
+                .then(a.1.tokens_per_success.unwrap_or(f64::MAX).total_cmp(&b.1.tokens_per_success.unwrap_or(f64::MAX)))
+                .then(a.0.input.total_cmp(&b.0.input))
+        }) {
+            return Selection {
+                chosen: Some(rung.clone()),
+                reason: format!("measured: {:.0}% success over {} requests", score.success_rate * 100.0, score.requests),
+            };
+        }
+        return Selection::keep(&ladder.parent, "measured selection is on but no eligible rung has an outcome");
+    }
+    if policy.default_rung {
+        let rung = eligible[0].clone();
+        return Selection { chosen: Some(rung.clone()), reason: format!("cheapest eligible rung ({})", rung.model) };
+    }
+    Selection::keep(&ladder.parent, "advisory only: measured selection and default rung are off")
+}
+
+// ---------------------------------------------------------------------------------------------
+// HO-34: utility-model profiles and resolution precedence
+// ---------------------------------------------------------------------------------------------
+
+/// The auxiliary request a model is resolved for. These are the five roles HO-34 names; only
+/// `Vision` needs image input, and only `Compaction` must fit the main model's context window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UtilityRole {
+    Compaction,
+    Title,
+    Warming,
+    Vision,
+    Summary,
+}
+
+impl UtilityRole {
+    pub const ALL: [UtilityRole; 5] =
+        [UtilityRole::Compaction, UtilityRole::Title, UtilityRole::Warming, UtilityRole::Vision, UtilityRole::Summary];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UtilityRole::Compaction => "compaction",
+            UtilityRole::Title => "title",
+            UtilityRole::Warming => "warming",
+            UtilityRole::Vision => "vision",
+            UtilityRole::Summary => "summary",
+        }
+    }
+
+    /// `vision` is the one role whose model must accept images.
+    pub fn needs_image(self) -> bool {
+        matches!(self, UtilityRole::Vision)
+    }
+
+    /// A compaction summary replaces the main history, so its model must hold at least as much.
+    pub fn needs_main_context(self) -> bool {
+        matches!(self, UtilityRole::Compaction)
+    }
+}
+
+/// `models.utility`: the per-role model pins. Empty is today's behaviour (the session model,
+/// then the catalog default), so an absent block changes nothing.
+///
+/// Integration (not wired in this round, the call sites are `title.rs`, `compaction.rs` and
+/// `warming.rs`): `models.utility.{compaction,title,warming,vision,summary}` in `rally.json` maps
+/// to these fields; each call site passes its explicit request model and the session model to
+/// [`resolve_utility`] and records [`UtilityResolution::telemetry`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UtilityProfile {
+    pub compaction: Option<String>,
+    pub title: Option<String>,
+    pub warming: Option<String>,
+    pub vision: Option<String>,
+    pub summary: Option<String>,
+}
+
+impl UtilityProfile {
+    pub fn get(&self, role: UtilityRole) -> Option<&str> {
+        match role {
+            UtilityRole::Compaction => self.compaction.as_deref(),
+            UtilityRole::Title => self.title.as_deref(),
+            UtilityRole::Warming => self.warming.as_deref(),
+            UtilityRole::Vision => self.vision.as_deref(),
+            UtilityRole::Summary => self.summary.as_deref(),
+        }
+    }
+
+    pub fn set(&mut self, role: UtilityRole, model: impl Into<String>) {
+        let model = Some(model.into());
+        match role {
+            UtilityRole::Compaction => self.compaction = model,
+            UtilityRole::Title => self.title = model,
+            UtilityRole::Warming => self.warming = model,
+            UtilityRole::Vision => self.vision = model,
+            UtilityRole::Summary => self.summary = model,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        UtilityRole::ALL.iter().all(|role| self.get(*role).is_none())
+    }
+}
+
+/// Where the resolved utility model came from, in precedence order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UtilitySource {
+    /// The request itself named a model.
+    Explicit,
+    /// `models.utility.<role>`.
+    Profile,
+    /// The session's own model.
+    Session,
+    /// The catalog's default model.
+    CatalogDefault,
+}
+
+impl UtilitySource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UtilitySource::Explicit => "explicit",
+            UtilitySource::Profile => "profile",
+            UtilitySource::Session => "session",
+            UtilitySource::CatalogDefault => "catalog_default",
+        }
+    }
+}
+
+/// The chosen model and why. `telemetry` is the record HO-37 would persist; the resolver never
+/// runs a request, so this is the only thing it can report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UtilityResolution {
+    pub role: UtilityRole,
+    /// `provider/model`, with `#variant` when one was named.
+    pub model: String,
+    pub source: UtilitySource,
+    pub reason: String,
+}
+
+impl UtilityResolution {
+    pub fn telemetry(&self) -> serde_json::Value {
+        serde_json::json!({
+            "role": self.role.as_str(),
+            "model": self.model,
+            "source": self.source.as_str(),
+            "reason": self.reason,
+        })
+    }
+}
+
+/// A named utility model that cannot serve its role. The source is kept so the message can say
+/// which precedence level was unfit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UtilityError {
+    pub role: UtilityRole,
+    pub model: String,
+    pub source: UtilitySource,
+    pub reason: String,
+}
+
+impl std::fmt::Display for UtilityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "UTILITY_MODEL_UNFIT: {} model {:?} ({}) cannot serve {}: {}",
+            self.source.as_str(),
+            self.model,
+            self.role.as_str(),
+            self.role.as_str(),
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for UtilityError {}
+
+/// Resolve the model for `role` with HO-34's documented precedence:
+///
+/// 1. the explicit request model,
+/// 2. the `models.utility.<role>` profile,
+/// 3. the session model,
+/// 4. the catalog default.
+///
+/// The first level that names a non-empty model wins, and it is then validated: it must be in
+/// `catalog`, enabled, not deprecated, text-capable, image-capable for [`UtilityRole::Vision`]
+/// and large enough for [`UtilityRole::Compaction`] when `main_context` is known. A named but
+/// unfit model is **refused**; it never silently falls through to a lower level. With an empty
+/// profile and no explicit model this is exactly today's choice (session, then default).
+pub fn resolve_utility(
+    role: UtilityRole,
+    explicit: Option<&str>,
+    profile: &UtilityProfile,
+    session_model: Option<&str>,
+    catalog_default: Option<&str>,
+    catalog: &[ModelInfo],
+    main_context: Option<i64>,
+) -> Result<UtilityResolution, UtilityError> {
+    let levels = [
+        (UtilitySource::Explicit, explicit),
+        (UtilitySource::Profile, profile.get(role)),
+        (UtilitySource::Session, session_model),
+        (UtilitySource::CatalogDefault, catalog_default),
+    ];
+    let refuse = |source: UtilitySource, model: &str, reason: String| UtilityError {
+        role,
+        model: model.to_string(),
+        source,
+        reason,
+    };
+    let Some((source, model)) = levels
+        .into_iter()
+        .find_map(|(source, model)| model.filter(|m| !m.trim().is_empty()).map(|m| (source, m.trim())))
+    else {
+        return Err(refuse(
+            UtilitySource::CatalogDefault,
+            "",
+            "no model was named at any precedence level".into(),
+        ));
+    };
+    let (base, variant) = model.split_once('#').map(|(base, variant)| (base, Some(variant))).unwrap_or((model, None));
+    let Some(entry) = catalog.iter().find(|entry| entry.key() == base) else {
+        return Err(refuse(source, model, "the model is not in the live catalog".into()));
+    };
+    if !entry.enabled {
+        return Err(refuse(source, model, "the model is disabled".into()));
+    }
+    if entry.status == rally_ai::catalog::ModelStatus::Deprecated {
+        return Err(refuse(source, model, "the model is deprecated".into()));
+    }
+    if let Some(variant) = variant {
+        if !entry.variants.iter().any(|v| v.id == variant) {
+            return Err(refuse(source, model, format!("the model has no variant {variant:?}")));
+        }
+    }
+    if !entry.supports_text() {
+        return Err(refuse(source, model, "the model does not produce text".into()));
+    }
+    if role.needs_image() && !entry.capabilities.input.iter().any(|input| input.as_str() == "image") {
+        return Err(refuse(source, model, "the model does not accept image input".into()));
+    }
+    if role.needs_main_context() {
+        if let Some(main) = main_context.filter(|context| *context > 0) {
+            if entry.limit.context < main {
+                return Err(refuse(
+                    source,
+                    model,
+                    format!(
+                        "its context window {} is smaller than the main model's {main}",
+                        entry.limit.context
+                    ),
+                ));
+            }
+        }
+    }
+    let reason = match source {
+        UtilitySource::Explicit => "named by the request".to_string(),
+        UtilitySource::Profile => format!("models.utility.{}", role.as_str()),
+        UtilitySource::Session => "the session model".to_string(),
+        UtilitySource::CatalogDefault => "the catalog default".to_string(),
+    };
+    Ok(UtilityResolution { role, model: model.to_string(), source, reason })
 }
 
 #[cfg(test)]
@@ -512,5 +871,194 @@ mod tests {
         let first = ladder(&catalog, "p1/big", Some("high"), &allow, None);
         let second = ladder(&catalog, "p1/big", Some("high"), &allow, None);
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn the_suggested_rung_follows_risk_and_ambiguity() {
+        assert_eq!(suggested_rung(0, 0, 0), Rung::Lookup);
+        assert_eq!(suggested_rung(20, 10, 10), Rung::Lookup);
+        assert_eq!(suggested_rung(40, 10, 10), Rung::Bounded);
+        assert_eq!(suggested_rung(10, 60, 10), Rung::Bounded);
+        assert_eq!(suggested_rung(70, 0, 0), Rung::Focused);
+        assert_eq!(suggested_rung(0, 0, 60), Rung::Focused, "ambiguity needs the strongest option");
+    }
+
+    fn score(model: &str, requests: u64, success_rate: f64, tokens_per_success: Option<f64>) -> OutcomeScore {
+        OutcomeScore { model: model.into(), requests, success_rate, tokens_per_success, reviewer_defects: 0 }
+    }
+
+    /// HO-33: with every switch off the ladder stays advisory and the parent is kept.
+    #[test]
+    fn no_policy_keeps_the_parent() {
+        let l = ladder_of(&[parent(), cheap("small", 1.0, 4.0)]);
+        let d = decide(&l, (10.0, 30.0), &[], &[], SelectionPolicy::default());
+        assert_eq!(d.chosen, None);
+        assert!(d.reason.starts_with("keep p1/big"), "{}", d.reason);
+    }
+
+    /// HO-33: the default rung is the cheapest eligible one, and a paid rung needs an opt-in.
+    #[test]
+    fn default_rung_picks_the_cheapest_free_rung() {
+        let catalog = vec![parent(), cheap("paid", 1.0, 1.0), cheap("free-b", 0.0, 0.0), cheap("free-a", 0.0, 0.0)];
+        let l = ladder_of(&catalog);
+        let policy = SelectionPolicy { default_rung: true, ..Default::default() };
+        assert_eq!(decide(&l, (10.0, 30.0), &[], &[], policy).chosen.unwrap().model, "p1/free-a");
+        let paid_only = ladder_of(&[parent(), cheap("paid", 1.0, 1.0)]);
+        assert_eq!(decide(&paid_only, (10.0, 30.0), &[], &[], policy).chosen, None, "a paid rung is not auto-selected");
+        let allow = SelectionPolicy { allow_paid: true, ..policy };
+        assert_eq!(decide(&paid_only, (10.0, 30.0), &[], &[], allow).chosen.unwrap().model, "p1/paid");
+    }
+
+    /// HO-33/H-AO4: measured data orders rungs by success, then efficiency; absent data never
+    /// silently falls back to the cheapest rung.
+    #[test]
+    fn measured_selection_prefers_success_then_efficiency() {
+        let l = ladder_of(&[parent(), cheap("a", 0.0, 0.0), cheap("b", 0.0, 0.0)]);
+        let policy = SelectionPolicy { measured: true, default_rung: true, ..Default::default() };
+        let a = score("p1/a", 10, 0.9, Some(200.0));
+        let b = score("p1/b", 10, 0.5, Some(100.0));
+        assert_eq!(decide(&l, (10.0, 30.0), &[], &[a.clone(), b.clone()], policy).chosen.unwrap().model, "p1/a");
+        // Equal success: fewer tokens per success wins.
+        let b = OutcomeScore { success_rate: 0.9, ..b };
+        assert_eq!(decide(&l, (10.0, 30.0), &[], &[a, b], policy).chosen.unwrap().model, "p1/b");
+        let d = decide(&l, (10.0, 30.0), &[], &[], policy);
+        assert_eq!(d.chosen, None);
+        assert!(d.reason.contains("no eligible rung has an outcome"), "{}", d.reason);
+    }
+
+    /// The allowlist is a hard bound even for a model with perfect measured outcomes.
+    #[test]
+    fn the_allowlist_is_a_hard_bound() {
+        let catalog = vec![parent(), cheap("allowed", 0.0, 0.0), cheap("secret", 0.0, 0.0)];
+        let allowlist = vec!["p1/allowed".to_string()];
+        let l = ladder(&catalog, "p1/big", None, &allowlist, None);
+        assert_eq!(l.rungs.iter().map(|r| r.model.as_str()).collect::<Vec<_>>(), ["p1/allowed"]);
+        let scores = vec![score("p1/secret", 100, 1.0, Some(1.0))];
+        let policy = SelectionPolicy { default_rung: true, allow_paid: true, ..Default::default() };
+        assert_eq!(decide(&l, (10.0, 30.0), &allowlist, &scores, policy).chosen.unwrap().model, "p1/allowed");
+        // Even a ladder that somehow carries an unlisted model is never chosen.
+        let mut tampered = l.clone();
+        tampered.rungs.push(LadderRung { model: "p1/secret".into(), input: 0.0, output: 0.0, rung: Rung::Lookup });
+        assert_eq!(decide(&tampered, (10.0, 30.0), &allowlist, &scores, policy).chosen.unwrap().model, "p1/allowed");
+    }
+
+    /// HO-33: no automatic pick may leave the parent's provider, whatever the ladder carries.
+    #[test]
+    fn another_provider_is_never_auto_selected() {
+        let catalog = vec![parent(), priced("p2", "other", 0.0, 0.0)];
+        let l = ladder(&catalog, "p1/big", None, &[], Some(&["p2/other".to_string()]));
+        assert_eq!(l.rungs.iter().map(|r| r.model.as_str()).collect::<Vec<_>>(), ["p2/other"]);
+        let policy = SelectionPolicy { default_rung: true, allow_paid: true, ..Default::default() };
+        assert_eq!(decide(&l, (10.0, 30.0), &[], &[], policy).chosen, None);
+    }
+
+    /// HO-33: a pick above the parent's price needs the explicit permit, on either price field.
+    #[test]
+    fn an_above_parent_pick_needs_the_explicit_permit() {
+        let l = ladder(&[parent(), priced("p1", "expensive", 20.0, 40.0)], "p1/big", None, &[], Some(&["p1/expensive".to_string()]));
+        let policy = SelectionPolicy { default_rung: true, allow_paid: true, ..Default::default() };
+        assert_eq!(decide(&l, (10.0, 30.0), &[], &[], policy).chosen, None);
+        let permit = SelectionPolicy { permit_above_parent: true, ..policy };
+        assert_eq!(decide(&l, (10.0, 30.0), &[], &[], permit).chosen.unwrap().model, "p1/expensive");
+        // The output price alone also bounds it.
+        let l = ladder(&[parent(), priced("p1", "pricey-output", 1.0, 31.0)], "p1/big", None, &[], Some(&["p1/pricey-output".to_string()]));
+        assert_eq!(decide(&l, (10.0, 30.0), &[], &[], policy).chosen, None);
+    }
+
+    /// A preferred class narrows the choice when it can, never to nothing.
+    #[test]
+    fn a_preferred_class_narrows_but_never_empties() {
+        let catalog = vec![parent(), cheap("look", 0.5, 1.0), cheap("focus", 9.0, 29.0)];
+        let l = ladder_of(&catalog);
+        let policy = SelectionPolicy { default_rung: true, allow_paid: true, preferred: Some(Rung::Focused), ..Default::default() };
+        assert_eq!(decide(&l, (10.0, 30.0), &[], &[], policy).chosen.unwrap().model, "p1/focus");
+        // No rung of the preferred class: the eligible set is not emptied.
+        let l = ladder_of(&[parent(), cheap("look", 0.0, 0.0)]);
+        let policy = SelectionPolicy { default_rung: true, preferred: Some(Rung::Focused), ..Default::default() };
+        assert_eq!(decide(&l, (10.0, 30.0), &[], &[], policy).chosen.unwrap().model, "p1/look");
+    }
+
+    // ---- HO-34: utility-model precedence ------------------------------------------------------
+
+    fn utility_model(id: &str, context: i64, image: bool) -> ModelInfo {
+        let mut model = ModelInfo::default_for("p1", id);
+        model.limit = Limit { context, ..Limit::default() };
+        model.capabilities.input = if image {
+            vec!["text".into(), "image".into()]
+        } else {
+            vec!["text".into()]
+        };
+        model
+    }
+
+    /// HO-34: explicit request model → utility profile → session model → catalog default.
+    #[test]
+    fn utility_precedence_is_explicit_then_profile_then_session_then_default() {
+        let catalog = vec![
+            utility_model("explicit", 100_000, false),
+            utility_model("profile", 100_000, false),
+            utility_model("session", 100_000, false),
+            utility_model("default", 100_000, false),
+        ];
+        let mut profile = UtilityProfile::default();
+        profile.set(UtilityRole::Title, "p1/profile");
+        let resolve = |explicit: Option<&str>, session: Option<&str>, default: Option<&str>| {
+            resolve_utility(UtilityRole::Title, explicit, &profile, session, default, &catalog, None).unwrap()
+        };
+        let r = resolve(Some("p1/explicit"), Some("p1/session"), Some("p1/default"));
+        assert_eq!((r.model.as_str(), r.source), ("p1/explicit", UtilitySource::Explicit));
+        let r = resolve(None, Some("p1/session"), Some("p1/default"));
+        assert_eq!((r.model.as_str(), r.source), ("p1/profile", UtilitySource::Profile));
+        let empty = UtilityProfile::default();
+        assert!(empty.is_empty());
+        let r = resolve_utility(UtilityRole::Title, None, &empty, Some("p1/session"), Some("p1/default"), &catalog, None).unwrap();
+        assert_eq!((r.model.as_str(), r.source), ("p1/session", UtilitySource::Session));
+        let r = resolve_utility(UtilityRole::Title, None, &empty, None, Some("p1/default"), &catalog, None).unwrap();
+        assert_eq!((r.model.as_str(), r.source), ("p1/default", UtilitySource::CatalogDefault));
+        let err = resolve_utility(UtilityRole::Title, None, &empty, None, None, &catalog, None).unwrap_err();
+        assert!(err.to_string().contains("no model was named"), "{err}");
+    }
+
+    /// HO-34: an unfit model is refused with a reason, and a named level never falls back.
+    #[test]
+    fn an_unfit_utility_model_is_refused_with_its_reason() {
+        let catalog = vec![utility_model("small", 8_000, false), utility_model("text-only", 100_000, false)];
+        let profile = UtilityProfile::default();
+        let err = resolve_utility(UtilityRole::Compaction, Some("p1/small"), &profile, None, None, &catalog, Some(100_000)).unwrap_err();
+        assert!(err.to_string().contains("smaller than the main model"), "{err}");
+        let err = resolve_utility(UtilityRole::Vision, Some("p1/text-only"), &profile, None, None, &catalog, None).unwrap_err();
+        assert!(err.to_string().contains("image"), "{err}");
+        let err = resolve_utility(UtilityRole::Title, Some("p1/ghost"), &profile, None, None, &catalog, None).unwrap_err();
+        assert!(err.to_string().contains("not in the live catalog"), "{err}");
+        // The explicit level is unfit, but the session model would fit: still refused, never silent.
+        let err = resolve_utility(UtilityRole::Compaction, Some("p1/small"), &profile, Some("p1/text-only"), None, &catalog, Some(100_000)).unwrap_err();
+        assert_eq!(err.source, UtilitySource::Explicit);
+        // A variant must exist.
+        let err = resolve_utility(UtilityRole::Title, Some("p1/text-only#high"), &profile, None, None, &catalog, None).unwrap_err();
+        assert!(err.to_string().contains("variant"), "{err}");
+    }
+
+    /// HO-34: the telemetry record names the actual model and its source.
+    #[test]
+    fn utility_telemetry_names_the_model_and_source() {
+        let catalog = vec![utility_model("m", 100_000, false)];
+        let r = resolve_utility(UtilityRole::Summary, None, &UtilityProfile::default(), Some("p1/m"), None, &catalog, None).unwrap();
+        let telemetry = r.telemetry();
+        assert_eq!(telemetry["role"], "summary");
+        assert_eq!(telemetry["model"], "p1/m");
+        assert_eq!(telemetry["source"], "session");
+        assert!(telemetry["reason"].as_str().unwrap().contains("session"), "{telemetry}");
+    }
+
+    /// HO-34: with no profile and no explicit model every role keeps today's choice.
+    #[test]
+    fn utility_defaults_change_nothing_when_the_profile_is_absent() {
+        let catalog = vec![utility_model("m", 100_000, true)];
+        let profile = UtilityProfile::default();
+        for role in UtilityRole::ALL {
+            let r = resolve_utility(role, None, &profile, Some("p1/m"), Some("p1/m"), &catalog, Some(50_000)).unwrap();
+            assert_eq!(r.source, UtilitySource::Session, "{}", role.as_str());
+            assert_eq!(r.model, "p1/m");
+        }
     }
 }

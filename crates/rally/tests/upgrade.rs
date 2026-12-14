@@ -23,7 +23,13 @@ fn place_binary(path: &Path) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let built = Path::new(env!("CARGO_BIN_EXE_rally"));
     if std::fs::hard_link(built, path).is_err() {
-        std::fs::copy(built, path).unwrap();
+        // Copy through a private name and rename it into place: `fs::copy` keeps the destination
+        // open for writing, and a child forked by another test thread during that window inherits
+        // the descriptor. Executing that same path then fails with ETXTBSY, so the writable name
+        // must never be the one the tests run.
+        let staged = path.with_file_name(format!(".{}.tmp-{}", path.file_name().unwrap().to_string_lossy(), std::process::id()));
+        std::fs::copy(built, &staged).unwrap();
+        std::fs::rename(&staged, path).unwrap();
     }
 }
 

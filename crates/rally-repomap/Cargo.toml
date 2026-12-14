@@ -1,0 +1,21 @@
+[package]
+name = "rally-repomap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Token-budgeted repository map for rally: symbol extraction, reference ranking and an incremental cache"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+ignore.workspace = true
+# Not workspace dependencies: the workspace has no syn yet (the new crate exists
+# precisely so parser grammars do not enter rally-core or rally-git).
+syn = { version = "2", default-features = false, features = ["full", "visit", "printing", "parsing", "proc-macro", "clone-impls"] }
+quote = "1"
+
+[dev-dependencies]
+tempfile = "3"

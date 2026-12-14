@@ -118,7 +118,8 @@ async fn generates_and_records_only_its_usage() {
     assert_eq!(
         recorded,
         [json!({"sessionID": session, "source": "generate", "cost": result.cost,
-                "tokens": {"input": 70, "output": 10, "reasoning": 0, "cache": {"read": 30, "write": 0}}})]
+                "tokens": {"input": 70, "output": 10, "reasoning": 0, "cache": {"read": 30, "write": 0}},
+                "providerID": "mock", "modelID": "m1"})]
     );
     let info = app.sessions.get(&session).unwrap();
     assert_eq!(serde_json::to_value(&info).unwrap()["tokens"], json!({"input": 70, "output": 10, "reasoning": 0, "cache": {"read": 30, "write": 0}}));

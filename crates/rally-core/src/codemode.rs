@@ -13,6 +13,7 @@ use rally_codemode::tool_runtime::{ToolDef, ToolEntry};
 use rally_codemode::tool_schema::ToolSchema;
 use rally_schema::{Metadata, ToolContent};
 use rally_tools::registry::{execute_tool as run_tool, ExecuteHooks, NoHooks};
+use rally_tools::tool_output::NestedBudget;
 use rally_tools::tool::{normalized_name, DefinitionContext};
 use rally_tools::host::PermissionError;
 use rally_tools::{Snapshot, Tool, ToolContext, ToolDefinition, ToolError, ToolResult};
@@ -306,6 +307,8 @@ struct ExecuteHost {
     throttle: Mutex<Throttle>,
     calls: Mutex<usize>,
     files: Arc<Mutex<Vec<Collected>>>,
+    /// What the program may still keep of its nested calls' values.
+    nested_budget: Arc<Mutex<NestedBudget>>,
     stop: Stopper,
     this: std::sync::Weak<ExecuteHost>,
 }
@@ -425,6 +428,9 @@ impl Host for ExecuteHost {
         let hooks = self.hooks.clone();
         let stop = self.stop.clone();
         let tools = self.tools.clone();
+        let nested_budget = self.nested_budget.clone();
+        let max_bytes = self.ctx.config.max_bytes();
+        let data = self.ctx.global.data.clone();
         Box::pin(async move {
             let Some((_, name, tool)) = found else {
                 return Err(ToolCallError::failure("Execute context is unavailable"));
@@ -448,7 +454,13 @@ impl Host for ExecuteHost {
             if !collected.is_empty() {
                 files.lock().unwrap().push(Collected { index, files: collected });
             }
-            Ok(Some(result_value(&executed)))
+            // The value lives inside the program, past the generic bound: cap it
+            // per call and across the whole program, saving anything cut.
+            let value = {
+                let mut budget = nested_budget.lock().unwrap();
+                budget.bound(result_value(&executed), max_bytes, &data)
+            };
+            Ok(Some(value))
         })
     }
 
@@ -502,6 +514,7 @@ pub async fn execute_with(snapshot: &Snapshot, input: Value, ctx: ToolContext, h
         throttle: Mutex::new(Throttle::default()),
         calls: Mutex::new(0),
         files: files.clone(),
+        nested_budget: Arc::new(Mutex::new(NestedBudget::new())),
         stop: stop.clone(),
         this: this.clone(),
     });
@@ -562,6 +575,8 @@ struct CheckHost {
     ctx: ToolContext,
     hooks: Arc<dyn ExecuteHooks>,
     calls: Mutex<usize>,
+    /// What the program may still keep of its nested calls' values.
+    nested_budget: Arc<Mutex<NestedBudget>>,
     /// The `Unattended` rules in effect: nested calls run on the interpreter thread, outside the caller's task.
     unattended: Option<rally_schema::types::Ruleset>,
 }
@@ -581,6 +596,9 @@ impl Host for CheckHost {
         let hooks = self.hooks.clone();
         let unattended = self.unattended.clone();
         let tools = self.tools.clone();
+        let nested_budget = self.nested_budget.clone();
+        let max_bytes = self.ctx.config.max_bytes();
+        let data = self.ctx.global.data.clone();
         let run = async move {
             let Some((_, name, tool)) = found else {
                 return Err(ToolCallError::failure("Execute context is unavailable"));
@@ -591,7 +609,11 @@ impl Host for CheckHost {
             hooks.before(&mut hooked, &mut input, &ctx).await.map_err(fail)?;
             let (name, tool) = renamed(&tools, name, tool, hooked).map_err(fail)?;
             let executed = run_tool(tool.as_ref(), &name, input, ctx, hooks.as_ref()).await.map_err(fail)?;
-            Ok(Some(result_value(&executed)))
+            let value = {
+                let mut budget = nested_budget.lock().unwrap();
+                budget.bound(result_value(&executed), max_bytes, &data)
+            };
+            Ok(Some(value))
         };
         match unattended {
             Some(rules) => Box::pin(crate::permission::unattended(rules, run)),
@@ -622,6 +644,7 @@ pub async fn check(
         ctx,
         hooks,
         calls: Mutex::new(0),
+        nested_budget: Arc::new(Mutex::new(NestedBudget::new())),
         unattended: crate::permission::current_unattended(),
     });
     let runtime = match CodeMode::new(entries(snapshot), host, Vec::new(), limits) {

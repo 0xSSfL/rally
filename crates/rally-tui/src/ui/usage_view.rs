@@ -10,7 +10,7 @@ use crate::ui::chart;
 use crate::ui::dialog::DialogHit;
 use crate::ui::text::{fill, put};
 use crate::util::locale::width as sw;
-use rally_core::provider_usage::{DayBucket, TokenTotals, UsageRecord, UsageReport, filter_usage, record_matches};
+use rally_core::provider_usage::{DayBucket, TokenTotals, UNATTRIBUTED_PROVIDER, UsageRecord, UsageReport, filter_usage, record_matches};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -81,6 +81,19 @@ impl UsageView {
         rally_core::provider_usage::cache_savings_where(&self.records, &self.prices, |r| {
             record_matches(r, self.provider.as_deref(), self.account.as_deref())
         })
+    }
+
+    /// Cache accounting of the rows on screen: raw read/write/uncached input with the hit ratio,
+    /// grouped by session/provider/model/day. Savings are priced from the models the dashboard
+    /// knows; an unpriced cache-reading model leaves them unknown, never zero.
+    pub fn cache(&self) -> rally_core::provider_usage::CacheReport {
+        let rows: Vec<UsageRecord> = self
+            .records
+            .iter()
+            .filter(|r| record_matches(r, self.provider.as_deref(), self.account.as_deref()))
+            .cloned()
+            .collect();
+        rally_core::provider_usage::cache_report(&rows, Some(&self.prices))
     }
 
     /// Provider ids in report order (most expensive first).
@@ -356,6 +369,7 @@ pub fn render(buf: &mut Buffer, area: Rect, v: &UsageView, base: &Theme) -> (Rec
 
     // ---- two columns ---------------------------------------------------------------------------
     let (report, buckets) = v.filtered();
+    let cache = v.cache();
     let body_y = row0 + 4;
     let left_w = (inner as u16 * 40 / 100).max(28);
     let right_x = left + left_w + 2;
@@ -369,7 +383,9 @@ pub fn render(buf: &mut Buffer, area: Rect, v: &UsageView, base: &Theme) -> (Rec
             break;
         }
         write(buf, panel, left as i32, y as i32, &format!("• {}", p.name), base_style);
-        write(buf, panel, left as i32 + 2, (y + 1) as i32, &format!("{} sessions · {}", p.sessions, compact(p.tokens.total())), muted);
+        let ratio = cache.by_provider.iter().find(|g| g.key == p.provider_id).and_then(|g| g.cache.hit_ratio);
+        let cache_note = ratio.map(|r| format!(" · {:.0}% cache", r * 100.0)).unwrap_or_default();
+        write(buf, panel, left as i32 + 2, (y + 1) as i32, &format!("{} sessions · {}{cache_note}", p.sessions, compact(p.tokens.total())), muted);
         let share = if report.tokens.total() == 0 { 0.0 } else { p.tokens.total() as f64 / report.tokens.total() as f64 * 100.0 };
         write(buf, panel, left as i32 + 2, (y + 2) as i32, &format!("{share:.0}% of tokens · {}", money(p.cost)), muted);
     }
@@ -412,12 +428,24 @@ pub fn render(buf: &mut Buffer, area: Rect, v: &UsageView, base: &Theme) -> (Rec
 
     // ---- totals strip --------------------------------------------------------------------------
     let strip_y = body_y + 15;
+    // A cache field is only shown when a cache token was reported: a provider that reports none
+    // must read as nothing, never as a zero.
+    let cached_input = if cache.reported() {
+        format!("{}r {}w", compact(cache.overall.read), compact(cache.overall.write))
+    } else {
+        "—".into()
+    };
+    let cache_savings = match (cache.overall.hit_ratio, v.savings()) {
+        (Some(ratio), Some(savings)) => format!("{:.0}% · {}", ratio * 100.0, money(savings)),
+        (Some(ratio), None) => format!("{:.0}% · —", ratio * 100.0),
+        (None, _) => "—".into(),
+    };
     let cols = [
         ("Processed tokens", compact(report.tokens.total())),
-        ("Cached input", compact(report.tokens.cache_read)),
+        ("Cached input", cached_input),
         ("Uncached input", compact(report.tokens.input)),
         ("Output", compact(report.tokens.output + report.tokens.reasoning)),
-        ("Cache savings", v.savings().map(money).unwrap_or_else(|| "—".into())),
+        ("Cache savings", cache_savings),
     ];
     let col_w = inner / cols.len();
     for (i, (label, value)) in cols.iter().enumerate() {
@@ -511,7 +539,13 @@ fn render_limits(
             break;
         }
         write(buf, panel, left as i32, y as i32, &format!("• {}", p.name), normal);
-        let account = if p.account_labels.is_empty() { "connected".to_string() } else { p.account_labels.join(", ") };
+        let account = if p.provider_id == UNATTRIBUTED_PROVIDER {
+            "unattributed".to_string()
+        } else if p.account_labels.is_empty() {
+            "connected".to_string()
+        } else {
+            p.account_labels.join(", ")
+        };
         write(buf, panel, (left + 2) as i32, (y + 1) as i32, &format!("{account} · {} sessions · {} tokens · {}", p.sessions, compact(p.tokens.total()), money(p.cost)), muted);
         let quota = p
             .quota
@@ -729,9 +763,86 @@ mod tests {
         assert!(text.contains("Groq"), "{text}");
     }
 
+    /// HO-38: auxiliary spend that could not be attributed is labelled as such in the Limits view,
+    /// not shown as a connected account.
     #[test]
-    fn renders_a_dashboard_into_a_buffer() {
-        let theme = crate::theme::Theme::default();
+    fn an_unattributed_provider_is_labelled_in_the_limits_view() {
+        let report: UsageReport = serde_json::from_value(serde_json::json!({
+            "providers": [{
+                "provider_id": "unattributed", "name": "Unattributed", "account_labels": [],
+                "sessions": 1, "requests": 2,
+                "tokens": {"input": 100, "output": 0, "reasoning": 0, "cacheRead": 0, "cacheWrite": 0},
+                "cost": 0.3, "connected": false, "models": []
+            }],
+            "sessions": 1,
+            "tokens": {"input": 100, "output": 0, "reasoning": 0, "cacheRead": 0, "cacheWrite": 0},
+            "cost": 0.3
+        }))
+        .unwrap();
+        let records = vec![UsageRecord {
+            provider_id: "unattributed".into(),
+            model_id: String::new(),
+            session_id: "s1".into(),
+            time_created: 1,
+            credential_label: None,
+            tokens: TokenTotals { input: 100, ..Default::default() },
+            cost: 0.3,
+        }];
+        let mut v = UsageView::new(report, vec![], false, records, std::collections::HashMap::new());
+        v.metric = Metric::Limits;
+        let text = grid(&v).join("\n");
+        assert!(text.contains("unattributed"), "{text}");
+        assert!(!text.contains("connected ·"), "the bucket is not an account: {text}");
+    }
+
+    /// HO-10: the strip shows the raw cache fields beside the hit ratio, and a provider that
+    /// reported no cache token shows nothing rather than a zero.
+    #[test]
+    fn the_cache_ratio_is_shown_with_its_raw_fields() {
+        let report = UsageReport {
+            providers: vec![],
+            sessions: 1,
+            tokens: TokenTotals { input: 131, cache_read: 384, ..Default::default() },
+            cost: 0.0,
+            cache_savings: None,
+        };
+        let records = vec![UsageRecord {
+            provider_id: "p".into(),
+            model_id: "m".into(),
+            session_id: "s1".into(),
+            time_created: 1,
+            credential_label: None,
+            tokens: TokenTotals { input: 131, cache_read: 384, ..Default::default() },
+            cost: 0.0,
+        }];
+        let v = UsageView::new(report, vec![], false, records, std::collections::HashMap::new());
+        assert_eq!(v.cache().overall.hit_ratio, Some(384.0 / 515.0));
+        let text = grid(&v).join("\n");
+        assert!(text.contains("384r 0w"), "{text}");
+        assert!(text.contains("75%"), "{text}");
+
+        let bare = UsageView::new(
+            UsageReport { providers: vec![], sessions: 1, tokens: TokenTotals { input: 500, ..Default::default() }, cost: 0.0, cache_savings: None },
+            vec![],
+            false,
+            vec![UsageRecord {
+                provider_id: "q".into(),
+                model_id: "n".into(),
+                session_id: "s2".into(),
+                time_created: 1,
+                credential_label: None,
+                tokens: TokenTotals { input: 500, ..Default::default() },
+                cost: 0.0,
+            }],
+            std::collections::HashMap::new(),
+        );
+        assert_eq!(bare.cache().overall.hit_ratio, None, "nothing reported is not a zero ratio");
+        let text = grid(&bare).join("\n");
+        assert!(!text.contains("0r 0w"), "{text}");
+    }
+
+    #[test]
+    fn renders_a_dashboard_into_a_buffer() {        let theme = crate::theme::Theme::default();
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
         let v = view();
         let mut hits = Vec::new();

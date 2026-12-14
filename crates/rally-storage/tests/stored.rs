@@ -202,13 +202,16 @@ fn py_opt(s: &Option<String>) -> String {
 /// The schema dump `tests/fixtures/schema-2.3.1.txt` holds, taken from a 2.1.4 database that the real
 /// opencode 2.3.1 binary migrated: migration ids, every table's columns and foreign keys, every index.
 fn schema_dump(db: &Database) -> String {
+    // `memory_*` is rally's own addition (HO-21): it lives in rally's database but is not
+    // part of the upstream-compatible schema this test pins. Everything upstream still has
+    // to match the 2.3.1 fixture exactly.
     db.with(|c| {
         let mut out = Vec::new();
         let ids: Vec<String> = c.prepare("SELECT id FROM migration ORDER BY id")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
         out.push(format!("migrations {}: last={}", ids.len(), ids.last().cloned().unwrap_or_default()));
         out.extend(ids.iter().map(|i| format!("  mig {i}")));
         let tables: Vec<String> = c
-            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND substr(name, 1, 7) != 'memory_' ORDER BY name")?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         for t in tables {
@@ -231,7 +234,7 @@ fn schema_dump(db: &Database) -> String {
             }
         }
         let indexes: Vec<(String, String)> = c
-            .prepare("SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY name")?
+            .prepare("SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL AND substr(name, 1, 7) != 'memory_' ORDER BY name")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         out.extend(indexes.into_iter().map(|(n, s)| format!("index {n}: {s}")));

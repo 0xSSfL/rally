@@ -3,6 +3,7 @@
 pub mod db;
 pub mod failure;
 pub mod kv;
+pub mod memory;
 pub mod migrate;
 pub mod projector;
 pub mod session;

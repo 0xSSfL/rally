@@ -9,9 +9,9 @@ use serde_json::{Map, Value, json};
 use crate::decode::{Decode, deep_equal, encode, js_numbers, non_negative_int, positive_int, record};
 use crate::legacy;
 use crate::schema::{
-    Agent, Command, Compaction, Enterprise, Experimental, Fleet, Formatter, IdleTimeout, FormatterEntry, Lsp, LspEntry, McpServer,
-    McpTimeout, Media, ModelSelection, Plugin, Policy, Provider, Reference, Share, ToolOutput, UpdatePolicy,
-    Warming, Watcher, WebSearch, Worktree,
+    Agent, Command, Compaction, Context, Enterprise, Experimental, Fleet, Formatter, IdleTimeout, FormatterEntry, Lsp, LspEntry, McpServer,
+    McpTimeout, Media, Memory, ModelSelection, Plugin, Policy, Provider, Reference, Share, Team, Telemetry, ToolOutput, UpdatePolicy,
+    Tools, Warming, Watcher, WebSearch, Worktree,
 };
 use rally_schema::types::PermissionRule;
 
@@ -424,7 +424,7 @@ pub fn normalize(input: &Value) -> NormalizeResult {
     }
 
     type Atomic = fn(&Value, Vec<String>, &mut Diags) -> Option<Value>;
-    let native_atomic: [(&str, Atomic); 14] = [
+    let native_atomic: [(&str, Atomic); 21] = [
         ("$schema", |v, p, d| decode_encoded::<String>(v, p, d)),
         ("shell", |v, p, d| decode_encoded::<String>(v, p, d)),
         ("default_agent", |v, p, d| decode_encoded::<String>(v, p, d)),
@@ -436,9 +436,16 @@ pub fn normalize(input: &Value) -> NormalizeResult {
         ("snapshots", |v, p, d| decode_encoded::<bool>(v, p, d)),
         ("media", |v, p, d| decode_encoded::<Media>(v, p, d)),
         ("tool_output", |v, p, d| decode_encoded::<ToolOutput>(v, p, d)),
+        ("context", |v, p, d| decode_encoded::<Context>(v, p, d)),
+        ("tools", |v, p, d| decode_encoded::<Tools>(v, p, d)),
+        ("telemetry", |v, p, d| decode_encoded::<Telemetry>(v, p, d)),
+        ("team", |v, p, d| decode_encoded::<Team>(v, p, d)),
+        ("memory", |v, p, d| decode_encoded::<Memory>(v, p, d)),
         ("websearch", |v, p, d| decode_encoded::<WebSearch>(v, p, d)),
         ("worktree", |v, p, d| decode_encoded::<Worktree>(v, p, d)),
         ("warming", |v, p, d| decode_encoded::<Warming>(v, p, d)),
+        ("skill_lifecycle", |v, p, d| decode_encoded::<crate::schema::SkillLifecycle>(v, p, d)),
+        ("repo_map", |v, p, d| decode_encoded::<crate::schema::RepoMap>(v, p, d)),
     ];
     for (key, f) in native_atomic {
         let Some(raw) = input.get(key) else { continue };
@@ -446,11 +453,38 @@ pub fn normalize(input: &Value) -> NormalizeResult {
         overlay(&mut encoded, key, value, p(&[key]), &mut d);
     }
 
-    let instructions = decode_list(input.get("instructions"), &p(&["instructions"]), &mut d, |v, path, d| {
+    // `instructions` is either the legacy list or `{ entries, budget }` (HO-04). Canonical output
+    // keeps the list form when no budget is declared, so existing configs round-trip unchanged.
+    let raw_instructions = input.get("instructions");
+    let (entries_value, budget_value) = match raw_instructions {
+        Some(v) if v.is_array() => (Some(v), None),
+        Some(v) => match record(v) {
+            Some(o) => {
+                if o.get("entries").is_none() && o.get("budget").is_none() {
+                    invalid(p(&["instructions"]), &mut d);
+                    (None, None)
+                } else {
+                    (o.get("entries"), o.get("budget"))
+                }
+            }
+            None => {
+                invalid(p(&["instructions"]), &mut d);
+                (None, None)
+            }
+        },
+        None => (None, None),
+    };
+    let instructions = decode_list(entries_value, &p(&["instructions", "entries"]), &mut d, |v, path, d| {
         decode_encoded::<String>(v, path, d)
     });
-    if !instructions.is_empty() || is_array(input.get("instructions")) {
-        encoded.insert("instructions".into(), Value::Array(instructions));
+    let budget = budget_value
+        .and_then(|v| decode_value(crate::schema::InstructionBudgetConfig::decode, v, p(&["instructions", "budget"]), &mut d));
+    if !instructions.is_empty() || is_array(raw_instructions) || budget.is_some() {
+        let value = match budget {
+            Some(budget) => json!({ "entries": instructions, "budget": budget }),
+            None => Value::Array(instructions),
+        };
+        encoded.insert("instructions".into(), value);
     }
 
     NormalizeResult::Normalized { encoded: Value::Object(encoded), diagnostics: d }

@@ -188,7 +188,7 @@ async fn goal_plugin() {
                     return text("Title");
                 }
                 if last.contains("You MUST summarize the conversation above") || last.contains("Update the existing checkpoint") {
-                    return text("## Objective\n- Make CI green");
+                    return text("## Goal\n- Make CI green");
                 }
                 if last.contains(REVIEW) {
                     let (reply, gate) = {

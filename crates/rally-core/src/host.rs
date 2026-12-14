@@ -100,14 +100,18 @@ impl ToolHost for CoreHost {
 
     async fn load_instructions(&self, session_id: &str, paths: Vec<PathBuf>) -> Result<(), String> {
         let session = self.app.sessions.get(session_id).map_err(|e| e.to_string())?;
-        // Dedupe against paths already loaded into current history.
-        let loaded: Vec<String> = self
-            .app
-            .db
-            .session_messages(session_id)
+        // Dedupe against paths still in the current model window (H-CX7): a message the
+        // latest compaction dropped is no longer visible to the model, so its paths may be
+        // injected again. Reading every stored message would keep them deduped forever.
+        // The boundary is the session's own model, as in `session_transcript`.
+        let boundary = match &session.model {
+            Some(model) => crate::history::Boundary::Model(model),
+            None => crate::history::Boundary::Local,
+        };
+        let loaded: Vec<String> = crate::history::load(&self.app.db, session_id, boundary)
             .map_err(|e| e.to_string())?
             .into_iter()
-            .filter_map(|(_, m)| match m {
+            .filter_map(|m| match m {
                 rally_schema::Message::Synthetic { metadata: Some(meta), .. } => meta
                     .get("instruction")
                     .and_then(|i| i.get("paths"))
@@ -436,12 +440,20 @@ impl ToolHost for CoreHost {
         if root_details.2 {
             return Err("TEAM_LEAD_ARCHIVED".into());
         }
+        let lead_usage = self
+            .app
+            .db
+            .with(|c| crate::team::session_totals(c, root_session_id).map_err(crate::team::sql_error))
+            .map_err(|e| e.to_string())?;
 
         let member = crate::team::Member {
             session_id: root_session_id.to_string(),
             name: root_details.1,
             role: "lead".into(),
             active: true,
+            // The Lead's work before the team existed is not charged to it (HO-29).
+            baseline_tokens: lead_usage.map(|(tokens, _)| tokens).unwrap_or(0),
+            baseline_cost: lead_usage.map(|(_, cost)| cost).unwrap_or(0.0),
         };
         let state = crate::team::State {
             root: root_session_id.to_string(),
@@ -453,6 +465,7 @@ impl ToolHost for CoreHost {
             messages_used: 0,
             wakeups_used: 0,
             members: vec![member],
+            budget: Some(self.configured_budget()),
         };
         let revision = self.app
             .db
@@ -472,6 +485,8 @@ impl ToolHost for CoreHost {
         if member_session_id == root_session_id {
             return Err("TEAM_MEMBER_INVALID".into());
         }
+        // A generation that reached its budget admits no more work (HO-29).
+        self.budget_guard(root_session_id, generation_id)?;
         let gate = self.app.sessions.locks.team_gate();
         let _guard = gate.lock();
         let root = self.app.sessions.get(root_session_id).map_err(|e| e.to_string())?;
@@ -486,11 +501,19 @@ impl ToolHost for CoreHost {
         if details.2 || details.0 != root.project_id {
             return Err("TEAM_MEMBER_UNAVAILABLE".into());
         }
+        let (baseline_tokens, baseline_cost) = self
+            .app
+            .db
+            .with(|c| crate::team::session_totals(c, member_session_id).map_err(crate::team::sql_error))
+            .map_err(|e| e.to_string())?
+            .unwrap_or((0, 0.0));
         let member = crate::team::Member {
             session_id: member_session_id.to_string(),
             name: details.1.clone(),
             role: details.4.unwrap_or_else(|| "teammate".into()),
             active: true,
+            baseline_tokens,
+            baseline_cost,
         };
         let existing = self.app.db
             .with(|c| crate::team::load(c, root_session_id, generation_id).map_err(crate::team::sql_error))
@@ -588,6 +611,8 @@ impl ToolHost for CoreHost {
         if text.trim().is_empty() || text.chars().count() > 4_000 {
             return Err("TEAM_MESSAGE_INVALID: text must contain 1..=4000 characters".into());
         }
+        // A generation that reached its budget accepts no new work (HO-29).
+        self.budget_guard(root_session_id, generation_id)?;
         let gate = self.app.sessions.locks.team_gate();
         let _guard = gate.lock();
         let busy = self.app.coordinator.get().is_some_and(|c| c.is_active(target_session_id))
@@ -717,6 +742,8 @@ impl ToolHost for CoreHost {
         let Some(initial) = self.team_session(session_id).await? else {
             return Ok(None);
         };
+        // A generation that reached its budget authorizes no further writes (HO-29).
+        self.budget_guard(&initial.root_session_id, &initial.generation_id)?;
         if initial.role == "reviewer" {
             return Err("TEAM_REVIEWER_READ_ONLY".into());
         }
@@ -743,6 +770,8 @@ impl ToolHost for CoreHost {
         capability: TeamToolCapability,
     ) -> Result<(), String> {
         let Some(team) = self.team_session(session_id).await? else { return Ok(()) };
+        // A generation that reached its budget stops here, before the tool runs (HO-29).
+        self.budget_guard(&team.root_session_id, &team.generation_id)?;
         let reviewer = team.role == "reviewer";
         match capability {
             TeamToolCapability::ReadOnly => Ok(()),
@@ -983,6 +1012,8 @@ impl ToolHost for CoreHost {
                 delivery: rally_schema::event::Delivery::Queue,
             },
         };
+        // The generation may have reached its budget since the reservation (HO-29).
+        self.budget_guard(&root, &generation)?;
         let gate = self.app.sessions.locks.team_gate();
         let _gate = gate.lock();
         let mut revision = None;
@@ -1011,6 +1042,8 @@ impl ToolHost for CoreHost {
                     name: member.name.clone(),
                     role: member.role.clone(),
                     active: true,
+                    baseline_tokens: crate::team::session_totals(conn, &member_id)?.map(|(tokens, _)| tokens).unwrap_or(0),
+                    baseline_cost: crate::team::session_totals(conn, &member_id)?.map(|(_, cost)| cost).unwrap_or(0.0),
                 },
             )?;
             if !inserted {
@@ -1283,6 +1316,9 @@ impl ToolHost for CoreHost {
         let session = self.app.sessions.get(caller).map_err(|e| e.to_string())?;
         let workspace = session.location.directory.clone();
         let owner = session.agent.unwrap_or_default();
+        // HO-30: the model that did the work, so the reviewer's independence can be checked
+        // without a second session lookup later (the owner is cleared on completion).
+        let owner_model = session.model.as_ref().map(|model| format!("{}/{}", model.provider_id, model.id));
         let root = root.to_string();
         let generation = generation.to_string();
         let caller = caller.to_string();
@@ -1353,6 +1389,10 @@ impl ToolHost for CoreHost {
             if let Some(obj) = task.as_object_mut() {
                 obj.insert("owner".into(), Value::String(owner.clone()));
                 obj.insert("ownerSession".into(), Value::String(caller.clone()));
+                obj.insert(
+                    "ownerModel".into(),
+                    owner_model.clone().map(Value::String).unwrap_or(Value::Null),
+                );
                 obj.insert("status".into(), Value::String("in_progress".into()));
                 obj.insert("revision".into(), Value::from(revision_now.saturating_add(1)));
             }
@@ -1382,6 +1422,7 @@ impl ToolHost for CoreHost {
         let root = root.to_string();
         let generation = generation.to_string();
         let caller = caller.to_string();
+        let require_review = self.require_review_now();
         let fence = self.app.sessions.locks.team_fence(&root, &generation);
         let _fence = fence.write_owned().await;
         let (task, revision) = self.app.db.immediate(|conn| {
@@ -1475,13 +1516,48 @@ impl ToolHost for CoreHost {
                 }
                 task["writeScopes"] = serde_json::to_value(scopes)?;
             }
+            // HO-30: the Lead may record an explicit waiver instead of a review. It is a
+            // structured board row (status `waived`), never a free-text note, and it cannot
+            // overwrite an approval that already happened.
+            if let Some(decision) = update.get("review").and_then(Value::as_str) {
+                if decision != "waived" {
+                    anyhow::bail!("TEAM_TASK_INVALID: review may only be set to \"waived\"");
+                }
+                if !lead {
+                    anyhow::bail!("TEAM_TASK_DENIED: only the Lead may waive a review");
+                }
+                let reason = update.get("reviewReason").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                if reason.is_empty() {
+                    anyhow::bail!("TEAM_TASK_INVALID: a review waiver needs reviewReason");
+                }
+                if task.get("review").and_then(|review| review.get("status")).and_then(Value::as_str) == Some("approved") {
+                    anyhow::bail!("TEAM_REVIEW_TERMINAL: an approved review cannot be waived");
+                }
+                task["review"] = serde_json::json!({
+                    "status": "waived",
+                    "summary": reason,
+                    "findings": [],
+                    "reviewerSessionID": caller,
+                    "reviewer": "Lead",
+                    "round": 0,
+                    "correctionRounds": 0,
+                    "taskRevision": task.get("revision").and_then(Value::as_u64).unwrap_or(0).saturating_add(1),
+                    "timeCreated": rally_schema::id::now_ms(),
+                    "waived": true,
+                });
+            }
             let requested_status = update.get("status").and_then(Value::as_str);
             if let Some(status) = requested_status {
-                if !matches!(status, "pending" | "in_progress" | "complete" | "deleted") {
+                if !matches!(status, "pending" | "in_progress" | "submitted" | "complete" | "deleted") {
                     anyhow::bail!("TEAM_TASK_INVALID: {status:?} is not a task status");
                 }
                 if status == "complete" && !owns {
                     anyhow::bail!("TEAM_TASK_OWNED: only the task owner may complete it");
+                }
+                // HO-30: completion is a reviewed state. An approved review of this very
+                // revision, or a recorded Lead waiver, is the only way through.
+                if status == "complete" && require_review {
+                    crate::team::review_allows_completion(&task).map_err(anyhow::Error::msg)?;
                 }
                 if !lead && !owns {
                     anyhow::bail!("TEAM_TASK_DENIED");
@@ -1538,14 +1614,22 @@ impl ToolHost for CoreHost {
         let root = root.to_string();
         let generation = generation.to_string();
         let caller = caller.to_string();
-        let reviewer_name = self.app.sessions.get(&caller)
-            .map_err(|error| error.to_string())?
-            .agent
-            .unwrap_or_else(|| "reviewer".into());
+        let reviewer_session = self.app.sessions.get(&caller).map_err(|error| error.to_string())?;
+        let reviewer_name = reviewer_session.agent.clone().unwrap_or_else(|| "reviewer".into());
+        let reviewer_model = reviewer_session.model.as_ref().map(|model| format!("{}/{}", model.provider_id, model.id));
+        let independence_mode = self.review_independence_now();
+        // HO-32: whether the catalog can actually staff the reviewer elsewhere. Only consulted
+        // for `enforce`; a small catalog degrades to a warning instead of locking review out.
+        let alternative_model_available = independence_mode
+            == rally_config::schema::ReviewIndependence::Enforce
+            && self.alternative_model_available(reviewer_model.as_deref());
+        let mut route: Option<(String, String)> = None;
+        let mut lead_session = String::new();
         let fence = self.app.sessions.locks.team_fence(&root, &generation);
         let _fence = fence.write_owned().await;
         let (task, revision) = self.app.db.immediate(|conn| {
-            let (_, role) = active_team_member(conn, &root, &generation, &caller)?;
+            let (state, role) = active_team_member(conn, &root, &generation, &caller)?;
+            lead_session = state.lead.clone();
             if role != "reviewer" {
                 anyhow::bail!("TEAM_REVIEW_DENIED: only the independent reviewer may submit a review");
             }
@@ -1561,9 +1645,26 @@ impl ToolHost for CoreHost {
             {
                 anyhow::bail!("TEAM_REVIEW_SELF_APPROVAL: a task owner cannot review their own task");
             }
-            if task.get("status").and_then(Value::as_str) != Some("complete") {
-                anyhow::bail!("TEAM_REVIEW_NOT_READY: only a completed task can be reviewed");
+            // HO-30: an owner submits finished work for review; the verdict is what lets it
+            // complete. A completed task stays reviewable (the pre-gate flow).
+            let status = task.get("status").and_then(Value::as_str);
+            if status != Some("submitted") && status != Some("complete") {
+                anyhow::bail!("TEAM_REVIEW_NOT_READY: only a submitted-for-review or completed task can be reviewed");
             }
+            let author_model = task.get("ownerModel").and_then(Value::as_str).map(str::to_string);
+            let independence = crate::team::independence(reviewer_model.as_deref(), author_model.as_deref());
+            let (independence_warning, independence_note) = match crate::team::independence_action(
+                independence_mode,
+                independence,
+                alternative_model_available,
+                reviewer_model.as_deref(),
+            ) {
+                crate::team::IndependenceAction::Allow => (false, None),
+                crate::team::IndependenceAction::Warn(message) => (true, Some(message)),
+                crate::team::IndependenceAction::Refuse(message) => {
+                    anyhow::bail!("TEAM_REVIEW_NOT_INDEPENDENT: {message}")
+                }
+            };
 
             let current_board_revision = crate::team::board_revision(conn, &root)?;
             if current_board_revision != expected_board_revision {
@@ -1592,6 +1693,8 @@ impl ToolHost for CoreHost {
                 );
             }
             let round = previous_round + 1;
+            // The revision this verdict describes: any later board edit makes it stale.
+            let revision_now = task.get("revision").and_then(Value::as_u64).unwrap_or(0);
             let next_correction_rounds = correction_rounds
                 + if review.status == TeamReviewStatus::ChangesRequested { 1 } else { 0 };
             let now = rally_schema::id::now_ms();
@@ -1612,14 +1715,46 @@ impl ToolHost for CoreHost {
                 "findings": findings,
                 "reviewerSessionID": caller,
                 "reviewer": reviewer_name,
+                "reviewerModel": reviewer_model,
+                "authorModel": author_model,
+                "independence": independence.as_str(),
+                "independenceWarning": independence_warning,
+                "independenceNote": independence_note,
+                "alternativeModelAvailable": alternative_model_available,
                 "round": round,
                 "correctionRounds": next_correction_rounds,
+                "taskRevision": revision_now.saturating_add(1),
                 "timeCreated": now,
             });
 
             // A requested correction returns the task to the claim queue and releases its
             // task-scoped path reservations. The reviewer never receives write ownership.
+            // HO-30: the findings are addressed to the owner who must fix them.
             if review.status == TeamReviewStatus::ChangesRequested {
+                if let Some(owner) = task.get("ownerSession").and_then(Value::as_str).map(str::to_string) {
+                    let mut lines = vec![format!(
+                        "Independent review of task #{task_id} requested changes (round {round})."
+                    )];
+                    lines.push(review.summary.trim().to_string());
+                    for finding in &review.findings {
+                        let at = match (finding.path.as_deref(), finding.line) {
+                            (Some(path), Some(line)) => format!("{path}:{line}"),
+                            (Some(path), None) => path.to_string(),
+                            (None, _) => "task".to_string(),
+                        };
+                        let severity = serde_json::to_value(&finding.severity)
+                            .ok()
+                            .and_then(|value| value.as_str().map(str::to_string))
+                            .unwrap_or_else(|| "finding".into());
+                        lines.push(format!(
+                            "- [{severity}] {at} — {}: {}",
+                            finding.title.trim(),
+                            finding.details.trim()
+                        ));
+                    }
+                    lines.push("Re-claim the task, fix the findings, submit it for review again, and complete it once the review approves.".into());
+                    route = Some((owner, lines.join("\n")));
+                }
                 task["status"] = Value::String("pending".into());
                 task["owner"] = Value::Null;
                 task["ownerSession"] = Value::Null;
@@ -1638,6 +1773,16 @@ impl ToolHost for CoreHost {
             Ok((task, revision))
         }).map_err(|e| e.to_string())?;
         publish_team_board_updated(&self.app, &root, revision);
+        // Deliberately after the durable review: the verdict is never lost because the
+        // delivery failed. A failure is reported (and says the review was recorded), so a
+        // Lead can resend by hand instead of believing the owner was told.
+        if let Some((owner, text)) = route {
+            if owner != lead_session {
+                self.team_message_send(&root, &generation, &lead_session, &owner, &text)
+                    .await
+                    .map_err(|error| format!("TEAM_REVIEW_DELIVERY_FAILED: {error}; the review was recorded"))?;
+            }
+        }
         Ok(TeamTaskMutation { task, board_revision: revision })
     }
 
@@ -1799,36 +1944,47 @@ impl ToolHost for CoreHost {
         Err(expires_text)
     }
 
-    // A team is the expensive path: the second child onward is refused unless triage says the task
-    // warrants helpers. Every failure here is `Ok(())` — this guard only adds refusals, and a spawn
-    // that used to work must not break because a message could not be read.
+    // A team is the expensive path: the second child onward is refused unless the task profile
+    // says the work warrants helpers. Every failure here is `Ok(())` — this guard only adds
+    // refusals, and a spawn that used to work must not break because a message could not be read.
     async fn subagent_team_allowed(&self, session_id: &str, _active: u64) -> Result<(), String> {
         if !self.triage_enabled() {
             return Ok(());
         }
-        let Some(root) = self.root_session(session_id).await else { return Ok(()) };
-        let Ok(messages) = self.app.db.session_messages(&root) else { return Ok(()) };
-        let Some(text) = last_user_task(&messages) else { return Ok(()) };
-        team_verdict(crate::triage::triage(&text))
+        let Some((root, profile)) = self.task_profile(session_id).await else { return Ok(()) };
+        // Logged with the turn: the vector, the plan and its reason are reviewable after the fact.
+        log_task_profile(&root, &profile);
+        team_verdict(&profile)
     }
 
     // The ladder is a hint the Lead reads before choosing: any missing piece of information (no
     // session model, no location, no catalog, no config) yields no lines rather than a failed spawn.
     async fn subagent_ladder(&self, session_id: &str, model: &str) -> Result<Vec<String>, String> {
-        let Some(key) = self.location.as_deref() else { return Ok(Vec::new()) };
-        let Some(catalog) = self.app.plugins.catalog(key) else { return Ok(Vec::new()) };
-        let Some(entries) = self.app.plugins.entries(key) else { return Ok(Vec::new()) };
+        // The task profile rides with the ladder into the child's brief, so the staffing decision
+        // is visible to the Lead and recorded in the conversation (HO-31).
+        let mut lines = Vec::new();
+        if let Some((root, profile)) = self.task_profile(session_id).await {
+            log_task_profile(&root, &profile);
+            lines.push(profile.line());
+            if !profile.plan.team {
+                lines.push("triage: solo task; a team is not justified - spawn one child only for a clearly separable errand".into());
+            }
+        }
+        let Some(key) = self.location.as_deref() else { return Ok(lines) };
+        let Some(catalog) = self.app.plugins.catalog(key) else { return Ok(lines) };
+        let Some(entries) = self.app.plugins.entries(key) else { return Ok(lines) };
         // The session's own model is what bounds the offer; a session that has not resolved one yet
         // offers nothing. `model` is the parent id the caller asked about (`"providerID/modelID"`).
-        let Ok(session) = self.app.sessions.get(session_id) else { return Ok(Vec::new()) };
+        let Ok(session) = self.app.sessions.get(session_id) else { return Ok(lines) };
         if session.model.is_none() {
-            return Ok(Vec::new());
+            return Ok(lines);
         }
         let allowlist = rally_config::fold::subagent_models(&entries).unwrap_or_default();
         let override_rungs = rally_config::fold::subagent_ladders(&entries).and_then(|ladders| ladders.get(model));
         // No reliable per-session reasoning-effort accessor exists yet: pass `None` rather than guess one.
         let ladder = crate::ladder::ladder(catalog.models(), model, None, allowlist, override_rungs.map(Vec::as_slice));
-        Ok(ladder_lines(&ladder.rungs))
+        lines.extend(ladder_lines(&ladder.rungs));
+        Ok(lines)
     }
 
     async fn worktree_parent(&self, _project_id: &str) -> Option<String> {
@@ -2383,6 +2539,294 @@ mod collaboration_tests {
         assert!(trusted, "sender identity is stored in trusted metadata, not inferred from message text");
     }
 
+    /// A direct child admitted as the independent reviewer (its agent column is what `team.rs`
+    /// reads as the role).
+    async fn reviewer_session(app: &crate::app::App, root: &str) -> String {
+        app.sessions
+            .create(crate::session::CreateInput {
+                parent_id: Some(root.to_string()),
+                title: Some("reviewer".into()),
+                agent: Some("reviewer".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("reviewer session")
+            .id
+    }
+
+    /// Create a task as the Lead and have `worker` claim it. Returns `(task id, row revision)`.
+    async fn claimed_task(host: &CoreHost, root: &str, generation: &str, worker: &str) -> (u64, u64) {
+        use rally_tools::host::ToolHost;
+        let task = host
+            .team_task_create(root, generation, root, serde_json::json!({"title": "Reviewed work"}))
+            .await
+            .expect("create task")
+            .task;
+        let id = task["id"].as_u64().expect("task id");
+        let claimed = host
+            .team_task_claim(root, generation, id, worker, 0)
+            .await
+            .expect("claim task");
+        (id, claimed.task["revision"].as_u64().expect("claimed revision"))
+    }
+
+    /// HO-30: `complete` is refused until a review is approved or the Lead records a waiver; the
+    /// waiver is a visible board row and lets the owner finish.
+    #[tokio::test]
+    async fn completion_needs_an_approved_review_or_a_lead_waiver() {
+        use rally_tools::host::ToolHost;
+
+        let (_directory, _app, host, root, worker, _) = fixture().await;
+        let generation = open_team(&host, &root, &[worker.clone()]).await;
+        let (id, revision) = claimed_task(&host, &root, &generation.id, &worker).await;
+        let refused = host
+            .team_task_update(&root, &generation.id, id, &worker, serde_json::json!({"expectedRevision": revision, "status": "complete"}))
+            .await
+            .expect_err("no review yet");
+        assert!(refused.contains("TEAM_REVIEW_REQUIRED"), "{refused}");
+
+        // Only the Lead may waive, and a waiver needs a reason.
+        let denied = host
+            .team_task_update(&root, &generation.id, id, &worker, serde_json::json!({"expectedRevision": revision, "review": "waived", "reviewReason": "self"}))
+            .await
+            .expect_err("a worker cannot waive");
+        assert!(denied.contains("TEAM_TASK_DENIED"), "{denied}");
+        let waived = host
+            .team_task_update(&root, &generation.id, id, &root, serde_json::json!({"expectedRevision": revision, "review": "waived", "reviewReason": "no reviewer available"}))
+            .await
+            .expect("the Lead waives");
+        assert_eq!(waived.task["review"]["status"], "waived");
+        assert_eq!(waived.task["review"]["summary"], "no reviewer available");
+        let revision = waived.task["revision"].as_u64().unwrap();
+        let done = host
+            .team_task_update(&root, &generation.id, id, &worker, serde_json::json!({"expectedRevision": revision, "status": "complete"}))
+            .await
+            .expect("the waiver allows completion");
+        assert_eq!(done.task["status"], "complete");
+    }
+
+    /// HO-30: a changes-requested verdict returns the task and delivers its findings to the
+    /// owner; a later approval of the current revision lets the owner complete. The reviewer's
+    /// model is recorded, and a same-model review is flagged under the default `warn` policy.
+    #[tokio::test]
+    async fn a_review_routes_findings_and_an_approval_lets_the_owner_complete() {
+        use rally_tools::host::{TeamReviewFinding, TeamReviewSeverity, TeamReviewStatus, TeamReviewUpdate, ToolHost};
+
+        let (_directory, app, host, root, worker, _) = fixture().await;
+        let generation = open_team(&host, &root, &[worker.clone()]).await;
+        let reviewer = reviewer_session(&app, &root).await;
+        host.team_admit_member(&root, &generation.id, &root, &reviewer).await.expect("admit reviewer");
+        let model = rally_schema::ModelRef { provider_id: "mock".into(), id: "m1".into(), variant: None };
+        app.sessions.switch_model(&worker, model.clone()).unwrap();
+        app.sessions.switch_model(&reviewer, model).unwrap();
+
+        let (id, revision) = claimed_task(&host, &root, &generation.id, &worker).await;
+        let submitted = host
+            .team_task_update(&root, &generation.id, id, &worker, serde_json::json!({"expectedRevision": revision, "status": "submitted"}))
+            .await
+            .expect("submit for review");
+        assert_eq!(submitted.task["status"], "submitted");
+        assert_eq!(submitted.task["ownerSession"], worker);
+        let board = submitted.board_revision;
+        let requested = TeamReviewUpdate {
+            status: TeamReviewStatus::ChangesRequested,
+            summary: "one boundary bug".into(),
+            findings: vec![TeamReviewFinding {
+                severity: TeamReviewSeverity::Blocking,
+                title: "off by one".into(),
+                details: "the loop skips the last element".into(),
+                path: Some("src/lib.rs".into()),
+                line: Some(7),
+            }],
+        };
+        let reviewed = host
+            .team_review_update(&root, &generation.id, &reviewer, id, board, requested)
+            .await
+            .expect("changes requested");
+        assert_eq!(reviewed.task["review"]["status"], "changes_requested");
+        assert_eq!(reviewed.task["review"]["correctionRounds"], 1);
+        assert_eq!(reviewed.task["review"]["independence"], "same_model");
+        assert_eq!(reviewed.task["review"]["independenceWarning"], serde_json::json!(true));
+        assert_eq!(reviewed.task["review"]["reviewerModel"], "mock/m1");
+        assert_eq!(reviewed.task["review"]["authorModel"], "mock/m1");
+        assert!(
+            reviewed.task["review"]["independenceNote"].as_str().is_some_and(|n| n.contains("both mock/m1")),
+            "{:?}",
+            reviewed.task["review"]
+        );
+        assert_eq!(reviewed.task["status"], "pending");
+        let inbox = crate::inbox::list(&app.bus, &worker).unwrap();
+        assert!(
+            inbox.iter().any(|row| row.payload.to_string().contains("the loop skips the last element")),
+            "the finding reaches the owner: {inbox:?}"
+        );
+
+        let claimed = host
+            .team_task_claim(&root, &generation.id, id, &worker, reviewed.task["revision"].as_u64().unwrap())
+            .await
+            .expect("re-claim after the correction");
+        let submitted = host
+            .team_task_update(&root, &generation.id, id, &worker, serde_json::json!({"expectedRevision": claimed.task["revision"], "status": "submitted"}))
+            .await
+            .expect("resubmit after the correction");
+        let board = submitted.board_revision;
+        let approved = TeamReviewUpdate { status: TeamReviewStatus::Approved, summary: "fixed".into(), findings: vec![] };
+        let reviewed = host
+            .team_review_update(&root, &generation.id, &reviewer, id, board, approved)
+            .await
+            .expect("approve");
+        assert_eq!(reviewed.task["review"]["status"], "approved");
+        let revision = reviewed.task["revision"].as_u64().unwrap();
+        let done = host
+            .team_task_update(&root, &generation.id, id, &worker, serde_json::json!({"expectedRevision": revision, "status": "complete"}))
+            .await
+            .expect("an approved review allows completion");
+        assert_eq!(done.task["status"], "complete");
+    }
+
+    /// HO-32: a reviewer on another model is recorded as independent, with no warning.
+    #[tokio::test]
+    async fn a_cross_model_review_is_recorded_as_independent() {
+        use rally_tools::host::{TeamReviewStatus, TeamReviewUpdate, ToolHost};
+
+        let (_directory, app, host, root, worker, _) = fixture().await;
+        let generation = open_team(&host, &root, &[worker.clone()]).await;
+        let reviewer = reviewer_session(&app, &root).await;
+        host.team_admit_member(&root, &generation.id, &root, &reviewer).await.expect("admit reviewer");
+        app.sessions
+            .switch_model(&worker, rally_schema::ModelRef { provider_id: "mock".into(), id: "m1".into(), variant: None })
+            .unwrap();
+        app.sessions
+            .switch_model(&reviewer, rally_schema::ModelRef { provider_id: "mock".into(), id: "m2".into(), variant: None })
+            .unwrap();
+
+        let (id, revision) = claimed_task(&host, &root, &generation.id, &worker).await;
+        let submitted = host
+            .team_task_update(&root, &generation.id, id, &worker, serde_json::json!({"expectedRevision": revision, "status": "submitted"}))
+            .await
+            .expect("submit for review");
+        let review = TeamReviewUpdate { status: TeamReviewStatus::Approved, summary: "looks right".into(), findings: vec![] };
+        let reviewed = host
+            .team_review_update(&root, &generation.id, &reviewer, id, submitted.board_revision, review)
+            .await
+            .expect("cross-model review");
+        assert_eq!(reviewed.task["review"]["independence"], "different");
+        assert_eq!(reviewed.task["review"]["independenceWarning"], serde_json::json!(false));
+        assert_eq!(reviewed.task["review"]["reviewerModel"], "mock/m2");
+        assert_eq!(reviewed.task["review"]["authorModel"], "mock/m1");
+        assert!(reviewed.task["review"]["independenceNote"].is_null());
+    }
+
+    /// HO-30: an approval describes one revision. Any board edit afterwards makes it stale and
+    /// completion is refused until a re-review.
+    #[tokio::test]
+    async fn a_board_edit_after_approval_makes_the_review_stale() {
+        use rally_tools::host::{TeamReviewStatus, TeamReviewUpdate, ToolHost};
+
+        let (_directory, app, host, root, worker, _) = fixture().await;
+        let generation = open_team(&host, &root, &[worker.clone()]).await;
+        let reviewer = reviewer_session(&app, &root).await;
+        host.team_admit_member(&root, &generation.id, &root, &reviewer).await.expect("admit reviewer");
+        let (id, revision) = claimed_task(&host, &root, &generation.id, &worker).await;
+        let submitted = host
+            .team_task_update(&root, &generation.id, id, &worker, serde_json::json!({"expectedRevision": revision, "status": "submitted"}))
+            .await
+            .expect("submit for review");
+        let approved = TeamReviewUpdate { status: TeamReviewStatus::Approved, summary: "looks right".into(), findings: vec![] };
+        let reviewed = host
+            .team_review_update(&root, &generation.id, &reviewer, id, submitted.board_revision, approved)
+            .await
+            .expect("approve");
+        let revision = reviewed.task["revision"].as_u64().unwrap();
+        let edited = host
+            .team_task_update(&root, &generation.id, id, &worker, serde_json::json!({"expectedRevision": revision, "details": "changed after the review"}))
+            .await
+            .expect("edit after the review");
+        let stale = host
+            .team_task_update(&root, &generation.id, id, &worker, serde_json::json!({"expectedRevision": edited.task["revision"], "status": "complete"}))
+            .await
+            .expect_err("the approval is stale");
+        assert!(stale.contains("TEAM_REVIEW_STALE"), "{stale}");
+    }
+
+    /// HO-29: reaching the budget closes the generation once, publishes one terminal event and
+    /// interrupts its members; a second check cannot repeat it.
+    #[tokio::test]
+    async fn a_generation_that_reaches_its_budget_closes_once() {
+        use rally_tools::host::ToolHost;
+
+        let (_directory, app, host, root, worker, _) = fixture().await;
+        let generation = open_team(&host, &root, &[worker.clone()]).await;
+        app.db
+            .immediate(|conn| {
+                let mut state = crate::team::load(conn, &root, &generation.id)?.expect("generation");
+                let mut budget = state.budget.take().expect("a new generation has a budget");
+                budget.max_tokens = Some(1);
+                state.budget = Some(budget);
+                crate::team::store(conn, &state)?;
+                conn.execute("UPDATE session_v2 SET tokens_input = 10 WHERE id = ?", [&root])?;
+                Ok(())
+            })
+            .unwrap();
+        let mut events = app.bus.subscribe();
+        let error = host
+            .team_tool_authorize(&worker, "read", rally_tools::host::TeamToolCapability::ReadOnly)
+            .await
+            .expect_err("the budget stops the tool");
+        assert!(error.starts_with("TEAM_BUDGET_EXCEEDED"), "{error}");
+        let mut terminal = 0;
+        while let Ok(event) = events.try_recv() {
+            if event.kind == "team.budget.exceeded" {
+                terminal += 1;
+            }
+        }
+        assert_eq!(terminal, 1, "exactly one terminal event");
+        // The generation is durably closed and keeps the one breach.
+        let stored = app.db.with(|c| crate::team::load(c, &root, &generation.id).map_err(crate::team::sql_error)).unwrap().unwrap();
+        assert_eq!(stored.status, "closed");
+        assert_eq!(stored.budget.unwrap().exceeded.unwrap().reason, "tokens");
+        // No open membership remains, so no second check can publish another event.
+        host.team_tool_authorize(&worker, "read", rally_tools::host::TeamToolCapability::ReadOnly)
+            .await
+            .expect("a closed generation has no membership to stop");
+        let mut terminal = 0;
+        while let Ok(event) = events.try_recv() {
+            if event.kind == "team.budget.exceeded" {
+                terminal += 1;
+            }
+        }
+        assert_eq!(terminal, 0);
+    }
+
+    /// HO-29: the budget's member cap lowers the existing limit and can never raise it.
+    #[tokio::test]
+    async fn a_budget_member_cap_only_lowers_the_existing_limit() {
+        use rally_tools::host::ToolHost;
+
+        let (_directory, app, host, root, worker_a, worker_b) = fixture().await;
+        let generation = open_team(&host, &root, &[worker_a.clone()]).await;
+        let set_cap = |cap: u64| {
+            app.db
+                .immediate(|conn| {
+                    let mut state = crate::team::load(conn, &root, &generation.id)?.expect("generation");
+                    state.budget.as_mut().expect("budget").max_active_members = Some(cap);
+                    crate::team::store(conn, &state)
+                })
+                .unwrap();
+        };
+        set_cap(2);
+        let error = host
+            .team_admit_member(&root, &generation.id, &root, &worker_b)
+            .await
+            .expect_err("the lowered cap refuses a second worker");
+        assert!(error.contains("TEAM_BUDGET_EXCEEDED"), "{error}");
+        // A cap above the existing maximum is clamped, never honoured as a raise.
+        set_cap(99);
+        host.team_admit_member(&root, &generation.id, &root, &worker_b)
+            .await
+            .expect("the existing limit still admits the second worker");
+    }
+
     #[tokio::test]
     async fn user_editable_team_role_metadata_cannot_grant_lead_authority() {
         use rally_tools::host::ToolHost;
@@ -2589,6 +3033,150 @@ mod collaboration_tests {
 /// The ancestor at depth 0: claims and task worktrees are keyed by the root, not the caller, so
 /// every agent in one tree sees the same records.
 impl CoreHost {
+    /// The generation budget a new team gets: `team.budget` from the location's config, with
+    /// conservative defaults when a field is absent (HO-29).
+    fn configured_budget(&self) -> crate::team::Budget {
+        let settings = self
+            .location
+            .as_deref()
+            .and_then(|key| self.app.plugins.entries(key))
+            .and_then(|entries| rally_config::fold::team_budget(&entries));
+        let now = rally_schema::id::now_ms();
+        let mut budget = match &settings {
+            Some(s) => crate::team::Budget::new(
+                Some(s.max_tokens.unwrap_or(crate::team::DEFAULT_MAX_TOKENS)),
+                Some(s.max_cost.unwrap_or(crate::team::DEFAULT_MAX_COST)),
+                Some(s.max_wall_seconds.unwrap_or(crate::team::DEFAULT_MAX_WALL_SECONDS)),
+                s.max_active_members,
+                now,
+            ),
+            None => crate::team::Budget::new(
+                Some(crate::team::DEFAULT_MAX_TOKENS),
+                Some(crate::team::DEFAULT_MAX_COST),
+                Some(crate::team::DEFAULT_MAX_WALL_SECONDS),
+                None,
+                now,
+            ),
+        };
+        if settings.as_ref().and_then(|s| s.enabled) == Some(false) {
+            budget.enabled = false;
+        }
+        budget
+    }
+
+    /// Whether the live config still has the budget enabled: `team.budget.enabled=false` is the
+    /// documented rollback, and it also stops an open generation.
+    fn budget_enabled_now(&self) -> bool {
+        self.location
+            .as_deref()
+            .and_then(|key| self.app.plugins.entries(key))
+            .and_then(|entries| rally_config::fold::team_budget(&entries))
+            .and_then(|budget| budget.enabled)
+            .unwrap_or(true)
+    }
+
+    /// Whether completion needs an approved review or a recorded waiver (HO-30).
+    /// `team.require_review` defaults to true; `false` is the documented rollback.
+    fn require_review_now(&self) -> bool {
+        self.location
+            .as_deref()
+            .and_then(|key| self.app.plugins.entries(key))
+            .map(|entries| rally_config::fold::team_require_review(&entries))
+            .unwrap_or(true)
+    }
+
+    /// HO-32: whether an enabled chat model other than the reviewer's exists in this location's
+    /// catalog. `false` when the catalog cannot be built, which degrades `enforce` to a warning.
+    fn alternative_model_available(&self, reviewer_model: Option<&str>) -> bool {
+        let Some(key) = self.location.as_deref() else { return false };
+        let Some(catalog) = self.app.plugins.catalog(key) else { return false };
+        catalog
+            .models()
+            .iter()
+            .filter(|model| model.enabled && model.kind.as_deref().unwrap_or("chat") == "chat")
+            .any(|model| {
+                let name = format!("{}/{}", model.provider_id, model.id);
+                Some(name.as_str()) != reviewer_model
+            })
+    }
+
+    /// What a same-model review does (HO-30): record only, warn, or refuse.
+    fn review_independence_now(&self) -> rally_config::schema::ReviewIndependence {
+        self.location
+            .as_deref()
+            .and_then(|key| self.app.plugins.entries(key))
+            .map(|entries| rally_config::fold::team_review_independence(&entries))
+            .unwrap_or_default()
+    }
+
+    /// Refuse more work once a generation reaches its budget, closing it once (HO-29).
+    fn budget_guard(&self, root: &str, generation: &str) -> Result<(), String> {
+        if !self.budget_enabled_now() {
+            return Ok(());
+        }
+        let state = self
+            .app
+            .db
+            .with(|c| crate::team::load(c, root, generation).map_err(crate::team::sql_error))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "TEAM_GENERATION_NOT_FOUND".to_string())?;
+        let Some(budget) = state.budget.as_ref().filter(|budget| budget.enabled) else { return Ok(()) };
+        let now = rally_schema::id::now_ms();
+        let spend = self
+            .app
+            .db
+            .with(|c| crate::team::generation_spend(c, &state, now).map_err(crate::team::sql_error))
+            .map_err(|e| e.to_string())?;
+        let Some(exceeded) = budget.check(spend, now) else { return Ok(()) };
+        self.close_budget(&state, exceeded.clone())?;
+        Err(format!(
+            "TEAM_BUDGET_EXCEEDED: {} budget reached (tokens {}, cost ${:.2}, wall {}s)",
+            exceeded.reason, exceeded.tokens, exceeded.cost, exceeded.elapsed_seconds
+        ))
+    }
+
+    /// The one closure of a budget breach: the durable close and the terminal event happen once,
+    /// under the team gate, and the generation's members are interrupted.
+    fn close_budget(&self, state: &crate::team::State, exceeded: crate::team::BudgetExceeded) -> Result<(), String> {
+        let gate = self.app.sessions.locks.team_gate();
+        let _guard = gate.lock();
+        let closure = self
+            .app
+            .db
+            .immediate(|c| crate::team::close_for_budget(c, &state.root, &state.id, exceeded))
+            .map_err(|e| e.to_string())?;
+        let Some(closure) = closure else { return Ok(()) };
+        let budget = state.budget.clone().unwrap_or_default();
+        self.app.bus.publish(
+            "team.budget.exceeded",
+            serde_json::json!({
+                "rootSessionID": state.root,
+                "generationID": state.id,
+                "reason": closure.exceeded.reason,
+                "tokens": closure.exceeded.tokens,
+                "cost": closure.exceeded.cost,
+                "elapsedSeconds": closure.exceeded.elapsed_seconds,
+                "limits": {
+                    "maxTokens": budget.max_tokens,
+                    "maxCost": budget.max_cost,
+                    "maxWallSeconds": budget.max_wall_seconds,
+                    "maxActiveMembers": budget.max_active_members,
+                },
+                "at": closure.exceeded.at,
+            }),
+            None,
+        );
+        if let Some(revision) = closure.board_revision {
+            publish_team_board_updated(&self.app, &state.root, revision);
+        }
+        if let Some(coordinator) = self.app.coordinator.get() {
+            for member in &closure.members {
+                coordinator.interrupt_now(member, Some(crate::coordinator::Reason::User));
+            }
+        }
+        Ok(())
+    }
+
     fn retire_unstarted_child(
         &self,
         reservation_key: &str,
@@ -2658,6 +3246,15 @@ impl CoreHost {
         Ok(())
     }
 
+    /// The task profile of a spawn's root session, read from its latest user request. `None` when
+    /// there is no readable task: the guard then adds no refusal and the brief no line.
+    pub(crate) async fn task_profile(&self, session_id: &str) -> Option<(String, crate::triage::TaskProfile)> {
+        let root = self.root_session(session_id).await?;
+        let messages = self.app.db.session_messages(&root).ok()?;
+        let text = last_user_task(&messages)?;
+        Some((root, crate::triage::profile(&text)))
+    }
+
     pub(crate) async fn root_session(&self, session_id: &str) -> Option<String> {
         let mut current = session_id.to_string();
         let mut seen = std::collections::HashSet::new();
@@ -2695,27 +3292,88 @@ impl CoreHost {
 /// conversation rather than the user's request, so triage must not read them as the task.
 const INJECTED: [&str; 3] = ["<subagent", "<task", "<system-reminder"];
 
-/// The user's own request: the last `user` message without attachments, skipping injected text.
-/// Injected notices are `synthetic`/`system` messages, and a user message that changed files or
-/// agents now is not the original request, so both are passed over.
+/// The user's own request: the last `user` message, skipping injected text. Injected notices are
+/// `synthetic`/`system` messages, and a user message that changed agents now is not the original
+/// request, so both are passed over. Text-file attachments are part of the ask and are included,
+/// bounded, so the profile reads what the user actually sent (HO-31).
 pub(crate) fn last_user_task(messages: &[(i64, rally_schema::Message)]) -> Option<String> {
     messages.iter().rev().find_map(|(_, message)| match message {
         rally_schema::Message::User { text, files, agents, .. } => {
-            let plain = files.as_ref().is_none_or(|f| f.is_empty()) && agents.as_ref().is_none_or(|a| a.is_empty());
-            let text = text.trim();
-            (plain && !text.is_empty() && !INJECTED.iter().any(|p| text.starts_with(p))).then(|| text.to_string())
+            if agents.as_ref().is_some_and(|a| !a.is_empty()) {
+                return None;
+            }
+            let mut task = text.trim().to_string();
+            for file in files.iter().flatten() {
+                let Some(attached) = text_attachment(file) else { continue };
+                task.push_str(&format!("\n\n[attached {}]\n{attached}", file.name.as_deref().unwrap_or(&file.mime)));
+            }
+            (!task.is_empty() && !INJECTED.iter().any(|p| task.starts_with(p))).then_some(task)
         }
         _ => None,
     })
 }
 
-/// Whether a spawn of this task would warrant a team: only [`Shape::Solo`] is refused, so the
-/// error names the triage reason — the Lead can then spawn solo or rephrase, never argue with it.
-pub(crate) fn team_verdict(verdict: crate::triage::Triage) -> Result<(), String> {
-    match verdict.shape {
-        crate::triage::Shape::Team => Ok(()),
-        crate::triage::Shape::Solo => Err(format!("TEAM_NOT_JUSTIFIED: {}", verdict.reason)),
+/// A text attachment's content, bounded, or `None` for binary or remote ones.
+fn text_attachment(file: &rally_schema::types::FileAttachment) -> Option<String> {
+    use rally_schema::types::AttachmentSource;
+    if !matches!(file.source, AttachmentSource::Inline) || file.data.is_empty() {
+        return None;
     }
+    let text_like = file.mime.starts_with("text/")
+        || matches!(
+            file.mime.as_str(),
+            "application/json" | "application/xml" | "application/javascript" | "application/x-yaml" | "application/yaml"
+        );
+    if !text_like {
+        return None;
+    }
+    const MAX: usize = 2_000;
+    let chars: Vec<char> = file.data.chars().collect();
+    if chars.len() <= MAX {
+        return Some(file.data.clone());
+    }
+    Some(format!("{}\n[… {} characters omitted …]", chars[..MAX].iter().collect::<String>(), chars.len() - MAX))
+}
+
+/// The profile as one structured log record: every number, the plan and its reason, so a
+/// decision can be reviewed after the turn (HO-31).
+fn log_task_profile(session: &str, profile: &crate::triage::TaskProfile) {
+    tracing::info!(
+        session,
+        files = profile.files,
+        ambiguity = profile.ambiguity,
+        parallelism = profile.parallelism,
+        risk = profile.risk,
+        length = profile.length,
+        score = profile.score(),
+        team = profile.plan.team,
+        helpers = profile.plan.helpers,
+        reviewer = profile.plan.reviewer,
+        rung = ?profile.plan.budget.rung,
+        tokens = profile.plan.budget.tokens,
+        agents = profile.plan.budget.agents,
+        reason = %profile.plan.reason,
+        "task profile"
+    );
+}
+
+/// Whether a spawn of this task would warrant a team, from its profile: only a solo plan is
+/// refused, and the error names the plan's reason and the vector, so the Lead can spawn solo or
+/// rephrase, never argue with it.
+pub(crate) fn team_verdict(profile: &crate::triage::TaskProfile) -> Result<(), String> {
+    if profile.plan.team {
+        return Ok(());
+    }
+    Err(format!(
+        "TEAM_NOT_JUSTIFIED: {} (files {}, ambiguity {}, parallelism {}, risk {}, length {}, score {})",
+        profile.plan.reason,
+        profile.files,
+        profile.ambiguity,
+        profile.parallelism,
+        profile.risk,
+        profile.length,
+        profile.score()
+    ))
 }
 
 /// One line per ladder rung for a spawn brief: `"<model> — $<in>/$<out> per M tok — <kind>"`.
@@ -2765,16 +3423,26 @@ mod tests {
     /// decision itself is what these cover; the guard's early `Ok(())` paths are visible above.
     #[test]
     fn solo_verdict_refuses_with_reason() {
-        let verdict = crate::triage::triage("fix this typo in the README");
-        let err = team_verdict(verdict).expect_err("solo verdict must refuse");
+        let profile = crate::triage::profile("fix this typo in the README");
+        assert!(!profile.plan.team);
+        let err = team_verdict(&profile).expect_err("solo verdict must refuse");
         assert!(err.starts_with("TEAM_NOT_JUSTIFIED:"), "error: {err}");
         assert!(err.contains("mechanical"), "error: {err}");
+        // The refusal names the vector, so the decision can be reviewed.
+        assert!(err.contains("ambiguity"), "error: {err}");
     }
 
     #[test]
     fn team_verdict_allows() {
-        let verdict = crate::triage::triage("add rate limiting to every API endpoint and update the docs");
-        assert_eq!(team_verdict(verdict), Ok(()));
+        let profile = crate::triage::profile("add rate limiting to every API endpoint and update the docs");
+        assert!(profile.plan.team, "{profile:#?}");
+        assert_eq!(team_verdict(&profile), Ok(()));
+    }
+
+    #[test]
+    fn unclear_verdict_refuses() {
+        let err = team_verdict(&crate::triage::profile("make it better")).expect_err("unclear task must refuse");
+        assert!(err.contains("unclear"), "error: {err}");
     }
 
     /// The brief's rung lines: price trimmed to at most two decimals, the kind lowercased.
@@ -2797,12 +3465,6 @@ mod tests {
         assert!(ladder_lines(&[]).is_empty());
         assert_eq!(price(0.284), "0.28", "rounded to two decimals");
         assert_eq!(price(-0.001), "0", "never a negative zero");
-    }
-
-    #[test]
-    fn unclear_verdict_refuses() {
-        let err = team_verdict(crate::triage::triage("make it better")).expect_err("unclear task must refuse");
-        assert!(err.contains("unclear"), "error: {err}");
     }
 
     #[test]
@@ -2839,4 +3501,40 @@ mod tests {
         assert_eq!(last_user_task(&[]), None);
         assert_eq!(last_user_task(&messages[1..]), None, "an injected reminder is not the task");
     }
+
+    #[test]
+    fn last_user_task_includes_text_attachments_and_skips_binary_ones() {
+        use rally_schema::types::{AttachmentSource, FileAttachment};
+        fn attached(mime: &str, data: &str) -> (i64, rally_schema::Message) {
+            (
+                0,
+                rally_schema::Message::User {
+                    id: "u1".into(),
+                    metadata: None,
+                    time: rally_schema::message::Created { created: 0 },
+                    text: "please check this".into(),
+                    files: Some(vec![FileAttachment {
+                        data: data.into(),
+                        mime: mime.into(),
+                        source: AttachmentSource::Inline,
+                        name: Some("notes.txt".into()),
+                        description: None,
+                        mention: None,
+                    }]),
+                    agents: None,
+                    skills: None,
+                },
+            )
+        }
+        let task = last_user_task(&[attached("text/plain", "the attached line")]).unwrap();
+        assert!(task.contains("please check this") && task.contains("the attached line"), "{task}");
+        assert!(task.contains("[attached notes.txt]"), "{task}");
+        // A binary attachment is not text to read, and does not hide the request.
+        assert_eq!(last_user_task(&[attached("image/png", "AAAA")]).as_deref(), Some("please check this"));
+        // A long attachment is bounded with a marker.
+        let long = last_user_task(&[attached("text/plain", &"x".repeat(5_000))]).unwrap();
+        assert!(long.contains("characters omitted"), "{long}");
+        assert!(long.chars().count() < 3_000, "{}", long.chars().count());
+    }
+
 }

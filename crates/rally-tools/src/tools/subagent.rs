@@ -126,6 +126,10 @@ struct Input {
     /// The user's override of the triage guard: set only when the user explicitly asked for a team.
     #[serde(rename = "forceTeam", default)]
     force_team: Option<bool>,
+    /// Why the user's team request overrides triage. Required with `forceTeam`, and recorded in
+    /// the child's brief and the log (HO-31).
+    #[serde(rename = "forceTeamReason", default)]
+    force_team_reason: Option<String>,
     /// An open generation whose Lead is atomically admitting this new child before its first turn.
     #[serde(rename = "generationID", default)]
     generation_id: Option<String>,
@@ -458,16 +462,30 @@ pub const TEAM_BRIEF_LINE: &str = "the plan is `.rally/team.md`, committed on th
 pub const LADDER_BRIEF_INTRO: &str =
     "Legal cheaper models for a helper (cheapest first; a hint, not a rule — choose the cheapest that can do the job, never above your own model's price):";
 
-/// The model ladder block for a new child's brief, one bullet per rung, or `None` when the host
-/// offered nothing — in which case the brief is exactly what it was before.
+/// The staffing block for a new child's brief, or `None` when the host offered nothing. The task
+/// profile lines (HO-31) and the model ladder are separate blocks: the profile describes the
+/// task, the ladder the models, and only the latter opens with [`LADDER_BRIEF_INTRO`].
 fn ladder_note(ladder: &[String]) -> Option<String> {
     if ladder.is_empty() {
         return None;
     }
-    let mut out = format!("\n\n{LADDER_BRIEF_INTRO}");
-    for line in ladder {
-        out.push_str("\n- ");
-        out.push_str(line);
+    let is_profile = |line: &String| line.starts_with("task profile:") || line.starts_with("triage:");
+    let mut out = String::new();
+    let profile: Vec<&String> = ladder.iter().filter(|l| is_profile(l)).collect();
+    if !profile.is_empty() {
+        out.push_str("\n\nStaffing read of this task (deterministic, a hint):");
+        for line in profile {
+            out.push_str("\n- ");
+            out.push_str(line);
+        }
+    }
+    let rungs: Vec<&String> = ladder.iter().filter(|l| !is_profile(l)).collect();
+    if !rungs.is_empty() {
+        out.push_str(&format!("\n\n{LADDER_BRIEF_INTRO}"));
+        for line in rungs {
+            out.push_str("\n- ");
+            out.push_str(line);
+        }
     }
     Some(out)
 }
@@ -805,12 +823,28 @@ impl Tool for SubagentTool {
                     "Subagent limit reached ({active} active of {limit}). Wait for a child to finish, or raise \"experimental.subagent_max_active\"."
                 )));
             }
-            // A team is the expensive path: a second-or-later child of a task is only spawned when triage
-            // says the task warrants helpers. A first child is never refused, and the guard is off when
-            // `experimental.subagent_triage` is false. `forceTeam` is the user's override and the only way
-            // past the guard; it never raises the ceiling above.
-            if active > 0 && ctx.config.subagent_triage && !input.force_team.unwrap_or(false) {
-                host.subagent_team_allowed(&ctx.session_id, active).await.map_err(ToolError::new)?;
+            // A team is the expensive path: a second-or-later child of a task is only spawned when
+            // the task profile says the work warrants helpers. A first child is never refused, and
+            // the guard is off when `experimental.subagent_triage` is false. `forceTeam` is the
+            // user's override and the only way past the guard; it must say why, and never raises
+            // the ceiling above.
+            if active > 0 && ctx.config.subagent_triage {
+                if input.force_team.unwrap_or(false) {
+                    let reason = input
+                        .force_team_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|reason| !reason.is_empty())
+                        .ok_or_else(|| {
+                            ToolError::new(
+                                "forceTeam needs a forceTeamReason: say why this task warrants helpers triage would refuse",
+                            )
+                        })?;
+                    // Recorded: the log here and the child's brief below both carry it.
+                    tracing::info!(session = %ctx.session_id, %reason, "subagent: forceTeam overrides triage");
+                } else {
+                    host.subagent_team_allowed(&ctx.session_id, active).await.map_err(ToolError::new)?;
+                }
             }
         }
         // A new child's name is claimed here, before it exists: a taken name suffixes rather than fails.
@@ -881,6 +915,12 @@ impl Tool for SubagentTool {
         let prompt_with_team = match ladder_note(&ladder) {
             Some(note) => format!("{prompt_with_team}{note}"),
             None => prompt_with_team,
+        };
+        // A forced team says why in the child's brief, so the override is recorded in the
+        // conversation rather than only in the parent's log (HO-31).
+        let prompt_with_team = match input.force_team_reason.as_deref().map(str::trim).filter(|reason| !reason.is_empty()) {
+            Some(reason) if input.force_team.unwrap_or(false) => format!("{prompt_with_team}\n\n[team override: {reason}]"),
+            _ => prompt_with_team,
         };
         let prompt_ref = prompt_with_team.as_str();
         let spawn_reservation = if existing.is_none() {
@@ -1616,13 +1656,34 @@ mod tests {
         assert_eq!(err.message, "TEAM_NOT_JUSTIFIED: small task");
         assert_eq!(*host.created.lock().unwrap(), 0);
         assert_eq!(*host.guard_calls.lock().unwrap(), vec![("ses_test".to_string(), 1)], "the guard is asked");
-        // With it, the guard is skipped and the child is created.
+        // With it, the guard is skipped and the child is created. The override must say why, and
+        // the reason is recorded in the child's brief.
         host.guard_calls.lock().unwrap().clear();
         let mut input = spawn_input();
         input["forceTeam"] = json!(true);
+        input["forceTeamReason"] = json!("the user asked for a team");
         SubagentTool.execute(input, guard_context(dir.path(), host.clone())).await.unwrap();
         assert!(host.guard_calls.lock().unwrap().is_empty(), "a forced team never asks the guard");
         assert_eq!(*host.created.lock().unwrap(), 1, "a forced team creates the child");
+        let prompts = host.prompts.lock().unwrap().clone();
+        assert!(prompts.iter().any(|p| p.contains("[team override: the user asked for a team]")), "{prompts:?}");
+    }
+
+    /// `forceTeam` must say why: without a reason the override is refused and nothing is created.
+    #[tokio::test]
+    async fn a_forced_team_requires_a_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(GuardHost {
+            children: std::sync::Mutex::new(vec![session("ses_child").unwrap()]),
+            refuse: Some("TEAM_NOT_JUSTIFIED: small task".into()),
+            ..Default::default()
+        });
+        let mut input = spawn_input();
+        input["forceTeam"] = json!(true);
+        let err = SubagentTool.execute(input, guard_context(dir.path(), host.clone())).await.unwrap_err();
+        assert!(err.message.contains("forceTeamReason"), "error: {}", err.message);
+        assert_eq!(*host.created.lock().unwrap(), 0, "no child without a reason");
+        assert!(host.guard_calls.lock().unwrap().is_empty(), "the guard is not asked either");
     }
 
     /// `forceTeam` is not a way past the ceiling: the live-session cap is checked first and still refuses.
@@ -1791,6 +1852,27 @@ mod tests {
                 "\n\n{LADDER_BRIEF_INTRO}\n- p/small — $0.5/2 per M tok — lookup\n- p/mid — $3/12 per M tok — bounded"
             )
         );
+    }
+
+    /// The task profile (HO-31) is a separate block from the model ladder: it leads, and a
+    /// profile-only list does not claim to be a list of models.
+    #[test]
+    fn ladder_note_separates_the_profile_from_the_rungs() {
+        let lines = vec![
+            "task profile: team (files 2, ambiguity 0)".to_string(),
+            "triage: solo task; a team is not justified".to_string(),
+            "p/small — $0.5/2 per M tok — lookup".to_string(),
+        ];
+        let note = ladder_note(&lines).unwrap();
+        let profile = note.find("Staffing read of this task").expect("profile block");
+        let intro = note.find(LADDER_BRIEF_INTRO).expect("ladder block");
+        assert!(profile < intro, "{note}");
+        assert!(note.contains("- task profile: team (files 2, ambiguity 0)"), "{note}");
+        assert!(note.contains("- p/small"), "{note}");
+        // Only profile lines: no model ladder intro.
+        let note = ladder_note(&["triage: solo task".to_string()]).unwrap();
+        assert!(!note.contains(LADDER_BRIEF_INTRO), "{note}");
+        assert!(note.contains("Staffing read of this task") && note.contains("triage: solo task"), "{note}");
     }
 
     /// A′: `context: "seed"` writes a pointer and never reads the transcript, so a large parent

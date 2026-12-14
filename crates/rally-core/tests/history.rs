@@ -595,3 +595,309 @@ fn a_compaction_retires_the_seeded_prefix() {
     assert!(!after[0].contains("First"), "the retired prefix must not be re-sent: {}", after[0]);
     assert!(!after[0].contains("Second"), "the retired prefix must not be re-sent: {}", after[0]);
 }
+
+// ------------------------------------------------------------------------------------------
+// HO-16: the post-compaction reload contract
+// ------------------------------------------------------------------------------------------
+
+fn skill(db: &Database, session: &str, id: &str, name: &str, text: &str) -> String {
+    store(db, session, "skill", json!({ "time": { "created": 0 }, "skill": id, "name": name, "text": text }))
+}
+
+fn tool_call(db: &Database, session: &str, tool: &str, path: &str) -> String {
+    store(
+        db,
+        session,
+        "assistant",
+        json!({
+            "agent": "build",
+            "model": { "id": "gpt", "providerID": "openai" },
+            "time": { "created": 0 },
+            "content": [{
+                "type": "tool", "id": format!("call-{path}"), "name": tool,
+                "time": { "created": 0 },
+                "state": { "status": "completed", "input": { "path": path },
+                           "content": [{ "type": "text", "text": "done" }] }
+            }]
+        }),
+    )
+}
+
+/// Every kind of item has a documented fate, and none is listed twice.
+#[test]
+fn the_reload_table_documents_every_item_kind() {
+    use rally_core::history::Reload;
+    let actions: Vec<Reload> = history::RELOAD_TABLE.iter().map(|i| i.action).collect();
+    for kind in [Reload::Reload, Reload::Summarize, Reload::Drop] {
+        assert!(actions.contains(&kind), "{kind:?} missing from {:?}", history::RELOAD_TABLE);
+    }
+    assert!(actions.iter().any(|a| matches!(a, Reload::Reattach { .. })), "no re-attach item");
+    let mut items: Vec<&str> = history::RELOAD_TABLE.iter().map(|i| i.item).collect();
+    items.sort_unstable();
+    let unique = items.len();
+    items.dedup();
+    assert_eq!(items.len(), unique, "a duplicate item");
+    for item in history::RELOAD_TABLE {
+        assert!(!item.why.is_empty(), "{} has no reason", item.item);
+    }
+}
+
+/// A checkpoint shadows loaded skills, but the newest invocation of each is re-attached whole,
+/// and only that one: rally.db keeps every older row.
+#[test]
+fn a_compaction_reattaches_the_newest_body_of_each_skill() {
+    let (db, sid) = setup();
+    let old = skill(&db, &sid, "deploy", "Deploy", "old deploy body");
+    skill(&db, &sid, "review", "Review", "review body");
+    let new = skill(&db, &sid, "deploy", "Deploy", "new deploy body");
+    compact(&db, &sid, None, model(), None);
+
+    let (messages, report) = history::load_with_reload(&db, &sid, Boundary::Latest).unwrap();
+    assert!(matches!(messages[0], Message::Compaction(_)), "the checkpoint stays first");
+    let skills: Vec<&str> = messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Skill { skill, .. } => Some(skill.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(skills, ["review", "deploy"], "one per skill, in the order they happened");
+    let deploy: Vec<&Message> = messages.iter().filter(|m| matches!(m, Message::Skill { skill, .. } if skill == "deploy")).collect();
+    assert_eq!(deploy.len(), 1);
+    assert_eq!(deploy[0].id(), new);
+    assert_ne!(deploy[0].id(), old);
+    assert!(report.restored.iter().any(|r| r.contains("skill Deploy")), "{report:?}");
+    assert_eq!(report.checkpoint, messages[0].id());
+    // Everything is still stored: the reload is a view.
+    assert_eq!(db.session_messages(&sid).unwrap().len(), 4, "3 skills + checkpoint");
+}
+
+/// The skill budget is respected newest-first, and what it drops is reported, not lost.
+#[test]
+fn the_skill_reattach_budget_drops_the_oldest_and_reports_it() {
+    let (db, sid) = setup();
+    let half = "x".repeat(history::SKILL_REATTACH_BUDGET / 2);
+    for i in 0..3 {
+        skill(&db, &sid, &format!("s{i}"), &format!("Skill {i}"), &half);
+    }
+    compact(&db, &sid, None, model(), None);
+    let (messages, report) = history::load_with_reload(&db, &sid, Boundary::Latest).unwrap();
+    let kept = messages.iter().filter(|m| matches!(m, Message::Skill { .. })).count();
+    assert_eq!(kept, 2, "two half-budget skills fit");
+    assert!(report.skills_used <= history::SKILL_REATTACH_BUDGET);
+    assert!(report.dropped.iter().any(|r| r.contains("over the re-attach budget")), "{report:?}");
+    // The oldest was the one dropped.
+    assert!(!messages.iter().any(|m| matches!(m, Message::Skill { skill, .. } if skill == "s0")));
+}
+
+/// Files read or edited before the checkpoint come back as a short, newest-first note.
+#[test]
+fn a_compaction_reloads_the_recent_files_as_a_note() {
+    let (db, sid) = setup();
+    tool_call(&db, &sid, "read", "src/a.rs");
+    tool_call(&db, &sid, "edit", "src/b.rs");
+    compact(&db, &sid, None, model(), None);
+    let (messages, report) = history::load_with_reload(&db, &sid, Boundary::Latest).unwrap();
+    let note = messages
+        .iter()
+        .find_map(|m| match m {
+            Message::Synthetic { id, text, .. } if id == "reload:recent-files" => Some(text.clone()),
+            _ => None,
+        })
+        .expect("the recent-files note");
+    assert!(note.contains("- src/b.rs") && note.contains("- src/a.rs"), "{note}");
+    assert!(note.find("src/b.rs").unwrap() < note.find("src/a.rs").unwrap(), "most recent first: {note}");
+    assert!(report.restored.iter().any(|r| r.contains("recent files")), "{report:?}");
+    // The tool rows themselves are still stored, only left out of the view.
+    assert_eq!(db.session_messages(&sid).unwrap().len(), 3);
+}
+
+/// A degraded checkpoint says so when it is lowered, so the next agent knows what may be missing.
+#[test]
+fn a_degraded_checkpoint_says_so_when_lowered() {
+    let (db, sid) = setup();
+    store(
+        &db,
+        &sid,
+        "compaction",
+        json!({
+            "time": { "created": 0 },
+            "status": "completed", "reason": "manual", "summary": "## Goal\n- x",
+            "metadata": {
+                "degraded": true,
+                "degradedReasons": ["missing headings: Done", "3 older user messages omitted from the verbatim section"]
+            }
+        }),
+    );
+    let messages = history::load(&db, &sid, Boundary::Latest).unwrap();
+    let text = texts(&messages).join("\n");
+    assert!(text.contains("[checkpoint degraded"), "{text}");
+    assert!(text.contains("missing headings: Done"), "{text}");
+    assert!(text.contains("3 older user messages omitted"), "{text}");
+    assert!(text.contains("The original messages remain in the session store"), "{text}");
+}
+
+// ------------------------------------------------------------------------------------------
+// HO-15: shadowed ranges and the compaction lock
+// ------------------------------------------------------------------------------------------
+
+fn seq_of(db: &Database, session: &str, id: &str) -> i64 {
+    db.with(|c| c.query_row("SELECT seq FROM session_message WHERE session_id = ? AND id = ?", [session, id], |r| r.get(0)))
+        .unwrap()
+}
+
+/// A recorded range is retrievable on demand and never re-injected into the normal view.
+#[test]
+fn a_shadowed_range_is_recorded_retrievable_and_never_reinjected() {
+    let (db, sid) = setup();
+    let hidden = user(&db, &sid, "the hidden ask");
+    let kept = user(&db, &sid, "kept");
+    let (start, end) = (seq_of(&db, &sid, &hidden), seq_of(&db, &sid, &kept));
+    store(
+        &db,
+        &sid,
+        "compaction",
+        json!({
+            "time": { "created": 0 },
+            "status": "completed", "reason": "manual", "summary": "## Goal\n- x",
+            "metadata": {
+                "keepID": kept,
+                "shadowed": { "startSeq": start, "endSeq": end, "tokenCount": 3, "messages": 1,
+                              "provider": "openai", "model": "gpt" }
+            }
+        }),
+    );
+    // The normal request starts at the checkpoint: the shadowed ask is not in it.
+    let normal = texts(&history::load(&db, &sid, Boundary::Latest).unwrap()).join("\n");
+    assert!(!normal.contains("the hidden ask"), "{normal}");
+    // The explicit recovery path reads it on demand, and names the range.
+    let (range, recovered) = history::recover_shadowed(&db, &sid).unwrap().expect("a recorded range");
+    assert_eq!((range.start_seq, range.end_seq), (start, end));
+    assert_eq!((range.provider.as_str(), range.model.as_str()), ("openai", "gpt"));
+    let shown = texts(&recovered.into_iter().map(|(_, m)| m).collect::<Vec<_>>());
+    assert_eq!(shown, ["the hidden ask"], "the kept message is not shadowed");
+    // The rows are still there: recovery reads, it never removes.
+    assert_eq!(db.session_messages(&sid).unwrap().len(), 3);
+}
+
+/// A lock whose compaction died is detected as an orphan, and the next attempt recovers it.
+#[test]
+fn a_crashed_compaction_lock_is_detected_and_recovered() {
+    use rally_core::compaction::{clear_orphaned_lock, lock_info, lock_state, CompactionLock, LockState};
+    let (db, sid) = setup();
+    assert_eq!(lock_state(&db, &sid).unwrap(), LockState::None);
+
+    // A compaction in flight: a lock and a running row.
+    let running = store(&db, &sid, "compaction", json!({ "time": { "created": 0 }, "status": "running", "reason": "auto", "summary": "" }));
+    let (lock, orphaned) = CompactionLock::acquire(&db, &sid, "auto").unwrap();
+    assert_eq!(orphaned, None);
+    assert!(matches!(lock_state(&db, &sid).unwrap(), LockState::Live(_)));
+    // A second compaction is refused rather than racing the first.
+    assert!(CompactionLock::acquire(&db, &sid, "manual").is_err());
+    drop(lock);
+    assert_eq!(lock_info(&db, &sid), None, "dropping the guard releases the lock");
+
+    // A crash: the guard is forgotten, the process dies, the row stays running.
+    let (dead, _) = CompactionLock::acquire(&db, &sid, "overflow").unwrap();
+    std::mem::forget(dead);
+    let orphan = lock_info(&db, &sid).expect("the lock survives the crash");
+    assert_eq!(orphan.trigger, "overflow");
+    // The next process settles the running row (settle_stale's job) and then sees the orphan.
+    commit(
+        &db,
+        SessionEvent::CompactionFailed {
+            session_id: sid.clone(),
+            reason: CompactionReason::Auto,
+            error: rally_schema::types::SessionError::new("compaction.interrupted", "Compaction was interrupted"),
+            input_id: Some(running),
+            cost: None,
+            tokens: None,
+        },
+    );
+    assert!(matches!(lock_state(&db, &sid).unwrap(), LockState::Orphaned(_)));
+    assert_eq!(clear_orphaned_lock(&db, &sid).unwrap(), Some(orphan.clone()));
+    assert_eq!(lock_info(&db, &sid), None);
+    // Recovered: the next compaction takes the lock cleanly.
+    let (next, orphaned) = CompactionLock::acquire(&db, &sid, "manual").unwrap();
+    assert_eq!(orphaned, None);
+    drop(next);
+}
+
+// HO-17: a handoff is a structured, validated projection of the checkpoint.
+
+#[test]
+fn a_handoff_never_trusts_a_checkpoint_done_item() {
+    let text = "## Goal\n- Fix the parser\n\n## In progress\n- wire the tokenizer\n\n## Next\n1. run the tests\n\n## Done\n- read the file\n\n## Decisions\n- keep the old API\n\n## Constraints\n- no new deps\n\n## Exact identifiers\n- crates/rally-core/src/history.rs\n\n## Unverified\n- the parser test might still fail\n";
+    let handoff = history::Handoff::from_checkpoint(text, &json!({ "startSeq": 3, "endSeq": 9 }));
+    assert_eq!(handoff.objective, "Fix the parser");
+    assert_eq!(handoff.next_step, "run the tests");
+    assert_eq!(handoff.derived_from, Some(history::HandoffRange { start_seq: 3, end_seq: 9 }));
+    let done = handoff.tasks.iter().find(|t| t.title == "read the file").unwrap();
+    assert_eq!(
+        done.status,
+        history::HandoffStatus::NeedsVerification,
+        "a summary's Done is a claim, not a verification"
+    );
+    assert_eq!(handoff.decisions, ["keep the old API"]);
+    assert_eq!(handoff.constraints, ["no new deps"]);
+    // Only a trusted writer can supply a verification note; then Done survives validation.
+    let mut trusted = history::Handoff {
+        tasks: vec![history::HandoffTask {
+            title: "x".into(),
+            status: history::HandoffStatus::Done,
+            verification: Some("cargo test -p rally-core passed".into()),
+        }],
+        ..Default::default()
+    };
+    assert!(trusted.validate().is_empty());
+    assert_eq!(trusted.tasks[0].status, history::HandoffStatus::Done);
+}
+
+#[test]
+fn a_handoff_render_is_bounded() {
+    let handoff = history::Handoff {
+        objective: "x".repeat(10_000),
+        tasks: vec![history::HandoffTask {
+            title: "y".repeat(10_000),
+            status: history::HandoffStatus::InProgress,
+            verification: None,
+        }],
+        ..Default::default()
+    };
+    assert!(handoff.render().chars().count() <= history::HANDOFF_BUDGET);
+}
+
+#[test]
+fn a_handoff_reloads_after_compaction_and_no_row_is_removed() {
+    let (db, sid) = setup();
+    let first = user(&db, &sid, "Fix the parser");
+    let text = "## Goal\n- Fix the parser\n\n## Next\n1. run the tests\n\n## Done\n- read the file\n";
+    let handoff = history::Handoff::from_checkpoint(text, &json!({ "startSeq": 1, "endSeq": 2 }));
+    store(
+        &db,
+        &sid,
+        "compaction",
+        json!({
+            "status": "completed",
+            "reason": "auto",
+            "summary": text,
+            "metadata": { "handoff": handoff },
+            "time": { "created": 0 },
+        }),
+    );
+    let rows_before: i64 = db.with(|c| c.query_row("SELECT count(*) FROM session_message", [], |r| r.get(0))).unwrap();
+    let (view, report) = history::load_with_reload(&db, &sid, Boundary::Latest).unwrap();
+    assert!(matches!(view[0], Message::Compaction(_)));
+    let Message::Synthetic { text, .. } = &view[1] else { panic!("expected the handoff after the checkpoint") };
+    assert!(text.contains("<handoff"));
+    assert!(text.contains("Objective: Fix the parser"));
+    assert!(text.contains("[needs_verification] read the file"));
+    assert!(text.contains("Next move: run the tests"));
+    assert!(report.restored.iter().any(|r| r.starts_with("handoff:")));
+    let rows_after: i64 = db.with(|c| c.query_row("SELECT count(*) FROM session_message", [], |r| r.get(0))).unwrap();
+    assert_eq!(rows_before, rows_after, "loading the view writes nothing");
+    let exists: i64 = db
+        .with(|c| c.query_row("SELECT count(*) FROM session_message WHERE id = ?", [&first], |r| r.get(0)))
+        .unwrap();
+    assert_eq!(exists, 1, "the shadowed original is still in rally.db");
+}

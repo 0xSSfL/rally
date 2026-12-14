@@ -1,0 +1,4 @@
+{"responses": [
+  {"type": "tool_call", "tool": "read", "arguments": {"path": "src/greeter.sh"}},
+  {"type": "text", "text": "src/greeter.sh"}
+]}

@@ -7,6 +7,16 @@
 //! model's or provider's `cache.warming` overrides the top-level `warming`; `interval: "auto"` pings at 90% of the
 //! model's `cache.ttl` (4 minutes without one). The hooks run in [`crate::plugin_request::shape`]; request ends
 //! and deletions arrive as bus events ([`Warming::event`]).
+//!
+//! HO-12 makes warming pay for itself. A ping is a full context request, so the loop
+//! keeps a hit ratio (cache read over the whole prompt) and a running cost, stops when
+//! either the ratio falls below [`DEFAULT_MIN_HIT_RATIO`] or the window's spend passes
+//! [`DEFAULT_MAX_SPEND_USD`], and never starts when the cache would expire between two
+//! pings. The cost is rally's own recorded cost for each ping (the same number
+//! `session.usage.recorded` carries with source `warming`) and is visible through
+//! [`Warming::stats`]. The two thresholds are fields of [`Settings`], read from
+//! `warming.min_hit_ratio` / `warming.max_spend_usd` (a model's `cache.warming` may set them
+//! too) with [`DEFAULT_MIN_HIT_RATIO`] and [`DEFAULT_MAX_SPEND_USD`] as defaults.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -35,6 +45,17 @@ const FALLBACK_INTERVAL_MS: f64 = 4.0 * 60_000.0;
 /// `fallbackTTL`.
 const FALLBACK_TTL_MS: f64 = 5.0 * 60_000.0;
 
+/// HO-12: the share of a ping's prompt that must come from the cache for the ping to
+/// have paid. A keep-alive ping that has to rebuild a fifth of the context is paying
+/// write prices for something the next request could have rebuilt itself.
+/// `warming.min_hit_ratio` overrides it; 0.5 restores the legacy `read < write` rule.
+pub const DEFAULT_MIN_HIT_RATIO: f64 = 0.8;
+
+/// HO-12: the most one warming window may spend, in USD of rally's recorded cost.
+/// `warming.max_spend_usd` overrides it; 0 disables the cap. A provider that reports no cost makes the cap unenforceable, which the stats
+/// record as zero spend rather than a guess.
+pub const DEFAULT_MAX_SPEND_USD: f64 = 0.25;
+
 /// The bus events that end a running request (and `session.deleted`, which also stops the session's loop). A turn
 /// always ends with an execution event and a compaction with its own, so a request that ends without its own event
 /// can't stay running past them.
@@ -50,15 +71,43 @@ pub const ENDS: [&str; 8] = [
 ];
 
 /// Cache usage a ping reported (`result.tokens.cache`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CacheUsage {
     pub read: u64,
     pub write: u64,
+    /// rally's recorded cost of the ping (USD); 0 when the provider reports none and
+    /// the catalog has no price, which is not the same as a free request.
+    pub cost: f64,
+}
+
+/// What one warming window has spent and how well its pings hit, visible while and
+/// after the loop runs ([`Warming::stats`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WarmStats {
+    pub pings: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// Sum of the pings' recorded cost in USD.
+    pub cost_usd: f64,
+    /// Cache-read share of the last ping that reported any cache usage.
+    pub last_hit_ratio: Option<f64>,
+    /// Why the loop stopped, once it has.
+    pub stopped: Option<&'static str>,
 }
 
 /// Sends a keep-alive request: `ctx.session.generate({ sessionID, prompt })`.
 pub trait Generator: Send + Sync + 'static {
     fn generate(&self, session_id: String, prompt: String) -> BoxFuture<'static, anyhow::Result<CacheUsage>>;
+
+    /// Source-aware variant: warming labels its usage rows `warming`. Defaults to [`generate`].
+    fn generate_with_source(
+        &self,
+        session_id: String,
+        prompt: String,
+        _source: &'static str,
+    ) -> BoxFuture<'static, anyhow::Result<CacheUsage>> {
+        self.generate(session_id, prompt)
+    }
 }
 
 /// The settings of a warmed session (`Settings`), durations in milliseconds.
@@ -69,6 +118,10 @@ pub struct Settings {
     pub duration: f64,
     /// How long the provider keeps a cache entry after the request that last sent it.
     pub ttl: f64,
+    /// Minimum cache-read share of a ping's prompt (HO-12).
+    pub min_hit_ratio: f64,
+    /// USD cap on one warming window (HO-12); 0 disables it.
+    pub max_spend_usd: f64,
 }
 
 /// Whether a session is warmed after a request, and why not (`Decision`).
@@ -81,6 +134,9 @@ pub enum Decision {
     CacheOutlivesWindow,
     /// An explicit interval that isn't positive and shorter than a finite `duration`.
     InvalidInterval { interval: f64, duration: f64 },
+    /// The cache expires before the next ping would arrive, so every ping would
+    /// rebuild it: warming a short-lived cache costs more than it keeps (HO-12).
+    CacheExpiresBetweenPings { interval: f64, ttl: f64 },
 }
 
 /// `parseTTL`: a `cache.ttl` such as "5m" or "1h" in milliseconds.
@@ -123,6 +179,8 @@ pub fn decide(cache: Option<&serde_json::Map<String, Value>>, global: Option<&Co
     let mut prompt = DEFAULT_PROMPT.to_string();
     let mut interval = WarmingInterval::Auto;
     let mut duration = DEFAULT_DURATION_MS;
+    let mut min_hit_ratio = DEFAULT_MIN_HIT_RATIO;
+    let mut max_spend_usd = DEFAULT_MAX_SPEND_USD;
     for layer in [global, local.as_ref()].into_iter().flatten() {
         let Configured::Settings(info) = layer else { continue };
         if let Some(p) = &info.prompt {
@@ -133,6 +191,12 @@ pub fn decide(cache: Option<&serde_json::Map<String, Value>>, global: Option<&Co
         }
         if let Some(d) = &info.duration {
             duration = d.to_millis();
+        }
+        if let Some(ratio) = info.min_hit_ratio {
+            min_hit_ratio = ratio;
+        }
+        if let Some(spend) = info.max_spend_usd {
+            max_spend_usd = spend;
         }
     }
     let ttl = parse_ttl(cache.and_then(|c| c.get("ttl")).and_then(Value::as_str));
@@ -146,9 +210,21 @@ pub fn decide(cache: Option<&serde_json::Map<String, Value>>, global: Option<&Co
     if auto && duration.is_finite() && interval >= duration {
         return Decision::CacheOutlivesWindow;
     }
+    // A ping sent after the cache expired pays a full write: a short-lived cache is not
+    // worth warming at this interval (an explicit interval longer than a known ttl).
+    if let Some(ttl) = ttl && interval >= ttl {
+        return Decision::CacheExpiresBetweenPings { interval, ttl };
+    }
     if duration.is_finite() && interval > 0.0 && interval < duration {
         // Without a cache.ttl, an explicit interval longer than five minutes implies a cache that lasts at least that long.
-        return Decision::Warm(Settings { prompt, interval, duration, ttl: ttl.unwrap_or(FALLBACK_TTL_MS.max(interval)) });
+        return Decision::Warm(Settings {
+            prompt,
+            interval,
+            duration,
+            ttl: ttl.unwrap_or(FALLBACK_TTL_MS.max(interval)),
+            min_hit_ratio,
+            max_spend_usd,
+        });
     }
     Decision::InvalidInterval { interval, duration }
 }
@@ -200,6 +276,8 @@ struct Instance {
     running: HashMap<String, watch::Sender<bool>>,
     /// Sessions already told their cache outlives the window; the check runs on every request.
     outlived: HashSet<String>,
+    /// Per warmed session: the current window's accounting, kept after its loop ends.
+    stats: HashMap<String, WarmStats>,
 }
 
 /// The warming plugin's state across locations.
@@ -251,6 +329,7 @@ impl Warming {
                 continue;
             }
             instance.outlived.remove(session_id);
+            instance.stats.remove(session_id);
             if let Some(stopped) = instance.loops.remove(session_id) {
                 stopped.handle.abort();
             }
@@ -269,6 +348,32 @@ impl Warming {
     /// Whether the session has a warming loop.
     pub fn warming(&self, session_id: &str) -> bool {
         self.instances.lock().values().any(|i| i.loops.contains_key(session_id))
+    }
+
+    /// The warming window's accounting for a session, if it has one: pings, cache
+    /// read/write, recorded cost and why it stopped.
+    pub fn stats(&self, session_id: &str) -> Option<WarmStats> {
+        self.instances.lock().values().find_map(|instance| instance.stats.get(session_id).copied())
+    }
+
+    /// Records one ping in the session's stats.
+    fn record(&self, key: &str, session_id: &str, usage: CacheUsage, ratio: Option<f64>, spent: f64) -> Option<WarmStats> {
+        let mut instances = self.instances.lock();
+        let stats = instances.get_mut(key)?.stats.entry(session_id.to_string()).or_default();
+        stats.pings += 1;
+        stats.cache_read += usage.read;
+        stats.cache_write += usage.write;
+        stats.cost_usd = spent;
+        stats.last_hit_ratio = ratio;
+        Some(*stats)
+    }
+
+    /// Marks why the session's loop stopped.
+    fn mark_stopped(&self, key: &str, session_id: &str, reason: &'static str) {
+        let mut instances = self.instances.lock();
+        if let Some(stats) = instances.get_mut(key).and_then(|instance| instance.stats.get_mut(session_id)) {
+            stats.stopped = Some(reason);
+        }
     }
 
     /// The `context` / `compaction` / `generate` hook.
@@ -294,6 +399,8 @@ impl Warming {
                     return;
                 }
                 instance.outlived.remove(&hook.session_id);
+                // A real request starts a new window: its spend starts over.
+                instance.stats.insert(hook.session_id.clone(), WarmStats::default());
                 if !instance.loops.contains_key(&hook.session_id) {
                     tracing::info!(sessionID = %hook.session_id, interval = settings.interval, "scheduled session warming");
                 }
@@ -328,6 +435,10 @@ impl Warming {
                     tracing::info!(sessionID = %hook.session_id, model = %hook.model, "not warming: the prompt cache outlives the warming window");
                 }
             }
+            Decision::CacheExpiresBetweenPings { interval, ttl } => {
+                tracing::info!(sessionID = %hook.session_id, interval, ttl, "not warming: the cache expires before the next ping");
+                stop(instance);
+            }
         }
     }
 
@@ -343,11 +454,20 @@ pub struct EngineGenerator(pub std::sync::Weak<crate::runner::Engine>);
 
 impl Generator for EngineGenerator {
     fn generate(&self, session_id: String, prompt: String) -> BoxFuture<'static, anyhow::Result<CacheUsage>> {
+        self.generate_with_source(session_id, prompt, "generate")
+    }
+
+    fn generate_with_source(
+        &self,
+        session_id: String,
+        prompt: String,
+        source: &'static str,
+    ) -> BoxFuture<'static, anyhow::Result<CacheUsage>> {
         let engine = self.0.clone();
         Box::pin(async move {
             let Some(engine) = engine.upgrade() else { anyhow::bail!("the session runtime stopped") };
-            let result = engine.session_generate(&session_id, &prompt).await?;
-            Ok(CacheUsage { read: result.tokens.cache.read, write: result.tokens.cache.write })
+            let result = engine.session_generate_with_source(&session_id, &prompt, source).await?;
+            Ok(CacheUsage { read: result.tokens.cache.read, write: result.tokens.cache.write, cost: result.cost })
         })
     }
 }
@@ -358,13 +478,19 @@ fn millis(ms: f64) -> Duration {
 }
 
 /// `WarmingPlugin.warm`: the interval counts from when the latest request or ping was sent, since that is when the
-/// cache's lifetime starts.
+/// cache's lifetime starts. HO-12: the loop also keeps the window's spend and stops when a ping's hit ratio falls
+/// below the threshold or the spend cap is reached.
 async fn warm(warming: std::sync::Weak<Warming>, key: &str, session_id: &str, settings: Settings, mut sent: Instant) {
     let expires = sent + millis(settings.duration);
+    // rally's recorded cost of this window's pings.
+    let mut spent = 0.0f64;
     loop {
         let due = (sent + millis(settings.interval)).min(expires);
         tokio::time::sleep_until(due).await;
         if Instant::now() >= expires {
+            if let Some(me) = warming.upgrade() {
+                me.mark_stopped(key, session_id, "window closed");
+            }
             return;
         }
         let Some(me) = warming.upgrade() else { return };
@@ -374,22 +500,46 @@ async fn warm(warming: std::sync::Weak<Warming>, key: &str, session_id: &str, se
             let lasts = (sent + millis(settings.ttl)).saturating_duration_since(Instant::now());
             match tokio::time::timeout(lasts, request.wait_for(|ended| *ended)).await {
                 Ok(Ok(_)) => {}
-                _ => return,
+                _ => {
+                    me.mark_stopped(key, session_id, "request outlasted the cache");
+                    return;
+                }
             }
         }
         sent = Instant::now();
         tracing::info!(sessionID = session_id, "warming session");
         let Some(generator) = me.generator.read().clone() else { return };
         drop(me);
-        match generator.generate(session_id.to_string(), settings.prompt.clone()).await {
+        match generator.generate_with_source(session_id.to_string(), settings.prompt.clone(), "warming").await {
             Err(cause) => tracing::warn!(sessionID = session_id, cause = %cause, "failed to warm session"),
-            // A ping that wrote more than it read rebuilt the cache instead of keeping it, so later pings would keep
-            // paying for that. Providers that report no cache usage never count as a miss.
-            Ok(usage) if usage.read < usage.write => {
-                tracing::info!(sessionID = session_id, read = usage.read, write = usage.write, "stopped warming session after a cache miss");
-                return;
+            Ok(usage) => {
+                let total = usage.read + usage.write;
+                // A provider that reports no cache usage says nothing about a hit or a miss.
+                let ratio = (total > 0).then(|| usage.read as f64 / total as f64);
+                spent += usage.cost;
+                let Some(me) = warming.upgrade() else { return };
+                let stats = me.record(key, session_id, usage, ratio, spent);
+                tracing::info!(
+                    sessionID = session_id,
+                    read = usage.read,
+                    write = usage.write,
+                    cost = usage.cost,
+                    spent,
+                    ratio,
+                    pings = stats.map(|stats| stats.pings),
+                    "warmed session"
+                );
+                if let Some(ratio) = ratio && ratio < settings.min_hit_ratio {
+                    me.mark_stopped(key, session_id, "hit ratio below threshold");
+                    tracing::info!(sessionID = session_id, ratio, threshold = settings.min_hit_ratio, "stopped warming session: the hit ratio is below the threshold");
+                    return;
+                }
+                if settings.max_spend_usd > 0.0 && spent >= settings.max_spend_usd {
+                    me.mark_stopped(key, session_id, "spend cap reached");
+                    tracing::info!(sessionID = session_id, spent, cap = settings.max_spend_usd, "stopped warming session: the spend cap is reached");
+                    return;
+                }
             }
-            Ok(_) => {}
         }
     }
 }
@@ -418,7 +568,7 @@ mod tests {
     #[test]
     fn decides_like_upstream() {
         let on = Configured::Enabled(true);
-        let settings = |interval: f64, ttl: f64| Settings { prompt: DEFAULT_PROMPT.into(), interval, duration: DEFAULT_DURATION_MS, ttl };
+        let settings = |interval: f64, ttl: f64| Settings { prompt: DEFAULT_PROMPT.into(), interval, duration: DEFAULT_DURATION_MS, ttl, min_hit_ratio: DEFAULT_MIN_HIT_RATIO, max_spend_usd: DEFAULT_MAX_SPEND_USD };
         assert_eq!(decide(None, None, "m"), Decision::Off);
         assert_eq!(decide(None, Some(&Configured::Enabled(false)), "m"), Decision::Off);
         assert_eq!(decide(None, Some(&on), "m"), Decision::Warm(settings(240_000.0, 300_000.0)));
@@ -435,9 +585,18 @@ mod tests {
             prompt: Some("Reply pong".into()),
             interval: Some(WarmingInterval::Duration(ConfigDuration::minutes(2.0))),
             duration: None,
+            min_hit_ratio: None,
+            max_spend_usd: None,
         });
         let decided = decide(Some(&cache(json!({"warming": {"duration": "1 hour"}}))), Some(&global), "m");
-        assert_eq!(decided, Decision::Warm(Settings { prompt: "Reply pong".into(), interval: 120_000.0, duration: 3_600_000.0, ttl: 300_000.0 }));
+        assert_eq!(decided, Decision::Warm(Settings { prompt: "Reply pong".into(), interval: 120_000.0, duration: 3_600_000.0, ttl: 300_000.0, min_hit_ratio: DEFAULT_MIN_HIT_RATIO, max_spend_usd: DEFAULT_MAX_SPEND_USD }));
+        // HO-12: the thresholds come from the warming settings; a model layer overlays the top level.
+        let guarded = Configured::Settings(WarmingInfo { prompt: None, interval: None, duration: None, min_hit_ratio: Some(0.6), max_spend_usd: Some(1.5) });
+        let decided = decide(None, Some(&guarded), "m");
+        assert!(matches!(decided, Decision::Warm(Settings { min_hit_ratio, max_spend_usd, .. }) if min_hit_ratio == 0.6 && max_spend_usd == 1.5), "{decided:?}");
+        let overlaid = Configured::Settings(WarmingInfo { prompt: None, interval: None, duration: None, min_hit_ratio: Some(0.9), max_spend_usd: None });
+        let decided = decide(Some(&cache(json!({"warming": {"max_spend_usd": 3.0}}))), Some(&overlaid), "m");
+        assert!(matches!(decided, Decision::Warm(Settings { min_hit_ratio, max_spend_usd, .. }) if min_hit_ratio == 0.9 && max_spend_usd == 3.0), "{decided:?}");
         // An explicit interval longer than five minutes implies a cache lasting that long.
         let decided = decide(Some(&cache(json!({"warming": {"interval": "10 minutes"}}))), Some(&on), "m");
         assert_eq!(decided, Decision::Warm(settings(600_000.0, 600_000.0)));
@@ -459,4 +618,13 @@ mod tests {
         assert_eq!(last_text(&[Message::assistant(vec![ContentPart::text("a")])]), None);
         assert_eq!(last_text(&[]), None);
     }
+
+#[test]
+fn a_cache_that_expires_before_the_next_ping_is_not_warmed() {
+    let on = Configured::Enabled(true);
+    let decided = decide(Some(&cache(json!({"ttl": "5m", "warming": {"interval": "6 minutes"}}))), Some(&on), "m");
+    assert_eq!(decided, Decision::CacheExpiresBetweenPings { interval: 360_000.0, ttl: 300_000.0 });
+    // "auto" stays at 90% of the ttl, below it.
+    assert!(matches!(decide(Some(&cache(json!({"ttl": "5m"}))), Some(&on), "m"), Decision::Warm(_)));
+}
 }

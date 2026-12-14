@@ -1,0 +1,4 @@
+{"responses": [
+  {"type": "http_error", "status": 500, "message": "synthetic provider failure"},
+  {"type": "text", "text": "RECOVERED after a provider error."}
+]}

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{body::Body, response::Response, routing::post, Router};
-use rally_core::compaction::{build_prompt, CompactOutcome, Trigger};
+use rally_core::compaction::{build_checkpoint_prompt, CompactOutcome, Trigger};
 use rally_core::runner::{Engine, Loaded};
 use rally_core::{app::App, session::CreateInput};
 use rally_schema::event::SessionEvent;
@@ -20,7 +20,8 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-const SUMMARY: &str = "## Objective\n- manual summary";
+const SUMMARY: &str = "## Goal
+- manual summary";
 
 #[derive(Default)]
 struct Mock {
@@ -268,6 +269,17 @@ async fn scenarios() {
     write_config(&summary, port, json!({"compaction": {"buffer": BUFFER}}));
     write_config(&on, port, json!({"experimental": {"background_compaction": false}}));
     write_config(&off, port, json!({"compaction": {"background": false}, "experimental": {"background_compaction": true}}));
+    // A summary model with a much smaller window than the main one.
+    let small = root.join("small");
+    write_config(&small, port, json!({"providers": {"mock": {
+        "name": "Mock",
+        "package": "@opencode/ai/providers/openai-compatible",
+        "settings": {"baseURL": format!("http://127.0.0.1:{port}/v1"), "apiKey": "test"},
+        "models": {
+            "m1": {"name": "Mock One", "limit": {"context": WINDOW, "output": 32000}},
+            "small": {"name": "Mock Small", "limit": {"context": 32000, "output": 8000}}
+        }
+    }}}));
 
     let global = rally_util::Global::acquire().unwrap();
     let db = rally_storage::Database::open(&global.database("latest"), &global.data).unwrap();
@@ -283,7 +295,45 @@ async fn scenarios() {
     engine.install();
     let h = Harness { app, engine, mock };
     // The cases borrow these; each case's closure copies the references.
-    let (h, summary, on, off) = (&h, &summary, &on, &off);
+    let (h, summary, on, off, small) = (&h, &summary, &on, &off, &small);
+
+    // ---- HO-18: at idle with nothing queued, no background summary is produced
+    case(move || async move {
+        h.reset();
+        let history = precompute_history();
+        let context = h.context(&summary, history.near.clone()).await;
+        assert!(!h.engine.precompute(&context, true).await.unwrap(), "an idle session with no queued input must skip");
+        settle(&h.engine, &context.sel.session.id).await;
+        assert!(h.requests().is_empty(), "no summary request was sent: {:?}", h.requests());
+        assert!(h.engine.precomputed_range(&context.sel.session.id).is_none());
+    })
+    .await;
+
+    // ---- HO-18: a summary model smaller than the main model shrinks the range and records why
+    case(move || async move {
+        h.reset();
+        let messages = vec![
+            text_user("First question"),
+            measured(&token_text(20_000), 80_000),
+            text_user("Second question"),
+            measured("Second answer", 156_000),
+        ];
+        let mut context = h.context(&small, messages).await;
+        context.sel.agents.items.insert(
+            "compaction".into(),
+            rally_core::agent::Agent {
+                model: Some(rally_schema::ModelRef { provider_id: "mock".into(), id: "small".into(), variant: None }),
+                ..rally_core::agent::Agent::default_for("compaction")
+            },
+        );
+        assert!(h.engine.precompute(&context, false).await.unwrap(), "the guarded precompute still starts");
+        settle(&h.engine, &context.sel.session.id).await;
+        let (_keep, reason) = h.engine.precomputed_range(&context.sel.session.id).expect("a held summary");
+        let reason = reason.expect("the shrink is recorded");
+        assert!(reason.contains("summary model window 32000"), "{reason}");
+        assert!(reason.contains("shrunk"), "{reason}");
+    })
+    .await;
 
     // ---- summary cache prefix uses measured input with old reasoning (background = false, true)
     case(move || async move {
@@ -298,13 +348,22 @@ async fn scenarios() {
                 h.engine.precompute(&context, false).await.unwrap();
             }
             assert_eq!(h.manual(&context).await, CompactOutcome::Completed, "background={background}");
+            if background {
+                // The background run is accounted with its own purpose, so a summary that is
+                // prepared and then discarded is still visible rather than silently omitted.
+                let records = rally_core::publisher::request_accounting_records(&h.app.db, None, None).unwrap();
+                assert!(
+                    records.iter().any(|r| r.purpose == rally_core::publisher::RequestPurpose::Precompute),
+                    "no precompute accounting record: {records:#?}"
+                );
+            }
             let requests = h.requests();
             assert_eq!(requests.len(), 1, "background={background}");
             let request = &requests[0];
             assert!(!request["tools"].as_array().unwrap().is_empty(), "the unchanged request keeps its tools");
             // The normal request's system message, its conversation, then the summary prompt.
             assert_eq!(request["messages"].as_array().unwrap().len(), 1 + normal.messages.len() + 1, "background={background}");
-            assert_eq!(last_text(request), build_prompt(false, false));
+            assert_eq!(last_text(request), build_checkpoint_prompt(false, false));
             assert_eq!(request["max_completion_tokens"], json!(BUFFER), "background={background}");
         }
     })
@@ -358,7 +417,7 @@ async fn scenarios() {
         assert_eq!(requests.len(), 2);
         assert!(!requests[1]["tools"].as_array().unwrap().is_empty());
         assert_eq!(requests[1]["max_completion_tokens"], json!(BUFFER));
-        assert_eq!(last_text(&requests[1]), build_prompt(false, false));
+        assert_eq!(last_text(&requests[1]), build_checkpoint_prompt(false, false));
     })
     .await;
 
@@ -401,7 +460,7 @@ async fn scenarios() {
             }
             if event.kind == "session.compaction.ended" {
                 assert_eq!(event.metadata.as_ref().and_then(|m| m.get("keepID")), Some(&json!(history.anchor.id())));
-                assert_eq!(event.data["text"], SUMMARY);
+                assert!(event.data["text"].as_str().unwrap().starts_with(SUMMARY), "{}", event.data["text"]);
                 assert_eq!(event.data["tokens"]["input"], json!(12));
                 assert_eq!(event.data["tokens"]["cache"]["read"], json!(3));
             }

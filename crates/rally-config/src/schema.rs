@@ -273,6 +273,9 @@ pub struct Agent {
     pub disabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permissions: Option<Ruleset>,
+    /// Which tools this agent is advertised (HO-09). Absent keeps the full set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<AgentTools>,
 }
 
 /// Field names of `ConfigAgent.Info` (used by Markdown v1 detection).
@@ -288,6 +291,7 @@ pub const AGENT_FIELDS: &[&str] = &[
     "steps",
     "disabled",
     "permissions",
+    "tools",
 ];
 
 impl Decode for Agent {
@@ -307,7 +311,38 @@ impl Decode for Agent {
             steps: opt_with(o, "steps", positive_int)?,
             disabled: opt(o, "disabled")?,
             permissions: opt(o, "permissions")?,
+            tools: opt(o, "tools")?,
         })
+    }
+}
+
+/// `agent.tools`: the advertised tool set of one agent (HO-09). Opt-in: an
+/// absent block keeps the full set.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct AgentTools {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<ToolPreset>,
+    /// Tools added on top of the preset (wildcards allowed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include: Option<Vec<String>>,
+    /// Tools removed from the preset (wildcards allowed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<Vec<String>>,
+}
+
+impl Decode for AgentTools {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(AgentTools { preset: opt(o, "preset")?, include: opt(o, "include")?, exclude: opt(o, "exclude")? })
+    }
+}
+
+literal_enum! {
+    /// A named advertised-tool set: `full` is today's behaviour, `core` keeps the
+    /// small coding set and takes the rest through `include`.
+    ToolPreset {
+        Full = "full",
+        Core = "core",
     }
 }
 
@@ -458,12 +493,272 @@ impl Decode for Media {
     }
 }
 
+/// `telemetry`: what the harness records about its own requests. HO-37 reads
+/// `request_accounting`; it never changes what is sent to a provider.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Telemetry {
+    /// Write one `RequestAccounting` record per model request and a debug log line. Default on;
+    /// `false` is the documented rollback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_accounting: Option<bool>,
+}
+
+impl Decode for Telemetry {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Telemetry { request_accounting: opt(o, "request_accounting")? })
+    }
+}
+
+/// `context`: how the harness sizes the context it sends (HO-01).
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Context {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimator: Option<ContextEstimator>,
+}
+
+impl Decode for Context {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Context { estimator: opt(o, "estimator")? })
+    }
+}
+
+/// `context.estimator`: which token-estimation formula sizes prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextEstimator {
+    /// The historical UTF-16-length/4 formula.
+    Legacy,
+    /// Script-aware, media-sized and calibrated (HO-01).
+    Calibrated,
+}
+
+impl Decode for ContextEstimator {
+    fn decode(value: &Value) -> Option<Self> {
+        match value.as_str()? {
+            "legacy" => Some(ContextEstimator::Legacy),
+            "calibrated" => Some(ContextEstimator::Calibrated),
+            _ => None,
+        }
+    }
+}
+
+/// `tools`: tool-advertisement switches (HO-08, HO-09).
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Tools {
+    /// Opt-in deferred disclosure of MCP/plugin tools behind the `tool_search` bridge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_search: Option<bool>,
+    /// Token budget of the manifest attached to `tool_search` (default 1 200).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_search_manifest_tokens: Option<u64>,
+}
+
+impl Decode for Tools {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Tools { tool_search: opt(o, "tool_search")?, tool_search_manifest_tokens: opt_with(o, "tool_search_manifest_tokens", positive_int)? })
+    }
+}
+
+/// A finite, non-negative USD amount.
+fn usd(value: &Value) -> Option<f64> {
+    let n = value.as_f64()?;
+    (n.is_finite() && n >= 0.0).then_some(n)
+}
+
+/// A finite share in 0..=1.
+fn share(value: &Value) -> Option<f64> {
+    let n = value.as_f64()?;
+    (n.is_finite() && (0.0..=1.0).contains(&n)).then_some(n)
+}
+
+/// `team`: collaboration generation settings. HO-29 reads `budget`; HO-30 reads
+/// `require_review` and `review_independence`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Team {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<TeamBudget>,
+    /// Require an approved independent review (or a recorded Lead waiver) before a
+    /// task may complete. Default true; `false` is HO-30's documented rollback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_review: Option<bool>,
+    /// What a review does when the reviewer and the task author run on the same
+    /// provider/model. Default `warn`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_independence: Option<ReviewIndependence>,
+}
+
+literal_enum!(
+    /// `team.review_independence`: `off` records the models only, `warn` (the
+    /// default) records a warning, `enforce` refuses a same-model review.
+    ReviewIndependence { Off = "off", Warn = "warn", Enforce = "enforce" }
+);
+
+impl Default for ReviewIndependence {
+    fn default() -> Self {
+        Self::Warn
+    }
+}
+
+impl Decode for Team {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Team {
+            budget: opt(o, "budget")?,
+            require_review: opt(o, "require_review")?,
+            review_independence: opt(o, "review_independence")?,
+        })
+    }
+}
+
+/// `team.budget`: the effort one generation may spend (HO-29). Every limit is optional; an
+/// absent one keeps the conservative default, and `enabled: false` is the rollback.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct TeamBudget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cost: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_wall_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_active_members: Option<u64>,
+}
+
+impl Decode for TeamBudget {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(TeamBudget {
+            enabled: opt(o, "enabled")?,
+            max_tokens: opt_with(o, "max_tokens", positive_int)?,
+            // `finite` yields a JSON number; the field is USD as f64.
+            max_cost: opt_with(o, "max_cost", |v| finite(v).and_then(|n| n.as_f64()))?,
+            max_wall_seconds: opt_with(o, "max_wall_seconds", positive_int)?,
+            max_active_members: opt_with(o, "max_active_members", positive_int)?,
+        })
+    }
+}
+
+impl TeamBudget {
+    /// Fold another document's budget in: later documents win per field, and a field a later
+    /// document does not set keeps its earlier value.
+    pub fn merge(&mut self, other: &TeamBudget) {
+        if other.enabled.is_some() {
+            self.enabled = other.enabled;
+        }
+        if other.max_tokens.is_some() {
+            self.max_tokens = other.max_tokens;
+        }
+        if other.max_cost.is_some() {
+            self.max_cost = other.max_cost;
+        }
+        if other.max_wall_seconds.is_some() {
+            self.max_wall_seconds = other.max_wall_seconds;
+        }
+        if other.max_active_members.is_some() {
+            self.max_active_members = other.max_active_members;
+        }
+    }
+}
+
+/// `memory`: rally-owned persistent memory (HO-21). Off by default; every limit is a
+/// hard cap, and the store is inert while `enabled` is false.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Memory {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Token budget of the always-in-context facts block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub facts_budget_tokens: Option<u64>,
+    /// Hard cap on one entry's title + content.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_entry_chars: Option<u64>,
+    /// Hard cap on one scope (global or one project), all entries together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_scope_chars: Option<u64>,
+}
+
+impl Decode for Memory {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(Memory {
+            enabled: opt(o, "enabled")?,
+            facts_budget_tokens: opt_with(o, "facts_budget_tokens", non_negative_int)?,
+            max_entry_chars: opt_with(o, "max_entry_chars", non_negative_int)?,
+            max_scope_chars: opt_with(o, "max_scope_chars", non_negative_int)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct ToolOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_lines: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+    /// HO-05: the byte budget of grep/glob text (default 51 200; 0 restores the
+    /// legacy unbounded behaviour of the two tools).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grep_max_bytes: Option<u64>,
+    /// HO-07: one-release rollback to exempting any result that carries a
+    /// `truncated` metadata key (default false: only a declared bound is exempt).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy_truncated: Option<bool>,
+}
+
+/// `knowledge`: the Work-vault knowledge schema and project mapping (HO-41). This key
+/// adds nothing to the vault itself; it only names, per project, the one vault
+/// subdirectory rally may read, plus a human-approved label for the vault root it
+/// lives in. Everything except `vault` is optional and defaults to the schema's own
+/// defaults; with no `knowledge.vault` a project has no knowledge scope at all, which
+/// is the D1 opt-in default. rally never writes this key's targets.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Knowledge {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Absolute path to the configured project subdirectory inside the named vault
+    /// root. `~` is expanded; the rest must be absolute and already inside a
+    /// `vault_roots` entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
+    /// Human-approved labels for vault roots rally may touch, each `name = "~/path"`.
+    /// A scope outside every root is refused (D14).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_roots: Option<Vec<String>>,
+    /// Hard cap on the token budget any retrieval is allowed to request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u64>,
+    /// Age after which a derived note counts as stale.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_after_days: Option<u64>,
+}
+
+impl Decode for Knowledge {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        let roots = match o.get("vault_roots") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(item.as_str()?.to_string());
+                }
+                Some(out)
+            }
+            Some(_) => return None,
+        };
+        Some(Knowledge {
+            enabled: opt(o, "enabled")?,
+            vault: opt(o, "vault")?,
+            vault_roots: roots,
+            budget_tokens: opt_with(o, "budget_tokens", positive_int)?,
+            stale_after_days: opt_with(o, "stale_after_days", positive_int)?,
+        })
+    }
 }
 
 impl Decode for ToolOutput {
@@ -472,7 +767,534 @@ impl Decode for ToolOutput {
         Some(ToolOutput {
             max_lines: opt_with(o, "max_lines", positive_int)?,
             max_bytes: opt_with(o, "max_bytes", positive_int)?,
+            grep_max_bytes: opt_with(o, "grep_max_bytes", non_negative_int)?,
+            legacy_truncated: opt(o, "legacy_truncated")?,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instruction-source budgets (HO-04)
+// ---------------------------------------------------------------------------------------------
+
+/// Source keys of `instructions.budget.<source>`: one budget per instruction source.
+pub const INSTRUCTION_SOURCE_AGENTS_MD: &str = "agents_md";
+/// The repository map context source (HO-19/HO-20).
+pub const INSTRUCTION_SOURCE_REPO_MAP: &str = "repo_map";
+pub const INSTRUCTION_SOURCE_SKILL_LISTING: &str = "skill_listing";
+pub const INSTRUCTION_SOURCE_SKILL_DESCRIPTION: &str = "skill_description";
+pub const INSTRUCTION_SOURCE_SKILL_BODY: &str = "skill_body";
+pub const INSTRUCTION_SOURCE_MCP_INSTRUCTIONS: &str = "mcp_instructions";
+pub const INSTRUCTION_SOURCE_CODEMODE_CATALOG: &str = "codemode_catalog";
+
+literal_enum! {
+    /// How a budget's `limit` is counted. `tokens` uses the harness's existing estimate
+    /// (`(UTF-16 units + 2) / 4`), not a provider tokenizer.
+    InstructionBudgetUnit {
+        Chars = "chars",
+        Tokens = "tokens",
+    }
+}
+
+literal_enum! {
+    /// What happens when a source exceeds its budget: `head_tail` keeps a head and a tail around
+    /// an explicit marker (default), `head` keeps the head only, `error` refuses the content.
+    InstructionBudgetStrategy {
+        HeadTail = "head_tail",
+        Head = "head",
+        Error = "error",
+    }
+}
+
+/// `instructions.budget.<source>`: a hard cap plus how to count it and what to do at the cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InstructionBudget {
+    /// Hard cap in `unit`s. Required and positive.
+    pub limit: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<InstructionBudgetUnit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<InstructionBudgetStrategy>,
+}
+
+impl Decode for InstructionBudget {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(InstructionBudget { limit: req_with(o, "limit", positive_int)?, unit: opt(o, "unit")?, strategy: opt(o, "strategy")? })
+    }
+}
+
+/// One applied budget: the text the model may see, plus what was cut (if anything).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Budgeted {
+    pub text: String,
+    pub truncation: Option<Truncation>,
+}
+
+/// A record of one cut, for a visible warning. `refused` means the `error` strategy fired and
+/// `text` is an error marker rather than the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Truncation {
+    pub source: String,
+    pub label: String,
+    pub unit: InstructionBudgetUnit,
+    pub original: u64,
+    pub kept: u64,
+    pub omitted: u64,
+    pub refused: bool,
+}
+
+fn unit_count(text: &str, unit: InstructionBudgetUnit) -> u64 {
+    match unit {
+        InstructionBudgetUnit::Chars => text.chars().count() as u64,
+        // The harness's existing estimate, mirrored from `compaction.rs:250-257`.
+        InstructionBudgetUnit::Tokens => (text.encode_utf16().count() as u64 + 2) / 4,
+    }
+}
+
+/// Count `text` in a budget's unit. Public so a caller that has to allocate one total budget
+/// across sources (the skill listing) measures exactly as the budget does.
+pub fn instruction_units(text: &str, unit: InstructionBudgetUnit) -> u64 {
+    unit_count(text, unit)
+}
+
+fn fits(count: u64, limit: u64, unit: InstructionBudgetUnit) -> bool {
+    match unit {
+        InstructionBudgetUnit::Chars => count <= limit,
+        InstructionBudgetUnit::Tokens => (count + 2) / 4 <= limit,
+    }
+}
+
+/// The longest prefix within `limit` units, on a char boundary.
+fn take_prefix(text: &str, limit: u64, unit: InstructionBudgetUnit) -> &str {
+    let mut utf16 = 0u64;
+    let mut chars = 0u64;
+    for (i, ch) in text.char_indices() {
+        let next = chars + 1;
+        let next16 = utf16 + ch.len_utf16() as u64;
+        if !fits(match unit { InstructionBudgetUnit::Chars => next, InstructionBudgetUnit::Tokens => next16 }, limit, unit) {
+            return &text[..i];
+        }
+        chars = next;
+        utf16 = next16;
+    }
+    text
+}
+
+/// The longest suffix within `limit` units, on a char boundary.
+fn take_suffix(text: &str, limit: u64, unit: InstructionBudgetUnit) -> &str {
+    let mut utf16 = 0u64;
+    let mut chars = 0u64;
+    for (i, ch) in text.char_indices().rev() {
+        let next = chars + 1;
+        let next16 = utf16 + ch.len_utf16() as u64;
+        if !fits(match unit { InstructionBudgetUnit::Chars => next, InstructionBudgetUnit::Tokens => next16 }, limit, unit) {
+            return &text[i + ch.len_utf8()..];
+        }
+        chars = next;
+        utf16 = next16;
+    }
+    text
+}
+
+fn marker(
+    source: &str,
+    label: &str,
+    kept: u64,
+    original: u64,
+    unit: InstructionBudgetUnit,
+    hint: &str,
+    head_only: bool,
+) -> String {
+    let omitted = original.saturating_sub(kept);
+    let where_ = if head_only { "the first" } else { "a head and a tail of" };
+    format!(
+        "… [instructions.budget.{source}: {label}] kept {where_} {kept} of {original} {unit}; {omitted} {unit} omitted. {hint} …"
+    )
+}
+
+impl InstructionBudget {
+    pub fn unit(&self) -> InstructionBudgetUnit {
+        self.unit.unwrap_or(InstructionBudgetUnit::Chars)
+    }
+
+    pub fn strategy(&self) -> InstructionBudgetStrategy {
+        self.strategy.unwrap_or(InstructionBudgetStrategy::HeadTail)
+    }
+
+    /// Apply the budget to one source text. Deterministic: the same input yields the same output,
+    /// and the result never exceeds `limit` units. `label` names the file, server or skill and
+    /// `hint` says how to read the rest.
+    pub fn apply(&self, source: &str, label: &str, text: &str, hint: &str) -> Budgeted {
+        let unit = self.unit();
+        let original = unit_count(text, unit);
+        if original <= self.limit {
+            return Budgeted { text: text.to_string(), truncation: None };
+        }
+        let truncation = |kept: u64, refused: bool| Truncation {
+            source: source.to_string(),
+            label: label.to_string(),
+            unit,
+            original,
+            kept,
+            omitted: original.saturating_sub(kept),
+            refused,
+        };
+        if self.strategy() == InstructionBudgetStrategy::Error {
+            let text = format!(
+                "[instructions.budget.{source}: {label}] {original} {unit} exceeds the {} {unit} limit. {hint}",
+                self.limit
+            );
+            return Budgeted { text, truncation: Some(truncation(0, true)) };
+        }
+        let head_only = self.strategy() == InstructionBudgetStrategy::Head;
+        // Reserve the longest possible marker plus its surrounding newlines. Both numbers can be
+        // wide, so measure the kept-max and omitted-max forms and take the larger.
+        let skeleton = |kept: u64| format!("\n{}\n", marker(source, label, kept, original, unit, hint, head_only));
+        // Four units of slack: the two numbers can both be wider in the middle than at either
+        // extreme (e.g. 67 of 5000), so measuring only the extremes would underestimate.
+        let reserved = unit_count(&skeleton(0), unit).max(unit_count(&skeleton(original), unit)) + 4;
+        if reserved >= self.limit {
+            let short = format!("[instructions.budget.{source}: {original} {unit} omitted]");
+            let short = take_prefix(&short, self.limit, unit).to_string();
+            return Budgeted { text: short, truncation: Some(truncation(0, false)) };
+        }
+        let content = self.limit - reserved;
+        let (head_len, tail_len) = if head_only { (content, 0) } else { (content * 2 / 3, content - content * 2 / 3) };
+        let head = take_prefix(text, head_len, unit);
+        let tail = if tail_len == 0 { "" } else { take_suffix(&text[head.len()..], tail_len, unit) };
+        let kept = unit_count(head, unit) + unit_count(tail, unit);
+        let mut out = format!("{head}\n{}\n{tail}", marker(source, label, kept, original, unit, hint, head_only));
+        // Rounding in the token estimate is not additive; shrink the tail if the assembled text
+        // is still over.
+        let mut guard = 0;
+        while unit_count(&out, unit) > self.limit && guard < 8 {
+            let over = unit_count(&out, unit) - self.limit;
+            let tail_now = take_suffix(tail, unit_count(tail, unit).saturating_sub(over.max(1)), unit);
+            if tail_now.len() == tail.len() {
+                break;
+            }
+            out = format!("{head}\n{}\n{tail_now}", marker(source, label, unit_count(head, unit) + unit_count(tail_now, unit), original, unit, hint, head_only));
+            guard += 1;
+        }
+        Budgeted { text: out, truncation: Some(truncation(kept, false)) }
+    }
+}
+
+/// `instructions.budget`: one optional budget per instruction source.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct InstructionBudgetConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents_md: Option<InstructionBudget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_listing: Option<InstructionBudget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_description: Option<InstructionBudget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_body: Option<InstructionBudget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_instructions: Option<InstructionBudget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codemode_catalog: Option<InstructionBudget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_map: Option<InstructionBudget>,
+}
+
+impl Decode for InstructionBudgetConfig {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(InstructionBudgetConfig {
+            agents_md: opt(o, INSTRUCTION_SOURCE_AGENTS_MD)?,
+            skill_listing: opt(o, INSTRUCTION_SOURCE_SKILL_LISTING)?,
+            skill_description: opt(o, INSTRUCTION_SOURCE_SKILL_DESCRIPTION)?,
+            skill_body: opt(o, INSTRUCTION_SOURCE_SKILL_BODY)?,
+            mcp_instructions: opt(o, INSTRUCTION_SOURCE_MCP_INSTRUCTIONS)?,
+            codemode_catalog: opt(o, INSTRUCTION_SOURCE_CODEMODE_CATALOG)?,
+            repo_map: opt(o, INSTRUCTION_SOURCE_REPO_MAP)?,
+        })
+    }
+}
+
+impl InstructionBudgetConfig {
+    /// The budget declared for one source key, if any.
+    pub fn get(&self, source: &str) -> Option<&InstructionBudget> {
+        match source {
+            INSTRUCTION_SOURCE_AGENTS_MD => self.agents_md.as_ref(),
+            INSTRUCTION_SOURCE_SKILL_LISTING => self.skill_listing.as_ref(),
+            INSTRUCTION_SOURCE_SKILL_DESCRIPTION => self.skill_description.as_ref(),
+            INSTRUCTION_SOURCE_SKILL_BODY => self.skill_body.as_ref(),
+            INSTRUCTION_SOURCE_MCP_INSTRUCTIONS => self.mcp_instructions.as_ref(),
+            INSTRUCTION_SOURCE_CODEMODE_CATALOG => self.codemode_catalog.as_ref(),
+            INSTRUCTION_SOURCE_REPO_MAP => self.repo_map.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.agents_md.is_none()
+            && self.skill_listing.is_none()
+            && self.skill_description.is_none()
+            && self.skill_body.is_none()
+            && self.mcp_instructions.is_none()
+            && self.codemode_catalog.is_none()
+            && self.repo_map.is_none()
+    }
+
+    /// Field-wise merge: `other`'s declared sources replace this config's, undeclared ones stay.
+    pub fn merge(&mut self, other: &Self) {
+        if other.agents_md.is_some() {
+            self.agents_md = other.agents_md.clone();
+        }
+        if other.skill_listing.is_some() {
+            self.skill_listing = other.skill_listing.clone();
+        }
+        if other.skill_description.is_some() {
+            self.skill_description = other.skill_description.clone();
+        }
+        if other.skill_body.is_some() {
+            self.skill_body = other.skill_body.clone();
+        }
+        if other.mcp_instructions.is_some() {
+            self.mcp_instructions = other.mcp_instructions.clone();
+        }
+        if other.codemode_catalog.is_some() {
+            self.codemode_catalog = other.codemode_catalog.clone();
+        }
+        if other.repo_map.is_some() {
+            self.repo_map = other.repo_map.clone();
+        }
+    }
+}
+
+/// `instructions`: either the legacy list of sources, or `{ entries, budget }` (HO-04). Serializes
+/// back to the list when no budget is declared, so existing configs round-trip unchanged.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct InstructionsConfig {
+    pub entries: Vec<String>,
+    pub budget: Option<InstructionBudgetConfig>,
+}
+
+impl Decode for InstructionsConfig {
+    fn decode(value: &Value) -> Option<Self> {
+        if value.is_array() {
+            return Some(InstructionsConfig { entries: Vec::<String>::decode(value)?, budget: None });
+        }
+        let o = record(value)?;
+        if o.get("entries").is_none() && o.get("budget").is_none() {
+            // An object must say what it configures; `{}` is the old malformed root.
+            return None;
+        }
+        Some(InstructionsConfig {
+            entries: match o.get("entries") {
+                Some(v) => Vec::<String>::decode(v)?,
+                None => Vec::new(),
+            },
+            budget: opt(o, "budget")?,
+        })
+    }
+}
+
+impl Serialize for InstructionsConfig {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match &self.budget {
+            None => self.entries.serialize(s),
+            Some(budget) => {
+                use serde::ser::SerializeStruct;
+                let mut st = s.serialize_struct("InstructionsConfig", 2)?;
+                st.serialize_field("entries", &self.entries)?;
+                st.serialize_field("budget", budget)?;
+                st.end()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Repository map (HO-19/HO-20)
+// ---------------------------------------------------------------------------------------------
+
+/// `repo_map`: the repository map as an optional context item. Off by default: it is an
+/// experiment until a paired evaluation decides it ships.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct RepoMap {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Token budget of the rendered map. Unset keeps [`RepoMap::DEFAULT_BUDGET_TOKENS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<u64>,
+}
+
+impl Decode for RepoMap {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(RepoMap { enabled: opt(o, "enabled")?, budget: opt_with(o, "budget", positive_int)? })
+    }
+}
+
+impl RepoMap {
+    pub const DEFAULT_BUDGET_TOKENS: u64 = 1_024;
+
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(false)
+    }
+
+    pub fn budget_tokens(&self) -> u64 {
+        self.budget.unwrap_or(Self::DEFAULT_BUDGET_TOKENS)
+    }
+
+    /// Field-wise merge: a later document that sets only `budget` keeps `enabled`.
+    pub fn merge(&mut self, other: &Self) {
+        if other.enabled.is_some() {
+            self.enabled = other.enabled;
+        }
+        if other.budget.is_some() {
+            self.budget = other.budget;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Skill lifecycle (HO-26)
+// ---------------------------------------------------------------------------------------------
+
+literal_enum! {
+    /// What to do with a project-local skill that has not been trusted: ask the user, allow it,
+    /// or refuse it. User-owned skills are unaffected.
+    SkillTrustPolicy {
+        Ask = "ask",
+        Allow = "allow",
+        Deny = "deny",
+    }
+}
+
+/// `skill_lifecycle.reattach`: budgets for rebuilding loaded skills after compaction.
+/// Defaults are HO-26's 5,000 per skill and 25,000 total, in tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct ReattachBudget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_skill: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<InstructionBudgetUnit>,
+}
+
+impl Decode for ReattachBudget {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(ReattachBudget {
+            per_skill: opt_with(o, "per_skill", positive_int)?,
+            total: opt_with(o, "total", positive_int)?,
+            unit: opt(o, "unit")?,
+        })
+    }
+}
+
+impl ReattachBudget {
+    pub const DEFAULT_PER_SKILL: u64 = 5_000;
+    pub const DEFAULT_TOTAL: u64 = 25_000;
+
+    pub fn per_skill(&self) -> u64 {
+        self.per_skill.unwrap_or(Self::DEFAULT_PER_SKILL)
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total.unwrap_or(Self::DEFAULT_TOTAL)
+    }
+
+    pub fn unit(&self) -> InstructionBudgetUnit {
+        self.unit.unwrap_or(InstructionBudgetUnit::Tokens)
+    }
+}
+
+/// `skill_lifecycle`: budgets, trust and report-only tracking for skills. Every field is
+/// optional; the default keeps today's behaviour (no re-attach budgets applied by the old
+/// call path, project skills follow `trust: ask`, no effectiveness ledger).
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct SkillLifecycle {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reattach: Option<ReattachBudget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust: Option<SkillTrustPolicy>,
+    /// Canonical project roots whose skills need no first-use confirmation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_dirs: Option<Vec<String>>,
+    /// Record skill loads into rally's own data directory (report-only; never deletes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effectiveness: Option<bool>,
+    /// Report a skill as stale after this many days without a recorded load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_after_days: Option<u64>,
+    /// Stage every agent-authored skill write for explicit human approval.
+    /// Default true: a write is never applied directly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_approval: Option<bool>,
+    /// Whether agent-authored skills are allowed at all. Default true; the
+    /// approval gate still applies when it is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_authored: Option<bool>,
+}
+
+impl Decode for SkillLifecycle {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(SkillLifecycle {
+            reattach: opt(o, "reattach")?,
+            trust: opt(o, "trust")?,
+            trusted_dirs: opt(o, "trusted_dirs")?,
+            effectiveness: opt(o, "effectiveness")?,
+            stale_after_days: opt_with(o, "stale_after_days", positive_int)?,
+            write_approval: opt(o, "write_approval")?,
+            agent_authored: opt(o, "agent_authored")?,
+        })
+    }
+}
+
+impl SkillLifecycle {
+    pub fn trust(&self) -> SkillTrustPolicy {
+        self.trust.unwrap_or(SkillTrustPolicy::Ask)
+    }
+
+    pub fn effectiveness(&self) -> bool {
+        self.effectiveness.unwrap_or(false)
+    }
+
+    pub fn trusted_dirs(&self) -> &[String] {
+        self.trusted_dirs.as_deref().unwrap_or(&[])
+    }
+
+    /// Agent-authored skill writes are staged unless this is explicitly off.
+    pub fn write_approval(&self) -> bool {
+        self.write_approval.unwrap_or(true)
+    }
+
+    pub fn agent_authored(&self) -> bool {
+        self.agent_authored.unwrap_or(true)
+    }
+
+    /// Field-wise merge: a later document that sets only `trust` keeps the earlier budgets.
+    pub fn merge(&mut self, other: &Self) {
+        if other.reattach.is_some() {
+            self.reattach = other.reattach.clone();
+        }
+        if other.trust.is_some() {
+            self.trust = other.trust;
+        }
+        if other.trusted_dirs.is_some() {
+            self.trusted_dirs = other.trusted_dirs.clone();
+        }
+        if other.effectiveness.is_some() {
+            self.effectiveness = other.effectiveness;
+        }
+        if other.stale_after_days.is_some() {
+            self.stale_after_days = other.stale_after_days;
+        }
+        if other.write_approval.is_some() {
+            self.write_approval = other.write_approval;
+        }
+        if other.agent_authored.is_some() {
+            self.agent_authored = other.agent_authored;
+        }
     }
 }
 
@@ -719,12 +1541,24 @@ pub struct WarmingInfo {
     pub interval: Option<WarmingInterval>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<Duration>,
+    /// HO-12: minimum cache-read share of a ping's prompt (default 0.8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_hit_ratio: Option<f64>,
+    /// HO-12: USD cap on one warming window (default 0.25; 0 disables it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_spend_usd: Option<f64>,
 }
 
 impl Decode for WarmingInfo {
     fn decode(value: &Value) -> Option<Self> {
         let o = record(value)?;
-        Some(WarmingInfo { prompt: opt(o, "prompt")?, interval: opt(o, "interval")?, duration: opt(o, "duration")? })
+        Some(WarmingInfo {
+            prompt: opt(o, "prompt")?,
+            interval: opt(o, "interval")?,
+            duration: opt(o, "duration")?,
+            min_hit_ratio: opt_with(o, "min_hit_ratio", share)?,
+            max_spend_usd: opt_with(o, "max_spend_usd", usd)?,
+        })
     }
 }
 
@@ -2039,15 +2873,31 @@ pub struct Info {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_output: Option<ToolOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<Telemetry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team: Option<Team>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Memory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub knowledge: Option<Knowledge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp: Option<Mcp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<Compaction>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<Context>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Tools>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_lifecycle: Option<SkillLifecycle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_map: Option<RepoMap>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commands: Option<IndexMap<String, Command>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<Vec<String>>,
+    pub instructions: Option<InstructionsConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub references: Option<IndexMap<String, Reference>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2087,9 +2937,17 @@ impl Decode for Info {
             lsp: opt(o, "lsp")?,
             media: opt(o, "media")?,
             tool_output: opt(o, "tool_output")?,
+            telemetry: opt(o, "telemetry")?,
+            team: opt(o, "team")?,
+            memory: opt(o, "memory")?,
+            knowledge: opt(o, "knowledge")?,
             mcp: opt(o, "mcp")?,
             compaction: opt(o, "compaction")?,
+            context: opt(o, "context")?,
+            tools: opt(o, "tools")?,
             skills: opt(o, "skills")?,
+            skill_lifecycle: opt(o, "skill_lifecycle")?,
+            repo_map: opt(o, "repo_map")?,
             commands: opt(o, "commands")?,
             instructions: opt(o, "instructions")?,
             references: opt(o, "references")?,
@@ -2283,3 +3141,118 @@ impl<'de> Deserialize<'de> for Entry {
 
 /// `Config.Event.Updated` type string.
 pub const EVENT_UPDATED: &str = "config.updated";
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn instructions_accepts_the_legacy_list_and_the_budget_object() {
+        let list = json!(["AGENTS.md", "docs/style.md"]);
+        let decoded = InstructionsConfig::decode(&list).unwrap();
+        assert_eq!(decoded.entries, vec!["AGENTS.md", "docs/style.md"]);
+        assert!(decoded.budget.is_none());
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), list, "the list form round-trips unchanged");
+
+        let object = json!({
+            "entries": ["AGENTS.md"],
+            "budget": { "agents_md": { "limit": 4096, "unit": "chars", "strategy": "head_tail" } }
+        });
+        let decoded = InstructionsConfig::decode(&object).unwrap();
+        assert_eq!(decoded.entries, vec!["AGENTS.md"]);
+        let budget = decoded.budget.as_ref().unwrap().agents_md.as_ref().unwrap();
+        assert_eq!((budget.limit, budget.unit(), budget.strategy()), (4096, InstructionBudgetUnit::Chars, InstructionBudgetStrategy::HeadTail));
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), object);
+    }
+
+    #[test]
+    fn a_declared_budget_is_required_to_be_positive_and_typed() {
+        let budget = |v: Value| InstructionBudget::decode(&v);
+        assert!(budget(json!({ "limit": 100 })).is_some());
+        assert!(budget(json!({ "limit": 0 })).is_none(), "zero would erase the source");
+        assert!(budget(json!({})).is_none(), "limit is required");
+        assert!(budget(json!({ "limit": 10, "unit": "pages" })).is_none());
+        assert!(budget(json!({ "limit": 10, "strategy": "drop_everything" })).is_none());
+    }
+
+    #[test]
+    fn no_budget_means_no_cap() {
+        let budgets = InstructionBudgetConfig::default();
+        assert!(budgets.is_empty());
+        assert!(budgets.get(INSTRUCTION_SOURCE_AGENTS_MD).is_none());
+    }
+
+    #[test]
+    fn head_tail_is_bounded_marked_and_deterministic() {
+        let budget = InstructionBudget {
+            limit: 200,
+            unit: Some(InstructionBudgetUnit::Chars),
+            strategy: Some(InstructionBudgetStrategy::HeadTail),
+        };
+        let text = "abcdefghij".repeat(100);
+        let out = budget.apply(INSTRUCTION_SOURCE_AGENTS_MD, "/p/AGENTS.md", &text, "Read the full file.");
+        assert!(out.text.chars().count() <= 200, "{} chars", out.text.chars().count());
+        assert!(out.text.contains("instructions.budget.agents_md"));
+        assert!(out.text.contains("/p/AGENTS.md"));
+        assert!(out.text.contains("chars omitted"));
+        assert!(out.text.starts_with("abcd"), "keeps the head");
+        assert!(out.text.ends_with("efghij"), "keeps a tail");
+        let t = out.truncation.unwrap();
+        assert_eq!((t.original, t.omitted, t.refused), (1000, 1000 - t.kept, false));
+        let again = budget.apply(INSTRUCTION_SOURCE_AGENTS_MD, "/p/AGENTS.md", &text, "Read the full file.");
+        assert_eq!(out.text, again.text);
+    }
+
+    #[test]
+    fn the_error_strategy_refuses_instead_of_cutting() {
+        let budget = InstructionBudget {
+            limit: 10,
+            unit: Some(InstructionBudgetUnit::Chars),
+            strategy: Some(InstructionBudgetStrategy::Error),
+        };
+        let out = budget.apply(INSTRUCTION_SOURCE_SKILL_DESCRIPTION, "deploy", "0123456789abcdef", "Load the skill.");
+        let t = out.truncation.unwrap();
+        assert!(t.refused);
+        assert!(out.text.contains("exceeds the 10 chars limit"));
+        assert!(!out.text.contains("0123456789abcdef"));
+    }
+
+    #[test]
+    fn a_token_budget_uses_the_harness_estimate() {
+        let budget = InstructionBudget { limit: 10, unit: Some(InstructionBudgetUnit::Tokens), strategy: None };
+        let out = budget.apply(INSTRUCTION_SOURCE_MCP_INSTRUCTIONS, "alpha", &"word ".repeat(500), "See the server.");
+        assert!(instruction_units(&out.text, InstructionBudgetUnit::Tokens) <= 10);
+    }
+
+    #[test]
+    fn skill_lifecycle_defaults_keep_todays_behaviour() {
+        let lifecycle = SkillLifecycle::default();
+        assert_eq!(lifecycle.trust(), SkillTrustPolicy::Ask);
+        assert!(!lifecycle.effectiveness(), "no ledger unless the user opts in");
+        assert!(lifecycle.trusted_dirs().is_empty());
+        assert!(lifecycle.reattach.is_none());
+        assert!(lifecycle.stale_after_days.is_none());
+    }
+
+    #[test]
+    fn skill_lifecycle_decodes_and_reattach_uses_the_documented_defaults() {
+        let lifecycle = SkillLifecycle::decode(&json!({
+            "reattach": { "per_skill": 1000 },
+            "trust": "deny",
+            "trusted_dirs": ["/work/project"],
+            "effectiveness": true,
+            "stale_after_days": 30
+        }))
+        .unwrap();
+        assert_eq!(lifecycle.trust(), SkillTrustPolicy::Deny);
+        assert!(lifecycle.effectiveness());
+        assert_eq!(lifecycle.trusted_dirs(), ["/work/project"]);
+        assert_eq!(lifecycle.stale_after_days, Some(30));
+        let reattach = lifecycle.reattach.unwrap();
+        assert_eq!(reattach.per_skill(), 1000);
+        assert_eq!(reattach.total(), ReattachBudget::DEFAULT_TOTAL);
+        assert_eq!(reattach.unit(), InstructionBudgetUnit::Tokens);
+        assert!(SkillLifecycle::decode(&json!({ "trust": "maybe" })).is_none());
+    }
+}

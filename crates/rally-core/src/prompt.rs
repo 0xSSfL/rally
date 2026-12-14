@@ -158,6 +158,8 @@ fn unsupported_media(mime: &str, name: Option<&str>, capabilities_input: &[Strin
 struct MediaItem<'a> {
     mime: String,
     name: Option<&'a str>,
+    /// Encoded payload bytes; 0 for a remote or provider-side reference.
+    bytes: usize,
 }
 
 /// `replaceMedia`: replaces media parts, and the file items of tool results, with the returned text.
@@ -166,7 +168,7 @@ fn replace_media(messages: &mut [Message], mut replace: impl FnMut(&MediaItem) -
         for part in msg.content.iter_mut() {
             match part {
                 ContentPart::Media(m) => {
-                    let item = MediaItem { mime: m.media.media_type(), name: m.filename.as_deref() };
+                    let item = MediaItem { mime: m.media.media_type(), name: m.filename.as_deref(), bytes: encoded_len(&m.media) };
                     if let Some(text) = replace(&item) {
                         *part = ContentPart::text(text);
                     }
@@ -174,8 +176,8 @@ fn replace_media(messages: &mut [Message], mut replace: impl FnMut(&MediaItem) -
                 ContentPart::ToolResult(r) => {
                     let ToolResultValue::Content(items) = &mut r.result else { continue };
                     for item in items.iter_mut() {
-                        let ToolContent::File { mime, name, .. } = item else { continue };
-                        let media = MediaItem { mime: mime.clone(), name: name.as_deref() };
+                        let ToolContent::File { uri, mime, name } = item else { continue };
+                        let media = MediaItem { mime: mime.clone(), name: name.as_deref(), bytes: uri.len() };
                         if let Some(text) = replace(&media) {
                             *item = ToolContent::Text { text };
                         }
@@ -202,28 +204,44 @@ fn encoded_len(m: &rally_ai::media::MediaAsset) -> usize {
 }
 
 pub const REMOVED_IMAGE: &str = "[This image was removed to reduce the request size and is no longer visible. Do not make claims about its contents from memory. If needed, retrieve it again with an available tool or ask the user to attach it again.]";
-const IMAGE_BYTES_TRIGGER: usize = 25 * 1024 * 1024;
-const IMAGE_BYTES_TARGET: usize = 15 * 1024 * 1024;
+/// Default trigger and target of the per-request inline-media budget (25 MiB / 15 MiB).
+pub const MEDIA_BYTES_TRIGGER: usize = 25 * 1024 * 1024;
+pub const MEDIA_BYTES_TARGET: usize = 15 * 1024 * 1024;
 
-fn is_image(mime: &str) -> bool {
-    mime.to_lowercase().starts_with("image/")
+/// What a media-budget pass removed from a request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaEviction {
+    pub removed: usize,
+    pub bytes_before: usize,
+    pub bytes_kept: usize,
 }
 
-/// `boundImages`: images are replayed in order, and whenever the kept payload passes 25 MiB the oldest are
-/// dropped down to 15 MiB. A new image then moves the cut only every 10 MiB instead of on every request, so the
-/// replaced prefix, and with it the provider's prompt cache, stays the same between cuts. Image files in tool
-/// results count and are dropped like attached images.
-pub fn bound_images(messages: &mut [Message]) {
+/// The marker that replaces one evicted media part.
+fn removed_media(mime: &str) -> String {
+    if mime.to_lowercase().starts_with("image/") {
+        return REMOVED_IMAGE.to_string();
+    }
+    format!("[This {mime} attachment was removed to reduce the request size and is no longer visible. Do not make claims about its contents from memory. If needed, retrieve it again with an available tool or ask the user to attach it again.]")
+}
+
+/// Inline media (any mime) is replayed in order, and whenever the kept payload passes `trigger` the oldest are
+/// dropped down to `target`. Keeping the cut monotonic between requests leaves the replaced prefix, and with it
+/// the provider's prompt cache, stable between cuts. Media files in tool results count and are dropped like
+/// attached media. Each removal leaves a marker, and the returned summary lets the caller emit an event.
+pub fn bound_media(messages: &mut [Message], trigger: usize, target: usize) -> MediaEviction {
     let mut sizes: Vec<usize> = Vec::new();
     for part in messages.iter().flat_map(|m| m.content.iter()) {
         match part {
-            ContentPart::Media(m) if is_image(&m.media.media_type()) => sizes.push(encoded_len(&m.media)),
+            ContentPart::Media(m) => {
+                let size = encoded_len(&m.media);
+                if size > 0 {
+                    sizes.push(size);
+                }
+            }
             ContentPart::ToolResult(r) => {
                 if let ToolResultValue::Content(items) = &r.result {
                     for item in items {
-                        if let ToolContent::File { uri, mime, .. } = item
-                            && is_image(mime)
-                        {
+                        if let ToolContent::File { uri, .. } = item {
                             sizes.push(uri.len());
                         }
                     }
@@ -232,30 +250,51 @@ pub fn bound_images(messages: &mut [Message]) {
             _ => {}
         }
     }
+    let bytes_before: usize = sizes.iter().sum();
     let mut cut = 0usize;
     let mut kept = 0usize;
     for size in &sizes {
         kept += size;
-        if kept <= IMAGE_BYTES_TRIGGER {
+        if kept <= trigger {
             continue;
         }
-        while kept > IMAGE_BYTES_TARGET {
+        while kept > target && cut < sizes.len() {
             kept -= sizes[cut];
             cut += 1;
         }
     }
+    let bytes_kept: usize = sizes[cut..].iter().sum();
     if cut == 0 {
-        return;
+        return MediaEviction { removed: 0, bytes_before, bytes_kept };
     }
     let mut index = 0usize;
+    let mut removed = 0usize;
     replace_media(messages, |m| {
-        if !is_image(&m.mime) {
+        if m.bytes == 0 {
             return None;
         }
-        let removed = index < cut;
+        let drop = index < cut;
         index += 1;
-        removed.then(|| REMOVED_IMAGE.to_string())
+        drop.then(|| {
+            removed += 1;
+            removed_media(&m.mime)
+        })
     });
+    MediaEviction { removed, bytes_before, bytes_kept }
+}
+
+/// The default per-request media budget, kept for the existing call sites. It now bounds every inline media
+/// part, not only images. The eviction is visible twice: a marker replaces each removed part, and this logs it.
+pub fn bound_images(messages: &mut [Message]) {
+    let eviction = bound_media(messages, MEDIA_BYTES_TRIGGER, MEDIA_BYTES_TARGET);
+    if eviction.removed > 0 {
+        tracing::info!(
+            removed = eviction.removed,
+            bytes_before = eviction.bytes_before,
+            bytes_kept = eviction.bytes_kept,
+            "inline media evicted to fit the request budget"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +322,16 @@ mod tests {
         ContentPart::Media(rally_ai::types::MediaPart {
             media: rally_ai::MediaAsset::base64("a".repeat(bytes), "image/png".to_string()),
             filename: None,
+            cache: None,
+            metadata: None,
+            provider_metadata: None,
+        })
+    }
+
+    fn pdf(bytes: usize) -> ContentPart {
+        ContentPart::Media(rally_ai::types::MediaPart {
+            media: rally_ai::MediaAsset::base64("p".repeat(bytes), "application/pdf".to_string()),
+            filename: Some("doc.pdf".into()),
             cache: None,
             metadata: None,
             provider_metadata: None,
@@ -393,5 +442,37 @@ mod tests {
         assert!(parts[0].ends_with(&format!("\n\n{ANTHROPIC}")));
         assert!(parts[1].starts_with("# Your Model\n- Name: Claude"));
         assert_eq!(parts[2], SESSION_MOVE_GUIDANCE);
+    }
+
+    #[test]
+    fn bound_media_evicts_every_inline_media_kind_oldest_first() {
+        // Six 10-byte media parts, alternating image and PDF; trigger 25, target 15.
+        let mut messages: Vec<Message> =
+            (0..6).map(|i| Message::user(vec![if i % 2 == 0 { image(10) } else { pdf(10) }])).collect();
+        let eviction = bound_media(&mut messages, 25, 15);
+        assert_eq!(eviction.bytes_before, 60);
+        assert_eq!(eviction.removed, 4);
+        assert_eq!(eviction.bytes_kept, 20);
+        let markers: Vec<String> = messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|p| match p {
+                ContentPart::Text(t) => Some(t.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(markers.len(), 4);
+        assert_eq!(markers[0], REMOVED_IMAGE);
+        assert!(markers[1].contains("application/pdf"), "{}", markers[1]);
+        // The newest media is untouched.
+        assert!(matches!(messages[5].content[0], ContentPart::Media(_)));
+    }
+
+    #[test]
+    fn bound_media_leaves_a_request_under_the_trigger_alone() {
+        let mut messages: Vec<Message> = (0..2).map(|_| Message::user(vec![pdf(10)])).collect();
+        let eviction = bound_media(&mut messages, 25, 15);
+        assert_eq!(eviction, MediaEviction { removed: 0, bytes_before: 20, bytes_kept: 20 });
+        assert!(matches!(messages[0].content[0], ContentPart::Media(_)));
     }
 }

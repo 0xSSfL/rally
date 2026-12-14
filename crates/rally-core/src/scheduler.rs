@@ -654,6 +654,13 @@ impl Schedule {
         self.entries.iter().find(|entry| entry.label == label)
     }
 
+    /// Whether no key of this integration can serve: every entry is cooling down, has no slot, or
+    /// is out of quota. An unreadable quota is not exhaustion (see [`ScheduleEntry::exhausted`]),
+    /// so a failed probe never makes the pool look empty.
+    pub fn exhausted(&self, current: Option<&str>) -> bool {
+        self.choose(current).is_none()
+    }
+
     /// Which credential should serve. `None` when nothing is known (a keyless provider).
     ///
     /// A current key that can still run is always kept: `prefer` is a turn-start hint for a session
@@ -1145,6 +1152,25 @@ mod tests {
 
     fn schedule(entries: Vec<ScheduleEntry>) -> Schedule {
         Schedule::new(entries)
+    }
+
+    /// HO-36: exhaustion is "no key usable". An unreadable quota is not exhaustion, and an empty
+    /// schedule has nothing that can serve.
+    #[test]
+    fn exhausted_means_no_usable_key() {
+        assert!(schedule(vec![]).exhausted(None), "nothing to choose");
+        assert!(!schedule(vec![ScheduleEntry::new("k")]).exhausted(None), "unknown quota is not exhausted");
+        assert!(!schedule(vec![ScheduleEntry::new("k").with_quota(400_000_000.0, Some(500_000_000.0))]).exhausted(None));
+        assert!(schedule(vec![ScheduleEntry::new("k").with_quota(1.0, Some(500_000_000.0))]).exhausted(None));
+        assert!(schedule(vec![ScheduleEntry::new("k").with_slot(false)]).exhausted(None));
+        assert!(
+            !schedule(vec![
+                ScheduleEntry::new("a").with_quota(1.0, Some(500_000_000.0)),
+                ScheduleEntry::new("b").with_quota(400_000_000.0, Some(500_000_000.0)),
+            ])
+            .exhausted(None),
+            "one usable key is enough"
+        );
     }
 
     #[test]

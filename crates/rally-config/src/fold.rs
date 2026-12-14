@@ -9,9 +9,9 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::schema::{
-    Agent, AgentInstructions, AgentMode, Capabilities, Compatibility, Cost, CostCache, Experimental, FormatterEntry, Info,
-    McpServer, McpTimeout, ModelSelection, Provider, ProviderModel, Reference, Ruleset, ToolOutput, Variant, Warming,
-    WebSearch,
+    Agent, AgentInstructions, AgentMode, Capabilities, Compatibility, ContextEstimator, Cost, CostCache, Experimental,
+    FormatterEntry, Info, McpServer, McpTimeout, ModelSelection, Provider, ProviderModel, Reference, ReviewIndependence,
+    Ruleset, TeamBudget, ToolOutput, Variant, Warming, WebSearch,
 };
 use crate::schema::Entry;
 
@@ -54,6 +54,148 @@ pub const TOOL_OUTPUT_MAX_BYTES: u64 = 51200;
 /// `tool_output`: latest defined object (not field-merged).
 pub fn tool_output(entries: &[Entry]) -> Option<&ToolOutput> {
     latest(entries, |i| i.tool_output.as_ref())
+}
+
+/// `tools`: latest defined object (not field-merged).
+pub fn tools(entries: &[Entry]) -> Option<&crate::schema::Tools> {
+    latest(entries, |i| i.tools.as_ref())
+}
+
+/// `tools.tool_search`: deferred MCP/plugin disclosure is opt-in (HO-08).
+pub fn tool_search(entries: &[Entry]) -> bool {
+    tools(entries).and_then(|tools| tools.tool_search).unwrap_or(false)
+}
+
+/// Default token budget of the `tool_search` manifest.
+pub const TOOL_SEARCH_MANIFEST_TOKENS: usize = 1_200;
+
+/// `tools.tool_search_manifest_tokens`.
+pub fn tool_search_manifest_tokens(entries: &[Entry]) -> usize {
+    tools(entries).and_then(|tools| tools.tool_search_manifest_tokens).map(|v| v as usize).unwrap_or(TOOL_SEARCH_MANIFEST_TOKENS)
+}
+
+/// `context`: latest defined object (not field-merged).
+pub fn context(entries: &[Entry]) -> Option<&crate::schema::Context> {
+    latest(entries, |i| i.context.as_ref())
+}
+
+/// `context.estimator`: `legacy` unless a document selects the calibrated formula (HO-01).
+pub fn context_estimator(entries: &[Entry]) -> ContextEstimator {
+    context(entries).and_then(|context| context.estimator).unwrap_or(ContextEstimator::Legacy)
+}
+
+/// `knowledge`: latest defined object, not field-merged (HO-41). One project has one
+/// vault scope; a later document that sets `knowledge` replaces the whole object so a
+/// project override cannot inherit an unrelated root from the global document.
+pub fn knowledge(entries: &[Entry]) -> Option<&crate::schema::Knowledge> {
+    latest(entries, |i| i.knowledge.as_ref())
+}
+
+/// `instructions.budget`: folded per source (HO-04). A later document that sets one source does not
+/// clear the others, so a project override of `skill_body` keeps the global `agents_md` budget.
+pub fn instruction_budget(entries: &[Entry]) -> crate::schema::InstructionBudgetConfig {
+    let mut out = crate::schema::InstructionBudgetConfig::default();
+    for info in entries.iter().filter_map(Entry::info) {
+        if let Some(budget) = info.instructions.as_ref().and_then(|c| c.budget.as_ref()) {
+            out.merge(budget);
+        }
+    }
+    out
+}
+
+/// `repo_map`: folded field by field (HO-19/HO-20). A later document that sets only
+/// `budget` keeps the earlier `enabled`.
+pub fn repo_map(entries: &[Entry]) -> crate::schema::RepoMap {
+    let mut out = crate::schema::RepoMap::default();
+    for info in entries.iter().filter_map(Entry::info) {
+        if let Some(map) = info.repo_map.as_ref() {
+            out.merge(map);
+        }
+    }
+    out
+}
+
+/// `skill_lifecycle`: folded field by field (HO-26). A later document that sets only `trust`
+/// keeps the earlier re-attach budgets and trusted directories.
+pub fn skill_lifecycle(entries: &[Entry]) -> crate::schema::SkillLifecycle {
+    let mut out = crate::schema::SkillLifecycle::default();
+    for info in entries.iter().filter_map(Entry::info) {
+        if let Some(lifecycle) = info.skill_lifecycle.as_ref() {
+            out.merge(lifecycle);
+        }
+    }
+    out
+}
+
+/// `telemetry.request_accounting`: whether the harness writes one `RequestAccounting` record per
+/// model request. Default **on**; `telemetry.request_accounting: false` is the documented rollback
+/// (HO-37). Folded per field: a later document that defines other `telemetry` keys cannot
+/// re-enable it after an earlier `false`. Read per request, so a config reload applies without a
+/// restart.
+pub fn request_accounting(entries: &[Entry]) -> bool {
+    entries
+        .iter()
+        .rev()
+        .filter_map(Entry::info)
+        .find_map(|i| i.telemetry.as_ref().and_then(|t| t.request_accounting))
+        .unwrap_or(true)
+}
+
+/// Defaults for `memory` (HO-21). The store is off unless a document enables it.
+pub const MEMORY_FACTS_BUDGET_TOKENS: u64 = 1_000;
+pub const MEMORY_MAX_ENTRY_CHARS: u64 = 8_000;
+pub const MEMORY_MAX_SCOPE_CHARS: u64 = 200_000;
+
+/// The last document that sets a `memory` field wins, like every other folded key.
+fn memory_field<T>(entries: &[Entry], f: impl Fn(&crate::schema::Memory) -> Option<T>) -> Option<T> {
+    entries.iter().rev().filter_map(Entry::info).find_map(|i| i.memory.as_ref().and_then(&f))
+}
+
+/// `memory.enabled`: whether rally-owned memory is on. Default **false**.
+pub fn memory_enabled(entries: &[Entry]) -> bool {
+    memory_field(entries, |m| m.enabled).unwrap_or(false)
+}
+
+/// `memory.facts_budget_tokens`: token budget of the always-in-context facts block.
+pub fn memory_facts_budget_tokens(entries: &[Entry]) -> u64 {
+    memory_field(entries, |m| m.facts_budget_tokens).unwrap_or(MEMORY_FACTS_BUDGET_TOKENS)
+}
+
+/// `memory.max_entry_chars`: hard cap on one entry (title + content).
+pub fn memory_max_entry_chars(entries: &[Entry]) -> u64 {
+    memory_field(entries, |m| m.max_entry_chars).unwrap_or(MEMORY_MAX_ENTRY_CHARS)
+}
+
+/// `memory.max_scope_chars`: hard cap on one scope, all entries together.
+pub fn memory_max_scope_chars(entries: &[Entry]) -> u64 {
+    memory_field(entries, |m| m.max_scope_chars).unwrap_or(MEMORY_MAX_SCOPE_CHARS)
+}
+
+/// `team.budget`: the collaboration generation budget (HO-29), folded per field so a later
+/// document that sets one limit keeps the others.
+pub fn team_budget(entries: &[Entry]) -> Option<TeamBudget> {
+    let mut out = TeamBudget::default();
+    let mut any = false;
+    for info in entries.iter().filter_map(Entry::info) {
+        if let Some(budget) = info.team.as_ref().and_then(|team| team.budget.as_ref()) {
+            out.merge(budget);
+            any = true;
+        }
+    }
+    any.then_some(out)
+}
+
+/// `team.require_review`: whether completion needs an approved review or a
+/// recorded waiver (HO-30). Read per field like the other team settings;
+/// default true, and `false` is the documented rollback.
+pub fn team_require_review(entries: &[Entry]) -> bool {
+    latest(entries, |i| i.team.as_ref().and_then(|team| team.require_review.as_ref())).copied().unwrap_or(true)
+}
+
+/// `team.review_independence`: what a same-model review does (HO-30). Read per
+/// field; default `warn`.
+pub fn team_review_independence(entries: &[Entry]) -> ReviewIndependence {
+    latest(entries, |i| i.team.as_ref().and_then(|team| team.review_independence.as_ref())).copied().unwrap_or_default()
 }
 
 /// Web search default selection: `None` = unchanged, `Some(None)` = disabled, `Some(Some(id))`.
@@ -397,6 +539,8 @@ pub struct AgentState {
     pub color: Option<String>,
     pub steps: Option<u64>,
     pub permissions: Ruleset,
+    /// The agent's advertised-tool preset (HO-09); `None` keeps the full set.
+    pub tools: Option<crate::schema::AgentTools>,
 }
 
 impl AgentState {
@@ -427,6 +571,9 @@ impl AgentState {
         }
         if item.color.is_some() {
             self.color = item.color.clone();
+        }
+        if item.tools.is_some() {
+            self.tools = item.tools.clone();
         }
         if item.steps.is_some() {
             self.steps = item.steps;
@@ -817,6 +964,104 @@ mod tests {
         assert_eq!(folded.agents["plain"].instructions, Some(AgentInstructions::Text("Be kind.".into())));
     }
 
+    /// HO-41: `knowledge` decodes through `Info`, folds as one latest object, and is absent
+    /// until configured. A later document replaces the object whole, so a project override
+    /// cannot inherit a root from the global one.
+    #[test]
+    fn knowledge_folds_as_an_optional_object() {
+        let doc = |value: serde_json::Value| {
+            let info = Info::decode(&value).unwrap();
+            Entry::Document { path: None, info, integration: None, wellknown: None }
+        };
+        assert!(knowledge(&[]).is_none());
+        assert!(knowledge(&[doc(json!({"memory": {"enabled": true}}))]).is_none());
+
+        let global = doc(json!({
+            "knowledge": {"vault": "/vault/alpha", "vault_roots": ["/vault"], "budget_tokens": 1000}
+        }));
+        let project = doc(json!({"knowledge": {"vault": "/other/beta"}}));
+        let both = vec![global.clone(), project.clone()];
+        let folded = knowledge(&both).unwrap();
+        assert_eq!(folded.vault.as_deref(), Some("/other/beta"));
+        assert_eq!(folded.vault_roots, None, "the project override does not inherit the global root");
+        let only = vec![global];
+        let only_global = knowledge(&only).unwrap();
+        assert_eq!(only_global.vault_roots.as_deref(), Some(["/vault".to_string()].as_slice()));
+        assert_eq!(only_global.budget_tokens, Some(1000));
+    }
+
+    /// HO-08/HO-09: the tool-advertisement switches and the per-agent preset.
+    #[test]
+    fn tool_advertisement_switches_fold_with_documented_defaults() {
+        let doc = |value: serde_json::Value| {
+            let info = Info::decode(&value).unwrap();
+            Entry::Document { path: None, info, integration: None, wellknown: None }
+        };
+        assert!(!tool_search(&[]), "deferred disclosure is opt-in");
+        assert_eq!(tool_search_manifest_tokens(&[]), TOOL_SEARCH_MANIFEST_TOKENS);
+        let entries = vec![doc(json!({"tools": {"tool_search": true, "tool_search_manifest_tokens": 300}}))];
+        assert!(tool_search(&entries));
+        assert_eq!(tool_search_manifest_tokens(&entries), 300);
+        assert!(Info::decode(&json!({"tools": {"tool_search_manifest_tokens": 0}})).is_none(), "a zero budget is refused");
+
+        let entries = vec![doc(json!({"agents": {"build": {"tools": {"preset": "core", "include": ["webfetch"], "exclude": ["shell"]}}}}))];
+        let folded = agents(&crate::sources::agent_documents(&entries), Path::new("/home/u"), IndexMap::new());
+        let tools = folded.agents["build"].tools.clone().unwrap();
+        assert_eq!(tools.preset, Some(crate::schema::ToolPreset::Core));
+        assert_eq!(tools.include, Some(vec!["webfetch".into()]));
+        assert_eq!(tools.exclude, Some(vec!["shell".into()]));
+        assert!(Info::decode(&json!({"agents": {"build": {"tools": {"preset": "everything"}}}})).is_none());
+        assert!(folded.agents["build"].tools.is_some(), "apply keeps the preset");
+    }
+
+    /// HO-01/HO-05/HO-07/HO-12: the optimization switches decode through `Info` with their
+    /// documented defaults and strict value types.
+    #[test]
+    fn optimization_switches_fold_with_documented_defaults() {
+        let doc = |value: serde_json::Value| {
+            let info = Info::decode(&value).unwrap();
+            Entry::Document { path: None, info, integration: None, wellknown: None }
+        };
+        // Nothing configured: legacy estimator, no tool-output or warming overrides.
+        assert_eq!(context_estimator(&[]), ContextEstimator::Legacy);
+        assert!(tool_output(&[]).is_none());
+        assert!(warming(&[]).is_none());
+        // context.estimator selects the calibrated formula; an unknown value is rejected.
+        let entries = vec![doc(json!({"context": {"estimator": "calibrated"}}))];
+        assert_eq!(context_estimator(&entries), ContextEstimator::Calibrated);
+        assert!(Info::decode(&json!({"context": {"estimator": "guesswork"}})).is_none());
+        // tool_output carries the HO-05 and HO-07 switches; 0 is allowed for the grep cap.
+        let entries = vec![doc(json!({"tool_output": {"grep_max_bytes": 0, "legacy_truncated": true}}))];
+        let folded = tool_output(&entries).unwrap();
+        assert_eq!(folded.grep_max_bytes, Some(0));
+        assert_eq!(folded.legacy_truncated, Some(true));
+        assert!(Info::decode(&json!({"tool_output": {"grep_max_bytes": -1}})).is_none());
+        assert!(Info::decode(&json!({"tool_output": {"legacy_truncated": "yes"}})).is_none());
+        // warming thresholds validate their ranges.
+        let entries = vec![doc(json!({"warming": {"min_hit_ratio": 0.5, "max_spend_usd": 2.0}}))];
+        let Some(Warming::Settings(info)) = warming(&entries) else { panic!() };
+        assert_eq!((info.min_hit_ratio, info.max_spend_usd), (Some(0.5), Some(2.0)));
+        assert!(Info::decode(&json!({"warming": {"min_hit_ratio": 1.5}})).is_none());
+        assert!(Info::decode(&json!({"warming": {"max_spend_usd": -1}})).is_none());
+    }
+
+    /// The `knowledge` block is additive: a document that never mentions it still decodes,
+    /// and a malformed one is rejected rather than guessed at.
+    #[test]
+    fn knowledge_decodes_strictly() {
+        assert!(Info::decode(&json!({})).unwrap().knowledge.is_none());
+        let ok = Info::decode(&json!({
+            "knowledge": {"enabled": false, "vault": "~/V/alpha", "vault_roots": ["~/V"], "stale_after_days": 30}
+        }))
+        .unwrap();
+        assert_eq!(ok.knowledge.unwrap().stale_after_days, Some(30));
+        // `vault_roots` must be a list of strings; a map or a number is a decode failure.
+        assert!(Info::decode(&json!({"knowledge": {"vault_roots": {"a": "b"}}})).is_none());
+        assert!(Info::decode(&json!({"knowledge": {"vault_roots": [1]}})).is_none());
+        // `budget_tokens` is a positive integer.
+        assert!(Info::decode(&json!({"knowledge": {"budget_tokens": 0}})).is_none());
+    }
+
     /// `experimental.subagent_triage` decodes through `Info`, folds per field, and defaults to `true`
     /// when no document sets it — the opposite of [`subagent_claim_enforce`]'s default.
     #[test]
@@ -898,5 +1143,152 @@ mod tests {
             Entry::Document { path: None, info: high, integration: None, wellknown: None },
         ];
         assert_eq!(subagent_ladders(&entries).and_then(|m| m.get("p/m")).cloned(), Some(vec!["p/x".to_string()]));
+    }
+
+    /// `telemetry.request_accounting` defaults to on (HO-37) and an explicit `false` in any document
+    /// turns it off; a later document that sets another telemetry field does not hide it.
+    #[test]
+    fn request_accounting_defaults_on_and_can_be_disabled() {
+        let doc = |value: serde_json::Value| {
+            let info = Info::decode(&value).unwrap();
+            vec![Entry::Document { path: None, info, integration: None, wellknown: None }]
+        };
+        assert!(request_accounting(&[]));
+        assert!(request_accounting(&doc(json!({ "telemetry": {} }))));
+        assert!(!request_accounting(&doc(json!({ "telemetry": { "request_accounting": false } }))));
+        assert!(request_accounting(&doc(json!({ "telemetry": { "request_accounting": true } }))));
+        // Per-field: a later document that defines other telemetry keys does not re-enable it.
+        let mut entries = doc(json!({ "telemetry": { "request_accounting": false } }));
+        entries.extend(doc(json!({ "telemetry": {} })));
+        assert!(!request_accounting(&entries));
+        // Later documents win when they set it.
+        let mut entries = doc(json!({ "telemetry": { "request_accounting": false } }));
+        entries.extend(doc(json!({ "telemetry": { "request_accounting": true } })));
+        assert!(request_accounting(&entries));
+    }
+
+    /// HO-21: memory is off by default and every limit folds per field.
+    #[test]
+    fn memory_defaults_off_and_folds_explicit_limits() {
+        let doc = |value: serde_json::Value| {
+            let info = Info::decode(&value).unwrap();
+            vec![Entry::Document { path: None, info, integration: None, wellknown: None }]
+        };
+        assert!(!memory_enabled(&[]));
+        assert_eq!(memory_facts_budget_tokens(&[]), MEMORY_FACTS_BUDGET_TOKENS);
+        assert_eq!(memory_max_entry_chars(&[]), MEMORY_MAX_ENTRY_CHARS);
+        assert_eq!(memory_max_scope_chars(&[]), MEMORY_MAX_SCOPE_CHARS);
+
+        let explicit = doc(json!({ "memory": { "enabled": true, "facts_budget_tokens": 500, "max_entry_chars": 1000, "max_scope_chars": 2000 } }));
+        assert!(memory_enabled(&explicit));
+        assert_eq!(memory_facts_budget_tokens(&explicit), 500);
+        assert_eq!(memory_max_entry_chars(&explicit), 1000);
+        assert_eq!(memory_max_scope_chars(&explicit), 2000);
+
+        // Per field: a later document that sets one limit does not reset the others.
+        let mut entries = doc(json!({ "memory": { "enabled": true, "facts_budget_tokens": 500 } }));
+        entries.extend(doc(json!({ "memory": { "max_entry_chars": 100 } })));
+        assert!(memory_enabled(&entries));
+        assert_eq!(memory_facts_budget_tokens(&entries), 500);
+        assert_eq!(memory_max_entry_chars(&entries), 100);
+        // And an explicit false later wins.
+        entries.extend(doc(json!({ "memory": { "enabled": false } })));
+        assert!(!memory_enabled(&entries));
+    }
+
+    /// HO-04: the instruction budget folds per source, so a project override of one source keeps
+    /// the global budget of the others.
+    #[test]
+    fn instruction_budget_folds_per_source() {
+        let doc = |value: serde_json::Value| {
+            let info = Info::decode(&value).unwrap();
+            vec![Entry::Document { path: None, info, integration: None, wellknown: None }]
+        };
+        assert!(instruction_budget(&[]).is_empty());
+
+        let mut entries = doc(json!({ "instructions": { "budget": { "agents_md": { "limit": 4096 } } } }));
+        entries.extend(doc(json!({ "instructions": { "entries": ["AGENTS.md"], "budget": { "skill_body": { "limit": 1024 } } } })));
+        let folded = instruction_budget(&entries);
+        assert_eq!(folded.agents_md.as_ref().unwrap().limit, 4096);
+        assert_eq!(folded.skill_body.as_ref().unwrap().limit, 1024);
+
+        // A later document that only restates one source replaces that one.
+        entries.extend(doc(json!({ "instructions": { "budget": { "agents_md": { "limit": 8192 } } } })));
+        let folded = instruction_budget(&entries);
+        assert_eq!(folded.agents_md.unwrap().limit, 8192);
+        assert_eq!(folded.skill_body.unwrap().limit, 1024);
+    }
+
+    /// HO-20: the repository map is off by default, has a small budget, and folds per field.
+    #[test]
+    fn repo_map_folds_per_field() {
+        let doc = |value: serde_json::Value| {
+            let info = Info::decode(&value).unwrap();
+            vec![Entry::Document { path: None, info, integration: None, wellknown: None }]
+        };
+        assert!(!repo_map(&[]).enabled(), "off by default");
+        assert_eq!(repo_map(&[]).budget_tokens(), crate::schema::RepoMap::DEFAULT_BUDGET_TOKENS);
+        let mut entries = doc(json!({ "repo_map": { "enabled": true } }));
+        entries.extend(doc(json!({ "repo_map": { "budget": 2048 } })));
+        let folded = repo_map(&entries);
+        assert!(folded.enabled(), "a later document that sets only budget keeps enabled");
+        assert_eq!(folded.budget_tokens(), 2048);
+    }
+
+    /// HO-26: skill lifecycle settings fold field by field.
+    #[test]
+    fn skill_lifecycle_folds_per_field() {
+        let doc = |value: serde_json::Value| {
+            let info = Info::decode(&value).unwrap();
+            vec![Entry::Document { path: None, info, integration: None, wellknown: None }]
+        };
+        assert_eq!(skill_lifecycle(&[]).trust(), crate::schema::SkillTrustPolicy::Ask);
+        // HO-27: approval is on by default, and a later document can only turn it off explicitly.
+        assert!(skill_lifecycle(&[]).write_approval());
+        assert!(skill_lifecycle(&[]).agent_authored());
+        let mut entries = doc(json!({ "skill_lifecycle": { "reattach": { "per_skill": 1000 } } }));
+        entries.extend(doc(json!({ "skill_lifecycle": { "trust": "deny" } })));
+        entries.extend(doc(json!({ "skill_lifecycle": { "write_approval": false, "agent_authored": false } })));
+        let folded = skill_lifecycle(&entries);
+        assert_eq!(folded.trust(), crate::schema::SkillTrustPolicy::Deny);
+        assert_eq!(folded.reattach.as_ref().unwrap().per_skill(), 1000);
+        assert!(!folded.write_approval());
+        assert!(!folded.agent_authored());
+    }
+
+    /// HO-29: `team.budget` folds per field, so a later document that sets one limit keeps the
+    /// others, and an absent budget stays absent (no budget on an older generation).
+    #[test]
+    fn team_budget_folds_per_field() {
+        let doc = |value: serde_json::Value| {
+            let info = Info::decode(&value).unwrap();
+            vec![Entry::Document { path: None, info, integration: None, wellknown: None }]
+        };
+        let mut entries = doc(json!({ "team": { "budget": { "max_tokens": 1000, "max_cost": 2.5 } } }));
+        entries.extend(doc(json!({ "team": { "budget": { "max_tokens": 500, "enabled": false } } })));
+        let budget = team_budget(&entries).unwrap();
+        assert_eq!(budget.max_tokens, Some(500));
+        assert_eq!(budget.max_cost, Some(2.5));
+        assert_eq!(budget.enabled, Some(false));
+        assert!(team_budget(&doc(json!({ "model": "a/b" }))).is_none());
+    }
+
+    #[test]
+    fn team_review_settings_fold_per_field() {
+        let doc = |value: serde_json::Value| {
+            let info = Info::decode(&value).unwrap();
+            vec![Entry::Document { path: None, info, integration: None, wellknown: None }]
+        };
+        // Unset: the gate is on and a same-model review only warns.
+        assert!(team_require_review(&doc(json!({ "model": "a/b" }))));
+        assert_eq!(team_review_independence(&doc(json!({ "model": "a/b" }))), ReviewIndependence::Warn);
+        // A later document wins per field and keeps the other value.
+        let mut entries = doc(json!({ "team": { "require_review": false, "review_independence": "enforce" } }));
+        entries.extend(doc(json!({ "team": { "require_review": true } })));
+        assert!(team_require_review(&entries));
+        assert_eq!(team_review_independence(&entries), ReviewIndependence::Enforce);
+        let off = doc(json!({ "team": { "require_review": false, "review_independence": "off" } }));
+        assert!(!team_require_review(&off));
+        assert_eq!(team_review_independence(&off), ReviewIndependence::Off);
     }
 }

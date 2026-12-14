@@ -206,6 +206,12 @@ impl Agents {
                 rule("subagent", "*", Deny),
                 rule("question", "*", Deny),
                 rule("external_directory", "*", Allow),
+                // HO-30: the review tool and the board reads it needs. The general
+                // deny above still hides every other team-mutating tool.
+                rule("team_review_update", "*", Allow),
+                rule("team_members", "*", Allow),
+                rule("team_task_get", "*", Allow),
+                rule("team_task_list", "*", Allow),
             ]);
         });
         a.update("compaction", |i| {

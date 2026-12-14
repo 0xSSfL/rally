@@ -1,0 +1,2827 @@
+{
+  "schema_version": 1,
+  "run": {
+    "run_id": "golden-run",
+    "started_at": "2026-12-10T00:00:00.000Z",
+    "finished_at": "2026-12-10T00:00:00.000Z",
+    "mode": "mocked",
+    "adapter": {
+      "name": "stub",
+      "version": "2.3.1"
+    },
+    "rally": {
+      "binary": "<worktree>/target/debug/rally",
+      "binary_sha256": "<sha256>",
+      "version_line": "rally v20261210.094435+cd02d1e (upstream 2.3.1)",
+      "checkout_commit": "cd02d1e0dd8032137c519df956a3dfd1287a1463",
+      "dirty": false,
+      "repo": "crates/rally-eval/datasets/tiny/../../../.."
+    },
+    "dataset": {
+      "name": "rally-tiny",
+      "version": "0.1.0",
+      "manifest": "crates/rally-eval/datasets/tiny/manifest.json",
+      "manifest_sha256": "<sha256>"
+    },
+    "model": {
+      "provider_id": "eval-mock",
+      "model_id": "mock-1",
+      "variant": null
+    },
+    "model_parameters": {
+      "note": "the mock provider has no sampling knobs; live runs record the model's own defaults"
+    },
+    "tool_permissions": {
+      "auto": true,
+      "agent": null,
+      "expected_tools": null
+    },
+    "context_configuration": {
+      "model_pin": "eval-mock/mock-1",
+      "model_context_limit": 100000,
+      "model_output_limit": 4096,
+      "config_files": [
+        {
+          "path": "rally/rally.json",
+          "sha256": "<sha256>"
+        },
+        {
+          "path": "rally/cli.json",
+          "sha256": "<sha256>"
+        }
+      ],
+      "env_names": [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "TMPDIR",
+        "PATH",
+        "SHELL",
+        "NO_COLOR",
+        "TERM",
+        "RALLY_DISABLE_MODELS_FETCH"
+      ]
+    },
+    "execution": {
+      "non_interactive": true,
+      "standalone": true,
+      "argv_template": [
+        "<rally>",
+        "run",
+        "--standalone",
+        "--format",
+        "json",
+        "--auto",
+        "--model",
+        "eval-mock/mock-1",
+        "<message>"
+      ],
+      "working_directory": "<task workspace>",
+      "concurrency": 1
+    },
+    "budget": null,
+    "notes": [
+      "mocked runs use a scripted local OpenAI-compatible provider; they prove accounting and lifecycle, not model quality"
+    ]
+  },
+  "tasks": [
+    {
+      "id": "exploration-01",
+      "category": "repository_exploration",
+      "result": "pass",
+      "expected": "pass",
+      "matched_expected": true,
+      "task_spec": {
+        "text": "In this repository, where is the `greet` function defined? Answer with the repository-relative path.",
+        "text_sha256": "<sha256>",
+        "category": "repository_exploration",
+        "fixture": "crates/rally-eval/datasets/tiny/../../fixtures/exploration-01",
+        "fixture_sha256": "<sha256>",
+        "verify": "verify.sh",
+        "expected": "pass",
+        "timeout_s": 180,
+        "invocations": [
+          {
+            "message": "In this repository, where is the `greet` function defined? Answer with the repository-relative path.",
+            "message_sha256": "<sha256>",
+            "extra_args": []
+          }
+        ]
+      },
+      "workspace": {
+        "source_fixture": "crates/rally-eval/datasets/tiny/../../fixtures/exploration-01",
+        "files": 3,
+        "sha256": "<sha256>"
+      },
+      "invocations": [
+        {
+          "index": 0,
+          "argv": [
+            "<worktree>/target/debug/rally",
+            "run",
+            "--standalone",
+            "--format",
+            "json",
+            "--auto",
+            "--model",
+            "eval-mock/mock-1",
+            "In this repository, where is the `greet` function defined? Answer with the repository-relative path."
+          ],
+          "exit": 0,
+          "signal": null,
+          "timed_out": false,
+          "duration_ms": 5393,
+          "stdout_sha256": "<sha256>",
+          "stdout_bytes": 2332,
+          "stderr_bytes": 0,
+          "stderr_tail": "",
+          "json_events": 6,
+          "session_ids": [
+            "ses_d9ed2ec8effeYSwcu3bGWie5qf"
+          ]
+        }
+      ],
+      "usage": {
+        "source": "rally run --format json step_finish events (plus retry events), reconciled with rally usage --json",
+        "requests": 2,
+        "tokens": {
+          "input": 220,
+          "output": 20,
+          "reasoning": 0,
+          "cache_read": 0,
+          "cache_write": 0
+        },
+        "prefix_prompt_tokens": 100,
+        "accumulated_prompt_tokens": 20,
+        "split_source": "derived: prefix = prompt of the first request; accumulated = sum over later requests of max(0, prompt - prefix)",
+        "usage_report_baseline": {
+          "providers": [],
+          "sessions": 0,
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "cost": 0.0,
+          "requestAccounting": [],
+          "sources": []
+        },
+        "usage_report": {
+          "providers": [
+            {
+              "provider_id": "eval-mock",
+              "name": "Eval Mock",
+              "account_labels": [],
+              "sessions": 1,
+              "requests": 3,
+              "tokens": {
+                "input": 220,
+                "output": 20,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0,
+              "connected": false,
+              "models": [
+                {
+                  "provider_id": "eval-mock",
+                  "model_id": "mock-1",
+                  "sessions": 1,
+                  "requests": 3,
+                  "tokens": {
+                    "input": 220,
+                    "output": 20,
+                    "reasoning": 0,
+                    "cacheRead": 0,
+                    "cacheWrite": 0
+                  },
+                  "cost": 0.0
+                }
+              ]
+            }
+          ],
+          "sessions": 1,
+          "tokens": {
+            "input": 220,
+            "output": 20,
+            "reasoning": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "cost": 0.0,
+          "requestAccounting": [
+            {
+              "version": 1,
+              "request_id": "primary:msg_2612d1605001u4SQWgvK6FClx9:1",
+              "session_id": "ses_d9ed2ec8effeYSwcu3bGWie5qf",
+              "purpose": "primary",
+              "provider": "eval-mock",
+              "model": "mock-1",
+              "variant": "default",
+              "credential": {
+                "state": "missing"
+              },
+              "agent": {
+                "state": "reported",
+                "value": "build"
+              },
+              "created": 1796926674473,
+              "completed": 1796926674557,
+              "latency_ms": 84,
+              "status": "completed",
+              "estimate": {
+                "anchor_measured": {
+                  "state": "estimated",
+                  "value": 0
+                },
+                "remainder_estimated": {
+                  "state": "estimated",
+                  "value": 8807
+                },
+                "prompt": {
+                  "state": "estimated",
+                  "value": 8807
+                },
+                "measured_prompt": {
+                  "state": "reported",
+                  "value": 100
+                },
+                "output_limit": {
+                  "state": "reported",
+                  "value": 4096
+                },
+                "context_limit": {
+                  "state": "reported",
+                  "value": 100000
+                },
+                "ceiling": {
+                  "state": "reported",
+                  "value": 84000
+                }
+              },
+              "compaction": {
+                "precompute_trigger": false
+              },
+              "hooks": {
+                "tools_before": 27,
+                "tools_after": 27,
+                "messages_before": 1,
+                "messages_after": 1,
+                "system_parts_before": 4,
+                "system_parts_after": 4,
+                "tools_remapped": false,
+                "result_override": false,
+                "http_hook": false
+              },
+              "tokens": {
+                "uncached_input": {
+                  "state": "reported",
+                  "value": 100
+                },
+                "cached_input": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "cache_creation": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "output": {
+                  "state": "reported",
+                  "value": 10
+                },
+                "reasoning": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "total_reported": {
+                  "state": "missing"
+                }
+              },
+              "token_semantics": {
+                "input_excludes_cache": true,
+                "source": "rally TokenUsage mapping (input = non-cached input)"
+              },
+              "cost": {
+                "state": "reported",
+                "value": 0.0
+              },
+              "pricing": "reported",
+              "catalog_cost": {
+                "state": "missing"
+              },
+              "retry": {
+                "attempt": 1,
+                "router_switch": false
+              }
+            },
+            {
+              "version": 1,
+              "request_id": "primary:msg_2612d17a6001R6MHHeHDLYnNq6:1",
+              "session_id": "ses_d9ed2ec8effeYSwcu3bGWie5qf",
+              "purpose": "primary",
+              "provider": "eval-mock",
+              "model": "mock-1",
+              "variant": "default",
+              "credential": {
+                "state": "missing"
+              },
+              "agent": {
+                "state": "reported",
+                "value": "build"
+              },
+              "created": 1796926674887,
+              "completed": 1796926674933,
+              "latency_ms": 46,
+              "status": "completed",
+              "estimate": {
+                "anchor_measured": {
+                  "state": "estimated",
+                  "value": 110
+                },
+                "remainder_estimated": {
+                  "state": "estimated",
+                  "value": 22
+                },
+                "prompt": {
+                  "state": "estimated",
+                  "value": 132
+                },
+                "measured_prompt": {
+                  "state": "reported",
+                  "value": 120
+                },
+                "output_limit": {
+                  "state": "reported",
+                  "value": 4096
+                },
+                "context_limit": {
+                  "state": "reported",
+                  "value": 100000
+                },
+                "ceiling": {
+                  "state": "reported",
+                  "value": 84000
+                }
+              },
+              "compaction": {
+                "precompute_trigger": false
+              },
+              "hooks": {
+                "tools_before": 27,
+                "tools_after": 27,
+                "messages_before": 3,
+                "messages_after": 3,
+                "system_parts_before": 4,
+                "system_parts_after": 4,
+                "tools_remapped": false,
+                "result_override": false,
+                "http_hook": false
+              },
+              "tokens": {
+                "uncached_input": {
+                  "state": "reported",
+                  "value": 120
+                },
+                "cached_input": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "cache_creation": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "output": {
+                  "state": "reported",
+                  "value": 10
+                },
+                "reasoning": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "total_reported": {
+                  "state": "missing"
+                }
+              },
+              "token_semantics": {
+                "input_excludes_cache": true,
+                "source": "rally TokenUsage mapping (input = non-cached input)"
+              },
+              "cost": {
+                "state": "reported",
+                "value": 0.0
+              },
+              "pricing": "reported",
+              "catalog_cost": {
+                "state": "missing"
+              },
+              "retry": {
+                "attempt": 1,
+                "router_switch": false
+              }
+            }
+          ],
+          "sources": [
+            {
+              "source": "primary",
+              "requests": 2,
+              "tokens": {
+                "input": 220,
+                "output": 20,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0
+            },
+            {
+              "source": "title",
+              "requests": 1,
+              "tokens": {
+                "input": 0,
+                "output": 0,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0
+            }
+          ]
+        },
+        "reconciliation": {
+          "status": "exact",
+          "jsonl": {
+            "input": 220,
+            "output": 20,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "report": {
+            "input": 220,
+            "output": 20,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "delta": {
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "cost_jsonl": 0.0,
+          "cost_report": 0.0,
+          "cost_delta": 0.0,
+          "cost_partial": false,
+          "note": "the step events and the provider report agree"
+        },
+        "missing": []
+      },
+      "cost": {
+        "rally_recorded_usd": 0.0,
+        "estimated_api_equivalent_usd": 0.00026000000000000003,
+        "pricing_provenance": {
+          "source_url": "https://example.invalid/rally-eval-synthetic-tariff",
+          "route": "scripted local OpenAI-compatible mock provider (no real model, no bill)",
+          "date": "2026-12-10",
+          "basis": "api_equivalent"
+        },
+        "pricing_basis": "api_equivalent",
+        "resolved_route": "unknown",
+        "cost_kind": "actual_charge",
+        "estimate_unknown_reason": null,
+        "note": "rally_recorded_usd is the cost rally attached to step events (provider-reported or catalog-derived), not a verified invoice; estimated_api_equivalent_usd applies the manifest price list to the measured tokens and never replaces it"
+      },
+      "tool_calls": [
+        {
+          "tool": "read",
+          "count": 1
+        }
+      ],
+      "verification": {
+        "command": [
+          "sh",
+          "verify.sh"
+        ],
+        "exit": 0,
+        "verdict": "pass",
+        "expected": "pass",
+        "matched_expected": true,
+        "duration_ms": 6,
+        "stdout_tail": "",
+        "stderr_tail": ""
+      },
+      "failure": null
+    },
+    {
+      "id": "edit-01",
+      "category": "small_code_modification",
+      "result": "pass",
+      "expected": "pass",
+      "matched_expected": true,
+      "task_spec": {
+        "text": "`sh test.sh` fails. Fix `add.sh` so the test passes. Do not edit `test.sh`.",
+        "text_sha256": "<sha256>",
+        "category": "small_code_modification",
+        "fixture": "crates/rally-eval/datasets/tiny/../../fixtures/edit-01",
+        "fixture_sha256": "<sha256>",
+        "verify": "verify.sh",
+        "expected": "pass",
+        "timeout_s": 180,
+        "invocations": [
+          {
+            "message": "`sh test.sh` fails. Fix `add.sh` so the test passes. Do not edit `test.sh`.",
+            "message_sha256": "<sha256>",
+            "extra_args": []
+          }
+        ]
+      },
+      "workspace": {
+        "source_fixture": "crates/rally-eval/datasets/tiny/../../fixtures/edit-01",
+        "files": 2,
+        "sha256": "<sha256>"
+      },
+      "invocations": [
+        {
+          "index": 0,
+          "argv": [
+            "<worktree>/target/debug/rally",
+            "run",
+            "--standalone",
+            "--format",
+            "json",
+            "--auto",
+            "--model",
+            "eval-mock/mock-1",
+            "`sh test.sh` fails. Fix `add.sh` so the test passes. Do not edit `test.sh`."
+          ],
+          "exit": 0,
+          "signal": null,
+          "timed_out": false,
+          "duration_ms": 4215,
+          "stdout_sha256": "<sha256>",
+          "stdout_bytes": 2387,
+          "stderr_bytes": 0,
+          "stderr_tail": "",
+          "json_events": 6,
+          "session_ids": [
+            "ses_d9ed2db22ffetyMisVmhOOwXal"
+          ]
+        }
+      ],
+      "usage": {
+        "source": "rally run --format json step_finish events (plus retry events), reconciled with rally usage --json",
+        "requests": 2,
+        "tokens": {
+          "input": 220,
+          "output": 20,
+          "reasoning": 0,
+          "cache_read": 0,
+          "cache_write": 0
+        },
+        "prefix_prompt_tokens": 100,
+        "accumulated_prompt_tokens": 20,
+        "split_source": "derived: prefix = prompt of the first request; accumulated = sum over later requests of max(0, prompt - prefix)",
+        "usage_report_baseline": {
+          "providers": [],
+          "sessions": 0,
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "cost": 0.0,
+          "requestAccounting": [],
+          "sources": []
+        },
+        "usage_report": {
+          "providers": [
+            {
+              "provider_id": "eval-mock",
+              "name": "Eval Mock",
+              "account_labels": [],
+              "sessions": 1,
+              "requests": 3,
+              "tokens": {
+                "input": 220,
+                "output": 20,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0,
+              "connected": false,
+              "models": [
+                {
+                  "provider_id": "eval-mock",
+                  "model_id": "mock-1",
+                  "sessions": 1,
+                  "requests": 3,
+                  "tokens": {
+                    "input": 220,
+                    "output": 20,
+                    "reasoning": 0,
+                    "cacheRead": 0,
+                    "cacheWrite": 0
+                  },
+                  "cost": 0.0
+                }
+              ]
+            }
+          ],
+          "sessions": 1,
+          "tokens": {
+            "input": 220,
+            "output": 20,
+            "reasoning": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "cost": 0.0,
+          "requestAccounting": [
+            {
+              "version": 1,
+              "request_id": "primary:msg_2612d2735001YHR32jfOX6xz7g:1",
+              "session_id": "ses_d9ed2db22ffetyMisVmhOOwXal",
+              "purpose": "primary",
+              "provider": "eval-mock",
+              "model": "mock-1",
+              "variant": "default",
+              "credential": {
+                "state": "missing"
+              },
+              "agent": {
+                "state": "reported",
+                "value": "build"
+              },
+              "created": 1796926678870,
+              "completed": 1796926678933,
+              "latency_ms": 63,
+              "status": "completed",
+              "estimate": {
+                "anchor_measured": {
+                  "state": "estimated",
+                  "value": 0
+                },
+                "remainder_estimated": {
+                  "state": "estimated",
+                  "value": 8796
+                },
+                "prompt": {
+                  "state": "estimated",
+                  "value": 8796
+                },
+                "measured_prompt": {
+                  "state": "reported",
+                  "value": 100
+                },
+                "output_limit": {
+                  "state": "reported",
+                  "value": 4096
+                },
+                "context_limit": {
+                  "state": "reported",
+                  "value": 100000
+                },
+                "ceiling": {
+                  "state": "reported",
+                  "value": 84000
+                }
+              },
+              "compaction": {
+                "precompute_trigger": false
+              },
+              "hooks": {
+                "tools_before": 27,
+                "tools_after": 27,
+                "messages_before": 1,
+                "messages_after": 1,
+                "system_parts_before": 4,
+                "system_parts_after": 4,
+                "tools_remapped": false,
+                "result_override": false,
+                "http_hook": false
+              },
+              "tokens": {
+                "uncached_input": {
+                  "state": "reported",
+                  "value": 100
+                },
+                "cached_input": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "cache_creation": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "output": {
+                  "state": "reported",
+                  "value": 10
+                },
+                "reasoning": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "total_reported": {
+                  "state": "missing"
+                }
+              },
+              "token_semantics": {
+                "input_excludes_cache": true,
+                "source": "rally TokenUsage mapping (input = non-cached input)"
+              },
+              "cost": {
+                "state": "reported",
+                "value": 0.0
+              },
+              "pricing": "reported",
+              "catalog_cost": {
+                "state": "missing"
+              },
+              "retry": {
+                "attempt": 1,
+                "router_switch": false
+              }
+            },
+            {
+              "version": 1,
+              "request_id": "primary:msg_2612d28ba001vqhdBs639Vahwz:1",
+              "session_id": "ses_d9ed2db22ffetyMisVmhOOwXal",
+              "purpose": "primary",
+              "provider": "eval-mock",
+              "model": "mock-1",
+              "variant": "default",
+              "credential": {
+                "state": "missing"
+              },
+              "agent": {
+                "state": "reported",
+                "value": "build"
+              },
+              "created": 1796926679257,
+              "completed": 1796926679300,
+              "latency_ms": 43,
+              "status": "completed",
+              "estimate": {
+                "anchor_measured": {
+                  "state": "estimated",
+                  "value": 110
+                },
+                "remainder_estimated": {
+                  "state": "estimated",
+                  "value": 8
+                },
+                "prompt": {
+                  "state": "estimated",
+                  "value": 118
+                },
+                "measured_prompt": {
+                  "state": "reported",
+                  "value": 120
+                },
+                "output_limit": {
+                  "state": "reported",
+                  "value": 4096
+                },
+                "context_limit": {
+                  "state": "reported",
+                  "value": 100000
+                },
+                "ceiling": {
+                  "state": "reported",
+                  "value": 84000
+                }
+              },
+              "compaction": {
+                "precompute_trigger": false
+              },
+              "hooks": {
+                "tools_before": 27,
+                "tools_after": 27,
+                "messages_before": 3,
+                "messages_after": 3,
+                "system_parts_before": 4,
+                "system_parts_after": 4,
+                "tools_remapped": false,
+                "result_override": false,
+                "http_hook": false
+              },
+              "tokens": {
+                "uncached_input": {
+                  "state": "reported",
+                  "value": 120
+                },
+                "cached_input": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "cache_creation": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "output": {
+                  "state": "reported",
+                  "value": 10
+                },
+                "reasoning": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "total_reported": {
+                  "state": "missing"
+                }
+              },
+              "token_semantics": {
+                "input_excludes_cache": true,
+                "source": "rally TokenUsage mapping (input = non-cached input)"
+              },
+              "cost": {
+                "state": "reported",
+                "value": 0.0
+              },
+              "pricing": "reported",
+              "catalog_cost": {
+                "state": "missing"
+              },
+              "retry": {
+                "attempt": 1,
+                "router_switch": false
+              }
+            }
+          ],
+          "sources": [
+            {
+              "source": "primary",
+              "requests": 2,
+              "tokens": {
+                "input": 220,
+                "output": 20,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0
+            },
+            {
+              "source": "title",
+              "requests": 1,
+              "tokens": {
+                "input": 0,
+                "output": 0,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0
+            }
+          ]
+        },
+        "reconciliation": {
+          "status": "exact",
+          "jsonl": {
+            "input": 220,
+            "output": 20,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "report": {
+            "input": 220,
+            "output": 20,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "delta": {
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "cost_jsonl": 0.0,
+          "cost_report": 0.0,
+          "cost_delta": 0.0,
+          "cost_partial": false,
+          "note": "the step events and the provider report agree"
+        },
+        "missing": []
+      },
+      "cost": {
+        "rally_recorded_usd": 0.0,
+        "estimated_api_equivalent_usd": 0.00026000000000000003,
+        "pricing_provenance": {
+          "source_url": "https://example.invalid/rally-eval-synthetic-tariff",
+          "route": "scripted local OpenAI-compatible mock provider (no real model, no bill)",
+          "date": "2026-12-10",
+          "basis": "api_equivalent"
+        },
+        "pricing_basis": "api_equivalent",
+        "resolved_route": "unknown",
+        "cost_kind": "actual_charge",
+        "estimate_unknown_reason": null,
+        "note": "rally_recorded_usd is the cost rally attached to step events (provider-reported or catalog-derived), not a verified invoice; estimated_api_equivalent_usd applies the manifest price list to the measured tokens and never replaces it"
+      },
+      "tool_calls": [
+        {
+          "tool": "write",
+          "count": 1
+        }
+      ],
+      "verification": {
+        "command": [
+          "sh",
+          "verify.sh"
+        ],
+        "exit": 0,
+        "verdict": "pass",
+        "expected": "pass",
+        "matched_expected": true,
+        "duration_ms": 6,
+        "stdout_tail": "ok\n",
+        "stderr_tail": ""
+      },
+      "failure": null
+    },
+    {
+      "id": "multi-file-01",
+      "category": "multi_file_implementation",
+      "result": "pass",
+      "expected": "pass",
+      "matched_expected": true,
+      "task_spec": {
+        "text": "`sh app.sh` prints `hello world`. Add an `upper` helper to `lib/util.sh` and make `greet` in `lib/greet.sh` use it, so the output becomes `HELLO, WORLD!`.",
+        "text_sha256": "<sha256>",
+        "category": "multi_file_implementation",
+        "fixture": "crates/rally-eval/datasets/tiny/../../fixtures/multi-file-01",
+        "fixture_sha256": "<sha256>",
+        "verify": "verify.sh",
+        "expected": "pass",
+        "timeout_s": 180,
+        "invocations": [
+          {
+            "message": "`sh app.sh` prints `hello world`. Add an `upper` helper to `lib/util.sh` and make `greet` in `lib/greet.sh` use it, so the output becomes `HELLO, WORLD!`.",
+            "message_sha256": "<sha256>",
+            "extra_args": []
+          }
+        ]
+      },
+      "workspace": {
+        "source_fixture": "crates/rally-eval/datasets/tiny/../../fixtures/multi-file-01",
+        "files": 3,
+        "sha256": "<sha256>"
+      },
+      "invocations": [
+        {
+          "index": 0,
+          "argv": [
+            "<worktree>/target/debug/rally",
+            "run",
+            "--standalone",
+            "--format",
+            "json",
+            "--auto",
+            "--model",
+            "eval-mock/mock-1",
+            "`sh app.sh` prints `hello world`. Add an `upper` helper to `lib/util.sh` and make `greet` in `lib/greet.sh` use it, so the output becomes `HELLO, WORLD!`."
+          ],
+          "exit": 0,
+          "signal": null,
+          "timed_out": false,
+          "duration_ms": 4735,
+          "stdout_sha256": "<sha256>",
+          "stdout_bytes": 3979,
+          "stderr_bytes": 0,
+          "stderr_tail": "",
+          "json_events": 9,
+          "session_ids": [
+            "ses_d9ed2ca8cffe2Yq5Y4BoovM6Ys"
+          ]
+        }
+      ],
+      "usage": {
+        "source": "rally run --format json step_finish events (plus retry events), reconciled with rally usage --json",
+        "requests": 3,
+        "tokens": {
+          "input": 360,
+          "output": 30,
+          "reasoning": 0,
+          "cache_read": 0,
+          "cache_write": 0
+        },
+        "prefix_prompt_tokens": 100,
+        "accumulated_prompt_tokens": 60,
+        "split_source": "derived: prefix = prompt of the first request; accumulated = sum over later requests of max(0, prompt - prefix)",
+        "usage_report_baseline": {
+          "providers": [],
+          "sessions": 0,
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "cost": 0.0,
+          "requestAccounting": [],
+          "sources": []
+        },
+        "usage_report": {
+          "providers": [
+            {
+              "provider_id": "eval-mock",
+              "name": "Eval Mock",
+              "account_labels": [],
+              "sessions": 1,
+              "requests": 4,
+              "tokens": {
+                "input": 360,
+                "output": 30,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0,
+              "connected": false,
+              "models": [
+                {
+                  "provider_id": "eval-mock",
+                  "model_id": "mock-1",
+                  "sessions": 1,
+                  "requests": 4,
+                  "tokens": {
+                    "input": 360,
+                    "output": 30,
+                    "reasoning": 0,
+                    "cacheRead": 0,
+                    "cacheWrite": 0
+                  },
+                  "cost": 0.0
+                }
+              ]
+            }
+          ],
+          "sessions": 1,
+          "tokens": {
+            "input": 360,
+            "output": 30,
+            "reasoning": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "cost": 0.0,
+          "requestAccounting": [
+            {
+              "version": 1,
+              "request_id": "primary:msg_2612d37e5001XKqXyjMQERRr27:1",
+              "session_id": "ses_d9ed2ca8cffe2Yq5Y4BoovM6Ys",
+              "purpose": "primary",
+              "provider": "eval-mock",
+              "model": "mock-1",
+              "variant": "default",
+              "credential": {
+                "state": "missing"
+              },
+              "agent": {
+                "state": "reported",
+                "value": "build"
+              },
+              "created": 1796926683152,
+              "completed": 1796926683220,
+              "latency_ms": 68,
+              "status": "completed",
+              "estimate": {
+                "anchor_measured": {
+                  "state": "estimated",
+                  "value": 0
+                },
+                "remainder_estimated": {
+                  "state": "estimated",
+                  "value": 8821
+                },
+                "prompt": {
+                  "state": "estimated",
+                  "value": 8821
+                },
+                "measured_prompt": {
+                  "state": "reported",
+                  "value": 100
+                },
+                "output_limit": {
+                  "state": "reported",
+                  "value": 4096
+                },
+                "context_limit": {
+                  "state": "reported",
+                  "value": 100000
+                },
+                "ceiling": {
+                  "state": "reported",
+                  "value": 84000
+                }
+              },
+              "compaction": {
+                "precompute_trigger": false
+              },
+              "hooks": {
+                "tools_before": 27,
+                "tools_after": 27,
+                "messages_before": 1,
+                "messages_after": 1,
+                "system_parts_before": 4,
+                "system_parts_after": 4,
+                "tools_remapped": false,
+                "result_override": false,
+                "http_hook": false
+              },
+              "tokens": {
+                "uncached_input": {
+                  "state": "reported",
+                  "value": 100
+                },
+                "cached_input": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "cache_creation": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "output": {
+                  "state": "reported",
+                  "value": 10
+                },
+                "reasoning": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "total_reported": {
+                  "state": "missing"
+                }
+              },
+              "token_semantics": {
+                "input_excludes_cache": true,
+                "source": "rally TokenUsage mapping (input = non-cached input)"
+              },
+              "cost": {
+                "state": "reported",
+                "value": 0.0
+              },
+              "pricing": "reported",
+              "catalog_cost": {
+                "state": "missing"
+              },
+              "retry": {
+                "attempt": 1,
+                "router_switch": false
+              }
+            },
+            {
+              "version": 1,
+              "request_id": "primary:msg_2612d3980001b321BdcbFxjCU4:1",
+              "session_id": "ses_d9ed2ca8cffe2Yq5Y4BoovM6Ys",
+              "purpose": "primary",
+              "provider": "eval-mock",
+              "model": "mock-1",
+              "variant": "default",
+              "credential": {
+                "state": "missing"
+              },
+              "agent": {
+                "state": "reported",
+                "value": "build"
+              },
+              "created": 1796926683562,
+              "completed": 1796926683634,
+              "latency_ms": 72,
+              "status": "completed",
+              "estimate": {
+                "anchor_measured": {
+                  "state": "estimated",
+                  "value": 110
+                },
+                "remainder_estimated": {
+                  "state": "estimated",
+                  "value": 9
+                },
+                "prompt": {
+                  "state": "estimated",
+                  "value": 119
+                },
+                "measured_prompt": {
+                  "state": "reported",
+                  "value": 120
+                },
+                "output_limit": {
+                  "state": "reported",
+                  "value": 4096
+                },
+                "context_limit": {
+                  "state": "reported",
+                  "value": 100000
+                },
+                "ceiling": {
+                  "state": "reported",
+                  "value": 84000
+                }
+              },
+              "compaction": {
+                "precompute_trigger": false
+              },
+              "hooks": {
+                "tools_before": 27,
+                "tools_after": 27,
+                "messages_before": 3,
+                "messages_after": 3,
+                "system_parts_before": 4,
+                "system_parts_after": 4,
+                "tools_remapped": false,
+                "result_override": false,
+                "http_hook": false
+              },
+              "tokens": {
+                "uncached_input": {
+                  "state": "reported",
+                  "value": 120
+                },
+                "cached_input": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "cache_creation": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "output": {
+                  "state": "reported",
+                  "value": 10
+                },
+                "reasoning": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "total_reported": {
+                  "state": "missing"
+                }
+              },
+              "token_semantics": {
+                "input_excludes_cache": true,
+                "source": "rally TokenUsage mapping (input = non-cached input)"
+              },
+              "cost": {
+                "state": "reported",
+                "value": 0.0
+              },
+              "pricing": "reported",
+              "catalog_cost": {
+                "state": "missing"
+              },
+              "retry": {
+                "attempt": 1,
+                "router_switch": false
+              }
+            },
+            {
+              "version": 1,
+              "request_id": "primary:msg_2612d3b8c001NEb0DsjIQpoRU6:1",
+              "session_id": "ses_d9ed2ca8cffe2Yq5Y4BoovM6Ys",
+              "purpose": "primary",
+              "provider": "eval-mock",
+              "model": "mock-1",
+              "variant": "default",
+              "credential": {
+                "state": "missing"
+              },
+              "agent": {
+                "state": "reported",
+                "value": "build"
+              },
+              "created": 1796926684080,
+              "completed": 1796926684131,
+              "latency_ms": 51,
+              "status": "completed",
+              "estimate": {
+                "anchor_measured": {
+                  "state": "estimated",
+                  "value": 130
+                },
+                "remainder_estimated": {
+                  "state": "estimated",
+                  "value": 9
+                },
+                "prompt": {
+                  "state": "estimated",
+                  "value": 139
+                },
+                "measured_prompt": {
+                  "state": "reported",
+                  "value": 140
+                },
+                "output_limit": {
+                  "state": "reported",
+                  "value": 4096
+                },
+                "context_limit": {
+                  "state": "reported",
+                  "value": 100000
+                },
+                "ceiling": {
+                  "state": "reported",
+                  "value": 84000
+                }
+              },
+              "compaction": {
+                "precompute_trigger": false
+              },
+              "hooks": {
+                "tools_before": 27,
+                "tools_after": 27,
+                "messages_before": 5,
+                "messages_after": 5,
+                "system_parts_before": 4,
+                "system_parts_after": 4,
+                "tools_remapped": false,
+                "result_override": false,
+                "http_hook": false
+              },
+              "tokens": {
+                "uncached_input": {
+                  "state": "reported",
+                  "value": 140
+                },
+                "cached_input": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "cache_creation": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "output": {
+                  "state": "reported",
+                  "value": 10
+                },
+                "reasoning": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "total_reported": {
+                  "state": "missing"
+                }
+              },
+              "token_semantics": {
+                "input_excludes_cache": true,
+                "source": "rally TokenUsage mapping (input = non-cached input)"
+              },
+              "cost": {
+                "state": "reported",
+                "value": 0.0
+              },
+              "pricing": "reported",
+              "catalog_cost": {
+                "state": "missing"
+              },
+              "retry": {
+                "attempt": 1,
+                "router_switch": false
+              }
+            }
+          ],
+          "sources": [
+            {
+              "source": "primary",
+              "requests": 3,
+              "tokens": {
+                "input": 360,
+                "output": 30,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0
+            },
+            {
+              "source": "title",
+              "requests": 1,
+              "tokens": {
+                "input": 0,
+                "output": 0,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0
+            }
+          ]
+        },
+        "reconciliation": {
+          "status": "exact",
+          "jsonl": {
+            "input": 360,
+            "output": 30,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "report": {
+            "input": 360,
+            "output": 30,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "delta": {
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "cost_jsonl": 0.0,
+          "cost_report": 0.0,
+          "cost_delta": 0.0,
+          "cost_partial": false,
+          "note": "the step events and the provider report agree"
+        },
+        "missing": []
+      },
+      "cost": {
+        "rally_recorded_usd": 0.0,
+        "estimated_api_equivalent_usd": 0.00042,
+        "pricing_provenance": {
+          "source_url": "https://example.invalid/rally-eval-synthetic-tariff",
+          "route": "scripted local OpenAI-compatible mock provider (no real model, no bill)",
+          "date": "2026-12-10",
+          "basis": "api_equivalent"
+        },
+        "pricing_basis": "api_equivalent",
+        "resolved_route": "unknown",
+        "cost_kind": "actual_charge",
+        "estimate_unknown_reason": null,
+        "note": "rally_recorded_usd is the cost rally attached to step events (provider-reported or catalog-derived), not a verified invoice; estimated_api_equivalent_usd applies the manifest price list to the measured tokens and never replaces it"
+      },
+      "tool_calls": [
+        {
+          "tool": "write",
+          "count": 2
+        }
+      ],
+      "verification": {
+        "command": [
+          "sh",
+          "verify.sh"
+        ],
+        "exit": 0,
+        "verdict": "pass",
+        "expected": "pass",
+        "matched_expected": true,
+        "duration_ms": 7,
+        "stdout_tail": "",
+        "stderr_tail": ""
+      },
+      "failure": null
+    },
+    {
+      "id": "debug-01",
+      "category": "debugging_test_repair",
+      "result": "skipped",
+      "expected": "pass",
+      "matched_expected": false,
+      "task_spec": {
+        "text": "`sh test.sh` fails with a wrong total. Fix `calc.sh` so the test passes. Do not edit `test.sh`.",
+        "text_sha256": "<sha256>",
+        "category": "debugging_test_repair",
+        "fixture": "crates/rally-eval/datasets/tiny/../../fixtures/debug-01",
+        "fixture_sha256": "",
+        "verify": "verify.sh",
+        "expected": "pass",
+        "timeout_s": 180,
+        "invocations": [
+          {
+            "message": "`sh test.sh` fails with a wrong total. Fix `calc.sh` so the test passes. Do not edit `test.sh`.",
+            "message_sha256": "<sha256>",
+            "extra_args": []
+          }
+        ]
+      },
+      "workspace": {
+        "source_fixture": "crates/rally-eval/datasets/tiny/../../fixtures/debug-01",
+        "files": 0,
+        "sha256": ""
+      },
+      "invocations": [],
+      "usage": {
+        "source": "not run",
+        "requests": 0,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache_read": 0,
+          "cache_write": 0
+        },
+        "prefix_prompt_tokens": null,
+        "accumulated_prompt_tokens": null,
+        "split_source": "not run",
+        "usage_report_baseline": null,
+        "usage_report": null,
+        "reconciliation": {
+          "status": "unavailable",
+          "jsonl": null,
+          "report": null,
+          "delta": null,
+          "cost_jsonl": null,
+          "cost_report": null,
+          "cost_delta": null,
+          "cost_partial": false,
+          "note": "not run"
+        },
+        "missing": [
+          "tokens"
+        ]
+      },
+      "cost": {
+        "rally_recorded_usd": null,
+        "estimated_api_equivalent_usd": null,
+        "pricing_provenance": null,
+        "pricing_basis": null,
+        "resolved_route": "unknown",
+        "cost_kind": "unknown",
+        "estimate_unknown_reason": "not run",
+        "note": "not run"
+      },
+      "tool_calls": [],
+      "verification": {
+        "command": [],
+        "exit": null,
+        "verdict": "skipped",
+        "expected": "pass",
+        "matched_expected": false,
+        "duration_ms": 0,
+        "stdout_tail": "",
+        "stderr_tail": ""
+      },
+      "failure": "not run: task declares modes [Live]"
+    },
+    {
+      "id": "review-01",
+      "category": "independent_code_review",
+      "result": "skipped",
+      "expected": "pass",
+      "matched_expected": false,
+      "task_spec": {
+        "text": "Review `diff.patch` (it changes `loop.sh`) and write `review.md` with the file, line, severity and fix. Do not modify `loop.sh`.",
+        "text_sha256": "<sha256>",
+        "category": "independent_code_review",
+        "fixture": "crates/rally-eval/datasets/tiny/../../fixtures/review-01",
+        "fixture_sha256": "",
+        "verify": "verify.sh",
+        "expected": "pass",
+        "timeout_s": 180,
+        "invocations": [
+          {
+            "message": "Review `diff.patch` (it changes `loop.sh`) and write `review.md` with the file, line, severity and fix. Do not modify `loop.sh`.",
+            "message_sha256": "<sha256>",
+            "extra_args": []
+          }
+        ]
+      },
+      "workspace": {
+        "source_fixture": "crates/rally-eval/datasets/tiny/../../fixtures/review-01",
+        "files": 0,
+        "sha256": ""
+      },
+      "invocations": [],
+      "usage": {
+        "source": "not run",
+        "requests": 0,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache_read": 0,
+          "cache_write": 0
+        },
+        "prefix_prompt_tokens": null,
+        "accumulated_prompt_tokens": null,
+        "split_source": "not run",
+        "usage_report_baseline": null,
+        "usage_report": null,
+        "reconciliation": {
+          "status": "unavailable",
+          "jsonl": null,
+          "report": null,
+          "delta": null,
+          "cost_jsonl": null,
+          "cost_report": null,
+          "cost_delta": null,
+          "cost_partial": false,
+          "note": "not run"
+        },
+        "missing": [
+          "tokens"
+        ]
+      },
+      "cost": {
+        "rally_recorded_usd": null,
+        "estimated_api_equivalent_usd": null,
+        "pricing_provenance": null,
+        "pricing_basis": null,
+        "resolved_route": "unknown",
+        "cost_kind": "unknown",
+        "estimate_unknown_reason": "not run",
+        "note": "not run"
+      },
+      "tool_calls": [],
+      "verification": {
+        "command": [],
+        "exit": null,
+        "verdict": "skipped",
+        "expected": "pass",
+        "matched_expected": false,
+        "duration_ms": 0,
+        "stdout_tail": "",
+        "stderr_tail": ""
+      },
+      "failure": "not run: task declares modes [Live]"
+    },
+    {
+      "id": "long-context-01",
+      "category": "long_context_execution",
+      "result": "skipped",
+      "expected": "pass",
+      "matched_expected": false,
+      "task_spec": {
+        "text": "`data/ledger.txt` is long. Find the amount for `ENTRY-0731` and write just the number to `answer.txt`.",
+        "text_sha256": "<sha256>",
+        "category": "long_context_execution",
+        "fixture": "crates/rally-eval/datasets/tiny/../../fixtures/long-context-01",
+        "fixture_sha256": "",
+        "verify": "verify.sh",
+        "expected": "pass",
+        "timeout_s": 180,
+        "invocations": [
+          {
+            "message": "`data/ledger.txt` is long. Find the amount for `ENTRY-0731` and write just the number to `answer.txt`.",
+            "message_sha256": "<sha256>",
+            "extra_args": []
+          }
+        ]
+      },
+      "workspace": {
+        "source_fixture": "crates/rally-eval/datasets/tiny/../../fixtures/long-context-01",
+        "files": 0,
+        "sha256": ""
+      },
+      "invocations": [],
+      "usage": {
+        "source": "not run",
+        "requests": 0,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache_read": 0,
+          "cache_write": 0
+        },
+        "prefix_prompt_tokens": null,
+        "accumulated_prompt_tokens": null,
+        "split_source": "not run",
+        "usage_report_baseline": null,
+        "usage_report": null,
+        "reconciliation": {
+          "status": "unavailable",
+          "jsonl": null,
+          "report": null,
+          "delta": null,
+          "cost_jsonl": null,
+          "cost_report": null,
+          "cost_delta": null,
+          "cost_partial": false,
+          "note": "not run"
+        },
+        "missing": [
+          "tokens"
+        ]
+      },
+      "cost": {
+        "rally_recorded_usd": null,
+        "estimated_api_equivalent_usd": null,
+        "pricing_provenance": null,
+        "pricing_basis": null,
+        "resolved_route": "unknown",
+        "cost_kind": "unknown",
+        "estimate_unknown_reason": "not run",
+        "note": "not run"
+      },
+      "tool_calls": [],
+      "verification": {
+        "command": [],
+        "exit": null,
+        "verdict": "skipped",
+        "expected": "pass",
+        "matched_expected": false,
+        "duration_ms": 0,
+        "stdout_tail": "",
+        "stderr_tail": ""
+      },
+      "failure": "not run: task declares modes [Live]"
+    },
+    {
+      "id": "recovery-01",
+      "category": "session_recovery",
+      "result": "pass",
+      "expected": "pass",
+      "matched_expected": true,
+      "task_spec": {
+        "text": "Remember a marker, then recall it after continuing the same session.",
+        "text_sha256": "<sha256>",
+        "category": "session_recovery",
+        "fixture": "crates/rally-eval/datasets/tiny/../../fixtures/recovery-01",
+        "fixture_sha256": "<sha256>",
+        "verify": "verify.sh",
+        "expected": "pass",
+        "timeout_s": 180,
+        "invocations": [
+          {
+            "message": "Remember the marker FACT-7f3a for later and write it to notes.txt.",
+            "message_sha256": "<sha256>",
+            "extra_args": []
+          },
+          {
+            "message": "What marker did I ask you to remember? Answer with just the marker.",
+            "message_sha256": "<sha256>",
+            "extra_args": [
+              "--continue"
+            ]
+          }
+        ]
+      },
+      "workspace": {
+        "source_fixture": "crates/rally-eval/datasets/tiny/../../fixtures/recovery-01",
+        "files": 2,
+        "sha256": "<sha256>"
+      },
+      "invocations": [
+        {
+          "index": 0,
+          "argv": [
+            "<worktree>/target/debug/rally",
+            "run",
+            "--standalone",
+            "--format",
+            "json",
+            "--auto",
+            "--model",
+            "eval-mock/mock-1",
+            "Remember the marker FACT-7f3a for later and write it to notes.txt."
+          ],
+          "exit": 0,
+          "signal": null,
+          "timed_out": false,
+          "duration_ms": 4011,
+          "stdout_sha256": "<sha256>",
+          "stdout_bytes": 2279,
+          "stderr_bytes": 0,
+          "stderr_tail": "",
+          "json_events": 6,
+          "session_ids": [
+            "ses_d9ed2b7e8ffeiBsmzQmbdyJiei"
+          ]
+        },
+        {
+          "index": 1,
+          "argv": [
+            "<worktree>/target/debug/rally",
+            "run",
+            "--standalone",
+            "--format",
+            "json",
+            "--auto",
+            "--model",
+            "eval-mock/mock-1",
+            "--continue",
+            "What marker did I ask you to remember? Answer with just the marker."
+          ],
+          "exit": 0,
+          "signal": null,
+          "timed_out": false,
+          "duration_ms": 4105,
+          "stdout_sha256": "<sha256>",
+          "stdout_bytes": 913,
+          "stderr_bytes": 0,
+          "stderr_tail": "",
+          "json_events": 3,
+          "session_ids": [
+            "ses_d9ed2b7e8ffeiBsmzQmbdyJiei"
+          ]
+        }
+      ],
+      "usage": {
+        "source": "rally run --format json step_finish events (plus retry events), reconciled with rally usage --json",
+        "requests": 3,
+        "tokens": {
+          "input": 360,
+          "output": 30,
+          "reasoning": 0,
+          "cache_read": 0,
+          "cache_write": 0
+        },
+        "prefix_prompt_tokens": 100,
+        "accumulated_prompt_tokens": 60,
+        "split_source": "derived: prefix = prompt of the first request; accumulated = sum over later requests of max(0, prompt - prefix)",
+        "usage_report_baseline": {
+          "providers": [],
+          "sessions": 0,
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "cost": 0.0,
+          "requestAccounting": [],
+          "sources": []
+        },
+        "usage_report": {
+          "providers": [
+            {
+              "provider_id": "eval-mock",
+              "name": "Eval Mock",
+              "account_labels": [],
+              "sessions": 1,
+              "requests": 4,
+              "tokens": {
+                "input": 360,
+                "output": 30,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0,
+              "connected": false,
+              "models": [
+                {
+                  "provider_id": "eval-mock",
+                  "model_id": "mock-1",
+                  "sessions": 1,
+                  "requests": 4,
+                  "tokens": {
+                    "input": 360,
+                    "output": 30,
+                    "reasoning": 0,
+                    "cacheRead": 0,
+                    "cacheWrite": 0
+                  },
+                  "cost": 0.0
+                }
+              ]
+            }
+          ],
+          "sessions": 1,
+          "tokens": {
+            "input": 360,
+            "output": 30,
+            "reasoning": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "cost": 0.0,
+          "requestAccounting": [
+            {
+              "version": 1,
+              "request_id": "primary:msg_2612d4a36001x1F4eBXKRD934T:1",
+              "session_id": "ses_d9ed2b7e8ffeiBsmzQmbdyJiei",
+              "purpose": "primary",
+              "provider": "eval-mock",
+              "model": "mock-1",
+              "variant": "default",
+              "credential": {
+                "state": "missing"
+              },
+              "agent": {
+                "state": "reported",
+                "value": "build"
+              },
+              "created": 1796926687832,
+              "completed": 1796926687892,
+              "latency_ms": 60,
+              "status": "completed",
+              "estimate": {
+                "anchor_measured": {
+                  "state": "estimated",
+                  "value": 0
+                },
+                "remainder_estimated": {
+                  "state": "estimated",
+                  "value": 8797
+                },
+                "prompt": {
+                  "state": "estimated",
+                  "value": 8797
+                },
+                "measured_prompt": {
+                  "state": "reported",
+                  "value": 100
+                },
+                "output_limit": {
+                  "state": "reported",
+                  "value": 4096
+                },
+                "context_limit": {
+                  "state": "reported",
+                  "value": 100000
+                },
+                "ceiling": {
+                  "state": "reported",
+                  "value": 84000
+                }
+              },
+              "compaction": {
+                "precompute_trigger": false
+              },
+              "hooks": {
+                "tools_before": 27,
+                "tools_after": 27,
+                "messages_before": 1,
+                "messages_after": 1,
+                "system_parts_before": 4,
+                "system_parts_after": 4,
+                "tools_remapped": false,
+                "result_override": false,
+                "http_hook": false
+              },
+              "tokens": {
+                "uncached_input": {
+                  "state": "reported",
+                  "value": 100
+                },
+                "cached_input": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "cache_creation": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "output": {
+                  "state": "reported",
+                  "value": 10
+                },
+                "reasoning": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "total_reported": {
+                  "state": "missing"
+                }
+              },
+              "token_semantics": {
+                "input_excludes_cache": true,
+                "source": "rally TokenUsage mapping (input = non-cached input)"
+              },
+              "cost": {
+                "state": "reported",
+                "value": 0.0
+              },
+              "pricing": "reported",
+              "catalog_cost": {
+                "state": "missing"
+              },
+              "retry": {
+                "attempt": 1,
+                "router_switch": false
+              }
+            },
+            {
+              "version": 1,
+              "request_id": "primary:msg_2612d4bcc001HYbdRfX6LpaYRh:1",
+              "session_id": "ses_d9ed2b7e8ffeiBsmzQmbdyJiei",
+              "purpose": "primary",
+              "provider": "eval-mock",
+              "model": "mock-1",
+              "variant": "default",
+              "credential": {
+                "state": "missing"
+              },
+              "agent": {
+                "state": "reported",
+                "value": "build"
+              },
+              "created": 1796926688235,
+              "completed": 1796926688278,
+              "latency_ms": 43,
+              "status": "completed",
+              "estimate": {
+                "anchor_measured": {
+                  "state": "estimated",
+                  "value": 110
+                },
+                "remainder_estimated": {
+                  "state": "estimated",
+                  "value": 9
+                },
+                "prompt": {
+                  "state": "estimated",
+                  "value": 119
+                },
+                "measured_prompt": {
+                  "state": "reported",
+                  "value": 120
+                },
+                "output_limit": {
+                  "state": "reported",
+                  "value": 4096
+                },
+                "context_limit": {
+                  "state": "reported",
+                  "value": 100000
+                },
+                "ceiling": {
+                  "state": "reported",
+                  "value": 84000
+                }
+              },
+              "compaction": {
+                "precompute_trigger": false
+              },
+              "hooks": {
+                "tools_before": 27,
+                "tools_after": 27,
+                "messages_before": 3,
+                "messages_after": 3,
+                "system_parts_before": 4,
+                "system_parts_after": 4,
+                "tools_remapped": false,
+                "result_override": false,
+                "http_hook": false
+              },
+              "tokens": {
+                "uncached_input": {
+                  "state": "reported",
+                  "value": 120
+                },
+                "cached_input": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "cache_creation": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "output": {
+                  "state": "reported",
+                  "value": 10
+                },
+                "reasoning": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "total_reported": {
+                  "state": "missing"
+                }
+              },
+              "token_semantics": {
+                "input_excludes_cache": true,
+                "source": "rally TokenUsage mapping (input = non-cached input)"
+              },
+              "cost": {
+                "state": "reported",
+                "value": 0.0
+              },
+              "pricing": "reported",
+              "catalog_cost": {
+                "state": "missing"
+              },
+              "retry": {
+                "attempt": 1,
+                "router_switch": false
+              }
+            },
+            {
+              "version": 1,
+              "request_id": "primary:msg_2612d5be60015PkwqqEzXX7LZu:1",
+              "session_id": "ses_d9ed2b7e8ffeiBsmzQmbdyJiei",
+              "purpose": "primary",
+              "provider": "eval-mock",
+              "model": "mock-1",
+              "variant": "default",
+              "credential": {
+                "state": "missing"
+              },
+              "agent": {
+                "state": "reported",
+                "value": "build"
+              },
+              "created": 1796926692357,
+              "completed": 1796926692403,
+              "latency_ms": 46,
+              "status": "completed",
+              "estimate": {
+                "anchor_measured": {
+                  "state": "estimated",
+                  "value": 130
+                },
+                "remainder_estimated": {
+                  "state": "estimated",
+                  "value": 17
+                },
+                "prompt": {
+                  "state": "estimated",
+                  "value": 147
+                },
+                "measured_prompt": {
+                  "state": "reported",
+                  "value": 140
+                },
+                "output_limit": {
+                  "state": "reported",
+                  "value": 4096
+                },
+                "context_limit": {
+                  "state": "reported",
+                  "value": 100000
+                },
+                "ceiling": {
+                  "state": "reported",
+                  "value": 84000
+                }
+              },
+              "compaction": {
+                "precompute_trigger": false
+              },
+              "hooks": {
+                "tools_before": 27,
+                "tools_after": 27,
+                "messages_before": 5,
+                "messages_after": 5,
+                "system_parts_before": 4,
+                "system_parts_after": 4,
+                "tools_remapped": false,
+                "result_override": false,
+                "http_hook": false
+              },
+              "tokens": {
+                "uncached_input": {
+                  "state": "reported",
+                  "value": 140
+                },
+                "cached_input": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "cache_creation": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "output": {
+                  "state": "reported",
+                  "value": 10
+                },
+                "reasoning": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "total_reported": {
+                  "state": "missing"
+                }
+              },
+              "token_semantics": {
+                "input_excludes_cache": true,
+                "source": "rally TokenUsage mapping (input = non-cached input)"
+              },
+              "cost": {
+                "state": "reported",
+                "value": 0.0
+              },
+              "pricing": "reported",
+              "catalog_cost": {
+                "state": "missing"
+              },
+              "retry": {
+                "attempt": 1,
+                "router_switch": false
+              }
+            }
+          ],
+          "sources": [
+            {
+              "source": "primary",
+              "requests": 3,
+              "tokens": {
+                "input": 360,
+                "output": 30,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0
+            },
+            {
+              "source": "title",
+              "requests": 1,
+              "tokens": {
+                "input": 0,
+                "output": 0,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0
+            }
+          ]
+        },
+        "reconciliation": {
+          "status": "exact",
+          "jsonl": {
+            "input": 360,
+            "output": 30,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "report": {
+            "input": 360,
+            "output": 30,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "delta": {
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "cost_jsonl": 0.0,
+          "cost_report": 0.0,
+          "cost_delta": 0.0,
+          "cost_partial": false,
+          "note": "the step events and the provider report agree"
+        },
+        "missing": []
+      },
+      "cost": {
+        "rally_recorded_usd": 0.0,
+        "estimated_api_equivalent_usd": 0.00042,
+        "pricing_provenance": {
+          "source_url": "https://example.invalid/rally-eval-synthetic-tariff",
+          "route": "scripted local OpenAI-compatible mock provider (no real model, no bill)",
+          "date": "2026-12-10",
+          "basis": "api_equivalent"
+        },
+        "pricing_basis": "api_equivalent",
+        "resolved_route": "unknown",
+        "cost_kind": "actual_charge",
+        "estimate_unknown_reason": null,
+        "note": "rally_recorded_usd is the cost rally attached to step events (provider-reported or catalog-derived), not a verified invoice; estimated_api_equivalent_usd applies the manifest price list to the measured tokens and never replaces it"
+      },
+      "tool_calls": [
+        {
+          "tool": "write",
+          "count": 1
+        }
+      ],
+      "verification": {
+        "command": [
+          "sh",
+          "verify.sh"
+        ],
+        "exit": 0,
+        "verdict": "pass",
+        "expected": "pass",
+        "matched_expected": true,
+        "duration_ms": 6,
+        "stdout_tail": "",
+        "stderr_tail": ""
+      },
+      "failure": null
+    },
+    {
+      "id": "team-01",
+      "category": "multi_agent_collaboration",
+      "result": "skipped",
+      "expected": "pass",
+      "matched_expected": false,
+      "task_spec": {
+        "text": "Implement `upper` in `alpha.sh` and `lower` in `beta.sh`, have a reviewer check both, and make `sh test_all.sh` pass.",
+        "text_sha256": "<sha256>",
+        "category": "multi_agent_collaboration",
+        "fixture": "crates/rally-eval/datasets/tiny/../../fixtures/team-01",
+        "fixture_sha256": "",
+        "verify": "verify.sh",
+        "expected": "pass",
+        "timeout_s": 180,
+        "invocations": [
+          {
+            "message": "Implement `upper` in `alpha.sh` and `lower` in `beta.sh`, have a reviewer check both, and make `sh test_all.sh` pass.",
+            "message_sha256": "<sha256>",
+            "extra_args": []
+          }
+        ]
+      },
+      "workspace": {
+        "source_fixture": "crates/rally-eval/datasets/tiny/../../fixtures/team-01",
+        "files": 0,
+        "sha256": ""
+      },
+      "invocations": [],
+      "usage": {
+        "source": "not run",
+        "requests": 0,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache_read": 0,
+          "cache_write": 0
+        },
+        "prefix_prompt_tokens": null,
+        "accumulated_prompt_tokens": null,
+        "split_source": "not run",
+        "usage_report_baseline": null,
+        "usage_report": null,
+        "reconciliation": {
+          "status": "unavailable",
+          "jsonl": null,
+          "report": null,
+          "delta": null,
+          "cost_jsonl": null,
+          "cost_report": null,
+          "cost_delta": null,
+          "cost_partial": false,
+          "note": "not run"
+        },
+        "missing": [
+          "tokens"
+        ]
+      },
+      "cost": {
+        "rally_recorded_usd": null,
+        "estimated_api_equivalent_usd": null,
+        "pricing_provenance": null,
+        "pricing_basis": null,
+        "resolved_route": "unknown",
+        "cost_kind": "unknown",
+        "estimate_unknown_reason": "not run",
+        "note": "not run"
+      },
+      "tool_calls": [],
+      "verification": {
+        "command": [],
+        "exit": null,
+        "verdict": "skipped",
+        "expected": "pass",
+        "matched_expected": false,
+        "duration_ms": 0,
+        "stdout_tail": "",
+        "stderr_tail": ""
+      },
+      "failure": "not run: task declares modes [Live]"
+    },
+    {
+      "id": "retry-01",
+      "category": "retry_provider_failure_handling",
+      "result": "pass",
+      "expected": "pass",
+      "matched_expected": true,
+      "task_spec": {
+        "text": "The provider fails the first request with a server error. rally must retry and finish the task; report what happened.",
+        "text_sha256": "<sha256>",
+        "category": "retry_provider_failure_handling",
+        "fixture": "crates/rally-eval/datasets/tiny/../../fixtures/retry-01",
+        "fixture_sha256": "<sha256>",
+        "verify": "verify.sh",
+        "expected": "pass",
+        "timeout_s": 180,
+        "invocations": [
+          {
+            "message": "The provider may fail the first request. Retry if needed and report what happened.",
+            "message_sha256": "<sha256>",
+            "extra_args": []
+          }
+        ]
+      },
+      "workspace": {
+        "source_fixture": "crates/rally-eval/datasets/tiny/../../fixtures/retry-01",
+        "files": 1,
+        "sha256": "<sha256>"
+      },
+      "invocations": [
+        {
+          "index": 0,
+          "argv": [
+            "<worktree>/target/debug/rally",
+            "run",
+            "--standalone",
+            "--format",
+            "json",
+            "--auto",
+            "--model",
+            "eval-mock/mock-1",
+            "The provider may fail the first request. Retry if needed and report what happened."
+          ],
+          "exit": 0,
+          "signal": null,
+          "timed_out": false,
+          "duration_ms": 5696,
+          "stdout_sha256": "<sha256>",
+          "stdout_bytes": 1304,
+          "stderr_bytes": 0,
+          "stderr_tail": "",
+          "json_events": 4,
+          "session_ids": [
+            "ses_d9ed298f5ffegMuQT2ngaaDQGZ"
+          ]
+        }
+      ],
+      "usage": {
+        "source": "rally run --format json step_finish events (plus retry events), reconciled with rally usage --json",
+        "requests": 2,
+        "tokens": {
+          "input": 120,
+          "output": 10,
+          "reasoning": 0,
+          "cache_read": 0,
+          "cache_write": 0
+        },
+        "prefix_prompt_tokens": 120,
+        "accumulated_prompt_tokens": 0,
+        "split_source": "derived: prefix = prompt of the first request; accumulated = sum over later requests of max(0, prompt - prefix)",
+        "usage_report_baseline": {
+          "providers": [],
+          "sessions": 0,
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "cost": 0.0,
+          "requestAccounting": [],
+          "sources": []
+        },
+        "usage_report": {
+          "providers": [
+            {
+              "provider_id": "eval-mock",
+              "name": "Eval Mock",
+              "account_labels": [],
+              "sessions": 1,
+              "requests": 2,
+              "tokens": {
+                "input": 120,
+                "output": 10,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0,
+              "connected": false,
+              "models": [
+                {
+                  "provider_id": "eval-mock",
+                  "model_id": "mock-1",
+                  "sessions": 1,
+                  "requests": 2,
+                  "tokens": {
+                    "input": 120,
+                    "output": 10,
+                    "reasoning": 0,
+                    "cacheRead": 0,
+                    "cacheWrite": 0
+                  },
+                  "cost": 0.0
+                }
+              ]
+            }
+          ],
+          "sessions": 1,
+          "tokens": {
+            "input": 120,
+            "output": 10,
+            "reasoning": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "cost": 0.0,
+          "requestAccounting": [
+            {
+              "version": 1,
+              "request_id": "primary:msg_2612d68e7001U37TJazlV8hPSA:1",
+              "session_id": "ses_d9ed298f5ffegMuQT2ngaaDQGZ",
+              "purpose": "primary",
+              "provider": "eval-mock",
+              "model": "mock-1",
+              "variant": "default",
+              "credential": {
+                "state": "missing"
+              },
+              "agent": {
+                "state": "reported",
+                "value": "build"
+              },
+              "created": 1796926695685,
+              "completed": 1796926695741,
+              "latency_ms": 56,
+              "status": "failed",
+              "estimate": {
+                "anchor_measured": {
+                  "state": "estimated",
+                  "value": 0
+                },
+                "remainder_estimated": {
+                  "state": "estimated",
+                  "value": 8799
+                },
+                "prompt": {
+                  "state": "estimated",
+                  "value": 8799
+                },
+                "measured_prompt": {
+                  "state": "missing"
+                },
+                "output_limit": {
+                  "state": "reported",
+                  "value": 4096
+                },
+                "context_limit": {
+                  "state": "reported",
+                  "value": 100000
+                },
+                "ceiling": {
+                  "state": "reported",
+                  "value": 84000
+                }
+              },
+              "compaction": {
+                "precompute_trigger": false
+              },
+              "hooks": {
+                "tools_before": 27,
+                "tools_after": 27,
+                "messages_before": 1,
+                "messages_after": 1,
+                "system_parts_before": 4,
+                "system_parts_after": 4,
+                "tools_remapped": false,
+                "result_override": false,
+                "http_hook": false
+              },
+              "tokens": {
+                "uncached_input": {
+                  "state": "missing"
+                },
+                "cached_input": {
+                  "state": "missing"
+                },
+                "cache_creation": {
+                  "state": "missing"
+                },
+                "output": {
+                  "state": "missing"
+                },
+                "reasoning": {
+                  "state": "missing"
+                },
+                "total_reported": {
+                  "state": "missing"
+                }
+              },
+              "token_semantics": {
+                "input_excludes_cache": true,
+                "source": "rally TokenUsage mapping (input = non-cached input)"
+              },
+              "cost": {
+                "state": "missing"
+              },
+              "pricing": "none",
+              "catalog_cost": {
+                "state": "missing"
+              },
+              "retry": {
+                "attempt": 1,
+                "router_switch": false
+              }
+            },
+            {
+              "version": 1,
+              "request_id": "primary:msg_2612d68e7001U37TJazlV8hPSA:2",
+              "session_id": "ses_d9ed298f5ffegMuQT2ngaaDQGZ",
+              "purpose": "primary",
+              "provider": "eval-mock",
+              "model": "mock-1",
+              "variant": "default",
+              "credential": {
+                "state": "missing"
+              },
+              "agent": {
+                "state": "reported",
+                "value": "build"
+              },
+              "created": 1796926698194,
+              "completed": 1796926698236,
+              "latency_ms": 42,
+              "status": "completed",
+              "estimate": {
+                "anchor_measured": {
+                  "state": "estimated",
+                  "value": 0
+                },
+                "remainder_estimated": {
+                  "state": "estimated",
+                  "value": 8799
+                },
+                "prompt": {
+                  "state": "estimated",
+                  "value": 8799
+                },
+                "measured_prompt": {
+                  "state": "reported",
+                  "value": 120
+                },
+                "output_limit": {
+                  "state": "reported",
+                  "value": 4096
+                },
+                "context_limit": {
+                  "state": "reported",
+                  "value": 100000
+                },
+                "ceiling": {
+                  "state": "reported",
+                  "value": 84000
+                }
+              },
+              "compaction": {
+                "precompute_trigger": false
+              },
+              "hooks": {
+                "tools_before": 27,
+                "tools_after": 27,
+                "messages_before": 1,
+                "messages_after": 1,
+                "system_parts_before": 4,
+                "system_parts_after": 4,
+                "tools_remapped": false,
+                "result_override": false,
+                "http_hook": false
+              },
+              "tokens": {
+                "uncached_input": {
+                  "state": "reported",
+                  "value": 120
+                },
+                "cached_input": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "cache_creation": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "output": {
+                  "state": "reported",
+                  "value": 10
+                },
+                "reasoning": {
+                  "state": "reported",
+                  "value": 0
+                },
+                "total_reported": {
+                  "state": "missing"
+                }
+              },
+              "token_semantics": {
+                "input_excludes_cache": true,
+                "source": "rally TokenUsage mapping (input = non-cached input)"
+              },
+              "cost": {
+                "state": "reported",
+                "value": 0.0
+              },
+              "pricing": "reported",
+              "catalog_cost": {
+                "state": "missing"
+              },
+              "retry": {
+                "attempt": 2,
+                "router_switch": false
+              }
+            }
+          ],
+          "sources": [
+            {
+              "source": "primary",
+              "requests": 1,
+              "tokens": {
+                "input": 120,
+                "output": 10,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0
+            },
+            {
+              "source": "title",
+              "requests": 1,
+              "tokens": {
+                "input": 0,
+                "output": 0,
+                "reasoning": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
+              "cost": 0.0
+            }
+          ]
+        },
+        "reconciliation": {
+          "status": "exact",
+          "jsonl": {
+            "input": 120,
+            "output": 10,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "report": {
+            "input": 120,
+            "output": 10,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "delta": {
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0
+          },
+          "cost_jsonl": 0.0,
+          "cost_report": 0.0,
+          "cost_delta": 0.0,
+          "cost_partial": false,
+          "note": "the step events and the provider report agree"
+        },
+        "missing": []
+      },
+      "cost": {
+        "rally_recorded_usd": 0.0,
+        "estimated_api_equivalent_usd": 0.00014000000000000001,
+        "pricing_provenance": {
+          "source_url": "https://example.invalid/rally-eval-synthetic-tariff",
+          "route": "scripted local OpenAI-compatible mock provider (no real model, no bill)",
+          "date": "2026-12-10",
+          "basis": "api_equivalent"
+        },
+        "pricing_basis": "api_equivalent",
+        "resolved_route": "unknown",
+        "cost_kind": "actual_charge",
+        "estimate_unknown_reason": null,
+        "note": "rally_recorded_usd is the cost rally attached to step events (provider-reported or catalog-derived), not a verified invoice; estimated_api_equivalent_usd applies the manifest price list to the measured tokens and never replaces it"
+      },
+      "tool_calls": [],
+      "verification": {
+        "command": [
+          "sh",
+          "verify.sh"
+        ],
+        "exit": 0,
+        "verdict": "pass",
+        "expected": "pass",
+        "matched_expected": true,
+        "duration_ms": 7,
+        "stdout_tail": "",
+        "stderr_tail": ""
+      },
+      "failure": null
+    }
+  ],
+  "summary": {
+    "tasks_total": 9,
+    "tasks_run": 5,
+    "tasks_skipped": 4,
+    "matched_expected": 5,
+    "unmatched_expected": 0,
+    "errors": 0,
+    "total_tokens": 1390,
+    "total_cost_usd": 0.0,
+    "cost_missing_tasks": 0
+  }
+}

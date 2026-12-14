@@ -31,7 +31,8 @@ fn text_reply(text: &str) -> Response {
     ])
 }
 
-const SUMMARY: &str = "## Objective\n- Answer questions about the project\n\n## Next Move\n1. (none)";
+const SUMMARY: &str = "## Goal
+- Answer questions about the project";
 
 /// One recorded request: its kind and its `b3` header split into trace, span and parent span.
 #[derive(Debug, Clone)]

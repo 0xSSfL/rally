@@ -708,7 +708,8 @@ async fn read_rejects_a_zero_limit_before_reading() {
     let host = Arc::new(MockHost::default());
     let ctx = context(dir.path(), host.clone());
     let error = run(&tools::read::ReadTool, json!({"path": "README.md", "limit": 0}), ctx.clone()).await.unwrap_err();
-    assert_eq!(error.model_message(), "Limit must be a positive integer");
+    // The schema rejects it before reading (`limit` is at least 1), with the tool's own wording.
+    assert!(error.model_message().contains("Limit must be a positive integer"), "{}", error.model_message());
     assert!(host.requests.lock().is_empty());
     // A bounded page reports itself truncated in the metadata.
     std::fs::write(dir.path().join("lines.txt"), "one\ntwo\nthree\n").unwrap();

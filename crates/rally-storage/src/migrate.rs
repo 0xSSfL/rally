@@ -30,6 +30,13 @@ fn tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 }
 
 pub fn apply(db: &Database, data_dir: Option<&Path>) -> anyhow::Result<()> {
+    apply_rally(db, data_dir)?;
+    // rally-owned additions (HO-21 memory) are idempotent and version-independent, so
+    // they run on every open instead of entering the upstream-compatible migration list.
+    crate::memory::ensure_schema(db)
+}
+
+fn apply_rally(db: &Database, data_dir: Option<&Path>) -> anyhow::Result<()> {
     let existing = db.with(|c| tables(c))?;
     if existing.iter().any(|t| t == "session" || t == "session_v2") {
         return apply_only(db, data_dir);

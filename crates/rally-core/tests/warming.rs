@@ -16,9 +16,9 @@ use tokio::time::Instant;
 const SESSION: &str = "ses_warming_test";
 const KEY: &str = "/project";
 
-const HIT: CacheUsage = CacheUsage { read: 1000, write: 10 };
-const MISS: CacheUsage = CacheUsage { read: 0, write: 1000 };
-const UNREPORTED: CacheUsage = CacheUsage { read: 0, write: 0 };
+const HIT: CacheUsage = CacheUsage { read: 1000, write: 10, cost: 0.001 };
+const MISS: CacheUsage = CacheUsage { read: 0, write: 1000, cost: 0.01 };
+const UNREPORTED: CacheUsage = CacheUsage { read: 0, write: 0, cost: 0.0 };
 
 struct Pings {
     start: Instant,
@@ -402,4 +402,50 @@ async fn retries_after_a_failed_ping() {
         w.at(m).await;
     }
     assert_eq!(w.warms(), [4.0, 8.0]);
+}
+
+// ---------------------------------------------------------------------------------------------- HO-12 guard
+
+#[tokio::test(start_paused = true)]
+async fn stops_when_the_hit_ratio_is_below_the_threshold() {
+    let partial = CacheUsage { read: 10, write: 90, cost: 0.001 };
+    let w = run(json!(true), None, &[HIT, partial, HIT], NONE);
+    w.turn().await;
+    for m in [4.0, 8.0, 12.0, 16.0] {
+        w.at(m).await;
+    }
+    assert_eq!(w.warms(), [4.0, 8.0]);
+    let stats = w.warming.stats(SESSION).unwrap();
+    assert_eq!(stats.pings, 2);
+    assert_eq!(stats.last_hit_ratio, Some(0.1));
+    assert_eq!(stats.stopped, Some("hit ratio below threshold"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stops_when_the_spend_cap_is_reached() {
+    let priced = CacheUsage { read: 1000, write: 10, cost: 0.15 };
+    let w = run(json!(true), None, &[priced, priced, priced], NONE);
+    w.turn().await;
+    for m in [4.0, 8.0, 12.0] {
+        w.at(m).await;
+    }
+    assert_eq!(w.warms(), [4.0, 8.0]);
+    let stats = w.warming.stats(SESSION).unwrap();
+    assert!((stats.cost_usd - 0.30).abs() < 1e-9, "{stats:?}");
+    assert_eq!(stats.stopped, Some("spend cap reached"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_stats_show_cost_and_hit_ratio_while_warming() {
+    let w = run(json!(true), None, &[HIT, HIT], NONE);
+    w.turn().await;
+    for m in [4.0, 8.0] {
+        w.at(m).await;
+    }
+    let stats = w.warming.stats(SESSION).unwrap();
+    assert_eq!(stats.pings, 2);
+    assert_eq!((stats.cache_read, stats.cache_write), (2000, 20));
+    assert!((stats.cost_usd - 0.002).abs() < 1e-9, "{stats:?}");
+    assert!(stats.last_hit_ratio.unwrap() > 0.9);
+    assert_eq!(stats.stopped, None);
 }

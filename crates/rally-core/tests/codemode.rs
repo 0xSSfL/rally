@@ -74,6 +74,26 @@ impl Tool for Chart {
     }
 }
 
+
+/// `huge`: returns 10 MB of text, to prove a nested value is bounded inside the program.
+struct Huge;
+
+#[async_trait]
+impl Tool for Huge {
+    fn name(&self) -> &str {
+        "huge"
+    }
+    fn options(&self) -> ToolOptions {
+        ToolOptions::codemode("bulk")
+    }
+    fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
+        ToolDefinition::new("bulk_huge", "Return a very large value", json!({ "type": "object", "properties": {} }))
+    }
+    async fn execute(&self, _input: Value, _ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        Ok(ToolResult::text("x".repeat(10 * 1024 * 1024)))
+    }
+}
+
 fn registry() -> Registry {
     let mut registry = Registry::new();
     registry.add(Arc::new(Lookup)).unwrap();
@@ -225,6 +245,29 @@ async fn execute_runs_nested_tools_with_progress_and_files() {
     // Progress is throttled to one update per 100 ms, and a success drops the pending one (#60120).
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0], json!([{ "tool": "orders.lookup", "status": "running", "input": { "id": "o1" } }]));
+}
+
+#[tokio::test]
+async fn a_nested_call_value_is_bounded_inside_the_program() {
+    let mut registry = Registry::new();
+    registry.add(Arc::new(Huge)).unwrap();
+    let snapshot = registry.snapshot(&[]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = context(Arc::new(Mutex::new(Vec::new())));
+    Arc::get_mut(&mut ctx.global).unwrap().data = dir.path().to_path_buf();
+    let result = codemode::execute(
+        &snapshot,
+        json!({ "code": "const v = await tools.bulk.huge(); return String(v).length" }),
+        ctx,
+    )
+    .await
+    .unwrap();
+    let length: usize = result.text_content().parse().unwrap();
+    // The 10 MB string was cut to the 50 KiB per-call cap (marker included) before the program saw it.
+    assert!(length <= 50 * 1024, "{length}");
+    assert!(length > 1_000, "{length}");
+    // The full text stays addressable through the tool-output artifact.
+    assert_eq!(std::fs::read_dir(dir.path().join("tool-output")).unwrap().count(), 1);
 }
 
 #[tokio::test]

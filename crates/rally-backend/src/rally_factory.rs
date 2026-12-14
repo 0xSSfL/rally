@@ -106,9 +106,21 @@ fn active_team_tasks(db: &Database) -> anyhow::Result<HashMap<String, Vec<Factor
         }
     }
     let by_generation = team_task_rows(db)?;
-    Ok(active.into_iter().filter_map(|(root, generation)| {
-        by_generation.get(&(root.clone(), generation)).cloned().map(|rows| (root, rows))
-    }).collect())
+    let now = rally_schema::id::now_ms();
+    let mut out = HashMap::new();
+    for (root, generation) in active {
+        let mut rows = by_generation.get(&(root.clone(), generation.clone())).cloned().unwrap_or_default();
+        // HO-29: the active generation's budget rides with its worktree task card too.
+        if let Some(value) = db.kv_get(&format!("team-generation:{root}:{generation}"))?
+            && let Some(budget) = budget_task_row(db, &value, now)?
+        {
+            rows.push(budget);
+        }
+        if !rows.is_empty() {
+            out.insert(root, rows);
+        }
+    }
+    Ok(out)
 }
 
 /// All generations, including closed history and roots without worktree task rows.
@@ -117,7 +129,8 @@ pub fn team_boards(db: &Database, now: u64) -> anyhow::Result<Vec<FactoryTeamBoa
     for (key, value) in db.kv_scan_all("team-generation:", PAGE, MAX_ROWS)? {
         let Some((root, generation_id)) = split_key(&key, "team-generation:") else { continue };
         let status = value.get("status").and_then(Value::as_str).unwrap_or_default().to_string();
-        generations.insert((root, generation_id), status);
+        let budget = budget_task_row(db, &value, now)?;
+        generations.insert((root, generation_id), (status, budget));
     }
     let mut tasks = team_task_rows(db)?;
     let mut claims: HashMap<(String, String), Vec<FactoryTeamClaimRow>> = HashMap::new();
@@ -139,22 +152,50 @@ pub fn team_boards(db: &Database, now: u64) -> anyhow::Result<Vec<FactoryTeamBoa
         claims.entry((root, generation_id.to_string())).or_default().push(claim);
     }
     let mut rows = Vec::with_capacity(generations.len());
-    for ((root, generation_id), status) in generations {
+    for ((root, generation_id), (status, budget)) in generations {
         let revision = db.kv_get(&format!("team-board-revision:{root}"))?
             .and_then(|value| value.as_u64()).unwrap_or(0);
         let mut generation_claims = claims.remove(&(root.clone(), generation_id.clone())).unwrap_or_default();
         generation_claims.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut generation_tasks = tasks.remove(&(root.clone(), generation_id.clone())).unwrap_or_default();
+        // HO-29: the generation's effort budget as a read-only row. It is a display row only; no
+        // live state is written for it (the board itself is a projection).
+        if let Some(budget) = budget {
+            generation_tasks.push(budget);
+        }
         rows.push(FactoryTeamBoardRow {
             root_session_id: root.clone(),
             generation_id: generation_id.clone(),
             status,
             revision,
-            tasks: tasks.remove(&(root, generation_id)).unwrap_or_default(),
+            tasks: generation_tasks,
             claims: generation_claims,
         });
     }
     rows.sort_by(|a, b| a.root_session_id.cmp(&b.root_session_id).then(a.generation_id.cmp(&b.generation_id)));
     Ok(rows)
+}
+
+/// The HO-29 budget row of one `team-generation:` value, when it has a budget. Read-only: used
+/// and limit come from the stored generation state and its members' session totals; nothing is
+/// written. It is a presentation row (id `u64::MAX`), never a real task.
+fn budget_task_row(db: &Database, value: &Value, now: u64) -> anyhow::Result<Option<FactoryBoardTaskRow>> {
+    let board = db
+        .with(|c| Ok::<_, rusqlite::Error>(rally_core::team::budget_board(c, value, now)))?
+        .map(|board| FactoryBoardTaskRow {
+            id: u64::MAX,
+            title: "Team budget".into(),
+            // Numbers and fixed words only: nothing here can carry a session value, so the
+            // module's secret-marker redaction would only hide the word "tokens" itself.
+            status: board.summary(),
+            owner: None,
+            owner_session_id: None,
+            depends_on: Vec::new(),
+            write_scopes: Vec::new(),
+            revision: 0,
+            review: None,
+        });
+    Ok(board)
 }
 
 fn project_review(value: &Value) -> Option<FactoryReviewRow> {
@@ -428,6 +469,40 @@ mod tests {
         assert_eq!(historical.status, "closed");
         assert_eq!(historical.tasks.iter().map(|task| task.id).collect::<Vec<_>>(), vec![5]);
         assert_eq!(historical.claims.len(), 1);
+    }
+
+    /// HO-29: a generation budget is projected as one read-only row with used/limit, and nothing
+    /// is written back.
+    #[test]
+    fn a_generation_budget_is_projected_read_only() {
+        let db = db_with(&[(
+            "team-generation:ses_root:team_1",
+            json!({
+                "root": "ses_root", "id": "team_1", "lead": "ses_root", "status": "open",
+                "messages_max": 64, "wakeups_max": 16, "messages_used": 0, "wakeups_used": 0,
+                "members": [{"session_id": "ses_root", "role": "lead", "active": true,
+                             "baseline_tokens": 0, "baseline_cost": 0.0}],
+                "budget": {"enabled": true, "max_tokens": 1000, "max_cost": 2.0,
+                           "max_wall_seconds": 60, "created": 0}
+            }),
+        )]);
+        db.with(|c| {
+            c.execute_batch("INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global','/',0,0,'[]');")?;
+            c.execute(
+                "INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated, cost, tokens_input) \
+                 VALUES ('ses_root','global','s','/w','v',0,0,0.5,100)",
+                [],
+            )
+        })
+        .unwrap();
+        let boards = team_boards(&db, 30_000).unwrap();
+        let row = boards[0].tasks.iter().find(|task| task.title == "Team budget").unwrap();
+        assert_eq!(row.id, u64::MAX);
+        assert!(row.status.contains("tokens 100/1000"), "{}", row.status);
+        assert!(row.status.contains("cost $0.50/$2.00"), "{}", row.status);
+        assert!(row.status.contains("wall 30s/60s"), "{}", row.status);
+        // Read-only: the stored generation is unchanged.
+        assert_eq!(db.kv_get("team-generation:ses_root:team_1").unwrap().unwrap()["status"], "open");
     }
 
     #[test]

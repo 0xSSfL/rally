@@ -275,7 +275,7 @@ async fn workers_consume_peer_messages_to_finish_a_scoped_task() {
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
-    fs::write(project.join("rally.json"), json!({"model":"mock/m1","providers":{"mock":{
+    fs::write(project.join("rally.json"), json!({"model":"mock/m1","team":{"require_review":false},"providers":{"mock":{
         "name":"Mock","package":"@opencode/ai/providers/openai-compatible",
         "settings":{"baseURL":url,"apiKey":"fixture"},"models":{"m1":{"name":"Mock","limit":{"context":100000,"output":4096}}}
     }}}).to_string()).unwrap();
@@ -312,7 +312,7 @@ async fn workers_consume_peer_messages_to_finish_a_scoped_task() {
         app: app.clone(),
         skills: Arc::default(),
         mcp: None,
-        location: None,
+        location: Some(project.display().to_string()),
         engine: None,
     };
     // Create a durable generation and admit two direct children. The first actual coordinator
@@ -384,13 +384,27 @@ async fn workers_consume_peer_messages_to_finish_a_scoped_task() {
     // Only the writer is explicitly woken. Both peer delivery and the Lead notification must ring their recipients.
     let coordinator = app.coordinator();
     coordinator.wake(&script.writer, Scope::Input);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        for id in [
-            &script.writer,
-            &script.researcher,
-            &script.writer,
-            &script.lead,
-        ] {
+    // Wait for the observable the assertions below read (the Lead's final observation), not for a
+    // sequence of momentary idle states: `await_idle` returns at once for a session that has not
+    // been woken yet, so the old four-idle sequence could race ahead of the work. The scenario is
+    // ~20 model round trips in a debug build (measured ~11 s on an idle machine); a loaded machine
+    // stretches that: with four CPU hogs pinned to the same core the old 30 s deadline timed out,
+    // and the observable wait took 106 s under the same contention. 180 s keeps headroom while
+    // still failing a real deadlock.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    loop {
+        let observed = app.db.session_messages(&script.lead).unwrap().iter().any(|(_, msg)| matches!(msg, Message::Assistant(a)
+            if a.content.iter().any(|c| matches!(c, AssistantContent::Text { text, .. } if text == OBSERVED))));
+        if observed {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "team did not reach the Lead's final observation in time");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The observation implies every earlier delivery; let each coordinator finish its turn so the
+    // outcome assertions below see settled sessions.
+    tokio::time::timeout_at(deadline, async {
+        for id in [&script.writer, &script.researcher, &script.lead] {
             coordinator.await_idle(id).await;
         }
     })
@@ -467,5 +481,14 @@ async fn workers_consume_peer_messages_to_finish_a_scoped_task() {
     assert!(history.iter().any(|(_, msg)| matches!(msg, Message::Assistant(a)
         if a.content.iter().any(|c| matches!(c, AssistantContent::Text { text, .. } if text == OBSERVED)))),
         "Lead did not observe the board completion: {history:#?}");
+    // Subagent requests (writer and researcher are children of the Lead) are accounted like any
+    // primary step, in their own session.
+    let records = rally_core::publisher::request_accounting_records(&app.db, None, None).unwrap();
+    for session in [&script.writer, &script.researcher, &script.lead] {
+        assert!(
+            records.iter().any(|r| &r.session_id == session && r.purpose == rally_core::publisher::RequestPurpose::Primary),
+            "no primary accounting record for {session}: {records:#?}"
+        );
+    }
     server.abort();
 }

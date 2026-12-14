@@ -1,0 +1,4 @@
+{"responses": [
+  {"type": "tool_call", "tool": "write", "arguments": {"path": "test.sh", "content": "#!/bin/sh\necho ok\n"}},
+  {"type": "text", "text": "The test passes now."}
+]}

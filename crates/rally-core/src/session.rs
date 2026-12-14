@@ -441,7 +441,22 @@ impl Sessions {
         self.bus.commit_one(SessionEvent::Deleted { session_id: session_id.into() })?;
         self.bus.db().with(|c| {
             c.execute("DELETE FROM event WHERE aggregate_id = ?", [session_id])?;
-            c.execute("DELETE FROM event_sequence WHERE aggregate_id = ?", [session_id])
+            c.execute("DELETE FROM event_sequence WHERE aggregate_id = ?", [session_id])?;
+            // Request accounting and the auxiliary usage ledger are keyed by session; without this
+            // they would outlive the session they describe.
+            for prefix in [
+                format!("{}{session_id}:", crate::publisher::REQUEST_ACCOUNTING_PREFIX),
+                format!("{}{session_id}:", rally_storage::projector::AUX_USAGE_PREFIX),
+            ] {
+                let end = format!("{prefix}\u{10FFFF}");
+                c.execute("DELETE FROM kv WHERE key >= ?1 AND key < ?2", rusqlite::params![prefix, end])?;
+            }
+            // The session's eviction rollup. The global rollups stay: they aggregate across sessions.
+            c.execute(
+                "DELETE FROM kv WHERE key = ?1",
+                [format!("{}{session_id}", crate::publisher::REQUEST_ACCOUNTING_ROLLUP_PREFIX)],
+            )?;
+            Ok(())
         })?;
         Ok(())
     }

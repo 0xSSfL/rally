@@ -273,7 +273,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Configured `instructions` entries, deduplicated in entry order.
 pub fn configured_sources(entries: &[rally_config::schema::Entry]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for item in entries.iter().filter_map(rally_config::schema::Entry::info).flat_map(|i| i.instructions.iter().flatten()) {
+    for item in entries.iter().filter_map(rally_config::schema::Entry::info).flat_map(|i| i.instructions.iter().flat_map(|c| c.entries.iter())) {
         if !out.contains(item) {
             out.push(item.clone());
         }
@@ -352,6 +352,18 @@ pub fn nested_synthetic(files: &[File], project_root: &Path) -> (String, String,
 
 /// Skill content block (`Skill.toModelOutput` + `prepare`). `files`: an in-memory skill's other files (`Skill.files`).
 pub fn skill_block(id: &str, name: &str, skill_path: &Path, content: &str, files: &[(String, String)]) -> String {
+    skill_block_with_budget(id, name, skill_path, content, files, None)
+}
+
+/// [`skill_block`] with the `instructions.budget.skill_body` character cap applied to the body (HO-04).
+pub fn skill_block_with_budget(
+    id: &str,
+    name: &str,
+    skill_path: &Path,
+    content: &str,
+    files: &[(String, String)],
+    max_chars: Option<usize>,
+) -> String {
     // A skill that lives in memory (`skill://<id>/SKILL.md`) has its URI as base directory and its files in memory.
     if skill_path.to_string_lossy().starts_with("skill://") {
         let skill = rally_tools::host::SkillInfo {
@@ -362,7 +374,7 @@ pub fn skill_block(id: &str, name: &str, skill_path: &Path, content: &str, files
             content: content.into(),
             files: files.to_vec(),
         };
-        return rally_tools::tools::skill::prepare(&skill).1;
+        return rally_tools::tools::skill::prepare_with_budget(&skill, max_chars).1;
     }
     let directory = skill_path.parent().unwrap_or(Path::new("/"));
     let files: Vec<String> = if skill_path.file_name().is_some_and(|n| n == "SKILL.md") {
@@ -375,11 +387,15 @@ pub fn skill_block(id: &str, name: &str, skill_path: &Path, content: &str, files
     } else {
         vec![]
     };
+    let body = match max_chars {
+        Some(limit) => rally_tools::tools::skill::truncate_body(content.trim(), limit, &directory.to_string_lossy()),
+        None => content.trim().to_string(),
+    };
     let mut lines = vec![
         format!("<skill_content name=\"{name}\">"),
         format!("# Skill: {name}"),
         String::new(),
-        content.trim().to_string(),
+        body,
         String::new(),
         format!("Base directory for this skill: {}", directory.display()),
         "Relative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.".into(),
@@ -415,12 +431,159 @@ fn walk_files(dir: &Path) -> Vec<String> {
     out
 }
 
+/// Where a skill came from, for the first-use trust decision (HO-26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillScope {
+    /// rally's own config or the user's home: trusted as today.
+    User,
+    /// Inside the project being worked on: needs trust.
+    Project,
+    /// An explicitly configured path outside both: needs trust.
+    External,
+}
+
+/// Classify a skill path. Canonicalization falls back to the lexical path when it does not
+/// exist, so the check also works for a skill that is about to be installed.
+pub fn skill_scope(path: &Path, project_directory: &Path, global_config: &Path, home: &Path) -> SkillScope {
+    let path = resolve(path);
+    if path.starts_with(resolve(global_config)) {
+        return SkillScope::User;
+    }
+    if path.starts_with(resolve(project_directory)) {
+        return SkillScope::Project;
+    }
+    if path.starts_with(resolve(home)) {
+        return SkillScope::User;
+    }
+    SkillScope::External
+}
+
+/// Whether a path is under one of the configured trusted roots (`~/…` allowed).
+pub fn trusted_skill_root(path: &Path, trusted_dirs: &[String], home: &Path) -> bool {
+    let path = resolve(path);
+    trusted_dirs.iter().any(|dir| {
+        let dir = match dir.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => PathBuf::from(dir),
+        };
+        path.starts_with(resolve(&dir))
+    })
+}
+
+/// What the skill tool should do with a discovered skill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillTrust {
+    Allow,
+    Ask,
+    Refuse,
+}
+
+/// Apply `skill_lifecycle.trust`. User-owned skills keep today's behaviour (always allowed); a
+/// project or external skill needs a trusted root or a policy that allows it.
+pub fn skill_trust(scope: SkillScope, policy: rally_config::schema::SkillTrustPolicy, trusted: bool) -> SkillTrust {
+    use rally_config::schema::SkillTrustPolicy;
+    match scope {
+        SkillScope::User => SkillTrust::Allow,
+        SkillScope::Project | SkillScope::External => {
+            if trusted {
+                SkillTrust::Allow
+            } else {
+                match policy {
+                    SkillTrustPolicy::Allow => SkillTrust::Allow,
+                    SkillTrustPolicy::Ask => SkillTrust::Ask,
+                    SkillTrustPolicy::Deny => SkillTrust::Refuse,
+                }
+            }
+        }
+    }
+}
+
+/// Build the repository map context source (HO-19/HO-20).
+///
+/// The map is an ordinary instruction source: it enters the baseline through the same
+/// instruction state as every other source, so the single prompt estimate counts it and the
+/// reload/epoch contract applies to it. It is cut to `budget_tokens` by `rally_repomap`, walks
+/// only `directory` (never a parent or another project), respects `.gitignore` and the crate's
+/// size/file caps, and reuses the incremental extraction cache in `cache_dir`.
+///
+/// Returns `None` when the rendered map is empty (nothing supported, or a zero budget).
+pub fn repo_map_source(directory: &Path, cache_dir: &Path, budget_tokens: u64) -> Option<crate::instructions::Source> {
+    let header = "Repository map (symbols only; paths are relative to the project root).\nUse it to choose files: read a listed path when you need its contents.\n\n";
+    let header_tokens = rally_repomap::map::estimate_tokens(header) as u64;
+    let budget = budget_tokens.saturating_sub(header_tokens);
+    if budget == 0 {
+        return None;
+    }
+    let _ = std::fs::create_dir_all(cache_dir);
+    let options = rally_repomap::BuildOptions {
+        token_budget: budget as usize,
+        cache_dir: Some(cache_dir.to_path_buf()),
+        ..rally_repomap::BuildOptions::default()
+    };
+    let map = rally_repomap::build(directory, &options).ok()?;
+    if map.text.trim().is_empty() {
+        return None;
+    }
+    let text = format!("{header}{}", map.text);
+    Some(crate::instructions::Source::new(
+        "repo_map",
+        crate::instructions::Read::Value(serde_json::Value::String(text)),
+        |v| Some(v.as_str()?.to_string()),
+        |_, v| Some(v.as_str()?.to_string()),
+        None,
+    ))
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+    use rally_config::schema::SkillTrustPolicy;
+
+    #[test]
+    fn scopes_split_user_project_and_external() {
+        let (home, config, project) = (Path::new("/home/u"), Path::new("/home/u/.config/rally"), Path::new("/work/p"));
+        assert_eq!(skill_scope(&config.join("skills/x"), project, config, home), SkillScope::User);
+        assert_eq!(skill_scope(&project.join(".rally/skills/x"), project, config, home), SkillScope::Project);
+        assert_eq!(skill_scope(Path::new("/opt/shared/skills/x"), project, config, home), SkillScope::External);
+        assert_eq!(skill_scope(Path::new("/home/u/.agents/skills/x"), project, config, home), SkillScope::User);
+    }
+
+    #[test]
+    fn project_skills_need_trust_unless_policy_says_otherwise() {
+        assert_eq!(skill_trust(SkillScope::User, SkillTrustPolicy::Deny, false), SkillTrust::Allow);
+        assert_eq!(skill_trust(SkillScope::Project, SkillTrustPolicy::Ask, false), SkillTrust::Ask);
+        assert_eq!(skill_trust(SkillScope::Project, SkillTrustPolicy::Ask, true), SkillTrust::Allow);
+        assert_eq!(skill_trust(SkillScope::Project, SkillTrustPolicy::Deny, false), SkillTrust::Refuse);
+        assert_eq!(skill_trust(SkillScope::External, SkillTrustPolicy::Allow, false), SkillTrust::Allow);
+    }
+
+    #[test]
+    fn trusted_roots_expand_home_and_match_prefixes() {
+        let home = Path::new("/home/u");
+        assert!(trusted_skill_root(Path::new("/work/p/.skills/x"), &["/work/p".into()], home));
+        assert!(trusted_skill_root(Path::new("/home/u/notes/skills/x"), &["~/notes".into()], home));
+        assert!(!trusted_skill_root(Path::new("/work/other/x"), &["/work/p".into()], home));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// session-skill.test.ts: a prompt's skill attachment of an in-memory skill lists its virtual files (`Skill.prepare`
     /// with `skills.files`), sorted and at most 10, under its `skill://` base directory.
+    #[test]
+    fn skill_block_applies_the_skill_body_budget() {
+        let body = "word ".repeat(400);
+        let full = skill_block("deploy", "Deploy", Path::new("skill://deploy/SKILL.md"), &body, &[]);
+        let capped = skill_block_with_budget("deploy", "Deploy", Path::new("skill://deploy/SKILL.md"), &body, &[], Some(120));
+        assert!(capped.len() < full.len(), "{} vs {}", capped.len(), full.len());
+        assert!(capped.contains("instructions.budget.skill_body"), "{capped}");
+        assert!(capped.contains("skill://deploy"), "{capped}");
+        // No budget keeps today's behaviour.
+        assert_eq!(skill_block_with_budget("deploy", "Deploy", Path::new("skill://deploy/SKILL.md"), &body, &[], None), full);
+    }
+
     #[test]
     fn skill_block_lists_virtual_files() {
         let files: Vec<(String, String)> = (0..12).rev().map(|i| (format!("refs/{i:02}.md"), "x".to_string())).collect();
@@ -692,5 +855,37 @@ mod tests {
         let disabled = load(false);
         assert!(!disabled.contains("CLAUDE.md"));
         assert!(disabled.contains(&format!("Instructions from: {}\nproject agents", project_agents.display())));
+    }
+}
+
+#[cfg(test)]
+mod repo_map_tests {
+    use super::*;
+
+    #[test]
+    fn the_map_is_optional_budgeted_cached_and_walks_only_its_own_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let sibling = root.path().join("other-project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(project.join("lib.rs"), "pub fn hello() {}\npub struct Thing;\n").unwrap();
+        std::fs::write(sibling.join("secret.rs"), "pub fn other_project_symbol() {}\n").unwrap();
+        let cache = tempfile::tempdir().unwrap();
+
+        assert!(repo_map_source(&project, cache.path(), 0).is_none(), "a zero budget renders nothing");
+        let source = repo_map_source(&project, cache.path(), 1_024).expect("a map");
+        let value = match &source.read {
+            crate::instructions::Read::Value(value) => value.clone(),
+            _ => panic!("a value source"),
+        };
+        let text = (source.initial)(&value).unwrap();
+        assert!(text.contains("Repository map"), "{text}");
+        assert!(text.contains("hello"), "{text}");
+        assert!(!text.contains("other_project_symbol"), "another project's directory is never walked: {text}");
+
+        // The second build reuses the extraction cache on disk.
+        let _ = repo_map_source(&project, cache.path(), 1_024).unwrap();
+        assert!(cache.path().join("repomap-cache.json").is_file());
     }
 }

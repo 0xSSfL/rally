@@ -302,6 +302,10 @@ async fn lmstudio_discovers_from_configured_endpoints_with_bearer_authentication
     ];
     c.reconfigure("/loc", &entries);
     eventually(|| async { c.discovered("/loc", Kind::LmStudio).map(|d| d.api_key) }, |k| *k == Some(None)).await;
+    // The discovered state can change before the mock has logged the request that produced it (a probe
+    // started before clear() is recorded after it): wait for the same log entry the assertion reads.
+    let unauthorized = |seen: &Vec<Seen>| seen.iter().any(|s| s.authorization.is_none() && s.path == "/proxy/api/v1/models");
+    eventually(|| async { configured.seen() }, unauthorized).await;
     assert!(configured.seen().iter().any(|s| s.authorization.is_none() && s.path == "/proxy/api/v1/models"));
 
     // `/proxy/api/v1` is the same server root.
@@ -310,6 +314,8 @@ async fn lmstudio_discovers_from_configured_endpoints_with_bearer_authentication
     let entries = vec![config(json!({"lmstudio": {"settings": {"baseURL": api_base, "apiKey": "api-secret"}}}))];
     c.reconfigure("/loc", &entries);
     eventually(|| async { c.discovered("/loc", Kind::LmStudio).map(|d| d.base_url) }, |b| b.as_deref() == Some(api_base.as_str())).await;
+    let bearer = |seen: &Vec<Seen>| seen.iter().any(|s| s.authorization.as_deref() == Some("Bearer api-secret") && s.path == "/proxy/api/v1/models");
+    eventually(|| async { configured.seen() }, bearer).await;
     assert!(configured.seen().iter().any(|s| s.authorization.as_deref() == Some("Bearer api-secret") && s.path == "/proxy/api/v1/models"));
 }
 

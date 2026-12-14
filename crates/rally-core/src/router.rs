@@ -266,6 +266,11 @@ pub struct Config {
     pub policy: Policy,
     /// Emit the current model on the provider's other credential labels even with no chain.
     pub rotate_accounts: bool,
+    /// Cap on the price of a switch (HO-35): a candidate may cost at most this multiple of the
+    /// failed model's base-tier `(input + output)` price. `1.0` never switches upward.
+    pub max_price_multiplier: f64,
+    /// Skip the price cap entirely (HO-35's documented escape and rollback).
+    pub allow_expensive: bool,
     /// Spread a chat across an integration's credentials by quota and free slots, and keep each key
     /// inside its concurrent-request allowance. Independent of `enabled`: it is its own switch, and
     /// it works whether or not the reactive failover router is armed.
@@ -295,6 +300,8 @@ impl Default for Config {
             on: DEFAULT_ON.to_vec(),
             policy: Policy::default(),
             rotate_accounts: false,
+            max_price_multiplier: DEFAULT_MAX_PRICE_MULTIPLIER,
+            allow_expensive: false,
             account_scheduler: false,
             account_limits: Default::default(),
             cooldown_ms: DEFAULT_COOLDOWN_MS,
@@ -310,6 +317,10 @@ impl Default for Config {
 /// empty, `rotate_accounts` stays off), which is what a user with many one-key providers and no
 /// hand-written chain wants. `"enabled": false` is the explicit opt-out.
 pub const DEFAULT_ENABLED: bool = true;
+
+/// A switch may cost at most this multiple of the failed model's base price when
+/// `router.max_price_multiplier` is not written (HO-35): `1.0` means never upward.
+pub const DEFAULT_MAX_PRICE_MULTIPLIER: f64 = 1.0;
 
 /// Cooldown of a first failure, in milliseconds.
 pub const DEFAULT_COOLDOWN_MS: f64 = 60_000.0;
@@ -338,11 +349,19 @@ impl Config {
         };
         let (policy, policy_error) = decode_policy(object.get("policy"));
         let rotate_accounts = object.get("rotate_accounts").and_then(Value::as_bool).unwrap_or(false);
+        // A zero, negative or non-finite multiplier would disable or invert the guard, so it is
+        // treated as unwritten: the safe default is the tighter cap, never "anything goes".
+        let max_price_multiplier = object
+            .get("max_price_multiplier")
+            .and_then(Value::as_f64)
+            .filter(|multiple| multiple.is_finite() && *multiple > 0.0)
+            .unwrap_or(DEFAULT_MAX_PRICE_MULTIPLIER);
+        let allow_expensive = object.get("allow_expensive").and_then(Value::as_bool).unwrap_or(false);
         let account_scheduler = object.get("account_scheduler").and_then(Value::as_bool).unwrap_or(false);
         let account_limits = object.get("account_limits").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         let cooldown_ms = milliseconds(object.get("cooldown_ms")).unwrap_or(DEFAULT_COOLDOWN_MS);
         let max_cooldown_ms = milliseconds(object.get("max_cooldown_ms")).unwrap_or(DEFAULT_MAX_COOLDOWN_MS);
-        Config { enabled, chain, on, policy, rotate_accounts, account_scheduler, account_limits, cooldown_ms, max_cooldown_ms, policy_error }
+        Config { enabled, chain, on, policy, rotate_accounts, max_price_multiplier, allow_expensive, account_scheduler, account_limits, cooldown_ms, max_cooldown_ms, policy_error }
     }
 
     /// Load `router` from the global `cli.json` (and `RALLY_CLI_CONFIG_CONTENT`).
@@ -425,6 +444,20 @@ pub enum Switch {
     Exhausted,
 }
 
+/// One switch the router made, with both sides of the price comparison (HO-35). The runner's
+/// `log_switch` narrates the models; this record is what proves the cost guard admitted the target.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decision {
+    /// The model in effect before the switch (`None` at turn start before any model is set).
+    pub from: Option<ModelRef>,
+    /// Base-tier `(input + output)` USD per million tokens of `from`, when the catalog prices it.
+    pub from_price: Option<f64>,
+    pub to: Target,
+    /// Base-tier price of `to`, when the catalog prices it.
+    pub to_price: Option<f64>,
+    pub reason: Reason,
+}
+
 /// Turn-scoped router state. Created once per drain, so no candidate is used twice in a turn.
 pub struct Router {
     config: Config,
@@ -437,11 +470,13 @@ pub struct Router {
     failed_here: HashSet<Reason>,
     /// The account label the current model is running as, when known.
     current_account: Option<String>,
+    /// The last switch with its price comparison (HO-35), kept for the caller and the tests.
+    last_decision: Option<Decision>,
 }
 
 impl Router {
     pub fn new(config: Config) -> Router {
-        Router { config, model: None, tried: HashSet::new(), failed_here: HashSet::new(), current_account: None }
+        Router { config, model: None, tried: HashSet::new(), failed_here: HashSet::new(), current_account: None, last_decision: None }
     }
 
     pub fn is_active(&self) -> bool {
@@ -462,6 +497,11 @@ impl Router {
     /// health registry: `100milionseek/personal` and `100milionseek/work` fail independently.
     pub fn current_account(&self) -> Option<&str> {
         self.current_account.as_deref()
+    }
+
+    /// The last switch the router made, with both model refs and their prices (HO-35).
+    pub fn last_decision(&self) -> Option<&Decision> {
+        self.last_decision.as_ref()
     }
 
     /// Whether the quota-aware account scheduler is armed (`router.account_scheduler`).
@@ -538,6 +578,7 @@ impl Router {
                 self.current_account = target.credential_label.clone();
                 self.model = Some(target.model_ref());
                 self.failed_here.clear();
+                self.record_decision(&current, &target, reason, arena);
                 return Switch::To(target);
             }
         }
@@ -586,6 +627,7 @@ impl Router {
                 self.current_account = target.credential_label.clone();
                 self.model = Some(target.model_ref());
                 self.failed_here.clear();
+                self.record_decision(&current, &target, Reason::RateLimit, arena);
                 return Some(target);
             }
         }
@@ -595,6 +637,33 @@ impl Router {
     /// The model in effect, or a sentinel that matches no candidate when nothing is set yet.
     fn effective_current(&self) -> ModelRef {
         self.model.clone().unwrap_or_else(|| ModelRef { provider_id: String::new(), id: String::new(), variant: None })
+    }
+
+    /// Keep the switch with both prices (HO-35) and put the comparison in the debug log the
+    /// runner already uses for switches. The runner's `log_switch` narrates the models; this is
+    /// the record that proves the guard admitted the target.
+    fn record_decision(&mut self, from: &ModelRef, to: &Target, reason: Reason, arena: &Arena<'_>) {
+        let from_ref = (!from.provider_id.is_empty() || !from.id.is_empty()).then(|| from.clone());
+        let from_price = from_ref.as_ref().and_then(|model| arena.price(model));
+        let to_price = arena
+            .catalog
+            .model(&to.provider_id, &to.model_id)
+            .and_then(price);
+        tracing::debug!(
+            from = %from_ref.as_ref().map(|m| format!("{}/{}", m.provider_id, m.id)).unwrap_or_else(|| "the current model".into()),
+            from_price_usd_per_mtok = ?from_price,
+            to = %to.display(),
+            to_price_usd_per_mtok = ?to_price,
+            reason = reason.as_str(),
+            "router: cost-guarded switch decision"
+        );
+        self.last_decision = Some(Decision {
+            from: from_ref,
+            from_price,
+            to: to.clone(),
+            to_price,
+            reason,
+        });
     }
 
     /// Turn start, account dimension: which credential of the current model's integration should
@@ -665,11 +734,19 @@ fn is_free(model: &ModelInfo) -> bool {
     !model.cost.iter().any(|cost| cost.input > 0.0)
 }
 
-/// `(input + output)` USD per million tokens. The base (untiered) entry is the comparable one;
-/// a model with only tiered pricing falls back to its first entry.
+/// `(input + output)` USD per million tokens of the base (untiered) entry, or the first entry
+/// when only tiered pricing exists. `None` when the catalog has no price at all, which is
+/// different from a free model (`Some(0.0)`): the router's cost guard must not mistake one for
+/// the other (HO-35).
+pub fn price(model: &ModelInfo) -> Option<f64> {
+    let base = model.cost.iter().find(|cost| cost.tier.is_none()).or_else(|| model.cost.first())?;
+    Some(base.input + base.output)
+}
+
+/// `(input + output)` USD per million tokens, with an unpriced model treated as free for
+/// ordering (the `cheapest` policy). The guard uses [`price`], never this.
 fn total_cost(model: &ModelInfo) -> f64 {
-    let base = model.cost.iter().find(|cost| cost.tier.is_none()).or_else(|| model.cost.first());
-    base.map(|cost| cost.input + cost.output).unwrap_or(0.0)
+    price(model).unwrap_or(0.0)
 }
 
 /// Accounts (credential labels) of one provider/integration, the selected one first. Labels are
@@ -702,8 +779,38 @@ impl<'a> Arena<'a> {
         accounts_of(self.accounts, &integration).into_iter().next()
     }
 
+    /// Base-tier `(input + output)` USD per million tokens of a model ref, when the catalog prices
+    /// it. The same scalar the `cheapest` policy sorts by (HO-35).
+    pub fn price(&self, model: &ModelRef) -> Option<f64> {
+        self.catalog.model(&model.provider_id, &model.id).and_then(price)
+    }
+
+    /// HO-35's cost guard: may this candidate replace `current` under `config`?
+    ///
+    /// The same model on another account is always allowed (it is not a price move). Otherwise a
+    /// candidate is admitted when `allow_expensive` is set, or when both prices are known and the
+    /// candidate costs at most `max_price_multiplier` times the current one. An unpriced *current*
+    /// model gives no basis for comparison, so failover is kept; a priced current model with an
+    /// unpriced candidate cannot be proven not to be dearer, so it is refused unless
+    /// `allow_expensive`.
+    fn price_allowed(&self, target: &Target, current: &ModelRef, config: &Config) -> bool {
+        if config.allow_expensive {
+            return true;
+        }
+        if target.provider_id == current.provider_id && target.model_id == current.id {
+            return true;
+        }
+        let to = self.catalog.model(&target.provider_id, &target.model_id).and_then(price);
+        match (self.price(current), to) {
+            (Some(from), Some(to)) => to <= from * config.max_price_multiplier + f64::EPSILON,
+            (None, _) => true,
+            (Some(_), None) => false,
+        }
+    }
+
     /// Candidates in priority order, deduplicated, excluding `current`. Never includes a model that is
-    /// disabled, not chat, or not on an available provider.
+    /// disabled, not chat, or not on an available provider. The policy tier is additionally bounded
+    /// by HO-35's price guard unless `allow_expensive` is set.
     #[must_use]
     pub fn rank(&self, current: &ModelRef, config: &Config) -> Vec<Target> {
         let mut out: Vec<Target> = Vec::new();
@@ -716,6 +823,9 @@ impl<'a> Arena<'a> {
         for tier in &mut tiers {
             self.order_by_availability(tier);
             for target in tier.drain(..) {
+                if !self.price_allowed(&target, current, config) {
+                    continue;
+                }
                 if seen.insert(self.dedupe_key(&target)) {
                     out.push(target);
                 }
@@ -1008,6 +1118,83 @@ pub fn warn(bus: &Bus, session_id: &str, message: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+// ---------- quota-aware model choice (HO-36, experiment) ----------
+
+/// HO-36: one candidate model with the turn-start schedule the scheduler built for it. The
+/// caller (the runner's admission loop) prepares these; nothing here builds a schedule itself.
+#[derive(Debug, Clone)]
+pub struct QuotaCandidate {
+    pub model: ModelRef,
+    pub schedule: crate::scheduler::Schedule,
+}
+
+/// HO-36: whether the experiment is on. Off by default. The intended key is
+/// `router.quota_model_switch` in `cli.json`; its schema lives in `rally-config` (owned
+/// elsewhere), so the flag is read from `RALLY_QUOTA_MODEL_SWITCH` (or the upstream
+/// `OPENCODE_` name) until that key is wired.
+pub fn quota_model_switch_enabled() -> bool {
+    rally_util::variable::env_flag("QUOTA_MODEL_SWITCH")
+}
+
+/// HO-36 (experiment): when the experiment is on and **every** key of `current` is unusable, the
+/// first same-provider candidate whose own credential pool has a usable key. `None` - the
+/// default, and the answer whenever one key of `current` can still run - leaves the split exactly
+/// as it is: the turn waits for a key of its model.
+///
+/// This adds no orchestration: it is one decision the existing admission loop can consult, and
+/// it never changes the model when the current pool has a usable key.
+pub fn quota_model_switch<'a>(
+    current: &ModelRef,
+    arena: &Arena<'_>,
+    candidates: &'a [QuotaCandidate],
+    enabled: bool,
+) -> Option<&'a QuotaCandidate> {
+    if !enabled || candidates.is_empty() {
+        return None;
+    }
+    // Only a quota-aware turn can decide this: without a schedule nothing is known to be exhausted.
+    let schedule = arena.schedule?;
+    if !schedule.exhausted(arena.current_account) {
+        return None;
+    }
+    let current_family = arena.catalog.model(&current.provider_id, &current.id).and_then(|m| m.family.clone());
+    candidates.iter().find(|candidate| {
+        if candidate.model == *current || candidate.model.provider_id != current.provider_id {
+            return false;
+        }
+        let family = arena.catalog.model(&candidate.model.provider_id, &candidate.model.id).and_then(|m| m.family.clone());
+        if let (Some(a), Some(b)) = (&current_family, &family)
+            && a != b
+        {
+            return false;
+        }
+        candidate.schedule.choose(None).is_some()
+    })
+}
+
+/// Record a quota-driven model switch: a debug line and one synthetic transcript message. The
+/// caller calls it once per switch, after [`quota_model_switch`] returned a candidate.
+pub fn log_quota_switch(bus: &Bus, session_id: &str, from: &ModelRef, to: &ModelRef) -> anyhow::Result<()> {
+    let label = |m: &ModelRef| format!("{}/{}", m.provider_id, m.id);
+    tracing::debug!(
+        sessionID = %session_id,
+        from = %label(from),
+        to = %label(to),
+        "router: switched model after the credential pool was exhausted"
+    );
+    bus.commit_one(SessionEvent::Synthetic {
+        session_id: session_id.into(),
+        text: format!(
+            "Provider router switched from {} to {}: every credential of the previous model was out of quota, cooling down or without a request slot.",
+            label(from),
+            label(to)
+        ),
+        description: Some("provider router".into()),
+        metadata: Some(Metadata::new()),
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1284,7 +1471,12 @@ mod tests {
                     .iter()
                     .map(|(id, input, output)| {
                         let mut model = ModelInfo::default_for(provider, id);
-                        model.cost = vec![Cost { input: *input, output: *output, ..Default::default() }];
+                        // A negative price means "the catalog has no price at all" (HO-35 tests).
+                        model.cost = if *input < 0.0 {
+                            vec![]
+                        } else {
+                            vec![Cost { input: *input, output: *output, ..Default::default() }]
+                        };
                         model
                     })
                     .collect();
@@ -1865,5 +2057,207 @@ mod tests {
         assert!(!credential_scoped(&SessionError::new("provider.overloaded", "service overloaded")));
         assert!(credential_scoped(&SessionError::new("provider.rate-limit", "daily quota reached")));
         assert!(credential_scoped(&SessionError::new("provider.rate-limit", "session_limit_reached")));
+    }
+
+    // ---- HO-35: the router cost guard --------------------------------------------------------
+
+    fn target_models(targets: &[Target]) -> Vec<String> {
+        targets.iter().map(|target| format!("{}/{}", target.provider_id, target.model_id)).collect()
+    }
+
+    /// HO-35: the default never picks a dearer model; `allow_expensive` restores the old ranking.
+    #[test]
+    fn the_price_guard_never_switches_upward_by_default() {
+        let catalog = catalog(&[("p1", vec![("big", 10.0, 30.0), ("cheap", 1.0, 4.0), ("dear", 20.0, 60.0)])]);
+        let health = health::Health::default();
+        let arena = Arena { catalog: &catalog, accounts: &[], health: &health, now_ms: NOW, current_account: None, schedule: None };
+        let current = ref_of("p1", "big");
+        let config = config(true, &[], &["rate_limit"]);
+        let ranked = target_models(&arena.rank(&current, &config));
+        assert!(ranked.contains(&"p1/cheap".to_string()), "{ranked:?}");
+        assert!(!ranked.contains(&"p1/dear".to_string()), "a dearer model is not a default switch: {ranked:?}");
+        let mut expensive = config.clone();
+        expensive.allow_expensive = true;
+        assert!(target_models(&arena.rank(&current, &expensive)).contains(&"p1/dear".to_string()));
+    }
+
+    /// HO-35: the multiplier widens the cap without removing it.
+    #[test]
+    fn the_price_multiplier_allows_a_bounded_increase() {
+        let catalog = catalog(&[("p1", vec![("big", 10.0, 30.0), ("mid", 15.0, 45.0), ("huge", 100.0, 300.0)])]);
+        let health = health::Health::default();
+        let arena = Arena { catalog: &catalog, accounts: &[], health: &health, now_ms: NOW, current_account: None, schedule: None };
+        let current = ref_of("p1", "big");
+        let mut config = config(true, &[], &["rate_limit"]);
+        assert!(target_models(&arena.rank(&current, &config)).is_empty(), "both alternatives cost more than 1.0x");
+        config.max_price_multiplier = 2.0;
+        assert_eq!(target_models(&arena.rank(&current, &config)), ["p1/mid"], "60 <= 40 * 2");
+        config.max_price_multiplier = 10.0;
+        assert_eq!(target_models(&arena.rank(&current, &config)), ["p1/mid", "p1/huge"], "400 <= 40 * 10");
+    }
+
+    /// HO-35: an unpriced candidate is refused when the current model is priced; an unpriced
+    /// current model cannot be compared, so failover is kept.
+    #[test]
+    fn an_unknown_price_is_handled_consistently() {
+        // A negative price is the fixture's "no cost entry" marker.
+        let catalog = catalog(&[("p1", vec![("big", 10.0, 30.0), ("unknown", -1.0, -1.0)])]);
+        let health = health::Health::default();
+        let arena = Arena { catalog: &catalog, accounts: &[], health: &health, now_ms: NOW, current_account: None, schedule: None };
+        let config = config(true, &[], &["rate_limit"]);
+        let ranked = target_models(&arena.rank(&ref_of("p1", "big"), &config));
+        assert!(!ranked.contains(&"p1/unknown".to_string()), "unproven is not allowed by default: {ranked:?}");
+        let mut expensive = config.clone();
+        expensive.allow_expensive = true;
+        assert!(target_models(&arena.rank(&ref_of("p1", "big"), &expensive)).contains(&"p1/unknown".to_string()));
+        // The current model itself is unpriced: there is no basis to block, so the priced candidate stays.
+        let ranked = target_models(&arena.rank(&ref_of("p1", "unknown"), &config));
+        assert!(ranked.contains(&"p1/big".to_string()), "{ranked:?}");
+    }
+
+    /// HO-35: the switch record carries both model refs and both prices, on the failure and the
+    /// preflight path.
+    #[test]
+    fn the_decision_records_both_model_prices() {
+        let catalog = catalog(&[("p1", vec![("big", 10.0, 30.0), ("cheap", 1.0, 4.0)])]);
+        let health = health::Health::default();
+        let arena = Arena { catalog: &catalog, accounts: &[], health: &health, now_ms: NOW, current_account: None, schedule: None };
+        let mut router = Router::new(config(true, &[], &["rate_limit"]));
+        router.set_model(ref_of("p1", "big"));
+        let Switch::To(target) = router.on_failure_with(Reason::RateLimit, &arena) else { panic!("a switch") };
+        let decision = router.last_decision().expect("recorded");
+        assert_eq!(decision.from.as_ref().unwrap().id, "big");
+        assert_eq!(decision.from_price, Some(40.0));
+        assert_eq!(decision.to.model_id, target.model_id);
+        assert_eq!(decision.to_price, Some(5.0));
+        assert_eq!(decision.reason, Reason::RateLimit);
+
+        // The preflight path records the same shape.
+        let mut health = health::Health::default();
+        cooling(&mut health, health::Key::new("p1", None, "big"), 60_000.0);
+        let arena = Arena { catalog: &catalog, accounts: &[], health: &health, now_ms: NOW, current_account: None, schedule: None };
+        let mut router = Router::new(config(true, &[], &["rate_limit"]));
+        assert!(router.preflight(&ref_of("p1", "big"), &arena).is_some());
+        let decision = router.last_decision().expect("recorded");
+        assert_eq!(decision.from_price, Some(40.0));
+        assert_eq!(decision.to_price, Some(5.0));
+    }
+
+    /// HO-35: the multiplier decodes safely. A zero, negative or non-numeric value is ignored in
+    /// favour of the tighter default, never treated as "anything goes".
+    #[test]
+    fn the_price_guard_config_decodes_safely() {
+        let decoded = Config::from_value(Some(&serde_json::json!({"max_price_multiplier": 2.5, "allow_expensive": true})));
+        assert_eq!(decoded.max_price_multiplier, 2.5);
+        assert!(decoded.allow_expensive);
+        for bad in [serde_json::json!(0), serde_json::json!(-1), serde_json::json!("2")] {
+            let decoded = Config::from_value(Some(&serde_json::json!({"max_price_multiplier": bad})));
+            assert_eq!(decoded.max_price_multiplier, DEFAULT_MAX_PRICE_MULTIPLIER);
+            assert!(!decoded.allow_expensive);
+        }
+    }
+
+    // ---- HO-36: quota-aware model choice (experiment) ----
+
+    fn quota_entry(label: &str, remaining: f64) -> crate::scheduler::ScheduleEntry {
+        crate::scheduler::ScheduleEntry::new(label).with_quota(remaining, Some(500_000_000.0))
+    }
+
+    fn candidate(model: ModelRef, entries: Vec<crate::scheduler::ScheduleEntry>) -> QuotaCandidate {
+        QuotaCandidate { model, schedule: plan(entries) }
+    }
+
+    /// HO-36: while any key of the current model can run, the model never changes.
+    #[test]
+    fn quota_switch_waits_while_any_key_of_the_model_can_run() {
+        let catalog = models(&[("p", &["big", "small"])]);
+        let accounts = [credential("p", "one", true), credential("p", "two", false)];
+        let health = health::Health::default();
+        let current = ref_of("p", "big");
+        let current_schedule = plan(vec![quota_entry("one", 1.0), quota_entry("two", 450_000_000.0)]);
+        let arena = Arena {
+            catalog: &catalog,
+            accounts: &accounts,
+            health: &health,
+            now_ms: NOW,
+            current_account: Some("one"),
+            schedule: Some(&current_schedule),
+        };
+        let candidates = vec![candidate(ref_of("p", "small"), vec![quota_entry("one", 500_000_000.0)])];
+        assert!(quota_model_switch(&current, &arena, &candidates, true).is_none(), "another key still serves");
+    }
+
+    /// HO-36: once every key is unusable, the first same-provider candidate with a usable key is
+    /// chosen; a candidate with no usable key or on another provider is skipped; disabling the
+    /// experiment restores the split exactly.
+    #[test]
+    fn quota_switch_moves_only_to_a_usable_same_provider_candidate() {
+        let catalog = models(&[("p", &["big", "small"]), ("q", &["other"])]);
+        let accounts = [credential("p", "one", true), credential("p", "two", false)];
+        let health = health::Health::default();
+        let current = ref_of("p", "big");
+        let exhausted = plan(vec![
+            quota_entry("one", 10.0),
+            crate::scheduler::ScheduleEntry::new("two").with_available(false),
+        ]);
+        let arena = Arena {
+            catalog: &catalog,
+            accounts: &accounts,
+            health: &health,
+            now_ms: NOW,
+            current_account: Some("one"),
+            schedule: Some(&exhausted),
+        };
+        let candidates = vec![
+            candidate(ref_of("q", "other"), vec![quota_entry("one", 400_000_000.0)]),
+            candidate(ref_of("p", "small"), vec![quota_entry("one", 1.0)]),
+            candidate(ref_of("p", "small"), vec![quota_entry("one", 400_000_000.0)]),
+        ];
+        assert_eq!(quota_model_switch(&current, &arena, &candidates, true).unwrap().model, ref_of("p", "small"));
+        assert!(quota_model_switch(&current, &arena, &candidates, false).is_none(), "flag off: today's split");
+    }
+
+    /// HO-36: an unreadable quota is not exhaustion, and without a schedule nothing is known to be
+    /// exhausted, so neither triggers a model change.
+    #[test]
+    fn quota_switch_needs_known_exhaustion() {
+        let catalog = models(&[("p", &["big", "small"])]);
+        let accounts = [credential("p", "one", true)];
+        let health = health::Health::default();
+        let current = ref_of("p", "big");
+        let candidates = vec![candidate(ref_of("p", "small"), vec![quota_entry("one", 500_000_000.0)])];
+        let unknown = plan(vec![crate::scheduler::ScheduleEntry::new("one")]);
+        let arena = Arena {
+            catalog: &catalog,
+            accounts: &accounts,
+            health: &health,
+            now_ms: NOW,
+            current_account: Some("one"),
+            schedule: Some(&unknown),
+        };
+        assert!(quota_model_switch(&current, &arena, &candidates, true).is_none(), "unknown quota is not exhaustion");
+        let no_schedule = Arena { schedule: None, ..arena };
+        assert!(quota_model_switch(&current, &no_schedule, &candidates, true).is_none());
+    }
+
+    /// HO-36: a switch is visible in the transcript, not only in the log.
+    #[tokio::test]
+    async fn a_quota_switch_is_announced_in_the_transcript() {
+        let db = rally_storage::Database::memory().unwrap();
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 0, 0, '[]');
+                 INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('ses_a', 'global', 's', '/a', 'v', 0, 0);",
+            )
+        })
+        .unwrap();
+        let bus = Bus::new(db.clone());
+        log_quota_switch(&bus, "ses_a", &ref_of("p", "big"), &ref_of("p", "small")).unwrap();
+        let messages = db.session_messages("ses_a").unwrap();
+        let text = match &messages[0].1 {
+            rally_schema::Message::Synthetic { text, .. } => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(text.contains("p/big") && text.contains("p/small"), "{text}");
     }
 }

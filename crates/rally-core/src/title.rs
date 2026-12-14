@@ -38,6 +38,7 @@ pub fn is_untitled(s: &SessionInfo) -> bool {
 }
 
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
     async fn title_attempt(
         &self,
         session: &SessionInfo,
@@ -46,7 +47,11 @@ impl Engine {
         agent_model: bool,
         text: &str,
         model: &rally_ai::catalog::ResolvedModel,
+        attempt: u32,
+        enabled: bool,
+        buffer: Option<rally_config::schema::CompactionBuffer>,
     ) -> Option<String> {
+        let created = rally_schema::id::now_ms();
         let mut req = LLMRequest::new(model.language_model.clone());
         if let Some(s) = system {
             req.system = vec![SystemPart::text(s)];
@@ -61,6 +66,7 @@ impl Engine {
             None
         };
         // `session.title` may shape the request or answer it (`result`, used verbatim).
+        let (tools_before, messages_before, system_before) = (req.tools.len(), req.messages.len(), req.system.len());
         let shaped = crate::plugin_request::shape(
             &self.app.plugins,
             &session.location.directory,
@@ -73,14 +79,39 @@ impl Engine {
             None,
         )
         .await;
-        let http = match shaped {
+        let shaped = match shaped {
             Ok(shaped) if shaped.result.is_some() => return shaped.result,
-            Ok(shaped) => shaped.http,
+            Ok(shaped) => shaped,
             Err(error) => {
                 tracing::warn!(%error, "session.title hook failed");
                 return None;
             }
         };
+        let http = shaped.http;
+        let mut record = enabled.then(|| {
+            let limit = model.limit();
+            crate::publisher::begin_auxiliary_request(
+                format!("title:{}:{attempt}:{created}", session.id),
+                session.id.clone(),
+                crate::publisher::RequestPurpose::Title,
+                &model.model_ref(),
+                Some("title".into()),
+                &req,
+                Some(limit.context.max(0) as u64),
+                crate::compaction::calculate_ceiling(limit.context, limit.input, buffer.as_ref()).map(|c| c.max(0) as u64),
+                crate::publisher::HookAccounting {
+                    tools_before,
+                    tools_after: req.tools.len(),
+                    messages_before,
+                    messages_after: req.messages.len(),
+                    system_parts_before: system_before,
+                    system_parts_after: req.system.len(),
+                    tools_remapped: shaped.tools.is_some(),
+                    result_override: shaped.result.is_some(),
+                    http_hook: http.is_some(),
+                },
+            )
+        });
         let metadata_key = req.metadata_key();
         let mut chunks: Vec<(String, String)> = vec![];
         let mut commentary: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -122,12 +153,26 @@ impl Engine {
                 }
             }
         }
+        if let Some(mut record) = record.take() {
+            if any_usage {
+                record.measure(&tokens, Some(cost), &costs);
+            }
+            record.finish(
+                if failed { crate::publisher::RequestStatus::Failed } else { crate::publisher::RequestStatus::Completed },
+                rally_schema::id::now_ms(),
+            );
+            crate::publisher::persist_request_accounting(self.app.bus.db(), &record);
+        }
         if any_usage {
+            let used = model.model_ref();
             let _ = self.app.bus.commit_one(SessionEvent::UsageRecorded {
                 session_id: session.id.clone(),
                 source: "title".into(),
                 cost,
                 tokens,
+                provider_id: Some(used.provider_id),
+                model_id: Some(used.id),
+                credential_label: None,
             });
         }
         if failed {
@@ -212,11 +257,19 @@ impl Engine {
         };
         let Some(selected) = preferred.clone().or(primary.clone()) else { return Ok(()) };
         let agent_model = agent.model.is_some();
-        let mut title = self.title_attempt(&session, &location.key, agent.system.as_deref(), agent_model, &text, &selected).await;
+        // Accounting is off by default only when configured off; the buffer is the same one
+        // compaction uses to compute the ceiling.
+        let enabled = rally_config::fold::request_accounting(&location.entries);
+        let buffer = crate::compaction::Settings::from_entries(&location.entries).buffer;
+        let mut title = self
+            .title_attempt(&session, &location.key, agent.system.as_deref(), agent_model, &text, &selected, 1, enabled, buffer.clone())
+            .await;
         if title.is_none() {
             if let (Some(p), true) = (&primary, preferred.is_some()) {
                 if p.model_ref() != selected.model_ref() {
-                    title = self.title_attempt(&session, &location.key, agent.system.as_deref(), agent_model, &text, p).await;
+                    title = self
+                        .title_attempt(&session, &location.key, agent.system.as_deref(), agent_model, &text, p, 2, enabled, buffer)
+                        .await;
                 }
             }
         }

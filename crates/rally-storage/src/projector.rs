@@ -164,6 +164,196 @@ fn apply_usage(c: &Connection, session: &str, cost: f64, t: &TokenUsage, updated
     Ok(())
 }
 
+/// Prefix of the auxiliary-usage ledger: one `kv` row per `UsageRecorded` event, written by the
+/// projector in the same transaction as the session totals and read by
+/// `rally_core::provider_usage`.
+pub const AUX_USAGE_PREFIX: &str = "usage.aux:";
+/// Ledger rows kept across all sessions; the oldest are pruned so the store stays bounded.
+pub const AUX_USAGE_MAX_ROWS: usize = 10_000;
+/// Rollup of evicted auxiliary ledger rows. Outside `AUX_USAGE_PREFIX`'s key range (`-` sorts
+/// before `:`), so it is never read as a ledger row itself.
+pub const AUX_USAGE_ROLLUP_KEY: &str = "usage.aux-rollup:";
+
+/// Aggregate of the rows a prune deleted, so eviction cannot silently reduce reported spend.
+/// Token components are summed by their JSON path (`input`, `cache.read`, ...), whether the value
+/// was a plain number (auxiliary ledger) or a `{state, value}` measurement (request accounting).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Evicted {
+    pub rows: u64,
+    pub cost: f64,
+    #[serde(default)]
+    pub tokens: std::collections::BTreeMap<String, u64>,
+    /// Counts by `source` (auxiliary ledger) or `purpose` (request accounting).
+    #[serde(default)]
+    pub sources: std::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest: Option<u64>,
+}
+
+fn measurement_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::Object(o) => o.get("value").and_then(Value::as_f64),
+        _ => None,
+    }
+}
+
+impl Evicted {
+    /// Fold one evicted kv value into the aggregate.
+    fn add(&mut self, value: &Value) {
+        self.rows += 1;
+        if let Some(created) = value.get("created").and_then(Value::as_u64) {
+            self.oldest = Some(self.oldest.map_or(created, |o| o.min(created)));
+            self.newest = Some(self.newest.map_or(created, |n| n.max(created)));
+        }
+        if let Some(cost) = value.get("cost").and_then(measurement_number) {
+            self.cost += cost;
+        }
+        if let Some(tokens) = value.get("tokens").and_then(Value::as_object) {
+            for (name, part) in tokens {
+                match part {
+                    Value::Object(inner) => match inner.get("value").and_then(Value::as_u64) {
+                        // A `{state, value}` measurement.
+                        Some(n) => *self.tokens.entry(name.clone()).or_default() += n,
+                        // A nested component map such as `cache: {read, write}`.
+                        None => {
+                            for (sub, n) in inner {
+                                if let Some(n) = n.as_u64() {
+                                    *self.tokens.entry(format!("{name}.{sub}")).or_default() += n;
+                                }
+                            }
+                        }
+                    },
+                    _ => {
+                        if let Some(n) = part.as_u64() {
+                            *self.tokens.entry(name.clone()).or_default() += n;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(source) = value.get("source").or_else(|| value.get("purpose")).and_then(Value::as_str) {
+            *self.sources.entry(source.to_string()).or_default() += 1;
+        }
+    }
+
+    pub fn merge(&mut self, other: &Evicted) {
+        self.rows += other.rows;
+        self.cost += other.cost;
+        for (k, v) in &other.tokens {
+            *self.tokens.entry(k.clone()).or_default() += v;
+        }
+        for (k, v) in &other.sources {
+            *self.sources.entry(k.clone()).or_default() += v;
+        }
+        self.oldest = match (self.oldest, other.oldest) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.newest = match (self.newest, other.newest) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+    }
+}
+
+/// Delete the oldest rows under `prefix` (by the `created` field of their JSON value) until at most
+/// `max` remain, leaving headroom so the expensive scan runs once per slice rather than per write.
+/// Runs on the caller's connection so it commits with the write that triggered it. Returns the
+/// aggregate of what was deleted, so the caller can keep it in a rollup instead of losing it.
+pub fn prune_kv_prefix(c: &Connection, prefix: &str, max: usize) -> rusqlite::Result<Option<Evicted>> {
+    let end = format!("{prefix}\u{10FFFF}");
+    let count: i64 = c.query_row(
+        "SELECT COUNT(*) FROM kv WHERE key >= ?1 AND key < ?2",
+        params![prefix, end],
+        |r| r.get(0),
+    )?;
+    if (count as usize) <= max {
+        return Ok(None);
+    }
+    // Trim to 90% of the cap so the next prune is far away.
+    let keep = max.saturating_sub(max / 10).max(1);
+    let excess = (count as usize).saturating_sub(keep);
+    let rows: Vec<(String, String)> = {
+        let mut s = c.prepare(
+            "SELECT key, value FROM kv WHERE key >= ?1 AND key < ?2
+             ORDER BY coalesce(json_extract(value, '$.created'), 0) ASC, key ASC LIMIT ?3",
+        )?;
+        s.query_map(params![prefix, end, excess as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut evicted = Evicted::default();
+    for (key, raw) in rows {
+        if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+            evicted.add(&value);
+        }
+        c.execute("DELETE FROM kv WHERE key = ?", [key])?;
+    }
+    Ok(Some(evicted))
+}
+
+/// Merge an eviction aggregate into the rollup stored at `key` (creating it if absent).
+pub fn merge_evicted(c: &Connection, key: &str, evicted: &Evicted) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    let existing: Option<String> =
+        c.query_row("SELECT value FROM kv WHERE key = ?", [key], |r| r.get(0)).optional()?;
+    let mut total = existing
+        .and_then(|raw| serde_json::from_str::<Evicted>(&raw).ok())
+        .unwrap_or_default();
+    total.merge(evicted);
+    let now = rally_schema::id::now_ms();
+    c.execute(
+        "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, time_updated = ?",
+        params![key, serde_json::to_string(&total).unwrap_or_default(), now as i64, now as i64, now as i64],
+    )?;
+    Ok(())
+}
+
+/// Read a rollup row, if any.
+pub fn evicted_rollup(c: &Connection, key: &str) -> rusqlite::Result<Option<Evicted>> {
+    use rusqlite::OptionalExtension;
+    let raw: Option<String> = c.query_row("SELECT value FROM kv WHERE key = ?", [key], |r| r.get(0)).optional()?;
+    Ok(raw.and_then(|raw| serde_json::from_str::<Evicted>(&raw).ok()))
+}
+
+/// Persist one `UsageRecorded` event so auxiliary spend stays explainable per source/provider/model.
+///
+/// `session_v2` keeps the aggregate; this row is the detail behind it. The key carries the durable
+/// event id, so a replayed or retried projection cannot count the same request twice, and a row
+/// written before attribution existed has no provider and is later reported as unattributed.
+#[allow(clippy::too_many_arguments)]
+fn record_auxiliary_usage(
+    c: &Connection,
+    e: &Committing<'_>,
+    session: &str,
+    source: &str,
+    cost: f64,
+    tokens: &TokenUsage,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    credential_label: Option<&str>,
+) -> rusqlite::Result<()> {
+    let key = format!("{AUX_USAGE_PREFIX}{session}:{}", e.id);
+    let value = serde_json::json!({
+        "sessionID": session,
+        "created": e.created,
+        "source": source,
+        "providerID": provider_id,
+        "modelID": model_id,
+        "accountLabel": credential_label,
+        "cost": cost,
+        "tokens": tokens,
+    });
+    c.execute(
+        "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO NOTHING",
+        params![key, value.to_string(), e.created as i64, e.created as i64],
+    )?;
+    Ok(())
+}
+
 fn fork_title(value: Option<String>) -> Option<String> {
     let value = value?;
     let re = regex::Regex::new(r"^(.+) \(fork #(\d+)\)$").unwrap();
@@ -272,7 +462,13 @@ fn project(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
             )?;
         }
         E::MessageContentUpdated { .. } => run(c, e, seq)?,
-        E::UsageRecorded { session_id, cost, tokens, .. } => apply_usage(c, session_id, *cost, tokens, None)?,
+        E::UsageRecorded { session_id, source, cost, tokens, provider_id, model_id, credential_label } => {
+            apply_usage(c, session_id, *cost, tokens, None)?;
+            record_auxiliary_usage(c, e, session_id, source, *cost, tokens, provider_id.as_deref(), model_id.as_deref(), credential_label.as_deref())?;
+            if let Some(evicted) = prune_kv_prefix(c, AUX_USAGE_PREFIX, AUX_USAGE_MAX_ROWS)? {
+                merge_evicted(c, AUX_USAGE_ROLLUP_KEY, &evicted)?;
+            }
+        }
         E::Forked { .. } => project_fork(c, e, seq)?,
         E::InboxDelivered { session_id, inbox_id } => {
             let row: Option<(String, String)> = c
@@ -1584,5 +1780,82 @@ mod tests {
         let mut rows = [("msg_a".to_string(), "assistant".to_string(), data.to_string())];
         db.with(|c| crate::stored::with_parts(c, &mut rows)).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&rows[0].2).unwrap()["content"], content);
+    }
+
+    /// Eviction keeps an aggregate: the aux ledger's cap cannot silently reduce reported spend.
+    #[test]
+    fn pruning_keeps_an_aggregate_of_evicted_rows() {
+        let db = crate::Database::memory().unwrap();
+        db.with(|c| {
+            for i in 0..8u64 {
+                let v = serde_json::json!({
+                    "created": i,
+                    "source": "compaction",
+                    "cost": 0.5,
+                    "tokens": {"input": 10, "output": 2, "cache": {"read": 2, "write": 0}}
+                });
+                c.execute(
+                    "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?,?,?,?)",
+                    params![format!("{AUX_USAGE_PREFIX}ses_x:evt_{i}"), v.to_string(), i as i64, i as i64],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let evicted = db.with(|c| prune_kv_prefix(c, AUX_USAGE_PREFIX, 5)).unwrap().unwrap();
+        assert_eq!(evicted.rows, 3);
+        assert_eq!(evicted.tokens.get("input"), Some(&30));
+        assert_eq!(evicted.tokens.get("output"), Some(&6));
+        assert_eq!(evicted.tokens.get("cache.read"), Some(&6));
+        assert!((evicted.cost - 1.5).abs() < 1e-9);
+        assert_eq!(evicted.sources.get("compaction"), Some(&3));
+        assert_eq!((evicted.oldest, evicted.newest), (Some(0), Some(2)));
+        db.with(|c| merge_evicted(c, AUX_USAGE_ROLLUP_KEY, &evicted)).unwrap();
+        // A second eviction merges into the same rollup.
+        db.with(|c| {
+            for i in 8..10u64 {
+                let v = serde_json::json!({"created": i, "cost": 1.0, "tokens": {"input": 1}});
+                c.execute(
+                    "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?,?,?,?)",
+                    params![format!("{AUX_USAGE_PREFIX}ses_x:evt_{i}"), v.to_string(), i as i64, i as i64],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let more = db.with(|c| prune_kv_prefix(c, AUX_USAGE_PREFIX, 5)).unwrap().unwrap();
+        db.with(|c| merge_evicted(c, AUX_USAGE_ROLLUP_KEY, &more)).unwrap();
+        let rollup = db.with(|c| evicted_rollup(c, AUX_USAGE_ROLLUP_KEY)).unwrap().unwrap();
+        assert_eq!(rollup.rows, evicted.rows + more.rows);
+        assert_eq!(rollup.tokens.get("input"), Some(&(30 + more.tokens["input"])));
+    }
+
+    /// A replayed auxiliary event writes one ledger row (its durable event id is the key), so a
+    /// duplicate projection cannot double count the ledger. Session totals keep their own
+    /// at-least-once semantics, which this test does not claim to change.
+    #[test]
+    fn a_duplicate_auxiliary_event_writes_one_ledger_row() {
+        let db = crate::Database::memory().unwrap();
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 0, 0, '[]');
+                 INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('ses_d', 'global', 's', '/d', 'v', 1, 1);",
+            )
+        })
+        .unwrap();
+        let event = SessionEvent::UsageRecorded {
+            session_id: "ses_d".into(),
+            source: "compaction".into(),
+            cost: 0.1,
+            tokens: TokenUsage::default(),
+            provider_id: Some("p".into()),
+            model_id: Some("m".into()),
+            credential_label: None,
+        };
+        for _ in 0..2 {
+            db.commit_session_event(Committing { id: "evt_dup", created: 5, metadata: None, event: &event, media: false, part_rows: false })
+                .unwrap();
+        }
+        assert_eq!(db.kv_scan_all(AUX_USAGE_PREFIX, 100, 100).unwrap().len(), 1);
     }
 }

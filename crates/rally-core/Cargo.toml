@@ -9,6 +9,7 @@ rally-util = { path = "../rally-util" }
 rally-schema = { path = "../rally-schema" }
 rally-storage = { path = "../rally-storage" }
 rally-tools = { path = "../rally-tools" }
+rally-repomap = { path = "../rally-repomap" }
 rally-codemode = { path = "../rally-codemode" }
 rally-mcp = { path = "../rally-mcp" }
 rally-config = { path = "../rally-config" }

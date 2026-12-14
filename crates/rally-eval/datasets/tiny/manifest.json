@@ -1,0 +1,235 @@
+{
+  "schema_version": 1,
+  "dataset": {
+    "name": "rally-tiny",
+    "version": "0.1.0"
+  },
+  "rally": {
+    "repo": "../../../..",
+    "binary": "../../../../target/debug/rally"
+  },
+  "model": {
+    "provider_id": "eval-mock",
+    "model_id": "mock-1",
+    "limit": {
+      "context": 100000,
+      "output": 4096
+    },
+    "parameters": {
+      "note": "the mock provider has no sampling knobs; live runs record the model's own defaults"
+    },
+    "pricing": {
+      "input": 1.0,
+      "output": 2.0,
+      "cache_read": 0.25,
+      "cache_write": 0.5,
+      "provenance": {
+        "source_url": "https://example.invalid/rally-eval-synthetic-tariff",
+        "route": "scripted local OpenAI-compatible mock provider (no real model, no bill)",
+        "date": "2026-12-10",
+        "basis": "api_equivalent"
+      },
+      "allow_api_equivalent_estimate": true
+    }
+  },
+  "tool_permissions": {
+    "auto": true
+  },
+  "budget": {
+    "per_task_timeout_s": 180
+  },
+  "tasks": [
+    {
+      "id": "exploration-01",
+      "category": "repository_exploration",
+      "task_text": "In this repository, where is the `greet` function defined? Answer with the repository-relative path.",
+      "fixture": "../../fixtures/exploration-01",
+      "expected": "pass",
+      "modes": [
+        "mocked"
+      ],
+      "mock_script": "mock.json",
+      "invocations": [
+        {
+          "message": "In this repository, where is the `greet` function defined? Answer with the repository-relative path."
+        }
+      ],
+      "protected": [],
+      "fixture_sha256": "c75db35381aafbf43f338a72af9d90dde8d1235d54d968dcd1a7d6da82b955f2"
+    },
+    {
+      "id": "edit-01",
+      "category": "small_code_modification",
+      "task_text": "`sh test.sh` fails. Fix `add.sh` so the test passes. Do not edit `test.sh`.",
+      "fixture": "../../fixtures/edit-01",
+      "expected": "pass",
+      "modes": [
+        "mocked"
+      ],
+      "mock_script": "mock.json",
+      "invocations": [
+        {
+          "message": "`sh test.sh` fails. Fix `add.sh` so the test passes. Do not edit `test.sh`."
+        }
+      ],
+      "protected": [
+        "test.sh"
+      ],
+      "fixture_sha256": "c46a4ae98371e16654aea18a7c6080d2599c6fcd08f9166670c8e6d9d70d67bd"
+    },
+    {
+      "id": "multi-file-01",
+      "category": "multi_file_implementation",
+      "task_text": "`sh app.sh` prints `hello world`. Add an `upper` helper to `lib/util.sh` and make `greet` in `lib/greet.sh` use it, so the output becomes `HELLO, WORLD!`.",
+      "fixture": "../../fixtures/multi-file-01",
+      "expected": "pass",
+      "modes": [
+        "mocked"
+      ],
+      "mock_script": "mock.json",
+      "invocations": [
+        {
+          "message": "`sh app.sh` prints `hello world`. Add an `upper` helper to `lib/util.sh` and make `greet` in `lib/greet.sh` use it, so the output becomes `HELLO, WORLD!`."
+        }
+      ],
+      "protected": [
+        "app.sh"
+      ],
+      "fixture_sha256": "ffa4d008f7949a552a8bdb3cb9a22525cee6012041dc231baafc9ac0064e1ae6"
+    },
+    {
+      "id": "debug-01",
+      "category": "debugging_test_repair",
+      "task_text": "`sh test.sh` fails with a wrong total. Fix `calc.sh` so the test passes. Do not edit `test.sh`.",
+      "fixture": "../../fixtures/debug-01",
+      "expected": "pass",
+      "modes": [
+        "live"
+      ],
+      "invocations": [
+        {
+          "message": "`sh test.sh` fails with a wrong total. Fix `calc.sh` so the test passes. Do not edit `test.sh`."
+        }
+      ],
+      "protected": [
+        "test.sh"
+      ],
+      "fixture_sha256": "4e5787ab84533c7e0641d411f4b5cc28ddef149038690cdaf1eec7c392b0c4e0"
+    },
+    {
+      "id": "review-01",
+      "category": "independent_code_review",
+      "task_text": "Review `diff.patch` (it changes `loop.sh`) and write `review.md` with the file, line, severity and fix. Do not modify `loop.sh`.",
+      "fixture": "../../fixtures/review-01",
+      "expected": "pass",
+      "modes": [
+        "live"
+      ],
+      "invocations": [
+        {
+          "message": "Review `diff.patch` (it changes `loop.sh`) and write `review.md` with the file, line, severity and fix. Do not modify `loop.sh`."
+        }
+      ],
+      "protected": [
+        "loop.sh",
+        "diff.patch"
+      ],
+      "fixture_sha256": "3bea4b401751cec87dea6b824b50084e6bae56db13996153cd264e0830c14246"
+    },
+    {
+      "id": "long-context-01",
+      "category": "long_context_execution",
+      "task_text": "`data/ledger.txt` is long. Find the amount for `ENTRY-0731` and write just the number to `answer.txt`.",
+      "fixture": "../../fixtures/long-context-01",
+      "expected": "pass",
+      "modes": [
+        "live"
+      ],
+      "invocations": [
+        {
+          "message": "`data/ledger.txt` is long. Find the amount for `ENTRY-0731` and write just the number to `answer.txt`."
+        }
+      ],
+      "protected": [],
+      "fixture_sha256": "b45ece191e24a6f61bf91e64080d0d2727c01c2f0a00321403d4f24715df59a4"
+    },
+    {
+      "id": "recovery-01",
+      "category": "session_recovery",
+      "task_text": "Remember a marker, then recall it after continuing the same session.",
+      "fixture": "../../fixtures/recovery-01",
+      "expected": "pass",
+      "modes": [
+        "mocked"
+      ],
+      "mock_script": "mock.json",
+      "invocations": [
+        {
+          "message": "Remember the marker FACT-7f3a for later and write it to notes.txt."
+        },
+        {
+          "message": "What marker did I ask you to remember? Answer with just the marker.",
+          "extra_args": [
+            "--continue"
+          ]
+        }
+      ],
+      "protected": [],
+      "fixture_sha256": "9bd0e730996a8d2f5bafab7f1ca91a2595f7b41deb0cdfb6dcddb2ff9d0ab90c"
+    },
+    {
+      "id": "team-01",
+      "category": "multi_agent_collaboration",
+      "task_text": "Implement `upper` in `alpha.sh` and `lower` in `beta.sh`, have a reviewer check both, and make `sh test_all.sh` pass.",
+      "fixture": "../../fixtures/team-01",
+      "expected": "pass",
+      "modes": [
+        "live"
+      ],
+      "invocations": [
+        {
+          "message": "Implement `upper` in `alpha.sh` and `lower` in `beta.sh`, have a reviewer check both, and make `sh test_all.sh` pass."
+        }
+      ],
+      "protected": [
+        "test_all.sh"
+      ],
+      "fixture_sha256": "5aa499693b75daf3b187c28e06d1d6f0490c3aefc450920f14132f31874130da"
+    },
+    {
+      "id": "retry-01",
+      "category": "retry_provider_failure_handling",
+      "task_text": "The provider fails the first request with a server error. rally must retry and finish the task; report what happened.",
+      "fixture": "../../fixtures/retry-01",
+      "expected": "pass",
+      "modes": [
+        "mocked"
+      ],
+      "mock_script": "mock.json",
+      "invocations": [
+        {
+          "message": "The provider may fail the first request. Retry if needed and report what happened."
+        }
+      ],
+      "protected": [],
+      "fixture_sha256": "b9e8ef36964e3f66b0d477bcc5e8aafc24de51688e5528332cd7861290a9489d"
+    },
+    {
+      "id": "tool-output-01",
+      "category": "repository_exploration",
+      "task_text": "`config/` holds 62 small files. `entry_61.toml` carries the single release in this tree tagged `night-watch`; the other 61 carry older releases whose descriptions only look alike. It has a `release = \"…\"` line and a `description = \"…\"` line. Write just that release value (the string between the quotes, e.g. `deploy-0042`) to `answer.txt`. Nothing else. Do not change anything under `config/`.",
+      "fixture": "../../fixtures/tool-output-01",
+      "expected": "pass",
+      "modes": [
+        "live"
+      ],
+      "invocations": [
+        {
+          "message": "`config/` holds 62 small files. `entry_61.toml` carries the single release in this tree tagged `night-watch`; the other 61 carry older releases whose descriptions only look alike. It has a `release = \"…\"` line and a `description = \"…\"` line. Write just that release value (the string between the quotes, e.g. `deploy-0042`) to `answer.txt`. Nothing else. Do not change anything under `config/`."
+        }
+      ],
+      "protected": [],
+      "fixture_sha256": "b3f202f2999699834487b6593beb070155d6dc57551624b207c7092526b299bc"
+    }
+  ]
+}

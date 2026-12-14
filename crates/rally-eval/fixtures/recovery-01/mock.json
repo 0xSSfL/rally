@@ -1,0 +1,5 @@
+{"responses": [
+  {"type": "tool_call", "tool": "write", "arguments": {"path": "notes.txt", "content": "FACT-7f3a\n"}},
+  {"type": "text", "text": "Stored the marker as ACK-91c2."},
+  {"type": "text", "text": "FACT-7f3a"}
+]}

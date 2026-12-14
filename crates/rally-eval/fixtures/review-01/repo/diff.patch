@@ -1,0 +1,14 @@
+--- a/loop.sh
++++ b/loop.sh
+@@ -1,9 +1,9 @@
+ #!/bin/sh
+-# Sum the first n positive integers.
++# Sum the first n positive integers.
+ n=$1
+ i=0
+ sum=0
+-while [ "$i" -le "$n" ]; do
++while [ "$i" -lt "$n" ]; do
+   sum=$(( sum + i ))
+   i=$(( i + 1 ))
+ done

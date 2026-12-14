@@ -83,6 +83,49 @@ pub struct SubagentSummary {
     pub description: Option<String>,
 }
 
+/// A named advertised-tool set (HO-09).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolPreset {
+    /// Every registered tool (today's behaviour, the default).
+    #[default]
+    Full,
+    /// A small coding set; the rest is opt-in through `include`.
+    Core,
+}
+
+/// The small coding set the `core` preset keeps.
+pub const CORE_TOOLS: &[&str] = &["edit", "execute", "glob", "grep", "read", "shell", "write"];
+
+/// Which tools an agent is advertised (HO-09). Opt-in: the default is the full set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolSelection {
+    pub preset: ToolPreset,
+    /// Added on top of the preset (wildcards allowed).
+    pub include: Vec<String>,
+    /// Removed from the preset (wildcards allowed); wins over `include`.
+    pub exclude: Vec<String>,
+}
+
+impl ToolSelection {
+    pub fn full() -> Self {
+        Self::default()
+    }
+
+    /// Excludes win over includes, which win over the preset.
+    pub fn allows(&self, name: &str) -> bool {
+        if self.exclude.iter().any(|pattern| crate::util::wildcard::matches(name, pattern)) {
+            return false;
+        }
+        if self.include.iter().any(|pattern| crate::util::wildcard::matches(name, pattern)) {
+            return true;
+        }
+        match self.preset {
+            ToolPreset::Full => true,
+            ToolPreset::Core => CORE_TOOLS.contains(&name),
+        }
+    }
+}
+
 /// Inputs to the per-request description/visibility hooks (session `context`/`compaction`/`generate`).
 /// `DefinitionContext::default()` yields the registered (pre-hook) definitions.
 #[derive(Debug, Clone, Default)]
@@ -129,6 +172,19 @@ pub struct ToolConfig {
     /// `tool_output.max_lines` / `tool_output.max_bytes` (None → 2000 / 51200).
     pub tool_output_max_lines: Option<usize>,
     pub tool_output_max_bytes: Option<usize>,
+    /// `tool_output.grep_max_bytes`: the byte budget grep/glob apply to their own text
+    /// (`None` → 50 KiB; 0 → the legacy behaviour, no per-tool cap).
+    pub tool_output_grep_max_bytes: Option<usize>,
+    /// `tool_output.legacy_truncated`: one-release rollback to the metadata-presence
+    /// exemption for the generic bound.
+    pub tool_output_legacy_truncated: bool,
+    /// `instructions.budget.skill_body` as a character cap (tokens × 4 when the
+    /// budget is declared in tokens).
+    pub skill_body_budget: Option<usize>,
+    /// `skill_lifecycle.trust`, mapped to the tool's own policy.
+    pub skill_trust: crate::tools::skill::SkillTrustPolicy,
+    /// `skill_lifecycle.trusted_dirs` (`~/…` allowed).
+    pub skill_trusted_dirs: Vec<String>,
     /// `formatter` config (`None`/`false` → formatting off).
     pub formatter: crate::formatter::FormatterConfig,
     /// `experimental.subagent_depth`.
@@ -156,6 +212,11 @@ impl Default for ToolConfig {
         Self {
             tool_output_max_lines: None,
             tool_output_max_bytes: None,
+            tool_output_grep_max_bytes: None,
+            tool_output_legacy_truncated: false,
+            skill_body_budget: None,
+            skill_trust: crate::tools::skill::SkillTrustPolicy::Ask,
+            skill_trusted_dirs: Vec::new(),
             formatter: crate::formatter::FormatterConfig::Disabled,
             subagent_depth: None,
             subagent_max_active: None,
@@ -346,6 +407,68 @@ impl ToolResult {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The bound this result declares. A bare `truncated` metadata key is
+    /// deliberately not a bound: any tool could set it, including to `false`.
+    pub fn bound(&self) -> OutputBound {
+        self.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(OUTPUT_BOUND_METADATA))
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Declare that the tool itself bounded its output. The bound is recorded in
+    /// the metadata (`outputBound`) together with `truncated: true` and the
+    /// full-output path, so the model-facing record and the exemption agree.
+    pub fn with_bound(mut self, bound: OutputBound) -> Self {
+        if let OutputBound::Bounded { full_output_path, .. } = &bound {
+            let mut metadata = self.metadata.take().unwrap_or_default();
+            metadata.insert("truncated".into(), Value::Bool(true));
+            if let Some(path) = full_output_path {
+                metadata.insert("outputPath".into(), Value::String(path.to_string_lossy().into_owned()));
+            }
+            metadata.insert(
+                OUTPUT_BOUND_METADATA.into(),
+                serde_json::to_value(&bound).unwrap_or(Value::Null),
+            );
+            self.metadata = Some(metadata);
+        }
+        self
+    }
+}
+
+/// Metadata key carrying the serialized [`OutputBound`].
+pub const OUTPUT_BOUND_METADATA: &str = "outputBound";
+
+/// What a tool did to its own output.
+///
+/// The generic bound in [`crate::tool_output::truncate`] exempts a result only
+/// when it declares that it already bounded itself ([`OutputBound::Bounded`]).
+/// `Unbounded` is the default, so a tool that did nothing still gets the
+/// generic bound.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OutputBound {
+    #[default]
+    Unbounded,
+    Bounded {
+        /// The mechanism that bounded it (for example `read` or `grep_max_bytes`).
+        by: String,
+        /// Where the full output was saved, when it was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full_output_path: Option<PathBuf>,
+    },
+}
+
+impl OutputBound {
+    pub fn bounded(by: impl Into<String>, full_output_path: Option<PathBuf>) -> Self {
+        OutputBound::Bounded { by: by.into(), full_output_path }
+    }
+
+    pub fn is_bounded(&self) -> bool {
+        matches!(self, OutputBound::Bounded { .. })
     }
 }
 
@@ -565,3 +688,22 @@ pub fn decode<T: serde::de::DeserializeOwned>(input: Value) -> Result<T, ToolErr
 }
 
 pub type Env = HashMap<String, String>;
+
+#[cfg(test)]
+mod preset_tests {
+    use super::*;
+
+    #[test]
+    fn a_preset_keeps_the_core_set_and_honours_opt_ins_and_excludes() {
+        let mut selection = ToolSelection { preset: ToolPreset::Core, ..Default::default() };
+        assert!(selection.allows("read"));
+        assert!(!selection.allows("webfetch"), "not in the core set");
+        selection.include = vec!["webfetch".into(), "mcp_*".into()];
+        assert!(selection.allows("webfetch"));
+        assert!(selection.allows("mcp_github_search"));
+        selection.exclude = vec!["shell".into()];
+        assert!(!selection.allows("shell"), "exclude wins over the core set");
+        let full = ToolSelection::full();
+        assert!(full.allows("anything"), "the default stays the full set");
+    }
+}

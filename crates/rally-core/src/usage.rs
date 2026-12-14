@@ -67,6 +67,21 @@ pub fn calculate_cost(costs: &[Cost], t: &TokenUsage) -> f64 {
         / 1_000_000.0
 }
 
+/// The cache hit ratio of one request or group: the share of the prompt that the provider
+/// served from its prompt cache, `cache_read / (cache_read + non_cached_input)`.
+///
+/// `None` means "not reported", never zero: when the provider reported no cache token at all
+/// (`cache_read` and `cache_write` both absent, which the stored shape represents as both zero)
+/// there is nothing to show. A request that reported a cache write but no read is a real miss
+/// and gets `Some(0.0)`. A zero denominator (nothing to divide by) is also `None`.
+pub fn cache_hit_ratio(cache_read: u64, cache_write: u64, non_cached_input: u64) -> Option<f64> {
+    if cache_read == 0 && cache_write == 0 {
+        return None;
+    }
+    let total = cache_read.saturating_add(non_cached_input);
+    (total > 0).then(|| cache_read as f64 / total as f64)
+}
+
 /// `SessionUsage.record`: the session tokens and cost of one response. What an endpoint says it charged
 /// (`Usage.cost`) beats the catalog, which can't see its peak pricing, subscriptions or routing; a reported zero is
 /// authoritative.
@@ -108,5 +123,16 @@ mod tests {
         assert_eq!(record(Some(&usage(Some(0.25))), &costs).0, 0.25);
         assert_eq!(record(Some(&usage(Some(0.0))), &costs).0, 0.0);
         assert_eq!(record(None, &costs).0, 0.0);
+    }
+
+    /// HO-10: the ratio is absent - not zero - when nothing cache-related was reported, and a
+    /// reported miss (a cache write, no read) is a real zero.
+    #[test]
+    fn cache_hit_ratio_is_absent_unless_cache_tokens_were_reported() {
+        assert_eq!(cache_hit_ratio(0, 0, 1_000), None);
+        assert_eq!(cache_hit_ratio(0, 0, 0), None, "a zero-input request has no ratio");
+        assert_eq!(cache_hit_ratio(384, 0, 131), Some(384.0 / 515.0));
+        assert_eq!(cache_hit_ratio(0, 100, 50), Some(0.0), "a write-only request is a reported miss");
+        assert_eq!(cache_hit_ratio(100, 0, 0), Some(1.0));
     }
 }

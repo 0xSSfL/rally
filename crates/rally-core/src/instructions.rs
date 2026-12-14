@@ -3,6 +3,11 @@
 
 use std::cmp::Ordering;
 
+use rally_config::schema::{
+    Budgeted, InstructionBudget, InstructionBudgetConfig, InstructionBudgetStrategy, InstructionBudgetUnit, ReattachBudget,
+    Truncation, INSTRUCTION_SOURCE_AGENTS_MD, INSTRUCTION_SOURCE_MCP_INSTRUCTIONS, INSTRUCTION_SOURCE_SKILL_DESCRIPTION,
+    INSTRUCTION_SOURCE_SKILL_LISTING,
+};
 use serde_json::{Map, Value};
 use sha2::Digest;
 
@@ -240,6 +245,47 @@ fn render_files(files: &[File]) -> String {
     files.iter().map(|f| format!("Instructions from: {}\n{}", f.path, f.content)).collect::<Vec<_>>().join("\n\n")
 }
 
+fn unit_name(unit: InstructionBudgetUnit) -> &'static str {
+    match unit {
+        InstructionBudgetUnit::Chars => "chars",
+        InstructionBudgetUnit::Tokens => "tokens",
+    }
+}
+
+/// Apply one source budget and make a cut visible (a warning in the log; the marker itself is in
+/// the model-visible text). No budget declared means the text is unchanged (HO-04).
+fn budgeted(source: &str, label: &str, text: &str, hint: &str, budgets: &InstructionBudgetConfig) -> Budgeted {
+    let Some(budget) = budgets.get(source) else {
+        return Budgeted { text: text.to_string(), truncation: None };
+    };
+    let out = budget.apply(source, label, text, hint);
+    if let Some(t) = &out.truncation {
+        let unit = unit_name(t.unit);
+        if t.refused {
+            tracing::error!(source, label, original = t.original, kept = t.kept, omitted = t.omitted, unit, "instruction source exceeded its hard budget and was refused");
+        } else {
+            tracing::warn!(source, label, original = t.original, kept = t.kept, omitted = t.omitted, unit, "instruction source truncated to its budget");
+        }
+    }
+    out
+}
+
+/// Budget every instruction file and keep the truncation records for a caller that wants to
+/// publish them as events.
+pub fn budget_files(files: Vec<File>, budgets: &InstructionBudgetConfig) -> (Vec<File>, Vec<Truncation>) {
+    let mut truncations = Vec::new();
+    let files = files
+        .into_iter()
+        .map(|f| {
+            let hint = format!("Read the full file at {}.", f.path);
+            let out = budgeted(INSTRUCTION_SOURCE_AGENTS_MD, &f.path, &f.content, &hint, budgets);
+            truncations.extend(out.truncation);
+            File { path: f.path, content: out.text }
+        })
+        .collect();
+    (files, truncations)
+}
+
 /// jsdiff `createPatch(...)` body from the first `@@`, trailing whitespace trimmed.
 pub fn unified_hunks(before: &str, after: &str) -> String {
     let diff = similar::TextDiff::from_lines(before, after);
@@ -252,19 +298,41 @@ pub fn unified_hunks(before: &str, after: &str) -> String {
 
 /// AGENTS.md discovery source; `files = None` → unavailable.
 pub fn discovery_source(files: Option<Vec<File>>) -> Source {
+    discovery_source_budgeted(files, &InstructionBudgetConfig::default()).0
+}
+
+/// Budgeted discovery source: applies `instructions.budget.agents_md` per file. Returns the cuts
+/// so the caller can publish them; with no declared budget the pair is `(source, [])` and the
+/// behaviour is unchanged.
+pub fn discovery_source_budgeted(files: Option<Vec<File>>, budgets: &InstructionBudgetConfig) -> (Source, Vec<Truncation>) {
+    let (files, truncations) = match files {
+        Some(files) => {
+            let (files, truncations) = budget_files(files, budgets);
+            (Some(files), truncations)
+        }
+        None => (None, Vec::new()),
+    };
     let read = match files {
         None => Read::Unavailable,
         Some(f) if f.is_empty() => Read::Removed,
         Some(f) => Read::Value(serde_json::to_value(f).unwrap()),
     };
     let decode = |v: &Value| serde_json::from_value::<Vec<File>>(v.clone()).ok();
-    Source {
+    let (initial_budgets, changed_budgets) = (budgets.clone(), budgets.clone());
+    let source = Source {
         key: "core/instructions".into(),
         read,
-        initial: Box::new(move |v| decode(v).map(|f| render_files(&f))),
+        initial: Box::new(move |v| {
+            decode(v).map(|mut f| {
+                f = budget_files(f, &initial_budgets).0;
+                render_files(&f)
+            })
+        }),
         changed: Box::new(move |p, c| {
             let after = decode(c)?;
+            let after = budget_files(after, &changed_budgets).0;
             let Some(before) = decode(p) else { return Some(render_files(&after)) };
+            let before = budget_files(before, &changed_budgets).0;
             let (added, removed, changed) =
                 diff_by_key(&before, &after, |f| f.path.clone(), |a, b| a.content != b.content);
             let mut parts: Vec<String> = removed.iter().map(|f| format!("The instructions from {} no longer apply.", f.path)).collect();
@@ -278,7 +346,8 @@ pub fn discovery_source(files: Option<Vec<File>>) -> Source {
             (!parts.is_empty()).then(|| parts.join("\n\n"))
         }),
         removed: Box::new(|_| Some("Previously loaded instructions no longer apply.".into())),
-    }
+    };
+    (source, truncations)
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -320,17 +389,33 @@ fn render_skills(skills: &[SkillSummary]) -> String {
 }
 
 /// `skills` must already be filtered (not denied, has description, autoinvoke != false).
-pub fn skill_source(mut skills: Vec<SkillSummary>) -> Source {
+pub fn skill_source(skills: Vec<SkillSummary>) -> Source {
+    skill_source_budgeted(skills, &InstructionBudgetConfig::default()).0
+}
+
+/// Budgeted skill listing: `instructions.budget.skill_description` caps one description and
+/// `instructions.budget.skill_listing` caps the whole rendered listing. Every skill keeps its id
+/// and name, and the full description stays reachable through the skill tool.
+pub fn skill_source_budgeted(mut skills: Vec<SkillSummary>, budgets: &InstructionBudgetConfig) -> (Source, Vec<Truncation>) {
     skills.sort_by(|a, b| locale_compare(&a.id, &b.id));
+    let truncations = fit_skills(&mut skills, budgets);
     let read = if skills.is_empty() { Read::Removed } else { Read::Value(serde_json::to_value(&skills).unwrap()) };
     let decode = |v: &Value| serde_json::from_value::<Vec<SkillSummary>>(v.clone()).ok();
-    Source {
+    let (initial_budgets, changed_budgets) = (budgets.clone(), budgets.clone());
+    let source = Source {
         key: "core/skill-guidance".into(),
         read,
-        initial: Box::new(move |v| decode(v).map(|s| render_skills(&s))),
+        initial: Box::new(move |v| {
+            decode(v).map(|mut s| {
+                fit_skills(&mut s, &initial_budgets);
+                render_skills(&s)
+            })
+        }),
         changed: Box::new(move |p, c| {
-            let current = decode(c)?;
-            let Some(previous) = decode(p) else { return Some(render_skills(&current)) };
+            let mut current = decode(c)?;
+            fit_skills(&mut current, &changed_budgets);
+            let Some(mut previous) = decode(p) else { return Some(render_skills(&current)) };
+            fit_skills(&mut previous, &changed_budgets);
             let (added, removed, changed) = diff_by_key(
                 &previous,
                 &current,
@@ -365,7 +450,70 @@ pub fn skill_source(mut skills: Vec<SkillSummary>) -> Source {
             Some(lines.join("\n"))
         }),
         removed: Box::new(|_| Some("Skill guidance is no longer available. Do not use any previously listed skill.".into())),
+    };
+    (source, truncations)
+}
+
+/// Apply the per-description cap first, then allocate the total listing budget across
+/// descriptions. Ids, names and the XML wrapper are fixed overhead and are not counted: the
+/// `skill_listing` budget is the total across the listed descriptions. A description that would
+/// exceed its share is shortened with the standard marker.
+fn fit_skills(skills: &mut [SkillSummary], budgets: &InstructionBudgetConfig) -> Vec<Truncation> {
+    let mut truncations = Vec::new();
+    if let Some(budget) = budgets.get(INSTRUCTION_SOURCE_SKILL_DESCRIPTION) {
+        for skill in skills.iter_mut() {
+            let out = budget.apply(
+                INSTRUCTION_SOURCE_SKILL_DESCRIPTION,
+                &skill.id,
+                &skill.description,
+                "Load the skill with the skill tool for the full description.",
+            );
+            if let Some(t) = out.truncation {
+                let unit = unit_name(t.unit);
+                tracing::warn!(source = INSTRUCTION_SOURCE_SKILL_DESCRIPTION, skill = %skill.id, original = t.original, kept = t.kept, unit, "skill description truncated to its budget");
+                truncations.push(t);
+            }
+            skill.description = out.text;
+        }
     }
+    let Some(budget) = budgets.get(INSTRUCTION_SOURCE_SKILL_LISTING) else { return truncations };
+    if skills.is_empty() {
+        return truncations;
+    }
+    let unit = budget.unit();
+    let available = budget.limit;
+    let count = skills.len() as u64;
+    let mut allowance = available / count;
+    // Redistribute what short descriptions did not use to the ones that are over.
+    for _ in 0..4 {
+        let used: u64 = skills.iter().map(|s| rally_config::schema::instruction_units(&s.description, unit).min(allowance)).sum();
+        let short = skills.iter().filter(|s| rally_config::schema::instruction_units(&s.description, unit) < allowance).count() as u64;
+        let leftover = available.saturating_sub(used);
+        if leftover == 0 || short == 0 {
+            break;
+        }
+        allowance += leftover / short;
+    }
+    let share = InstructionBudget {
+        limit: allowance,
+        unit: Some(unit),
+        strategy: Some(InstructionBudgetStrategy::HeadTail),
+    };
+    for skill in skills.iter_mut() {
+        let out = share.apply(
+            INSTRUCTION_SOURCE_SKILL_LISTING,
+            &skill.id,
+            &skill.description,
+            "Load the skill with the skill tool for the full description.",
+        );
+        if let Some(t) = out.truncation {
+            let unit = unit_name(t.unit);
+            tracing::warn!(source = INSTRUCTION_SOURCE_SKILL_LISTING, skill = %skill.id, original = t.original, kept = t.kept, unit, "skill description shortened to fit the listing budget");
+            truncations.push(t);
+        }
+        skill.description = out.text;
+    }
+    truncations
 }
 
 // ---------- agent instructions ----------
@@ -702,7 +850,99 @@ pub fn mcp_summaries_with_servers(
 }
 
 /// `core/mcp-guidance` (`core/mcp/instructions.ts`).
-pub fn mcp_source(mut servers: Vec<rally_mcp::naming::InstructionSummary>) -> Source {
+/// One skill body that is currently in context, with the version it was loaded at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSkill {
+    pub id: String,
+    pub version: String,
+    pub content: String,
+}
+
+/// What a post-compaction re-attach would keep, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReattachPlan {
+    pub text: String,
+    pub kept: Vec<(String, String)>,
+    pub dropped: Vec<(String, String)>,
+}
+
+/// Rebuild the skills that must survive a compaction: newest first, one entry per id, each capped
+/// by `per_skill` and the whole set by `total`. The newest skill is always kept (truncated to
+/// whatever is left); an older one that does not fit is dropped whole, never partially kept.
+/// `loaded` is oldest → newest. The budgets count skill bodies; the wrapper is fixed overhead.
+pub fn reattach_plan(loaded: &[LoadedSkill], budget: &ReattachBudget) -> ReattachPlan {
+    let unit = budget.unit();
+    let (per, total) = (budget.per_skill(), budget.total());
+    let mut remaining = total;
+    let mut seen: Vec<String> = Vec::new();
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    let mut parts = Vec::new();
+    let mut first = true;
+    for skill in loaded.iter().rev() {
+        if seen.iter().any(|id| id == &skill.id) {
+            continue;
+        }
+        seen.push(skill.id.clone());
+        let cap = if first { per.min(remaining) } else { per };
+        if cap == 0 {
+            dropped.push((skill.id.clone(), skill.version.clone()));
+            first = false;
+            continue;
+        }
+        let out = InstructionBudget { limit: cap, unit: Some(unit), strategy: Some(InstructionBudgetStrategy::Head) }.apply(
+            "skill_reattach",
+            &skill.id,
+            &skill.content,
+            "Re-read the skill with the skill tool if you need the rest.",
+        );
+        let count = rally_config::schema::instruction_units(&out.text, unit);
+        if !first && count > remaining {
+            dropped.push((skill.id.clone(), skill.version.clone()));
+            continue;
+        }
+        remaining = remaining.saturating_sub(count);
+        parts.push(format!("<skill id=\"{}\" version=\"{}\">\n{}\n</skill>", skill.id, skill.version, out.text));
+        kept.push((skill.id.clone(), skill.version.clone()));
+        first = false;
+    }
+    let text = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "The following skills were loaded earlier in this session and are re-attached after compaction, newest first. Re-read a skill with the skill tool if you need its full content.\n<reattached_skills>\n{}\n</reattached_skills>",
+            parts.join("\n")
+        )
+    };
+    ReattachPlan { text, kept, dropped }
+}
+
+pub fn mcp_source(servers: Vec<rally_mcp::naming::InstructionSummary>) -> Source {
+    mcp_source_budgeted(servers, &InstructionBudgetConfig::default()).0
+}
+
+/// Budgeted MCP instructions: `instructions.budget.mcp_instructions` applies per server.
+pub fn mcp_source_budgeted(
+    mut servers: Vec<rally_mcp::naming::InstructionSummary>,
+    budgets: &InstructionBudgetConfig,
+) -> (Source, Vec<Truncation>) {
+    let mut truncations = Vec::new();
+    if let Some(budget) = budgets.get(INSTRUCTION_SOURCE_MCP_INSTRUCTIONS) {
+        for server in &mut servers {
+            let out = budget.apply(
+                INSTRUCTION_SOURCE_MCP_INSTRUCTIONS,
+                &server.server,
+                &server.instructions,
+                "See the MCP server's own documentation for the full instructions.",
+            );
+            if let Some(t) = out.truncation {
+                let unit = unit_name(t.unit);
+                tracing::warn!(source = INSTRUCTION_SOURCE_MCP_INSTRUCTIONS, server = %server.server, original = t.original, kept = t.kept, unit, "MCP instructions truncated to their budget");
+                truncations.push(t);
+            }
+            server.instructions = out.text;
+        }
+    }
     servers.sort_by(|a, b| locale_compare(&a.server, &b.server));
     #[derive(serde::Serialize, serde::Deserialize)]
     struct S {
@@ -719,17 +959,177 @@ pub fn mcp_source(mut servers: Vec<rally_mcp::naming::InstructionSummary>) -> So
     } else {
         Read::Value(serde_json::to_value(servers.iter().map(|s| S { server: s.server.clone(), instructions: s.instructions.clone(), codemode: s.codemode }).collect::<Vec<_>>()).unwrap())
     };
-    Source {
+    let (initial_budgets, changed_budgets) = (budgets.clone(), budgets.clone());
+    let fit = move |mut items: Vec<rally_mcp::naming::InstructionSummary>, budgets: &InstructionBudgetConfig| {
+        if let Some(budget) = budgets.get(INSTRUCTION_SOURCE_MCP_INSTRUCTIONS) {
+            for server in &mut items {
+                server.instructions = budget
+                    .apply(
+                        INSTRUCTION_SOURCE_MCP_INSTRUCTIONS,
+                        &server.server,
+                        &server.instructions,
+                        "See the MCP server's own documentation for the full instructions.",
+                    )
+                    .text;
+            }
+        }
+        items
+    };
+    let source = Source {
         key: "core/mcp-guidance".into(),
         read,
-        initial: Box::new(move |v| to(v).map(|s| rally_mcp::naming::render_instructions(&s))),
+        initial: Box::new(move |v| to(v).map(|s| rally_mcp::naming::render_instructions(&fit(s, &initial_budgets)))),
         changed: Box::new(move |p, c| {
-            let cur = to(c)?;
+            let cur = fit(to(c)?, &changed_budgets);
             Some(match to(p) {
-                Some(prev) => rally_mcp::naming::render_instructions_update(&prev, &cur),
+                Some(prev) => rally_mcp::naming::render_instructions_update(&fit(prev, &changed_budgets), &cur),
                 None => rally_mcp::naming::render_instructions(&cur),
             })
         }),
         removed: Box::new(|_| Some("MCP server instructions are no longer available.".into())),
+    };
+    (source, truncations)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use rally_config::schema::{INSTRUCTION_SOURCE_SKILL_BODY, InstructionBudget, InstructionBudgetUnit};
+
+    fn chars(limit: u64) -> InstructionBudget {
+        InstructionBudget { limit, unit: Some(InstructionBudgetUnit::Chars), strategy: None }
+    }
+
+    fn budgeted(source: &Source) -> String {
+        let Read::Value(value) = &source.read else { panic!("expected a value") };
+        (source.initial)(value).unwrap()
+    }
+
+    #[test]
+    fn no_declared_budget_leaves_every_source_unchanged() {
+        let budgets = InstructionBudgetConfig::default();
+        let files = vec![File { path: "/p/AGENTS.md".into(), content: "x".repeat(10_000) }];
+
+        let (source, cuts) = discovery_source_budgeted(Some(files.clone()), &budgets);
+        assert!(cuts.is_empty());
+        assert_eq!(budgeted(&source), render_files(&files));
+
+        let skills = vec![SkillSummary { id: "a".into(), name: "A".into(), description: "d".repeat(500) }];
+        let (source, cuts) = skill_source_budgeted(skills.clone(), &budgets);
+        assert!(cuts.is_empty());
+        assert_eq!(budgeted(&source), render_skills(&skills));
+
+        let servers = vec![rally_mcp::naming::InstructionSummary { server: "alpha".into(), instructions: "i".repeat(500), codemode: true }];
+        let (source, cuts) = mcp_source_budgeted(servers.clone(), &budgets);
+        assert!(cuts.is_empty());
+        assert_eq!(budgeted(&source), rally_mcp::naming::render_instructions(&servers));
+    }
+
+    #[test]
+    fn agents_md_is_budgeted_per_file_with_a_marker() {
+        let mut budgets = InstructionBudgetConfig::default();
+        budgets.agents_md = Some(chars(120));
+        let files = vec![
+            File { path: "/p/AGENTS.md".into(), content: "a".repeat(1_000) },
+            File { path: "/p/sub/AGENTS.md".into(), content: "b".repeat(50) },
+        ];
+        let (source, cuts) = discovery_source_budgeted(Some(files), &budgets);
+        assert_eq!(cuts.len(), 1, "only the oversized file is cut");
+        let text = budgeted(&source);
+        assert!(text.contains("/p/AGENTS.md"));
+        assert!(text.contains("instructions.budget.agents_md"));
+        assert!(text.contains(&format!("{} chars omitted", cuts[0].omitted)), "{text}");
+        assert!(text.contains(&"b".repeat(50)), "the small file is unchanged");
+    }
+
+    #[test]
+    fn skill_descriptions_have_a_per_skill_cap_and_a_listing_budget() {
+        let mut budgets = InstructionBudgetConfig::default();
+        budgets.skill_description = Some(chars(60));
+        let skills = vec![
+            SkillSummary { id: "alpha".into(), name: "Alpha".into(), description: "a".repeat(400) },
+            SkillSummary { id: "beta".into(), name: "Beta".into(), description: "b".repeat(400) },
+        ];
+        let (source, cuts) = skill_source_budgeted(skills, &budgets);
+        assert_eq!(cuts.len(), 2);
+        let text = budgeted(&source);
+        assert!(text.contains("<id>alpha</id>") && text.contains("<id>beta</id>"), "ids stay discoverable");
+        assert!(text.contains("skill tool"), "the marker says where the full description is");
+
+        let mut budgets = InstructionBudgetConfig::default();
+        budgets.skill_listing = Some(chars(700));
+        let skills = (0..5)
+            .map(|i| SkillSummary { id: format!("s{i}"), name: format!("S{i}"), description: "d".repeat(500) })
+            .collect();
+        let (source, cuts) = skill_source_budgeted(skills, &budgets);
+        assert!(!cuts.is_empty());
+        let Read::Value(value) = &source.read else { panic!("expected a value") };
+        let listed: Vec<SkillSummary> = serde_json::from_value(value.clone()).unwrap();
+        let total: u64 = listed
+            .iter()
+            .map(|s| rally_config::schema::instruction_units(&s.description, InstructionBudgetUnit::Chars))
+            .sum();
+        assert!(total <= 700, "{total} description chars");
+        let text = budgeted(&source);
+        for i in 0..5 {
+            assert!(text.contains(&format!("<id>s{i}</id>")), "every skill stays listed");
+        }
+    }
+
+    #[test]
+    fn mcp_instructions_are_budgeted_per_server() {
+        let mut budgets = InstructionBudgetConfig::default();
+        budgets.mcp_instructions = Some(chars(80));
+        let servers = vec![
+            rally_mcp::naming::InstructionSummary { server: "alpha".into(), instructions: "a".repeat(500), codemode: true },
+            rally_mcp::naming::InstructionSummary { server: "beta".into(), instructions: "short".into(), codemode: false },
+        ];
+        let (source, cuts) = mcp_source_budgeted(servers, &budgets);
+        assert_eq!(cuts.len(), 1);
+        let text = budgeted(&source);
+        assert!(text.contains("alpha") && text.contains("beta"));
+        assert!(text.contains("instructions.budget.mcp_instructions"));
+        assert!(text.contains("short"));
+    }
+
+    #[test]
+    fn the_skill_body_budget_is_a_char_cap() {
+        // The source key exists in the shared config even though the tool crate applies it.
+        let mut budgets = InstructionBudgetConfig::default();
+        budgets.skill_body = Some(chars(10));
+        assert_eq!(budgets.get(INSTRUCTION_SOURCE_SKILL_BODY).unwrap().limit, 10);
+    }
+
+    fn reattach(per: u64, total: u64, unit: InstructionBudgetUnit) -> ReattachBudget {
+        ReattachBudget { per_skill: Some(per), total: Some(total), unit: Some(unit) }
+    }
+
+    #[test]
+    fn reattach_is_newest_first_and_dedupes_by_id() {
+        let skill = |id: &str, v: &str, n: usize| LoadedSkill { id: id.into(), version: v.into(), content: "x".repeat(n) };
+        let loaded = vec![skill("a", "1", 80), skill("b", "1", 80), skill("a", "2", 80)];
+        let plan = reattach_plan(&loaded, &reattach(100, 250, InstructionBudgetUnit::Chars));
+        assert_eq!(plan.kept, vec![("a".to_string(), "2".to_string()), ("b".to_string(), "1".to_string())]);
+        assert!(plan.dropped.is_empty());
+        assert!(plan.text.contains("id=\"a\" version=\"2\""), "the newest copy wins");
+        assert!(!plan.text.contains("id=\"a\" version=\"1\""));
+    }
+
+    #[test]
+    fn reattach_drops_older_skills_that_do_not_fit_the_total() {
+        let skill = |id: &str| LoadedSkill { id: id.into(), version: "1".into(), content: "x".repeat(80) };
+        let plan = reattach_plan(&[skill("a"), skill("b"), skill("c")], &reattach(100, 150, InstructionBudgetUnit::Chars));
+        assert_eq!(plan.kept, vec![("c".to_string(), "1".to_string())], "newest first, older ones dropped whole");
+        assert_eq!(plan.dropped.len(), 2);
+    }
+
+    #[test]
+    fn reattach_caps_each_skill_and_always_keeps_the_newest() {
+        let loaded = vec![LoadedSkill { id: "a".into(), version: "1".into(), content: "x".repeat(1_000) }];
+        let plan = reattach_plan(&loaded, &reattach(300, 300, InstructionBudgetUnit::Chars));
+        assert_eq!(plan.kept.len(), 1);
+        assert!(plan.text.contains("instructions.budget.skill_reattach"));
+        assert!(plan.text.contains("Re-read the skill with the skill tool"));
+        assert!(reattach_plan(&[], &reattach(50, 50, InstructionBudgetUnit::Chars)).text.is_empty());
     }
 }

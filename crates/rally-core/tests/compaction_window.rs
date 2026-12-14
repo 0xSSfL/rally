@@ -16,7 +16,8 @@ use rally_schema::types::LocationRef;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-const SUMMARY: &str = "## Objective\n- Recovered";
+const SUMMARY: &str = "## Goal
+- Recovered";
 
 fn sse(chunks: &[Value]) -> Response {
     let mut body = String::new();
@@ -253,7 +254,7 @@ async fn compaction_requests_near_the_window() {
         text(&messages[1]),
         "The latest request supersedes the previous objective."
     );
-    assert_eq!(text(&messages[2]), build_prompt(true, false));
+    assert_eq!(text(&messages[2]), build_checkpoint_prompt(true, false));
     let Message::Compaction(c) = h
         .app
         .db
@@ -301,7 +302,7 @@ async fn compaction_requests_near_the_window() {
     let messages = conversation(&requests[0]);
     assert_eq!(messages.len(), 2);
     assert_eq!(text(&messages[0]), older);
-    assert_eq!(text(&messages[1]), build_prompt(false, false));
+    assert_eq!(text(&messages[1]), build_checkpoint_prompt(false, false));
 
     // "compaction lowers the output limit when it sends a request it could not shrink": a previous summary of
     // about 250k tokens, past the 200k window, always stays whole.

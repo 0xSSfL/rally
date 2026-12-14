@@ -1,0 +1,6 @@
+{
+  "max_tokens": 200000,
+  "max_cost_usd": 2.5,
+  "max_concurrency": 1,
+  "max_wall_clock_s": 1800
+}

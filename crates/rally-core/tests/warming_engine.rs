@@ -154,6 +154,11 @@ async fn warms_a_session_through_the_runtime() {
     let history = app.db.session_messages(&session).unwrap().len();
     assert!(app.plugins.warming.warming(&session));
     until("two pings", || pings(&requests, &session).len() >= 2).await;
+    // HO-12: the window's accounting is visible: ping count, cache read/write, recorded cost and hit ratio.
+    until("two accounted pings", || app.plugins.warming.stats(&session).is_some_and(|s| s.pings >= 2)).await;
+    let stats = app.plugins.warming.stats(&session).expect("warming stats");
+    assert!(stats.cost_usd > 0.0, "the mock model has a price: {stats:?}");
+    assert!(stats.last_hit_ratio.unwrap() > 0.8, "{stats:?}");
 
     // The ping is the turn's request plus the prompt: same model, same leading messages.
     let turn = requests.lock().iter().find(|(s, b)| *s == session && !is_ping(b)).map(|(_, b)| b.clone()).unwrap();
@@ -172,14 +177,21 @@ async fn warms_a_session_through_the_runtime() {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(pings(&requests, &session).len(), count);
 
-    // Every ping recorded its usage with source `generate`.
+    // Every ping recorded its usage with source `warming` (distinct from explicit generation).
     let mut recorded = 0;
     while let Ok(event) = events.try_recv() {
-        if event.kind == "session.usage.recorded" && event.data["sessionID"] == json!(session) && event.data["source"] == json!("generate") {
+        if event.kind == "session.usage.recorded" && event.data["sessionID"] == json!(session) && event.data["source"] == json!("warming") {
             assert_eq!(event.data["tokens"]["cache"], json!({"read": 90, "write": 0}));
             recorded += 1;
         }
     }
     assert!(recorded >= 2, "{recorded}");
+
+    // Warming pings are accounted with their own purpose, not as explicit generation.
+    let records = rally_core::publisher::request_accounting_records(&app.db, None, None).unwrap();
+    assert!(
+        records.iter().any(|r| r.purpose == rally_core::publisher::RequestPurpose::Warming),
+        "no warming accounting record: {records:#?}"
+    );
     std::fs::remove_dir_all(&root).ok();
 }
