@@ -14,11 +14,21 @@ use crate::skill_discovery::{McpSkill, mcp_skill_ids};
 
 const RALLY_CONTENT: &str = include_str!("../../../assets/skill/rally.md");
 const REPORT_CONTENT: &str = include_str!("../../../assets/skill/report.md");
+const TEAM_CONTENT: &str = include_str!("../../../assets/skill/team.md");
 /// `BrowserSkill.info.content` (plugin-browser/src/skill.ts), its operation list included.
 const BROWSER_CONTENT: &str = include_str!("../../../assets/skill/browser.md");
 const BROWSER_DESCRIPTION: &str = "Use the in-app browser: open and read pages, click and fill forms, take screenshots, check console and network logs, and profile performance and memory. Load it before your first browser tool call.";
 pub const RALLY_DESCRIPTION: &str = "Use this skill for any question about rally itself — how it works, configuring it, its CLI, TUI, HTTP API, agents, commands, skills, tools, permissions, MCP servers, providers and models, sessions and storage, plugins, the background service, and the fleet/Connect features — and for contributing to the rally codebase.";
 const REPORT_DESCRIPTION: &str = "Use when the user wants to report a rally issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI.";
+const TEAM_DESCRIPTION: &str = concat!(
+    "Coordinate a small team of agents through rally's durable team generation: open a generation, decompose work into task-board rows with disjoint write scopes and dependencies, spawn workers and an independent reviewer when the work needs one, exchange directed peer/Lead messages, track claims, review structured findings, and close the team cleanly. ",
+    "Use proactively when a feature or refactor spans several files or crates, when parallel workers must divide work none can see all at once, or when a finished branch needs an independent reviewer.\n\n",
+    "Examples:\n",
+    "- user: \"Build this multi-crate feature with a few agents\" → team_open, board rows, spawn workers with generationID\n",
+    "- user: \"Split this refactor across files\" → disjoint writeScopes, dependencies, claim each row\n",
+    "- user: \"Have another agent review this branch\" → admit the reviewer, team_review_update, relay findings\n",
+    "- user: \"My workers keep overwriting each other\" → use the board and claims instead of shared files",
+);
 
 fn os_type() -> &'static str {
     match std::env::consts::OS {
@@ -104,6 +114,7 @@ pub fn builtin_with(version: &str, plugins: &[String]) -> Vec<Skill> {
     for (id, name, description, path, content) in [
         ("rally", "Rally", RALLY_DESCRIPTION, "skill://rally/SKILL.md", RALLY_CONTENT.to_string()),
         ("report", "Report", REPORT_DESCRIPTION, "skill://report/SKILL.md", report_content(version, rally_util::version::CHANNEL, plugins)),
+        ("team", "Team", TEAM_DESCRIPTION, "skill://team/SKILL.md", TEAM_CONTENT.to_string()),
     ] {
         out.push(Skill { id: id.into(), name: name.into(), description: Some(description.into()), autoinvoke: None, path: PathBuf::from(path), content, files: Vec::new() });
     }
@@ -398,5 +409,53 @@ mod tests {
         add(&mut skills, Skill { name: "Two".into(), content: "two".into(), ..base });
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name, "Two");
+    }
+
+    #[test]
+    fn team_is_a_builtin_skill() {
+        let skills = builtin_with("0.0.0", &[]);
+        let team = skills.iter().find(|s| s.id == "team").expect("the team skill is built in");
+        assert_eq!(team.name, "Team");
+        assert_eq!(team.description.as_deref(), Some(TEAM_DESCRIPTION));
+        assert_eq!(team.path, PathBuf::from("skill://team/SKILL.md"));
+        assert!(team.files.is_empty());
+        assert!(team.content.lines().count() < 500, "a skill is a briefing, not a manual");
+    }
+
+    #[test]
+    fn team_description_carries_its_triggers() {
+        // The description is all an agent sees before loading the skill.
+        assert!(TEAM_DESCRIPTION.contains("Use proactively"));
+        assert!(TEAM_DESCRIPTION.contains("Examples:"));
+        assert!(TEAM_DESCRIPTION.contains("user:"));
+    }
+
+    #[test]
+    fn team_skill_names_every_team_tool() {
+        for tool in [
+            "team_open",
+            "team_members",
+            "team_close",
+            "send_message",
+            "wait_agent",
+            "list_agents",
+            "interrupt_agent",
+            "claim",
+            "release",
+            "claims",
+            "team_task_create",
+            "team_task_list",
+            "team_task_get",
+            "team_task_update",
+            "team_review_update",
+            "subagent",
+        ] {
+            assert!(TEAM_CONTENT.contains(tool), "team.md must document {tool}");
+        }
+    }
+
+    #[test]
+    fn the_rally_skill_lists_the_team_skill() {
+        assert!(RALLY_CONTENT.contains("`team`"), "rally.md enumerates the built-in skills");
     }
 }
