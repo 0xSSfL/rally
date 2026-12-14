@@ -156,7 +156,7 @@ Follow the repository verification and human-validation gates for this feature.
 - Full workspace: 4,037 passed, zero failed, 14 ignored; 230 suite summaries.
 - Release build: successful, 95m53s, default worktree target directory.
 - Validation binary:
-  `/home/sohaib/Work/personal/rally/wt/team-messaging/target/release/rally`.
+  `rally/wt/team-messaging/target/release/rally`.
 - Version: `v20261205.011619+5123e34`. The SHA is the branch base; this is
   an uncommitted feature validation build, not proof the feature is on main.
 - Real tmux PTY, isolated HOME/XDG/database outside home: factory opened,
