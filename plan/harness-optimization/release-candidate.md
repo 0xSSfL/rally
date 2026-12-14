@@ -8,12 +8,13 @@
 
 | Field | Value |
 |---|---|
-| Source commit (`HEAD`) | `6e5faf8f241d09a380b30f71e85b6f19c3d7486c` (checkpoints + HO-28 merges + main integration) |
+| Source commit (`HEAD`) | `35d1d014e8131186a9530c24ba3c23e2bd349183` (all checkpoints, main integration and docs; tree clean) |
 | Base commit | `cd02d1e0dd8032137c519df956a3dfd1287a1463` (the `main` this branch was started from) |
 | Current `main` | `b46d3c43627c68173791a48b6b93dd9069be0d26` - **main moved during the program**; the branch predates it and a merge is required before a PR |
-| Uncommitted tracked patch | sha256 `167a731b37787a05deeab77d779aa7087e9feb7c3f05d0bb0dd111c64068fb66` |
-| Uncommitted untracked snapshot | sha256 `69e8505775dbaae12fd521a36f44886c43cc56581d0936fb740c2baa75c3f90d` (3 files) |
-| Validation binary | `wt/harness-optimization/target/debug/rally`, sha256 `a7c2d41b4ecc4ccab3a78a2e1eee8ecc61895befed828f440038e385e8cad2af` |
+| Uncommitted tracked patch | none - clean tree (empty sha256 `e3b0c442…7852`) |
+| Uncommitted untracked snapshot | none - clean tree |
+| Validation binary (debug) | `wt/harness-optimization/target/debug/rally`, sha256 `ee210c359d9ab8d60fd9bb667e399ac6efb15ab7bb01b22c9d775343a1936a0e` |
+| Release artifact | `wt/harness-optimization/target/release/rally`, 88,644,792 bytes, sha256 `c20078d42b305516dda0f18ffbd218f00958bcd32b098bb6770f854f4f01e4b9`, `rally v20261214.164157+0d1e52e (upstream 2.3.1)`, smoke-tested (`--version`, help exit 0) |
 | Evaluator binary | `target/debug/rally-eval`, sha256 `410d13a6ffb924916f42dd8c0b24fa714fcbe729b6e7b943d6d0677b24e44810` |
 | Toolchain / platform | rustc 1.100.1, Linux 7.3.7 x86_64 |
 | Config fingerprint | sha256 `08613206f4ca45c9ef04cb6feb6f6b726f45da167e5dcc55597e67ef8665b14e` (point-in-time hash of rally.json + cli.json + providers.json; the files can change outside this program, content never printed) |
@@ -43,8 +44,8 @@ Several Experiment tasks are implemented behind off-by-default flags (HO-08 tool
 
 ## 4. Full regression results
 
-`TMPDIR=/var/tmp/rally-tmp cargo test --workspace --no-fail-fast` on the final tree: **4,525 tests passed; 1 failed**.
-- The single failure is the TUI perf-budget test `perf_frame_cost_independent_of_transcript_length`, a documented load-sensitive test. It passes alone: `test result: ok. 1 passed; 0 failed; finished in 5.58s`. The earlier e2e cancellation failure also passes alone (18.97 s).
+`TMPDIR=/var/tmp/rally-tmp cargo test --workspace --no-fail-fast` on the final tree: **exit 0, 4,526 tests passed, 0 failed**.
+- History, kept separate: the TUI perf-budget test `perf_frame_cost_independent_of_transcript_length` failed in two earlier full runs (its source is byte-identical to main). Isolated measurements under load 19.7: 27.05, 26.46 and 44.21 ms against the unchanged 40 ms debug budget (2/3 pass); it passes in the final full run and in earlier isolated runs (5.58 s). The e2e cancellation failure also passed alone (18.97 s). No threshold was changed.
 - Earlier workspace runs in this program had the same family of load flakes (`upgrade` ETXTBSY, `local_providers` LM Studio, TUI perf budget), each proven by isolated passes. One earlier run was invalid (it compiled a mid-edit tree) and is not counted.
 - TUI verified in a real tmux PTY with an isolated HOME: the usage dashboard renders, with `Cached input` shown as an absent value (`—`) rather than zero.
 
