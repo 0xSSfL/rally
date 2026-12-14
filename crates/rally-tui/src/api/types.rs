@@ -958,6 +958,27 @@ pub struct FactoryTeamBoard {
     pub tasks: Vec<FactoryBoardTask>,
     #[serde(default)]
     pub claims: Vec<FactoryTeamClaim>,
+    /// Delivery evidence for this generation's directed messages.
+    #[serde(default)]
+    pub messages: Vec<FactoryTeamMessage>,
+}
+
+/// One directed team message's durable delivery evidence. `state` is an open string so a newer
+/// server's value stays visible instead of being mapped to a false local state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryTeamMessage {
+    #[serde(default)]
+    pub id: String,
+    #[serde(rename = "senderSessionID", default)]
+    pub sender_session_id: String,
+    #[serde(rename = "targetSessionID", default)]
+    pub target_session_id: String,
+    #[serde(default)]
+    pub state: String,
+    /// Epoch ms.
+    #[serde(default)]
+    pub created: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]

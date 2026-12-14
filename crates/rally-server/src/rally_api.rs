@@ -10,7 +10,8 @@
 //! * `GET  /api/rally/usage/records?from=&to=` → `{"records": [{providerID, modelID, sessionID, timeCreated,
 //!   tokens: {input, output, reasoning, cache: {read, write}}, cost, credentialLabel?}]}`
 //! * `GET  /api/rally/factory/snapshot` → `{"tasks": [{key, root, slug, directory, branch, created, createdBy, teamTasks?}],
-//!   "claims": [{key, root, path, owner, sessionID, expires}]}`
+//!   "claims": [{key, root, path, owner, sessionID, expires}], "teamBoards": [{rootSessionID, generationID, status,
+//!   revision, tasks, claims, messages}]}`
 //!
 //! These are rally extras, not spec operations: nothing here is generated, and [`crate::router::api_router`] mounts
 //! them beside the OpenAPI routes. A server that has no [`RallyApi`] registered answers `501 ServiceUnavailable`
@@ -181,6 +182,30 @@ pub struct FactoryTeamBoardRow {
     pub tasks: Vec<FactoryBoardTaskRow>,
     #[serde(default)]
     pub claims: Vec<FactoryTeamClaimRow>,
+    /// Delivery evidence for this generation's directed messages.
+    #[serde(default)]
+    pub messages: Vec<FactoryTeamMessageRow>,
+}
+
+/// One directed team message's durable delivery evidence.
+///
+/// The states come from rows that already exist in rally's own database and are never upgraded:
+/// `queued`/`steered` while the message is still in the recipient's inbox (the stored delivery
+/// mode), and `delivered` once the inbox row has been materialized into the recipient's transcript.
+/// A message with no surviving row is simply absent; the projection never infers success.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryTeamMessageRow {
+    /// Inbox/message id; the same id the send tool returns as `messageID`.
+    pub id: String,
+    #[serde(rename = "senderSessionID", default)]
+    pub sender_session_id: String,
+    #[serde(rename = "targetSessionID", default)]
+    pub target_session_id: String,
+    /// `queued` | `steered` | `delivered`.
+    pub state: String,
+    /// Epoch ms the message was enqueued or delivered.
+    pub created: i64,
 }
 
 /// Allowlisted live claim projection scoped to one generation.

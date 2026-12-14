@@ -25,6 +25,8 @@ pub const FACTORY_INTERRUPT_PURPOSE: &str = "factory-interrupt";
 pub const TEAM_LIMIT: usize = 64 * 1024;
 /// How many timeline entries may accumulate while the tab is mounted.
 const TIMELINE_CAP: usize = 2000;
+/// How many delivery receipts one task keeps for the panel.
+pub const RECEIPT_CAP: usize = 16;
 
 /// Markers a rendered string must never carry (defense in depth, even though the floor is local).
 pub const SECRET_MARKERS: [&str; 12] = [
@@ -141,6 +143,37 @@ pub struct Agent {
     pub tool_started: i64,
 }
 
+/// One directed team message's delivery evidence, gathered only from rally-owned state.
+///
+/// `state` is the strongest observed fact for the message id and is never upgraded past what the
+/// data proves: `queued`/`steered` while it is still in the recipient's inbox, `resumed`/`steered`
+/// from the sender's tool receipt, `delivered` once the message is in the transcript, `cancelled`
+/// or `failed` when delivery did not happen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeliveryReceipt {
+    pub id: String,
+    pub sender: String,
+    pub target: String,
+    pub state: &'static str,
+    /// Error text, only for `failed`.
+    pub detail: String,
+    pub created: i64,
+}
+
+impl DeliveryReceipt {
+    /// Higher wins when several sources describe the same message id.
+    fn rank(&self) -> u8 {
+        match self.state {
+            "delivered" => 5,
+            "cancelled" => 4,
+            "failed" => 3,
+            "queued" | "steered" => 2,
+            "resumed" => 1,
+            _ => 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Task {
     /// Root session the task record belongs to.
@@ -159,6 +192,8 @@ pub struct Task {
     pub agents: Vec<Agent>,
     /// Root-scoped team rows projected by newer servers; empty on older peers.
     pub team_tasks: Vec<FactoryBoardTask>,
+    /// Team message delivery evidence, newest first. Empty when none was observed.
+    pub receipts: Vec<DeliveryReceipt>,
 }
 
 impl Task {
@@ -688,12 +723,29 @@ impl App {
         }
         let Some(task) = self.factory.selected_task().cloned() else { return };
         let Some(sid) = ev.session_id() else { return };
-        if !task_sessions(&self.store, &task).iter().any(|s| s == sid) {
+        // A team member may run outside the task worktree; its message still belongs to the task
+        // when the event names the task root or an inbox id the floor already shows.
+        let team_root = inbox_team_root(ev);
+        let inbox_ev = inbox_id(ev);
+        if !task_sessions(&self.store, &task).iter().any(|s| s == sid)
+            && team_root != Some(task.root.as_str())
+            && !inbox_ev.is_some_and(|id| task.receipts.iter().any(|receipt| receipt.id == id))
+        {
             return;
         }
         let now = self.now();
-        if let Some(agent) = self.factory.selected_task_mut().and_then(|task| task.agent_mut(sid)) {
-            enrich_agent(agent, &self.store, now);
+        // Re-derive only the affected session's evidence: a streaming delta must not rescan the team.
+        let receipts = store_receipts(sid, &self.store);
+        if let Some(task) = self.factory.selected_task_mut() {
+            if let Some(agent) = task.agent_mut(sid) {
+                enrich_agent(agent, &self.store, now);
+            }
+            for receipt in receipts {
+                merge_receipt(&mut task.receipts, receipt);
+            }
+            apply_inbox_event(task, ev);
+            task.receipts.sort_by(|a, b| b.created.cmp(&a.created).then(a.id.cmp(&b.id)));
+            task.receipts.truncate(RECEIPT_CAP);
             self.dirty = true;
         }
         let Some(e) = entry_from_event(ev) else { return };
@@ -864,11 +916,24 @@ pub fn too_old(e: &anyhow::Error) -> bool {
 /// timestamps have a deterministic source order.
 pub fn task_sessions(store: &crate::store::Store, task: &Task) -> Vec<String> {
     let mut ids = vec![task.root.clone()];
-    for (id, s) in &store.sessions {
-        if s.location.directory == task.directory {
-            ids.push(id.clone());
+    if !task.directory.is_empty() {
+        for (id, s) in &store.sessions {
+            if s.location.directory == task.directory {
+                ids.push(id.clone());
+            }
         }
     }
+    // Team members can run outside the task worktree; their messages are still the task's.
+    for receipt in &task.receipts {
+        ids.push(receipt.sender.clone());
+        ids.push(receipt.target.clone());
+    }
+    for item in &task.team_tasks {
+        if let Some(owner) = &item.owner_session {
+            ids.push(owner.clone());
+        }
+    }
+    ids.retain(|id| !id.is_empty());
     ids.sort();
     ids.dedup();
     ids
@@ -968,6 +1033,7 @@ pub fn map_wire(
                 lead: None,
                 agents,
                 team_tasks: t.team_tasks.clone(),
+                receipts: Vec::new(),
             }
         })
         .collect();
@@ -1007,22 +1073,204 @@ pub fn map_wire(
             lead: None,
             agents: Vec::new(),
             team_tasks: board.tasks.clone(),
+            receipts: board_receipts(board),
         });
+    }
+    // A worktree task has no board row of its own, so attach its root's open-generation receipts.
+    for task in &mut tasks {
+        if task.receipts.is_empty()
+            && let Some(board) = wire
+                .team_boards
+                .iter()
+                .find(|board| board.status == "open" && board.root_session_id == task.root)
+        {
+            task.receipts = board_receipts(board);
+        }
     }
     tasks.sort_by(|a, b| a.slug.cmp(&b.slug).then(a.directory.cmp(&b.directory)));
     Snapshot { tasks }
 }
 
-/// Fill each agent card from the session's own messages. Only observed values are used: no message
-/// means `—`, and child prose stays data (never an instruction).
+fn board_receipts(board: &crate::api::types::FactoryTeamBoard) -> Vec<DeliveryReceipt> {
+    board
+        .messages
+        .iter()
+        .map(|message| DeliveryReceipt {
+            id: message.id.clone(),
+            sender: message.sender_session_id.clone(),
+            target: message.target_session_id.clone(),
+            state: match message.state.as_str() {
+                "queued" => "queued",
+                "steered" => "steered",
+                "delivered" => "delivered",
+                "cancelled" => "cancelled",
+                "failed" => "failed",
+                _ => "unknown",
+            },
+            detail: String::new(),
+            created: message.created,
+        })
+        .collect()
+}
+
+/// Fill each agent card from the session's own messages and merge the task's delivery evidence.
+/// Only observed values are used: no message means `—`, and child prose stays data (never an
+/// instruction).
 fn enrich_agents(snap: &mut Snapshot, store: &crate::store::Store, now: i64) {
     for task in &mut snap.tasks {
-        if let Some(lead) = &mut task.lead {
-            enrich_agent(lead, store, now);
+        enrich_task(task, store, now);
+    }
+}
+
+fn enrich_task(task: &mut Task, store: &crate::store::Store, now: i64) {
+    if let Some(lead) = &mut task.lead {
+        enrich_agent(lead, store, now);
+    }
+    for agent in &mut task.agents {
+        enrich_agent(agent, store, now);
+    }
+    let sessions = task_sessions(store, task);
+    for session in sessions {
+        for receipt in store_receipts(&session, store) {
+            merge_receipt(&mut task.receipts, receipt);
         }
-        for agent in &mut task.agents {
-            enrich_agent(agent, store, now);
+    }
+    task.receipts.sort_by(|a, b| b.created.cmp(&a.created).then(a.id.cmp(&b.id)));
+    task.receipts.truncate(RECEIPT_CAP);
+}
+
+/// Keep the strongest fact per message id; ties keep the newer observation.
+fn merge_receipt(receipts: &mut Vec<DeliveryReceipt>, receipt: DeliveryReceipt) {
+    match receipts.iter_mut().find(|existing| existing.id == receipt.id) {
+        Some(existing) if existing.rank() < receipt.rank() => *existing = receipt,
+        Some(_) => {}
+        None => receipts.push(receipt),
+    }
+}
+
+/// Delivery evidence the TUI already holds from SSE: pending inbox rows, delivered messages and
+/// the send tool's own receipt. Nothing here is inferred from prose.
+fn store_receipts(session: &str, store: &crate::store::Store) -> Vec<DeliveryReceipt> {
+    let mut out = Vec::new();
+    for item in store.pending.get(session).into_iter().flatten() {
+        let Some((sender, target)) = item.payload.get("metadata").and_then(team_message) else { continue };
+        out.push(DeliveryReceipt {
+            id: item.id.clone(),
+            sender,
+            target,
+            state: if item.delivery == "queue" { "queued" } else { "steered" },
+            detail: String::new(),
+            created: item.time.created,
+        });
+    }
+    for message in store.messages(session) {
+        if let Some((sender, target)) = message.metadata.as_ref().and_then(team_message) {
+            out.push(DeliveryReceipt {
+                id: message.id.clone(),
+                sender,
+                target,
+                state: "delivered",
+                detail: String::new(),
+                created: message.time.created,
+            });
         }
+        for part in &message.content {
+            let Content::Tool(tool) = part else { continue };
+            if tool.name != "send_message" {
+                continue;
+            }
+            if tool.state.status == "error" {
+                let detail = tool.state.error.as_ref().map(|error| clean(&error.message)).unwrap_or_default();
+                if detail.starts_with("TEAM_") {
+                    out.push(DeliveryReceipt {
+                        id: format!("{}:{}", message.id, tool.id),
+                        sender: session.to_string(),
+                        target: String::new(),
+                        state: "failed",
+                        detail,
+                        created: tool.time.created,
+                    });
+                }
+                continue;
+            }
+            for content in tool.state.content.iter().flatten() {
+                let Some(value) = content.text.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok()) else { continue };
+                if value.get("status").and_then(Value::as_str) != Some("sent") {
+                    continue;
+                }
+                let Some(id) = value.get("messageID").and_then(Value::as_str) else { continue };
+                let state = match value.get("delivery").and_then(Value::as_str) {
+                    Some("resumed") => "resumed",
+                    Some("steered") => "steered",
+                    // An unknown receipt value is not relabelled as a known one.
+                    _ => continue,
+                };
+                out.push(DeliveryReceipt {
+                    id: id.to_string(),
+                    sender: session.to_string(),
+                    target: value.get("sessionID").and_then(Value::as_str).unwrap_or("").to_string(),
+                    state,
+                    detail: String::new(),
+                    created: tool.time.created,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// `(sender, target)` from a trusted `teamMessage` metadata object.
+fn team_message(metadata: &Value) -> Option<(String, String)> {
+    let message = metadata.get("teamMessage")?;
+    Some((
+        message.get("senderSessionID").and_then(Value::as_str)?.to_string(),
+        message.get("targetSessionID").and_then(Value::as_str)?.to_string(),
+    ))
+}
+
+fn inbox_team_root(ev: &Event) -> Option<&str> {
+    ev.data.get("item")?.get("payload")?.get("metadata")?.get("teamMessage")?.get("rootSessionID")?.as_str()
+}
+
+fn inbox_id(ev: &Event) -> Option<&str> {
+    ev.data.get("inboxID").and_then(Value::as_str)
+}
+
+/// Apply one live inbox event to the receipts. The store has already applied it; this keeps the
+/// floor's delivery evidence exact for events the store no longer retains (delivery, cancellation).
+fn apply_inbox_event(task: &mut Task, ev: &Event) {
+    let Some(id) = inbox_id(ev) else { return };
+    match ev.kind.as_str() {
+        "session.inbox.enqueued" => {
+            let Some(item) = ev.data.get("item") else { return };
+            let Some((sender, target)) = item.get("payload").and_then(|payload| payload.get("metadata")).and_then(team_message) else { return };
+            let delivery = item.get("delivery").and_then(Value::as_str).unwrap_or("steer");
+            merge_receipt(&mut task.receipts, DeliveryReceipt {
+                id: id.to_string(),
+                sender,
+                target,
+                state: if delivery == "queue" { "queued" } else { "steered" },
+                detail: String::new(),
+                created: ev.created,
+            });
+        }
+        "session.inbox.delivered" => {
+            if let Some(receipt) = task.receipts.iter_mut().find(|receipt| receipt.id == id) {
+                receipt.state = "delivered";
+            }
+        }
+        "session.inbox.cancelled" => {
+            if let Some(receipt) = task.receipts.iter_mut().find(|receipt| receipt.id == id) {
+                receipt.state = "cancelled";
+            }
+        }
+        "session.inbox.delivery.changed" => {
+            let delivery = ev.data.get("delivery").and_then(Value::as_str).unwrap_or("");
+            if let Some(receipt) = task.receipts.iter_mut().find(|receipt| receipt.id == id) {
+                receipt.state = if delivery == "queue" { "queued" } else { "steered" };
+            }
+        }
+        _ => {}
     }
 }
 

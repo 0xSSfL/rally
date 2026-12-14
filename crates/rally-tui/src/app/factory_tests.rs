@@ -482,6 +482,101 @@ fn team_board_update_event_is_only_an_invalidation_contract() {
     assert!(factory_team_board_update(&ev("session.message.updated", "root", 502, json!({}))).is_none());
 }
 
+// TMUX PTY VALIDATION PLAN (synthetic data; this proves rendering in a real terminal, never live
+// team delivery):
+// 1. Scratch: PROBE=/var/tmp/rally-receipts-probe with isolated HOME/XDG_CONFIG_HOME/XDG_DATA_HOME/
+//    XDG_STATE_HOME and an empty project directory, so no real config or database is discovered.
+// 2. Seed $XDG_DATA_HOME/rally/rally.db (after one headless start created the schema): two
+//    session_v2 rows (Lead root, worker), one `team-generation:<root>:gen` state with
+//    {"status":"open","members":[root, worker]}, one `team-active:<root>` pointer, one queued
+//    `session_inbox` row and one delivered `session_message` row, both carrying
+//    metadata.teamMessage with the same root/generation/sender/target.
+// 3. tmux new-session -d -s factory-receipts -x 180 -y 48 \
+//      "cd $PROBE/project && HOME=$PROBE/home XDG_*=$PROBE/... <release binary> --standalone"
+// 4. Drive the factory chord (rebind the leader in $PROBE/config/rally.json if tmux swallows
+//    ctrl+space), then `tmux capture-pane -p -t factory-receipts` and assert the pane contains
+//    "Team messages", the queued line and the delivered line. Press enter, capture, assert the
+//    child card meta shows `msg delivered`; press `r`, capture, assert the same states. A key press
+//    alone is not evidence: every assertion is on the captured pane.
+// 5. tmux kill-session -t factory-receipts and remove the scratch directory.
+#[test]
+fn team_message_receipts_show_pending_delivered_and_send_states_without_inventing_success() {
+    let mut a = app_with_tasks(1);
+    // Still in the recipient's inbox: the stored mode is the strongest fact.
+    a.store.pending.insert(
+        "child-0".into(),
+        vec![crate::api::types::InboxItem {
+            id: "msg_pending".into(),
+            session_id: "child-0".into(),
+            kind: "synthetic".into(),
+            delivery: "steer".into(),
+            payload: json!({"metadata": {"teamMessage": {"senderSessionID": "root", "targetSessionID": "child-0"}}}),
+            ..Default::default()
+        }],
+    );
+    // A delivered message keeps its trusted envelope in the transcript.
+    a.store.messages.insert(
+        "child-0".into(),
+        vec![Message {
+            id: "msg_delivered".into(),
+            kind: "synthetic".into(),
+            metadata: Some(json!({"teamMessage": {"senderSessionID": "root", "targetSessionID": "child-0"}})),
+            time: MessageTime { created: 200, ..Default::default() },
+            ..Default::default()
+        }],
+    );
+    // The sender's own tool output is the only source for resumed/steered, and an error is a failure.
+    let mut sent = msg("assistant_sent", "assistant", 300);
+    sent.content.push(Content::Tool(ToolPart {
+        id: "call_sent".into(),
+        name: "send_message".into(),
+        state: ToolState {
+            status: "completed".into(),
+            content: Some(vec![crate::api::types::ToolContent {
+                kind: "text".into(),
+                text: Some(json!({"status": "sent", "sessionID": "child-0", "delivery": "resumed", "messageID": "msg_delivered"}).to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        },
+        time: ToolTime { created: 290, ..Default::default() },
+        ..Default::default()
+    }));
+    let mut failed = msg("assistant_failed", "assistant", 300);
+    failed.content.push(Content::Tool(ToolPart {
+        id: "call_failed".into(),
+        name: "send_message".into(),
+        state: ToolState {
+            status: "error".into(),
+            error: Some(crate::api::types::SessionError { message: "TEAM_MESSAGE_BUDGET_EXHAUSTED".into(), ..Default::default() }),
+            ..Default::default()
+        },
+        time: ToolTime { created: 295, ..Default::default() },
+        ..Default::default()
+    }));
+    a.store.messages.insert("root".into(), vec![sent, failed]);
+
+    a.open_factory();
+    install(&mut a, &FactorySnapshot { tasks: vec![wire_task("task-0", "/work/proj/wt/task-0")], claims: vec![], team_boards: vec![] });
+    a.on_key(Stroke::key("return"));
+
+    let task = a.factory.selected_task().unwrap();
+    let state = |id: &str| task.receipts.iter().find(|receipt| receipt.id == id).map(|receipt| receipt.state);
+    assert_eq!(state("msg_pending"), Some("steered"));
+    assert_eq!(state("msg_delivered"), Some("delivered"), "delivery outranks the send receipt");
+    assert!(
+        task.receipts.iter().any(|receipt| receipt.state == "failed" && receipt.detail.contains("TEAM_MESSAGE_BUDGET_EXHAUSTED")),
+        "{:?}",
+        task.receipts
+    );
+
+    let screen = render(&mut a, 140, 48).join("\n");
+    assert!(screen.contains("Team messages"), "{screen}");
+    assert!(screen.contains("steered"), "{screen}");
+    assert!(screen.contains("delivered"), "{screen}");
+    assert!(screen.contains("failed"), "{screen}");
+}
+
 fn ev(kind: &str, sid: &str, at: i64, data: Value) -> Event {
     let mut data = data;
     data["sessionID"] = Value::String(sid.into());
@@ -672,6 +767,7 @@ fn expired_claims_are_hidden_and_live_ones_are_shown() {
         lead: None,
         agents: vec![agent],
         team_tasks: vec![],
+        receipts: vec![],
     };
     let snap = super::factory::Snapshot { tasks: vec![task] };
     let row = &rows(&snap, 10_000)[0];
