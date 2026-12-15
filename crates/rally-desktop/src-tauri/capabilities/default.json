@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-capability",
+  "description": "Permissions for the main Rally webview. Scoped by webview, not window, so the embedded browser guest inherits nothing.",
+  "webviews": ["main"],
+  "permissions": ["core:default", "core:webview:allow-set-webview-zoom"]
+}
