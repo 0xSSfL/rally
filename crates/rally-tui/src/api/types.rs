@@ -123,6 +123,9 @@ pub struct SessionInfo {
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelRef>,
+    /// The account (credential) the session runs on; absent when unbound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<SessionAccount>,
     #[serde(default)]
     pub cost: f64,
     #[serde(default)]
@@ -141,6 +144,18 @@ pub struct SessionInfo {
     pub metadata: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revert: Option<Revert>,
+}
+
+/// The account a session is bound to (`SessionInfo.account`): the live credential label and, when
+/// the binding still resolves, its stable id.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionAccount {
+    #[serde(default)]
+    pub integration: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(rename = "credentialID", default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
 }
 
 impl SessionInfo {

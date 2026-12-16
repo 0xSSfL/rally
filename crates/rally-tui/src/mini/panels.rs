@@ -57,6 +57,7 @@ pub enum PanelKind {
     Agent,
     Model,
     Variant,
+    Account,
     Settings,
     Subagent,
     Queued,
@@ -66,6 +67,7 @@ pub enum PanelKind {
 pub enum PanelAction {
     Agent,
     Model,
+    Account,
     Editor,
     Queued,
     Subagent,
@@ -79,6 +81,8 @@ pub enum PanelAction {
     PickAgent(String),
     PickModel(ModelSel),
     PickVariant(Option<String>),
+    /// Move the open session to the saved credential with this id.
+    PickAccount(String),
     Setting(&'static str),
     PickSubagent(String),
     PickQueued(QueuedPrompt),
@@ -120,6 +124,8 @@ pub struct PanelData {
     pub providers: Option<Vec<RunProvider>>,
     pub current_model: Option<ModelSel>,
     pub current_variant: Option<String>,
+    /// The session's account label (`SessionInfo.account.label`), marked in the account picker.
+    pub current_account: Option<String>,
     pub settings: MiniSettings,
     pub current_subagent: Option<String>,
     pub undo_shortcut: String,
@@ -190,6 +196,15 @@ impl Panel {
                 v.push(PanelEntry::new("Session", "New session", PanelAction::Slash("new".into())).footer(Some("/new".into())).keywords("new session clear"));
                 v.push(PanelEntry::new("Agent", "Switch agent", PanelAction::Agent));
                 v.push(PanelEntry::new("Agent", "Switch model", PanelAction::Model));
+                // The same choices `rally auth switch` shows, applied to the open session instead of
+                // the integration's interactive default; only when a provider has an account to move to.
+                if d.providers.as_deref().unwrap_or(&[]).iter().any(|p| !p.accounts.is_empty()) || d.current_account.is_some() {
+                    v.push(
+                        PanelEntry::new("Agent", "Switch account for this session", PanelAction::Account)
+                            .footer(d.current_account.as_ref().filter(|a| !a.is_empty()).map(|a| format!("{a} · session")))
+                            .keywords("account credential auth key switch session"),
+                    );
+                }
                 if !d.queued.is_empty() {
                     v.push(
                         PanelEntry::new("Agent", "View pending prompts", PanelAction::Queued)
@@ -293,6 +308,33 @@ impl Panel {
                 .queued
                 .iter()
                 .map(|q| PanelEntry::new("", &q.prompt.text.replace('\n', " "), PanelAction::PickQueued(q.clone())).footer(Some(if q.delivery == Delivery::Queue { "queued" } else { "steering" }.into())).keywords(q.prompt.text.clone()))
+                .collect(),
+            PanelKind::Account => d
+                .providers
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter(|p| p.accounts.len() > 1 || d.current_account.is_some())
+                .flat_map(|p| p.accounts.iter().map(move |a| (p, a)))
+                .map(|(p, a)| {
+                    let current = d.current_account.as_deref() == Some(a.label.as_str());
+                    let footer = if current {
+                        "current".to_string()
+                    } else if a.active {
+                        "active".to_string()
+                    } else {
+                        a.id.clone()
+                    };
+                    let mut e = PanelEntry::new(&p.name, &a.label, PanelAction::PickAccount(a.id.clone()))
+                        .footer(Some(footer))
+                        .keywords(format!("{} {} {} account credential", p.id, p.name, a.id));
+                    e.item.footer_tone = current.then_some(FooterTone::Selection);
+                    e.item.current = current;
+                    e.current = current;
+                    e.provider_id = p.id.clone();
+                    e.provider_name = p.name.clone();
+                    e
+                })
                 .collect(),
             PanelKind::Model => {
                 let mut v: Vec<PanelEntry> = Vec::new();
@@ -489,6 +531,7 @@ impl Panel {
                 ("Pending prompts", true, Some(parts.join(" · ")), true, "No pending prompts")
             }
             PanelKind::Model => ("Select model", true, None, false, if d.providers.is_some() { "No results found" } else { "Models loading" }),
+            PanelKind::Account => ("Switch account for this session", true, None, false, "No saved accounts"),
         };
         let pad = if width < FOOTER_COMPACT_WIDTH { 1 } else { panel_pad(mono) };
         let bg = if background { theme.shade } else { Color::TRANSPARENT };

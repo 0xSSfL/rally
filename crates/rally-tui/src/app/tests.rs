@@ -491,6 +491,130 @@ fn toast_rendering() {
     assert!(row.trim_end().ends_with('┃'));
 }
 
+/// The prompt box's metadata row (the `┃` row naming the model), trimmed.
+fn meta_row(lines: &[String]) -> String {
+    lines.iter().find(|l| l.trim_start().starts_with('┃') && l.contains("Claude Sonnet 4.5")).map(|l| l.trim().to_string()).unwrap_or_default()
+}
+
+/// Bind the fixture session to a credential, as `session.get` projects it.
+fn bind_account(a: &mut App, credential_id: &str, label: &str) {
+    let mut info = a.store.session("ses_test").cloned().expect("the fixture session");
+    info.account = Some(SessionAccount { integration: "anthropic".into(), label: label.into(), credential_id: Some(credential_id.into()) });
+    a.store.remember(info);
+}
+
+/// The integration catalog the account manager reads: one integration with these credentials.
+fn seed_accounts(a: &mut App, accounts: &[(&str, &str)]) {
+    let connections: Vec<serde_json::Value> = accounts.iter().map(|(id, label)| json!({ "type": "credential", "id": id, "label": label })).collect();
+    a.store.location_mut("/work/proj").integrations = Some(vec![json!({ "id": "anthropic", "name": "Anthropic", "connections": connections })]);
+}
+
+#[test]
+fn status_line_shows_the_session_account_between_provider_and_variant() {
+    let mut a = app();
+    session(&mut a);
+    a.models.set_variant("anthropic/claude-sonnet", Some("high"));
+    // Unbound: exactly the pre-account row.
+    let lines = render(&mut a, 100, 40);
+    assert_eq!(meta_row(&lines), "┃  Build · Claude Sonnet 4.5 Anthropic · high", "{}", lines.join("\n"));
+    bind_account(&mut a, "cred_kh", "Anthropic KH");
+    let lines = render(&mut a, 100, 40);
+    assert_eq!(meta_row(&lines), "┃  Build · Claude Sonnet 4.5 Anthropic Anthropic KH · high", "{}", lines.join("\n"));
+}
+
+#[test]
+fn status_line_drops_the_account_before_the_model() {
+    let mut a = app();
+    session(&mut a);
+    a.models.set_variant("anthropic/claude-sonnet", Some("high"));
+    bind_account(&mut a, "cred_kh", "Anthropic KH");
+    // 64 columns: the provider goes first…
+    let lines = render(&mut a, 64, 40);
+    assert_eq!(meta_row(&lines), "┃  Build · Claude Sonnet 4.5 Anthropic KH · high", "{}", lines.join("\n"));
+    // …then the account. The model name is never cut to keep it.
+    let lines = render(&mut a, 56, 40);
+    assert_eq!(meta_row(&lines), "┃  Build · Claude Sonnet 4.5 · high", "{}", lines.join("\n"));
+}
+
+#[test]
+fn model_picker_rows_carry_the_account_suffix_only_with_several_connections() {
+    let titles = |a: &mut App| -> Vec<String> {
+        a.run_command("model.list", None);
+        let titles = a.dialogs.last_mut().and_then(|d| d.sel()).map(|s| s.options.iter().map(|o| o.title.clone()).collect()).unwrap_or_default();
+        a.close_dialog();
+        titles
+    };
+    let mut a = app();
+    session(&mut a);
+    seed_accounts(&mut a, &[("cred_so", "Anthropic So")]);
+    assert_eq!(titles(&mut a), vec!["Claude Sonnet 4.5".to_string()], "one saved connection is not a choice");
+    seed_accounts(&mut a, &[("cred_so", "Anthropic So"), ("cred_kh", "Anthropic KH")]);
+    assert_eq!(titles(&mut a), vec!["Claude Sonnet 4.5 · Anthropic So".to_string()]);
+    // A bound session reports its own account while the row is that session's.
+    bind_account(&mut a, "cred_kh", "Anthropic KH");
+    assert_eq!(titles(&mut a), vec!["Claude Sonnet 4.5 · Anthropic KH".to_string()]);
+}
+
+#[test]
+fn session_account_dialog_lists_the_integrations_credentials() {
+    let mut a = app();
+    let sid = session(&mut a);
+    seed_accounts(&mut a, &[("cred_so", "Anthropic So"), ("cred_kh", "Anthropic KH")]);
+    assert!(a.commands().iter().any(|c| c.id == "session.account" && c.palette), "the palette offers the switch");
+    a.run_command("session.account", None);
+    let lines = render(&mut a, 100, 40);
+    let joined = lines.join("\n");
+    assert!(contains(&lines, "Select Anthropic account for this session"), "{joined}");
+    assert!(contains(&lines, "Anthropic So (active)"), "{joined}");
+    assert!(contains(&lines, "Anthropic KH"), "{joined}");
+    assert!(a.dialogs.last().is_some_and(|d| d.purpose == "session-account"));
+    // Escape leaves the session alone.
+    a.on_key(Stroke::key("escape"));
+    assert!(a.dialogs.is_empty());
+    assert_eq!(a.session_id(), Some(sid.as_str()));
+}
+
+/// A one-shot server for `session.account`: records the request and answers `204`.
+async fn account_server() -> (String, std::sync::Arc<std::sync::Mutex<Option<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = seen.clone();
+    tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else { return };
+        let mut buf = vec![0u8; 8192];
+        let n = sock.read(&mut buf).await.unwrap_or(0);
+        *slot.lock().unwrap() = Some(String::from_utf8_lossy(&buf[..n]).to_string());
+        let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+    });
+    (url, seen)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_account_picker_moves_the_session() {
+    let (url, seen) = account_server().await;
+    let (tx, mut rx) = unbounded_channel();
+    let mut a = app();
+    a.tx = tx;
+    a.client = crate::api::Client::new(&url, None, "/work/proj");
+    session(&mut a);
+    seed_accounts(&mut a, &[("cred_so", "Anthropic So"), ("cred_kh", "Anthropic KH")]);
+    a.run_command("session.account", None);
+    // Unbound: the picker starts on the integration's active connection; move to the next.
+    a.on_key(Stroke::key("down"));
+    a.on_key(Stroke::key("return"));
+    assert!(a.dialogs.is_empty());
+    let msg = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.expect("the request completed").expect("a message");
+    if let AppMsg::Apply(f) = msg {
+        f(&mut a);
+    }
+    let req = seen.lock().unwrap().clone().expect("the request reached the server");
+    assert!(req.starts_with("POST /api/session/ses_test/account "), "{req}");
+    assert!(req.ends_with(r#"{"credentialID":"cred_kh"}"#), "{req}");
+    assert!(a.toast.as_ref().is_some_and(|t| t.message.contains("Anthropic KH")), "{:?}", a.toast);
+}
+
 #[test]
 fn model_and_settings_dialogs() {
     let mut a = app();

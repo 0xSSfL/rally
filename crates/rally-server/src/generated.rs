@@ -6630,6 +6630,19 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revert: Option<SessionRevert>,
     pub location: LocationPublicRef,
+    /// The account (credential) the session runs on; absent when unbound. Projected by the server from
+    /// the session's credential binding, so it is not part of the persisted row.
+    #[serde(rename = "account", default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<SessionAccountInfo>,
+}
+
+/// The account segment of `Session.Info`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionAccountInfo {
+    pub integration: String,
+    pub label: String,
+    #[serde(rename = "credentialID", default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -12319,6 +12332,13 @@ pub struct SessionEnvironmentBody {
     pub variables: indexmap::IndexMap<String, String>,
 }
 
+/// Inline body of `session.account`: the credential (account) the session is moved to.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionAccountBody {
+    #[serde(rename = "credentialID")]
+    pub credential_id: CredentialID,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SessionViewBody {
     #[serde(serialize_with = "crate::support::ser_f64")]
@@ -13730,6 +13750,15 @@ pub struct SessionEnvironmentRequest {
     pub body: SessionEnvironmentBody,
 }
 
+/// Request for `session.account` (`POST /api/session/{sessionID}/account`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SessionAccountRequest {
+    /// path parameter `sessionID`.
+    pub session_id: SessionID,
+    /// Request body.
+    pub body: SessionAccountBody,
+}
+
 /// Request for `session.view` (`POST /api/session/{sessionID}/view`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionViewRequest {
@@ -14692,6 +14721,8 @@ pub enum Op {
     SessionEnvironment,
     /// `session.view`
     SessionView,
+    /// `session.account`
+    SessionAccount,
     /// `session.message.list`
     SessionMessageList,
     /// `model.list`
@@ -15005,6 +15036,7 @@ pub const OPS: &[OpMeta] = &[
     OpMeta { op: Op::SessionFormCancel, id: "session.form.cancel", method: "DELETE", path: "/api/session/{sessionID}/form/{formID}", route: "/api/session/{sessionID}/form/{formID}", scope: Scope::F, envelope: Envelope::NoContent, special: false },
     OpMeta { op: Op::SessionFormReply, id: "session.form.reply", method: "POST", path: "/api/session/{sessionID}/form/{formID}/reply", route: "/api/session/{sessionID}/form/{formID}/reply", scope: Scope::F, envelope: Envelope::NoContent, special: false },
     OpMeta { op: Op::SessionEnvironment, id: "session.environment", method: "PUT", path: "/api/session/{sessionID}/environment", route: "/api/session/{sessionID}/environment", scope: Scope::G, envelope: Envelope::NoContent, special: false },
+    OpMeta { op: Op::SessionAccount, id: "session.account", method: "POST", path: "/api/session/{sessionID}/account", route: "/api/session/{sessionID}/account", scope: Scope::G, envelope: Envelope::NoContent, special: false },
     OpMeta { op: Op::SessionView, id: "session.view", method: "POST", path: "/api/session/{sessionID}/view", route: "/api/session/{sessionID}/view", scope: Scope::G, envelope: Envelope::NoContent, special: false },
     OpMeta { op: Op::SessionMessageList, id: "session.message.list", method: "GET", path: "/api/session/{sessionID}/message", route: "/api/session/{sessionID}/message", scope: Scope::G, envelope: Envelope::Bare, special: true },
     OpMeta { op: Op::ModelList, id: "model.list", method: "GET", path: "/api/model", route: "/api/model", scope: Scope::L, envelope: Envelope::Location, special: false },
@@ -15594,6 +15626,15 @@ pub trait Backend: Send + Sync + 'static {
     async fn session_environment(&self, ctx: &RequestContext, req: SessionEnvironmentRequest) -> Result<(), ApiError> {
         let _ = (ctx, req);
         Err(ApiError::not_implemented("session.environment"))
+    }
+    /// `POST /api/session/{sessionID}/account` — `session.account`: Switch session account.
+    ///
+    /// Move a session to another saved credential of the same provider integration. The binding is rewritten by credential id, so it survives label renames; the next turn uses the new account.
+    ///
+    /// Scope `G`, envelope `NoContent`.
+    async fn session_account(&self, ctx: &RequestContext, req: SessionAccountRequest) -> Result<(), ApiError> {
+        let _ = (ctx, req);
+        Err(ApiError::not_implemented("session.account"))
     }
     /// `POST /api/session/{sessionID}/view` — `session.view`: View session.
     ///
@@ -17065,6 +17106,15 @@ pub(crate) async fn dispatch(
                 body: call.json_body_for("session.environment")?,
             };
             let out = backend.session_environment(&call.ctx, req).await?;
+            let () = out;
+            Ok(respond::no_content())
+        }
+        Op::SessionAccount => {
+            let req = SessionAccountRequest {
+                session_id: call.path_str("sessionID", Some("^ses"))?,
+                body: call.json_body_for("session.account")?,
+            };
+            let out = backend.session_account(&call.ctx, req).await?;
             let () = out;
             Ok(respond::no_content())
         }

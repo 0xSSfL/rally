@@ -424,7 +424,105 @@ pub async fn logout(global: &Global, input: &Input) -> anyhow::Result<i32> {
 }
 
 pub async fn switch(global: &Global, input: &Input) -> anyhow::Result<i32> {
+    if input.str("session").is_some() {
+        return Ok(handle_prompt_errors(session_account(global, input)).await);
+    }
     Ok(handle_prompt_errors(account(global, input, true)).await)
+}
+
+/// `auth switch --session <id> [credential]`: `session.account` — moves the open session to another
+/// saved credential of its provider integration (the same operation the TUI's picker calls). Unlike
+/// `auth switch <integration>`, the integration default stays as it is.
+async fn session_account(global: &Global, input: &Input) -> Result<(), Flow> {
+    let session = input.str("session").unwrap_or_default().to_string();
+    if session.is_empty() {
+        return Err(Flow::Error(anyhow::anyhow!("--session must not be empty")));
+    }
+    if input.str("target").is_some() {
+        return Err(Flow::Error(anyhow::anyhow!(
+            "auth switch --session takes the session's own integration; drop the integration argument"
+        )));
+    }
+    let server = connection::resolve(global, server_args(input)).await?;
+    let client = server.client();
+    // The session's model carries its provider id; `session.account` decides the integration server
+    // side (the catalog's `integrationID`), so the picker offers every connected integration and the
+    // chosen credential's own integration is the one that counts.
+    let info = client.call("session.get", Req::new().path("sessionID", &session)).await?;
+    let info = info.get("data").cloned().unwrap_or(Value::Null);
+    let provider = info.pointer("/model/providerID").and_then(Value::as_str).map(str::to_string);
+    let directory = info.pointer("/location/directory").and_then(Value::as_str).map(str::to_string);
+    let integrations = load_integrations(&client).await?;
+    // The session's provider names the integration it is likely on; that one is the default pick.
+    let preferred = provider.as_deref().and_then(|provider| integrations.iter().find(|i| s(i, "id") == provider)).cloned();
+    let credential = match input.str("credential") {
+        Some(credential) => credential.to_string(),
+        None => {
+            require_interactive("Pass a credential ID or label when running without an interactive terminal")?;
+            let integration = match preferred {
+                Some(i) if !connections(&i, "credential").is_empty() => i,
+                _ => choose_integration(&integrations, None)?,
+            };
+            let choices = credential_choices(&integration);
+            if choices.is_empty() {
+                return Err(Flow::Error(anyhow::anyhow!("No stored credentials for {}", s(&integration, "name"))));
+            }
+            ui::autocomplete(ui::Out::Stdout, &format!("Select {} account for this session", s(&integration, "name")), &choices, Some(8))?
+                .unwrap_or_else(|| UNDEFINED.to_string())
+        }
+    };
+    // An integration id (or a provider id that integration lists) narrows the search; otherwise the
+    // credential is resolved across the connected integrations, like a unique label would be.
+    let scope: Vec<Value> = match provider.as_deref().and_then(|provider| integrations.iter().find(|i| s(i, "id") == provider)) {
+        Some(integration) => vec![integration.clone()],
+        None => integrations.iter().filter(|i| !connections(i, "credential").is_empty()).cloned().collect(),
+    };
+    let with_credentials = |integration: &Value, credential: &str| -> anyhow::Result<Value> {
+        // A label that is unique for the integration stands in for the id, like `auth switch`.
+        let matches: Vec<Value> = connections(integration, "credential")
+            .into_iter()
+            .filter(|c| s(c, "id") == credential || s(c, "label").eq_ignore_ascii_case(credential))
+            .collect();
+        match matches.as_slice() {
+            [one] => Ok(one.clone()),
+            [] => anyhow::bail!("Credential not found for {}: {credential}", s(integration, "name")),
+            _ => anyhow::bail!(
+                "Credential \"{credential}\" is ambiguous. Use an ID: {}",
+                matches.iter().map(|c| s(c, "id")).collect::<Vec<_>>().join(", ")
+            ),
+        }
+    };
+    let mut found: Vec<(Value, Value)> = Vec::new();
+    for integration in &scope {
+        if let Ok(row) = with_credentials(integration, &credential) {
+            found.push((integration.clone(), row));
+        }
+    }
+    let (integration, row) = match found.as_slice() {
+        [one] => one.clone(),
+        [] => return Err(Flow::Error(anyhow::anyhow!("Credential not found for this session: {credential}"))),
+        many => {
+            return Err(Flow::Error(anyhow::anyhow!(
+                "Credential \"{credential}\" is ambiguous across integrations: {}",
+                many.iter().map(|(i, c)| format!("{}/{}", s(i, "id"), s(c, "id"))).collect::<Vec<_>>().join(", ")
+            )))
+        }
+    };
+    let credential_id = s(&row, "id").to_string();
+    let mut req = Req::new().path("sessionID", &session).body(json!({ "credentialID": credential_id }));
+    if let Some(dir) = &directory {
+        req = req.location(dir);
+    }
+    let sp = ui::Spinner::start("Switching account for this session...");
+    match client.call("session.account", req).await {
+        Ok(_) => sp.stop(&format!("Moved session {session} to {} ({})", s(&row, "label"), s(&integration, "name")), 0),
+        Err(e) => {
+            sp.stop("Failed to switch account", 1);
+            return Err(e.into());
+        }
+    }
+    ui::outro("Done");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------

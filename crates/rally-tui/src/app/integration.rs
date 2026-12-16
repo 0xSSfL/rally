@@ -21,6 +21,8 @@ const PRIORITY: [&str; 6] = ["opencode", "opencode-go", "openai", "github-copilo
 /// Device-flow codes such as "R283-GOUEO"; when present they are copied instead of the URL.
 const OAUTH_CODE: &str = r"[A-Z0-9]{4}-[A-Z0-9]{4,5}";
 const PURPOSE: &str = "integration";
+/// Purpose of the "Switch account for this session" picker (not part of the `/connect` flow).
+pub(super) const SESSION_ACCOUNT: &str = "session-account";
 /// The list row value of "Add a custom provider…" (not an integration id). The NUL prefix keeps it out of
 /// the space of integration ids, which come from models.dev and configured providers.
 pub(super) const ADD_PROVIDER: &str = "\u{0}add-provider";
@@ -629,6 +631,98 @@ impl App {
             if let Err(e) = r {
                 app.toast_error(&e);
             }
+        });
+    }
+
+    // ---- the session's account -------------------------------------------------------
+
+    /// The stored integration a provider belongs to (`integrationID`, else the id itself).
+    fn provider_integration(&self, provider_id: &str) -> Option<Value> {
+        let dir = self.location_dir();
+        let providers = self.store.locations.get(&dir).and_then(|l| l.providers.clone()).unwrap_or_default();
+        let id = providers.iter().find(|p| p.id == provider_id).and_then(|p| p.integration_id.clone()).unwrap_or_else(|| provider_id.to_string());
+        self.integrations_at(&dir).into_iter().find(|i| s(i, "id") == id)
+    }
+
+    /// The saved credential connections of the current model's provider integration.
+    pub(super) fn provider_credentials(&self) -> Vec<Value> {
+        let Some(model) = self.current_model() else { return Vec::new() };
+        self.provider_integration(&model.provider_id).map(|i| credential_connections(&i)).unwrap_or_default()
+    }
+
+    /// The "Switch account for this session" entry is worth a row when there is a choice (several
+    /// saved connections) or something to report (the session is already bound).
+    pub fn can_switch_session_account(&self) -> bool {
+        self.provider_credentials().len() > 1 || self.session().is_some_and(|s| s.account.is_some())
+    }
+
+    /// `variant::account_suffix` for the full TUI's model picker: the account a model would use,
+    /// shown only when its provider integration has more than one saved connection (with one, the
+    /// choice is not a choice). The session's own binding wins for its integration; otherwise the
+    /// first stored connection is the integration's active default.
+    pub(super) fn model_account_suffix(&self, provider_id: &str) -> Option<String> {
+        let integration = self.provider_integration(provider_id)?;
+        let credentials = credential_connections(&integration);
+        if credentials.len() <= 1 {
+            return None;
+        }
+        let id = s(&integration, "id");
+        let label = self
+            .session()
+            .and_then(|sess| sess.account.as_ref())
+            .filter(|a| a.integration == id)
+            .map(|a| a.label.clone())
+            .or_else(|| credentials.first().map(|c| s(c, "label").to_string()))?;
+        (!label.trim().is_empty()).then(|| format!(" · {label}"))
+    }
+
+    /// "Switch account for this session": the current provider integration's saved connections.
+    /// Returns false when the current model's integration has nothing to choose from.
+    pub fn open_session_account_dialog(&mut self) -> bool {
+        let Some(integration) = self.current_model().and_then(|m| self.provider_integration(&m.provider_id)) else { return false };
+        if credential_connections(&integration).is_empty() {
+            return false;
+        }
+        let sel = self.session_account_select(&integration);
+        self.open_dialog(Dialog::select(SESSION_ACCOUNT, sel, Size::Medium));
+        true
+    }
+
+    /// `credentialChoices` scoped to the open session: the account labels, the integration's active
+    /// one marked, the current binding described, the credential id as the row's footer.
+    fn session_account_select(&self, integration: &Value) -> Select {
+        let credentials = credential_connections(integration);
+        let session = self.session().and_then(|s| s.account.as_ref());
+        let options = credentials
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let label = s(c, "label");
+                let mut o = Opt::new(if i == 0 { format!("{label} (active)") } else { label.to_string() }, s(c, "id")).cat("Connected accounts").foot(s(c, "id"));
+                if session.is_some_and(|a| a.label == label) {
+                    o.description = Some("current".into());
+                }
+                o
+            })
+            .collect();
+        let mut sel = Select::new(format!("Select {} account for this session", s(integration, "name")), options);
+        // The session's own account is the row the picker opens on; an id-less (stale) binding
+        // falls back to the first connection.
+        sel.current = session.and_then(|a| a.credential_id.clone());
+        sel
+    }
+
+    /// A credential chosen in the session account picker: move this session's binding. The store
+    /// re-reads the row when `session.updated` arrives.
+    pub(super) fn session_account_chosen(&mut self, credential_id: &str) {
+        let Some(sid) = self.session_id().map(|s| s.to_string()) else { return };
+        let label = self.provider_credentials().iter().find(|c| s(c, "id") == credential_id).map(|c| s(c, "label").to_string()).unwrap_or_default();
+        self.dialogs.clear();
+        let c = self.client.clone();
+        let id = credential_id.to_string();
+        self.call(async move { c.session_account(&sid, &id).await }, move |app, _| {
+            let message = if label.is_empty() { "Switched account for this session".to_string() } else { format!("Switched this session to {label}") };
+            app.toast(Toast::new("success", message));
         });
     }
 

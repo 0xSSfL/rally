@@ -148,8 +148,16 @@ impl Engine {
             .map(Some)
     }
 
-    pub fn session_api(&self, s: &SessionInfo) -> Result<api::SessionInfo, ApiError> {
-        conv(s)
+    /// The API view of a session. `account` is projected from the credential binding the core runner
+    /// keeps (the token carries the wire field only).
+    pub async fn session_api(&self, s: &SessionInfo) -> Result<api::SessionInfo, ApiError> {
+        let account = match &self.runner {
+            Some(runner) => runner.session_account(&s.id).await,
+            None => None,
+        };
+        let mut wire: api::SessionInfo = conv(s)?;
+        wire.account = account.map(conv).transpose()?;
+        Ok(wire)
     }
 
     pub async fn create_session(&self, cwd: &str, body: api::SessionCreateBody) -> Result<api::SessionInfo, ApiError> {
@@ -182,7 +190,7 @@ impl Engine {
         // Upstream activates the session's location right away (`project.updated` follows
         // `session.created`); boot it here too so location events keep that order.
         let _ = self.locations.get(&session.location.directory).await;
-        self.session_api(&session)
+        self.session_api(&session).await
     }
 
     /// `Session.remove`: interrupt, wait idle, cancel the session's jobs, clear environment, delete, then remove the
@@ -242,7 +250,7 @@ impl Engine {
     }
 
     /// `Session.fork`.
-    pub fn fork_session(&self, id: &str, before: Option<String>) -> Result<api::SessionInfo, ApiError> {
+    pub async fn fork_session(&self, id: &str, before: Option<String>) -> Result<api::SessionInfo, ApiError> {
         let parent = self.session(id)?;
         let db = &self.app.db;
         let boundary: Option<String> = db
@@ -289,8 +297,7 @@ impl Engine {
             })
         })
         .map_err(|e| defect_chain(e))?;
-        let s = self.session(&new_id).map_err(|_| defect("forked session missing"))?;
-        self.session_api(&s)
+        self.session_api(&self.session(&new_id).map_err(|_| defect("forked session missing"))?).await
     }
 
     /// The `fork` session hook, run in the fork's location once its plugins are active (2.3.0, #63235): the built-in

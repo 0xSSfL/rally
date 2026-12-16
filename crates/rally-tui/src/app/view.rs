@@ -320,13 +320,16 @@ impl App {
             }
         };
         let provider = if term_w < 44 { String::new() } else { provider };
+        // The session's account (the credential label it spends), shown after the provider and
+        // before the variant. Optional: the width fallbacks below drop it before the model name.
+        let account = self.session().and_then(|s| s.account.as_ref()).map(|a| a.label.clone()).filter(|a| !a.trim().is_empty());
         let variant = self.current_variant();
         // What the workspace's limits leave for the model, once it is running low.
         let limit = self.prompt_limit();
         let limit_text = limit.as_ref().map(|(t, _)| t.clone());
         let auto = self.autoaccept;
         let width = term_w.saturating_sub(if term_w < 44 { 9 } else { 13 });
-        let text = |a: &Option<String>, au: bool, m: &str, p: &str, v: &Option<String>| -> String {
+        let text = |a: &Option<String>, au: bool, m: &str, p: &str, acct: Option<&String>, v: &Option<String>| -> String {
             let mut parts: Vec<String> = Vec::new();
             if let Some(a) = a {
                 parts.push(a.clone());
@@ -341,6 +344,9 @@ impl App {
             if !p.is_empty() {
                 parts.push(p.to_string());
             }
+            if let Some(acct) = acct {
+                parts.push(acct.clone());
+            }
             if let Some(v) = v {
                 parts.push("·".into());
                 parts.push(v.clone());
@@ -351,18 +357,21 @@ impl App {
             parts.join(" ")
         };
         let short_provider = provider.rsplit(" / ").next().unwrap_or(&provider).to_string();
+        // Degrade in order: the provider first (full name, short name, gone), then the account,
+        // then nothing left but the model. The account is never kept at the model's expense.
         let candidates = [
-            (auto, model_name.clone(), provider.clone()),
-            (false, model_name.clone(), provider.clone()),
-            (false, model_name.clone(), short_provider),
-            (false, model_name.clone(), String::new()),
+            (auto, model_name.clone(), provider.clone(), account.clone()),
+            (false, model_name.clone(), provider.clone(), account.clone()),
+            (false, model_name.clone(), short_provider, account.clone()),
+            (false, model_name.clone(), String::new(), account.clone()),
+            (false, model_name.clone(), String::new(), None),
         ];
-        let fit = candidates.iter().find(|(au, m, p)| sw(&text(&agent_label, *au, m, p, &variant)) <= width).cloned();
-        let (au, m, p) = fit.unwrap_or_else(|| {
+        let fit = candidates.iter().find(|(au, m, p, acct)| sw(&text(&agent_label, *au, m, p, acct.as_ref(), &variant)) <= width).cloned();
+        let (au, m, p, acct) = fit.unwrap_or_else(|| {
             let prefix = agent_label.as_ref().map(|a| sw(&format!("{a} · "))).unwrap_or(0);
             let suffix = variant.as_ref().map(|v| sw(&format!(" · {v}"))).unwrap_or(0) + limit_text.as_ref().map(|l| sw(&format!("  {l}"))).unwrap_or(0);
             let m = locale::truncate_width(&model_name, 9.max(width.saturating_sub(prefix + suffix))).replace(" …", "…");
-            (false, m, String::new())
+            (false, m, String::new(), None)
         });
         let mut segs = Vec::new();
         if let Some(a) = &agent_label {
@@ -381,6 +390,10 @@ impl App {
         if !p.is_empty() {
             segs.push(pad(1));
             segs.push(s(p, t.text.muted));
+        }
+        if let Some(acct) = acct {
+            segs.push(pad(1));
+            segs.push(s(acct, t.text.muted));
         }
         if let Some(v) = variant {
             segs.push(pad(1));

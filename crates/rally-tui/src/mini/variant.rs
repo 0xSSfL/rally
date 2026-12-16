@@ -15,9 +15,24 @@ pub fn model_info(providers: Option<&[RunProvider]>, model: &ModelSel) -> (Strin
 
 /// `formatModelLabel(model, variant, providers)`: `Model · Provider[ · variant]`.
 pub fn format_model_label(model: &ModelSel, variant: Option<&str>, providers: Option<&[RunProvider]>) -> String {
+    format_model_label_for(model, variant, providers, None)
+}
+
+/// `formatModelLabel` with the session's account: `Model · Provider · Account[ · variant]`. The
+/// account segment is the session's bound credential label, omitted when the session is unbound.
+/// Takes the account separately because it is session state, not a property of the catalog.
+pub fn format_model_label_for(model: &ModelSel, variant: Option<&str>, providers: Option<&[RunProvider]>, account: Option<&str>) -> String {
     let (provider, name) = model_info(providers, model);
+    let account = account.map(str::trim).filter(|a| !a.is_empty()).map(|a| format!(" · {a}")).unwrap_or_default();
     let label = variant.map(|v| format!(" · {v}")).unwrap_or_default();
-    format!("{name} · {provider}{label}")
+    format!("{name} · {provider}{account}{label}")
+}
+
+/// The trailing account suffix of a model-picker row (`· KH`), shown only when the provider has
+/// more than one saved connection: with one account the choice is not a choice.
+pub fn account_suffix(provider: Option<&RunProvider>, account: &str) -> Option<String> {
+    let account = account.trim();
+    (provider.is_some_and(|p| p.accounts.len() > 1) && !account.is_empty()).then(|| format!(" · {account}"))
 }
 
 pub fn normalize_model_variant(value: Option<&str>) -> Option<String> {
@@ -59,7 +74,7 @@ pub fn resolve_variant(input: Option<&str>, session: Option<&str>, saved: Option
 #[cfg(test)]
 mod tests {
     use super::super::session_shared::Turn;
-    use super::super::types::{RunPrompt, RunProviderModel};
+    use super::super::types::{RunAccount, RunPrompt, RunProviderModel};
     use super::*;
 
     fn model() -> ModelSel {
@@ -69,7 +84,7 @@ mod tests {
     fn providers() -> Vec<RunProvider> {
         let mut models = indexmap::IndexMap::new();
         models.insert("gpt-5".into(), RunProviderModel { name: Some("GPT-5".into()), ..Default::default() });
-        vec![RunProvider { id: "openai".into(), name: "OpenAI".into(), models }]
+        vec![RunProvider { id: "openai".into(), name: "OpenAI".into(), models, accounts: vec![] }]
     }
 
     fn v(list: &[&str]) -> Vec<String> {
@@ -100,6 +115,28 @@ mod tests {
         let p = providers();
         assert_eq!(format_model_label(&model(), None, Some(&p)), "GPT-5 · OpenAI");
         assert_eq!(format_model_label(&model(), Some("high"), Some(&p)), "GPT-5 · OpenAI · high");
+    }
+
+    #[test]
+    fn footer_shows_the_session_account_between_provider_and_variant() {
+        let p = providers();
+        assert_eq!(format_model_label_for(&model(), Some("high"), Some(&p), Some("OpenAI KH")), "GPT-5 · OpenAI · OpenAI KH · high");
+        assert_eq!(format_model_label_for(&model(), None, Some(&p), Some("OpenAI So")), "GPT-5 · OpenAI · OpenAI So");
+        // Unbound: exactly the pre-account label, whatever the providers are.
+        assert_eq!(format_model_label_for(&model(), Some("high"), Some(&p), None), "GPT-5 · OpenAI · high");
+        assert_eq!(format_model_label_for(&model(), Some("high"), Some(&p), Some("  ")), "GPT-5 · OpenAI · high");
+        assert_eq!(format_model_label_for(&model(), None, None, Some("OpenAI KH")), "gpt-5 · openai · OpenAI KH");
+    }
+
+    #[test]
+    fn picker_rows_carry_the_account_only_with_several_connections() {
+        let mut p = providers();
+        p[0].accounts = vec![RunAccount { id: "cred_a".into(), label: "So".into(), active: true }];
+        assert_eq!(account_suffix(Some(&p[0]), "So"), None, "one saved connection is not a choice");
+        p[0].accounts.push(RunAccount { id: "cred_b".into(), label: "KH".into(), active: false });
+        assert_eq!(account_suffix(Some(&p[0]), "KH").as_deref(), Some(" · KH"));
+        assert_eq!(account_suffix(Some(&p[0]), ""), None);
+        assert_eq!(account_suffix(None, "KH"), None);
     }
 
     #[test]

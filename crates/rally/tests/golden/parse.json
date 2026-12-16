@@ -254,7 +254,7 @@
    "switch",
    "x"
   ],
-  "stdout": "HANDLER switch {\"target\":{\"_id\":\"Option\",\"_tag\":\"Some\",\"value\":\"x\"},\"credential\":{\"_id\":\"Option\",\"_tag\":\"None\"}} {\"server\":null,\"standalone\":false}\n",
+  "stdout": "HANDLER switch {\"target\":{\"_id\":\"Option\",\"_tag\":\"Some\",\"value\":\"x\"},\"credential\":{\"_id\":\"Option\",\"_tag\":\"None\"},\"session\":{\"_id\":\"Option\",\"_tag\":\"None\"}} {\"server\":null,\"standalone\":false}\n",
   "stderr": "",
   "code": 0
  },

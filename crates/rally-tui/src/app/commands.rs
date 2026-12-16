@@ -248,6 +248,9 @@ impl App {
         v.push(cmd("app.toggle.paste_summary", if self.config.prompt_paste() != "full" { "Disable paste summary" } else { "Enable paste summary" }, "System").hidden());
         if in_session {
             v.push(cmd("session.rename", "Rename session", "Session").slash("rename").args());
+            if self.can_switch_session_account() {
+                v.push(cmd("session.account", "Switch account for this session", "Session"));
+            }
             v.push(cmd("session.timeline", "Jump to message", "Session").slash("timeline"));
             v.push(cmd("session.fork", "Fork session", "Session").slash("fork"));
             v.push(cmd("session.compact", "Compact session", "Session").slash("compact"));
@@ -792,6 +795,11 @@ impl App {
                     _ => self.toggle_composer(),
                 }
             }
+            "session.account" => {
+                if !self.open_session_account_dialog() {
+                    return false;
+                }
+            }
             "session.queued_prompts" => self.open_queued(),
             "session.parent" => {
                 let Some(p) = self.session().and_then(|s| s.parent_id.clone()) else { return false };
@@ -1290,6 +1298,9 @@ impl App {
         // A model both sides have is one row with the env's metadata, so there is nothing to tell apart.
         let from_pc = |m: &ModelInfo| super::local_models::is_from_this_pc(m);
         let marker = "· from this PC";
+        // The account a row would use (`· OpenAI KH`), only for a provider with several saved
+        // connections: the same rule as the mini picker (`variant::account_suffix`).
+        let account = |m: &ModelInfo| self.model_account_suffix(&m.provider_id).unwrap_or_default();
         let mut opts: Vec<Opt> = Vec::new();
         let mut sectioned: Vec<String> = Vec::new();
         if show_extra {
@@ -1300,7 +1311,7 @@ impl App {
                     if from_pc(m) {
                         desc = format!("{desc} {marker}");
                     }
-                    let mut o = Opt::new(m.name.clone(), format!("section:{}", key(m))).cat("Favorites").desc(desc);
+                    let mut o = Opt::new(format!("{}{}", m.name, account(m)), format!("section:{}", key(m))).cat("Favorites").desc(desc);
                     if m.free() {
                         o.footer = Some("Free".into());
                     }
@@ -1317,7 +1328,7 @@ impl App {
                     if from_pc(m) {
                         desc = format!("{desc} {marker}");
                     }
-                    let mut o = Opt::new(m.name.clone(), format!("section:{}", key(m))).cat("Recent").desc(desc);
+                    let mut o = Opt::new(format!("{}{}", m.name, account(m)), format!("section:{}", key(m))).cat("Recent").desc(desc);
                     if m.free() {
                         o.footer = Some("Free".into());
                     }
@@ -1341,7 +1352,7 @@ impl App {
             rest.sort_by_key(|m| !priority.contains(&key(m)));
         }
         for m in rest {
-            let mut o = Opt::new(m.name.clone(), key(m));
+            let mut o = Opt::new(format!("{}{}", m.name, account(m)), key(m));
             if connected {
                 o.category = Some(pname(&m.provider_id));
             }

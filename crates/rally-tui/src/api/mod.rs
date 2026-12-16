@@ -489,6 +489,12 @@ impl Client {
         Ok(env.data)
     }
 
+    /// `session.account`: move this session to another saved credential of its provider integration.
+    pub async fn session_account(&self, id: &str, credential_id: &str) -> anyhow::Result<()> {
+        self.post_value(&format!("/api/session/{id}/account"), serde_json::json!({ "credentialID": credential_id })).await?;
+        Ok(())
+    }
+
     pub async fn session_active(&self) -> anyhow::Result<Value> {
         let env: DataEnvelope<Value> = self.json(self.request(Method::GET, "/api/session/active")).await?;
         Ok(env.data)

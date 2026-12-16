@@ -14,10 +14,11 @@ pub enum GroupId {
     Context,
     Cost,
     Provider,
+    Account,
     Menu,
 }
 
-const ORDER: [GroupId; 11] = [
+const ORDER: [GroupId; 12] = [
     GroupId::Spinner,
     GroupId::Status,
     GroupId::Escape,
@@ -27,6 +28,7 @@ const ORDER: [GroupId; 11] = [
     GroupId::Model,
     GroupId::Context,
     GroupId::Provider,
+    GroupId::Account,
     GroupId::Cost,
     GroupId::Menu,
 ];
@@ -64,6 +66,8 @@ pub struct StatusInput {
     pub context: Option<(String, String)>,
     pub cost: Option<String>,
     pub provider: Option<String>,
+    /// The session's account label (`OpenAI KH`): dimmed like the provider, right after it.
+    pub account: Option<String>,
     pub menu: Option<Action>,
     pub spinner: Option<String>,
 }
@@ -152,6 +156,11 @@ pub fn footer_statusline_policy(input: &StatusInput) -> Layout {
     if let Some(p) = &input.provider {
         stages.push(group(GroupId::Provider, p, Tone::Muted));
     }
+    if let Some(a) = &input.account
+        && !a.is_empty()
+    {
+        stages.push(group(GroupId::Account, a, Tone::Muted));
+    }
     if let Some(m) = &input.menu {
         stages.push(action(GroupId::Menu, m, false));
     }
@@ -191,6 +200,32 @@ mod tests {
 
     fn ids(l: &Layout) -> Vec<GroupId> {
         l.groups.iter().map(|g| g.id).collect()
+    }
+
+    #[test]
+    fn the_session_account_is_its_own_dimmed_segment_after_the_provider() {
+        let shot = screenshot();
+        let full = StatusInput { account: Some("OpenAI KH".into()), ..shot.clone() };
+        let wide = footer_statusline_policy(&StatusInput { width: 200, ..full.clone() });
+        assert_eq!(ids(&wide)[..], [GroupId::Agent, GroupId::Model, GroupId::Context, GroupId::Provider, GroupId::Account, GroupId::Cost, GroupId::Menu]);
+        assert!(wide.text.contains("OpenAI KH"), "{}", wide.text);
+        // The account sits right after the provider in the rendered text.
+        let provider = wide.text.find("Anomaly / OpenCode").expect("provider segment");
+        assert!(wide.text[provider..].contains(" · OpenAI KH"), "{}", wide.text);
+        // Dropping it only removes that segment: the same layout without the field is the shorter one.
+        let without = footer_statusline_policy(&StatusInput { width: 200, ..shot.clone() });
+        assert!(!ids(&without).contains(&GroupId::Account));
+        assert_eq!(ids(&without)[..], [GroupId::Agent, GroupId::Model, GroupId::Context, GroupId::Provider, GroupId::Cost, GroupId::Menu]);
+        // An empty label is not a segment.
+        assert!(!ids(&footer_statusline_policy(&StatusInput { width: 200, account: Some(String::new()), ..shot.clone() })).contains(&GroupId::Account));
+        // A narrow line drops the account (and then more) before it drops the model: it is optional info.
+        for width in 0..=sw(&wide.text) {
+            let l = footer_statusline_policy(&StatusInput { width, ..full.clone() });
+            assert!(sw(&l.text) <= width.max(sw("GPT-5.6 Sol (50% Of\u{2026}) [max]")), "{} at {width}", l.text);
+            if !ids(&l).contains(&GroupId::Model) {
+                assert!(!ids(&l).contains(&GroupId::Account), "the account never outlives the model at {width}: {}", l.text);
+            }
+        }
     }
 
     #[test]

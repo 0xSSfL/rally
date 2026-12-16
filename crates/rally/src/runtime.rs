@@ -19,6 +19,12 @@ pub fn build(global: &Global) -> anyhow::Result<Runtime> {
     let app = App::new(global.clone(), db, rally_util::version::VERSION);
     let services = rally_core::services::default_services(&app);
     let runner = rally_core::runner::Engine::new(app.clone(), &services);
+    // One-shot: plain-label credential bindings from a build that stored no credential id are
+    // rewritten to `{id,label}` on first open, so a rename no longer orphans the session.
+    tokio::spawn({
+        let runner = runner.clone();
+        async move { runner.migrate_account_bindings().await }
+    });
     Ok(Runtime { app, runner })
 }
 

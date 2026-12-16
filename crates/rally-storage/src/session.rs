@@ -78,6 +78,8 @@ pub fn session_from_row(r: &Row) -> rusqlite::Result<SessionInfo> {
             provider_id: m["providerID"].as_str().unwrap_or_default().to_string(),
             variant: Some(m["variant"].as_str().unwrap_or("default").to_string()),
         }),
+        // Projected from the session's credential binding by the reader (`Engine::session_account`).
+        account: None,
         cost: r.get(8)?,
         tokens: TokenUsage {
             input: r.get::<_, i64>(9)? as u64,

@@ -377,7 +377,7 @@ pub fn root() -> Cmd {
                 ),
                 cmd(
                     "switch",
-                    "switch the active account for an integration",
+                    "switch the active account for an integration, or the account a session uses",
                     with(
                         vec![],
                         vec![
@@ -388,6 +388,9 @@ pub fn root() -> Cmd {
                                 "Credential ID or label (opens an account picker when omitted)",
                                 ArgMode::Optional,
                             ),
+                            string("session", "session")
+                                .desc("Move this session to another account of its provider instead of changing the integration default")
+                                .p(),
                         ],
                     ),
                 ),

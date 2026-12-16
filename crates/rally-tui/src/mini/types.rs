@@ -370,6 +370,18 @@ pub struct RunProvider {
     pub id: String,
     pub name: String,
     pub models: indexmap::IndexMap<String, RunProviderModel>,
+    /// The integration's stored connections (the `credential` rows), selected one first: the model
+    /// picker shows the account suffix when there is more than one.
+    pub accounts: Vec<RunAccount>,
+}
+
+/// One stored credential of an integration (`credential.list`), as the pickers show it.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct RunAccount {
+    /// Stable credential id (`cred_...`).
+    pub id: String,
+    pub label: String,
+    pub active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -399,6 +411,8 @@ pub struct FooterState {
     pub status: String,
     pub notice: String,
     pub model: String,
+    /// The account (credential label) the session is bound to, shown with the model.
+    pub account: Option<String>,
     pub usage: Option<Usage>,
     pub first: bool,
     pub interrupt: u32,
@@ -412,6 +426,8 @@ pub struct FooterPatch {
     pub status: Option<String>,
     pub notice: Option<String>,
     pub model: Option<String>,
+    /// `Some(None)` clears the account (the session fell back to the integration default).
+    pub account: Option<Option<String>>,
     /// `Some(None)` clears the usage (`"usage" in patch`).
     pub usage: Option<Option<Usage>>,
     pub first: Option<bool>,
@@ -467,6 +483,7 @@ pub enum PromptRoute {
     Agent,
     Model,
     Variant,
+    Account,
     Settings,
 }
 
@@ -481,6 +498,7 @@ impl PromptRoute {
             PromptRoute::Agent => "agent",
             PromptRoute::Model => "model",
             PromptRoute::Variant => "variant",
+            PromptRoute::Account => "account",
             PromptRoute::Settings => "settings",
         }
     }

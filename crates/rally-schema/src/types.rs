@@ -287,6 +287,20 @@ pub struct SessionTime {
     pub archived: Option<u64>,
 }
 
+/// The account (credential) a session is bound to, projected from its credential binding at read
+/// time. The label is the live credential's label when the binding still resolves; a stale binding
+/// keeps the stored label and reports no `credential_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionAccount {
+    /// Integration the credential belongs to (`openai`, `anthropic`, ...).
+    pub integration: String,
+    /// Human-facing account name, the credential label (`OpenAI KH`).
+    pub label: String,
+    /// Stable credential id (`cred_...`) — the identity that must never change.
+    #[serde(rename = "credentialID", skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+}
+
 /// `Session.Info` (`schema/src/session.ts:31-59`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -301,6 +315,10 @@ pub struct SessionInfo {
     pub agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelRef>,
+    /// The account the session's provider turn is spent on (absent when unbound: the integration's
+    /// interactive default applies).
+    #[serde(rename = "account", skip_serializing_if = "Option::is_none")]
+    pub account: Option<SessionAccount>,
     pub cost: f64,
     pub tokens: TokenUsage,
     #[serde(skip_serializing_if = "Option::is_none")]

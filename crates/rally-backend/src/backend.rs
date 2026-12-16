@@ -129,7 +129,11 @@ impl Backend for Engine {
 
     async fn session_list(&self, _ctx: &RequestContext, req: SessionListRequest) -> Result<Vec<SessionInfo>, ApiError> {
         let rows = store::list_sessions(&self.app.db, &req.query, Some(req.limit)).map_err(defect)?;
-        rows.iter().map(|s| self.session_api(s)).collect()
+        let mut out = Vec::with_capacity(rows.len());
+        for s in &rows {
+            out.push(self.session_api(s).await?);
+        }
+        Ok(out)
     }
 
     async fn session_create(&self, ctx: &RequestContext, req: SessionCreateRequest) -> Result<SessionInfo, ApiError> {
@@ -143,7 +147,7 @@ impl Backend for Engine {
 
     async fn session_get(&self, _ctx: &RequestContext, req: SessionGetRequest) -> Result<SessionInfo, ApiError> {
         let s = self.session(&req.session_id)?;
-        self.session_api(&s)
+        self.session_api(&s).await
     }
 
     async fn session_remove(&self, _ctx: &RequestContext, req: SessionRemoveRequest) -> Result<(), ApiError> {
@@ -163,7 +167,7 @@ impl Backend for Engine {
         if !self.app.bus.media_blob_known(&parent.location.directory) {
             let _ = self.locations.get(&parent.location.directory).await;
         }
-        let forked = self.fork_session(&req.session_id, req.body.before)?;
+        let forked = self.fork_session(&req.session_id, req.body.before).await?;
         self.fork_hook(&forked.id).await;
         Ok(forked)
     }
@@ -387,6 +391,30 @@ impl Backend for Engine {
     async fn session_interrupt(&self, _ctx: &RequestContext, req: SessionInterruptRequest) -> Result<SessionInterruptResponse, ApiError> {
         let interrupted = self.interrupt(&req.session_id, req.resume.unwrap_or(false)).await?;
         Ok(SessionInterruptResponse { interrupted })
+    }
+
+    async fn session_account(&self, _ctx: &RequestContext, req: SessionAccountRequest) -> Result<(), ApiError> {
+        let session = self.session(&req.session_id)?;
+        // The credential must belong to the session's provider integration (the catalog's
+        // `integrationID ?? providerID`). The runner and a runner-less server decide the integration
+        // the same way, so the validation lives here.
+        let integration = self.session_integration(&session).await?;
+        let credential_id = req.body.credential_id.to_string();
+        let store: std::sync::Arc<dyn rally_ai::credentials::CredentialStore> = match &self.runner {
+            Some(runner) => runner.models.integrations_for(Some(&session.location.directory)).store().clone(),
+            None => self.credentials().clone(),
+        };
+        let Some(row) = store.list(&integration).await.map_err(defect)?.into_iter().find(|row| row.id == credential_id) else {
+            return Err(ApiError::invalid_request(format!(
+                "credential {credential_id} does not belong to {integration}"
+            )));
+        };
+        // Rewrites the binding by credential id (it survives a rename); the next turn uses it.
+        self.models().bind_account_id(&req.session_id, &integration, &row.id, &row.label).map_err(defect)?;
+        self.app
+            .bus
+            .publish_session_ephemeral(&req.session_id, "session.updated", serde_json::json!({ "sessionID": req.session_id }));
+        Ok(())
     }
 
     async fn session_background(&self, _ctx: &RequestContext, req: SessionBackgroundRequest) -> Result<(), ApiError> {
@@ -805,7 +833,7 @@ impl Backend for Engine {
             self.locations.get(&directory).await.is_ok() && self.app.bus.media_blob(&directory)
         };
         match rally_core::transfer::import(&self.app.bus, &self.app.sessions, &data, location, media_for).await {
-            Ok(s) => self.session_api(&s),
+            Ok(s) => self.session_api(&s).await,
             Err(rally_core::transfer::ImportError::Conflict(id)) => {
                 Err(ApiError::conflict(format!("Session already exists: {id}"), Some(id)))
             }

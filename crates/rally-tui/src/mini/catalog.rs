@@ -1,7 +1,7 @@
 //! Catalog shaping (`src/mini/catalog.shared.ts`): agents, commands, references and the provider/model
 //! footer catalog.
 
-use super::types::{RunAgent, RunCommand, RunProvider, RunProviderModel, RunReference};
+use super::types::{RunAccount, RunAgent, RunCommand, RunProvider, RunProviderModel, RunReference};
 use serde_json::Value;
 
 fn s(v: &Value, k: &str) -> String {
@@ -53,11 +53,11 @@ pub fn run_providers(providers: &[Value], models: &[Value]) -> Vec<RunProvider> 
     let mut grouped: indexmap::IndexMap<String, RunProvider> = indexmap::IndexMap::new();
     for p in providers {
         let id = s(p, "id");
-        grouped.insert(id.clone(), RunProvider { id, name: s(p, "name"), models: Default::default() });
+        grouped.insert(id.clone(), RunProvider { id, name: s(p, "name"), models: Default::default(), accounts: Vec::new() });
     }
     for m in models {
         let provider_id = s(m, "providerID");
-        let entry = grouped.entry(provider_id.clone()).or_insert_with(|| RunProvider { id: provider_id.clone(), name: provider_id.clone(), models: Default::default() });
+        let entry = grouped.entry(provider_id.clone()).or_insert_with(|| RunProvider { id: provider_id.clone(), name: provider_id.clone(), models: Default::default(), accounts: Vec::new() });
         entry.models.insert(
             s(m, "id"),
             RunProviderModel {
@@ -70,6 +70,22 @@ pub fn run_providers(providers: &[Value], models: &[Value]) -> Vec<RunProvider> 
         );
     }
     grouped.into_values().collect()
+}
+
+/// Attaches each provider's saved accounts (`credential.list`, in the store's selection order, so the
+/// first stored one is the integration's active default) to the catalog the pickers read.
+pub fn run_provider_accounts(providers: &mut [RunProvider], credentials: &[Value]) {
+    for p in providers.iter_mut() {
+        p.accounts = credentials
+            .iter()
+            .filter(|c| s(c, "integrationID") == p.id)
+            .filter(|c| !s(c, "id").is_empty())
+            .map(|c| RunAccount { id: s(c, "id"), label: s(c, "label"), active: false })
+            .collect();
+        if let Some(first) = p.accounts.first_mut() {
+            first.active = true;
+        }
+    }
 }
 
 #[cfg(test)]

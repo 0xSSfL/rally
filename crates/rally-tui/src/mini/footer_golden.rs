@@ -67,7 +67,7 @@ fn provider(v: &Value) -> RunProvider {
             },
         );
     }
-    RunProvider { id: v["id"].as_str().unwrap().into(), name: v["name"].as_str().unwrap().into(), models }
+    RunProvider { id: v["id"].as_str().unwrap().into(), name: v["name"].as_str().unwrap().into(), models, accounts: Vec::new() }
 }
 
 fn model(v: &Value) -> Option<ModelSel> {

@@ -984,6 +984,12 @@ impl Store {
                     fx.push(Effect::SessionSync(sid.clone()));
                 }
             }
+            // The session's account changed (`session.account`): re-read the row for its projection.
+            "session.updated" => {
+                if self.sessions.contains_key(&sid) {
+                    fx.push(Effect::SessionSync(sid.clone()));
+                }
+            }
             "session.revert.staged" => {
                 if let Some(info) = self.sessions.get_mut(&sid) {
                     info.revert = d.get("revert").and_then(|r| serde_json::from_value(r.clone()).ok());

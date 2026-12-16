@@ -305,6 +305,72 @@ impl Engine {
         }
     }
 
+    // --- a session's account -------------------------------------------------------------------
+
+    /// The integration a session's provider belongs to: its model's provider through the location's
+    /// catalog, else the config's default model, else the first available text model (the same order
+    /// `resolve_for_session` picks in). `None` when nothing is selected yet.
+    async fn session_integration(&self, session: &SessionInfo) -> Option<String> {
+        let loc = self.location(&session.location.directory).await.ok()?;
+        let catalog = self.models.catalog_at(&loc.entries, Some(&loc.key)).await.ok()?;
+        let carried = crate::turn_config::turn_model(&session.id);
+        let picked = session.model.as_ref().or(carried.as_ref()).map(|m| m.provider_id.clone()).or_else(|| {
+            let model = catalog.select(None)?;
+            Some(model.provider_id.clone())
+        });
+        picked.map(|provider| catalog.integration_id(&provider))
+    }
+
+    /// [`SessionInfo`] with `account` projected from the session's binding (`session.account` shows
+    /// the credential the next turn spends, not the integration's interactive default).
+    pub async fn session_info(&self, session_id: &str) -> anyhow::Result<Option<SessionInfo>> {
+        let Some(mut session) = self.app.db.session_get(session_id)? else { return Ok(None) };
+        session.account = self.session_account(session_id).await;
+        Ok(Some(session))
+    }
+
+    /// The one-shot rewrite of plain-label bindings to `{id,label}`, run by `serve` on first open
+    /// (see `Models::migrate_account_bindings`): a failure is logged, never fatal to the server.
+    pub async fn migrate_account_bindings(&self) {
+        match self.models.migrate_account_bindings().await {
+            Ok(report) if report.rewritten > 0 || !report.orphaned.is_empty() => {
+                tracing::info!(rewritten = report.rewritten, orphaned = ?report.orphaned, "credential bindings migrated");
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "credential binding migration failed"),
+        }
+    }
+
+    /// The session's account for its current provider's integration, resolved through the session's
+    /// location registry.
+    pub async fn session_account(&self, session_id: &str) -> Option<rally_schema::types::SessionAccount> {
+        let session = self.app.db.session_get(session_id).ok().flatten()?;
+        let integration = self.session_integration(&session).await?;
+        self.models.project_account(Some(&session.location.directory), session_id, &integration).await
+    }
+
+    /// `session.account`: moves `session_id` to the saved credential `credential_id`, which must
+    /// belong to the session's provider integration. The binding is rewritten by credential id (so
+    /// it survives a rename); `session.updated` is emitted because the session's account changed.
+    pub async fn session_account_switch(&self, session_id: &str, credential_id: &str) -> anyhow::Result<()> {
+        let session = self.app.db.session_get(session_id)?.ok_or_else(|| anyhow::anyhow!("Session not found: {session_id}"))?;
+        let integration = self
+            .session_integration(&session)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("session has no provider yet; choose a model first"))?;
+        let integrations = self.models.integrations_for(Some(&session.location.directory));
+        let Some(row) = integrations.store().list(&integration).await?.into_iter().find(|row| row.id == credential_id) else {
+            anyhow::bail!("credential {credential_id} does not belong to {integration}");
+        };
+        if self.models.account_binding_entry(session_id, &integration).as_ref().and_then(|b| b.id.as_deref()) != Some(row.id.as_str()) {
+            self.models.bind_account_id(session_id, &integration, &row.id, &row.label)?;
+            self.app
+                .bus
+                .publish_session_ephemeral(session_id, "session.updated", serde_json::json!({ "sessionID": session_id }));
+        }
+        Ok(())
+    }
+
     /// `syncWatches` and `artifacts.sync`: the Console's event watches run while the location holds the Console
     /// document unchanged, the config says the workspace has watches and the `console_watches` flag is on; the
     /// `console` artifact provider is offered while the config says the member may share artifacts (and promises
@@ -1277,6 +1343,16 @@ impl Engine {
         router::accounts_of(&accounts, &catalog.integration_id(&model.provider_id)).into_iter().next()
     }
 
+    /// Binds `label` to `session`: `accounts` is the integration's credential list the decision was
+    /// made from, so the stable id is written next to the label (the binding survives a rename).
+    /// A label `accounts` does not list is written on its own (a legacy-style row).
+    fn bind_account_from(&self, accounts: &[rally_ai::credentials::Credential], session: &str, integration: &str, label: &str) -> anyhow::Result<()> {
+        match accounts.iter().find(|row| row.label == label) {
+            Some(row) => self.models.bind_account_id(session, integration, &row.id, &row.label),
+            None => self.models.bind_account(session, integration, label),
+        }
+    }
+
     /// Build the quota-aware schedule for `model`'s integration, or `None` when the scheduler is off,
     /// the provider declares no `baseURL`, or there is no catalog yet.
     ///
@@ -1382,7 +1458,7 @@ impl Engine {
                     .unwrap_or(crate::scheduler::AccountReason::Spread);
                 crate::scheduler::log_move(session_id, current_account.as_deref(), &label, why);
             }
-            self.models.bind_account(session_id, &integration, &label)?;
+            self.bind_account_from(&accounts, session_id, &integration, &label)?;
             return Ok(true);
         }
     }
@@ -1494,10 +1570,10 @@ impl Engine {
             }
             Switch::Exhausted => Ok(router::SwitchPlan::Exhausted(router.exhausted(error, reason))),
             Switch::To(target) => {
-                if let Some(label) = &target.credential_label {
-                    if let Some(catalog) = self.app.plugins.catalog(location_key) {
-                        self.models.bind_account(session_id, &catalog.integration_id(&target.provider_id), label)?;
-                    }
+                if let Some(label) = &target.credential_label
+                    && let Some((catalog, accounts)) = &arena_owned
+                {
+                    self.bind_account_from(accounts, session_id, &catalog.integration_id(&target.provider_id), label)?;
                 }
                 router::log_switch(session_id, from, &target, reason, error);
                 Ok(router::SwitchPlan::Switched)
@@ -1556,7 +1632,7 @@ impl Engine {
         };
         let Some(target) = router.schedule_account(&model, &arena) else { return Ok(router::SwitchPlan::NotHandled) };
         let Some(label) = target.credential_label.clone() else { return Ok(router::SwitchPlan::NotHandled) };
-        self.models.bind_account(session_id, &integration, &label)?;
+        self.bind_account_from(&accounts, session_id, &integration, &label)?;
         let why = schedule
             .choose(current_account.as_deref())
             .map(|choice| choice.why)
@@ -1604,7 +1680,7 @@ impl Engine {
             router::log_switch(session_id, Some(current), &target, RouterReason::RateLimit, &skip);
         }
         if let Some(label) = &target.credential_label {
-            self.models.bind_account(session_id, &catalog.integration_id(&target.provider_id), label)?;
+            self.bind_account_from(&accounts, session_id, &catalog.integration_id(&target.provider_id), label)?;
         }
         Ok(true)
     }

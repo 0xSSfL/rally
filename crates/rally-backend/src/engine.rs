@@ -323,6 +323,25 @@ impl Engine {
         }
     }
 
+    /// The integration a session's provider belongs to: its model's provider through the location's
+    /// catalog, else the catalog's default model. A session without a model (and a catalog that cannot
+    /// be built) is a client error: nothing tells which accounts could move.
+    pub async fn session_integration(&self, session: &SessionInfo) -> Result<String, ApiError> {
+        let loc = self.locations.get(&session.location.directory).await?;
+        let catalog = self
+            .models()
+            .catalog_at(&loc.location.entries, Some(&loc.key))
+            .await
+            .map_err(|e| crate::util::defect(e.to_string()))?;
+        let provider = match &session.model {
+            Some(model) => Some(model.provider_id.clone()),
+            None => catalog.select(None).map(|m| m.provider_id.clone()),
+        };
+        provider
+            .map(|provider| catalog.integration_id(&provider))
+            .ok_or_else(|| ApiError::invalid_request("session has no provider yet; choose a model first"))
+    }
+
     /// Session-scoped (`S`) middleware: the session and its location's services.
     pub async fn session_scope(&self, id: &str) -> Result<(SessionInfo, Arc<Loc>), ApiError> {
         let session = self.session(id)?;

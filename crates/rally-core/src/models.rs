@@ -994,26 +994,125 @@ impl Models {
         integrations.resolve(&connection).await.ok().flatten()
     }
 
-    /// A session's assignment is separate from the integration's interactive default. Store only
-    /// the label in rally's kv; credential material is still resolved/refreshed by the registry.
+    /// A session's assignment is separate from the integration's interactive default. Rally's kv
+    /// holds `{"id": "cred_...", "label": "OpenAI KH"}`; the id is the identity (it survives a
+    /// rename), the label the fallback for rows written before the id was stored. Older rally
+    /// builds wrote the bare label string, still read here until the one-shot migration rewrites it.
     pub fn account_binding(&self, session: &str, integration: &str) -> Option<String> {
-        self.db.kv_get(&account_binding_key(session, integration)).ok().flatten()?.as_str().map(str::to_string)
+        self.account_binding_entry(session, integration).and_then(|binding| binding.label)
     }
 
+    /// The full binding row: the credential id when one is stored, and the label.
+    pub fn account_binding_entry(&self, session: &str, integration: &str) -> Option<AccountBinding> {
+        account_binding_parse(&self.db.kv_get(&account_binding_key(session, integration)).ok().flatten()?)
+    }
+
+    /// Assigns a credential to a session by id, writing the label too so a build that predates ids
+    /// still resolves the row.
+    pub fn bind_account_id(&self, session: &str, integration: &str, credential_id: &str, label: &str) -> anyhow::Result<()> {
+        self.db.kv_set(
+            &account_binding_key(session, integration),
+            &serde_json::json!({ "id": credential_id, "label": label }),
+        )
+    }
+
+    /// Assigns a credential to a session by label. A synchronous write cannot list the store, so the
+    /// row keeps the account's id when the session is already bound to that label (a re-label of the
+    /// same account); otherwise the label alone is written and the next read or the one-shot
+    /// migration fills in the id (`Models::migrate_account_bindings`). Use [`Self::bind_account_id`]
+    /// whenever the id is known.
     pub fn bind_account(&self, session: &str, integration: &str, label: &str) -> anyhow::Result<()> {
-        self.db.kv_set(&account_binding_key(session, integration), &Value::String(label.to_string()))
+        match self.account_binding_entry(session, integration) {
+            Some(AccountBinding { id: Some(id), label: Some(existing) }) if existing == label => {
+                self.bind_account_id(session, integration, &id, label)
+            }
+            _ => self.db.kv_set(&account_binding_key(session, integration), &Value::String(label.to_string())),
+        }
     }
 
+    /// The binding as it should be read: a plain-label row is resolved to its credential id here (a
+    /// lazy complement to [`Self::migrate_account_bindings`]), so leaving legacy rows in place costs
+    /// one store listing, never a wrong account.
+    pub async fn account_binding_resolved(&self, key: Option<&str>, session: &str, integration: &str) -> Option<AccountBinding> {
+        let binding = self.account_binding_entry(session, integration)?;
+        if binding.id.is_some() {
+            return Some(binding);
+        }
+        let label = binding.label.as_deref()?;
+        let store = self.integrations_for(key).store().clone();
+        let row = store.list(integration).await.ok()?.into_iter().find(|row| row.label == label)?;
+        Some(AccountBinding { id: Some(row.id), label: Some(row.label) })
+    }
+
+    /// Rewrites every plain-label `credential-binding` row to `{id,label}` when its label still
+    /// resolves to a stored credential; a row whose label is gone is left untouched (reported, not
+    /// deleted) so the user decides. One-shot: a marker row records that it ran.
+    pub async fn migrate_account_bindings(&self) -> anyhow::Result<MigrationReport> {
+        const MARKER: &str = "credential-binding-migration:v1";
+        let mut report = MigrationReport::default();
+        if self.db.kv_get(MARKER).ok().flatten().is_some() {
+            return Ok(report);
+        }
+        // One listing covers every row: the store is the same database behind every location.
+        let ids: HashMap<(String, String), String> = self
+            .integrations
+            .store()
+            .all()
+            .await?
+            .into_iter()
+            .map(|row| ((row.integration_id, row.label), row.id))
+            .collect();
+        for (binding_key, value) in self.db.kv_scan_all("credential-binding:", 500, 5000)? {
+            let Some(binding) = account_binding_parse(&value) else { continue };
+            if binding.id.is_some() {
+                continue;
+            }
+            let Some(label) = binding.label else { continue };
+            let Some((_, integration)) = account_binding_key_parts(&binding_key) else { continue };
+            match ids.get(&(integration.clone(), label.clone())) {
+                Some(id) => {
+                    self.db.kv_set(&binding_key, &serde_json::json!({ "id": id, "label": label }))?;
+                    report.rewritten += 1;
+                }
+                None => report.orphaned.push(format!("{integration}: {label}")),
+            }
+        }
+        if !report.orphaned.is_empty() {
+            tracing::warn!(
+                orphaned = ?report.orphaned,
+                "credential binding migration: labels that no longer resolve were left untouched"
+            );
+        }
+        self.db.kv_set(MARKER, &Value::Bool(true))?;
+        Ok(report)
+    }
+
+    /// `bound_credential` in the order that makes a rename survivable: the stored credential id
+    /// first, the stored label (legacy rows) second.
     async fn bound_credential(
         &self,
         key: Option<&str>,
         integration: &str,
-        label: &str,
+        binding: &AccountBinding,
     ) -> anyhow::Result<CredentialValue> {
         let integrations = self.integrations_for(key);
-        let Some(row) = integrations.store().list(integration).await?.into_iter().find(|row| row.label == label) else {
-            // Never silently send with the interactive default after an assigned row disappears.
-            anyhow::bail!("assigned credential no longer exists");
+        let rows = integrations.store().list(integration).await?;
+        let row = match &binding.id {
+            Some(id) => match rows.iter().find(|row| &row.id == id) {
+                Some(row) => row.clone(),
+                None => {
+                    // A stale id falls back to a label that still resolves: a binding written before
+                    // the id existed, or a credential re-imported under a new id keeps working.
+                    match binding.label.as_deref().and_then(|label| rows.iter().find(|row| row.label == label)) {
+                        Some(row) => row.clone(),
+                        None => anyhow::bail!("assigned credential no longer exists"),
+                    }
+                }
+            },
+            None => match binding.label.as_deref().and_then(|label| rows.iter().find(|row| row.label == label)) {
+                Some(row) => row.clone(),
+                None => anyhow::bail!("assigned credential no longer exists"),
+            },
         };
         let connection = rally_ai::credentials::integration::ConnectionInfo::Credential {
             method: match &row.value {
@@ -1028,6 +1127,30 @@ impl Models {
         let value = integrations.resolve(&connection).await.map_err(|e| anyhow::anyhow!("{e}"))?
             .ok_or_else(|| anyhow::anyhow!("assigned credential could not be resolved"))?;
         Ok(value)
+    }
+
+    /// A session's account for its integration, resolved through `key`'s registry (see
+    /// [`Self::project_account`]).
+    pub async fn account_projection(&self, session: &str, integration: &str) -> Option<rally_schema::types::SessionAccount> {
+        self.project_account(None, session, integration).await
+    }
+
+    /// Projects a session's binding into [`SessionAccount`]: the live credential's label and id when
+    /// the binding still resolves, else the stored label with no id (a stale binding is reported, not
+    /// hidden), else `None` (unbound: the integration's interactive default applies).
+    pub async fn project_account(&self, key: Option<&str>, session: &str, integration: &str) -> Option<rally_schema::types::SessionAccount> {
+        let stored = self.account_binding_entry(session, integration)?;
+        let rows = self.integrations_for(key).store().list(integration).await.unwrap_or_default();
+        // The id first (it survives a rename), the stored label second (a row from before ids). The
+        // stored label is also what a stale binding reports.
+        let live = stored.id.as_ref().and_then(|id| rows.iter().find(|row| &row.id == id)).or_else(|| {
+            stored.label.as_deref().and_then(|label| rows.iter().find(|row| row.label == label))
+        });
+        Some(rally_schema::types::SessionAccount {
+            integration: integration.to_string(),
+            label: live.map(|row| row.label.clone()).or(stored.label).unwrap_or_default(),
+            credential_id: live.map(|row| row.id.clone()),
+        })
     }
 
     /// Resolution dependencies for location `key` (upstream `ModelResolver` is a location node):
@@ -1126,10 +1249,13 @@ impl Models {
             .and_then(|supplied| supplied.get(&r.provider_id).cloned());
         let credential = match supplied {
             Some(credential) => Some(credential),
-            None => match self.account_binding(session_id, &catalog.integration_id(&r.provider_id)) {
-                Some(label) => Some(self.bound_credential(key, &catalog.integration_id(&r.provider_id), &label).await?),
-                None => self.credential(key, catalog, &r.provider_id).await,
-            },
+            None => {
+                let integration = catalog.integration_id(&r.provider_id);
+                match self.account_binding_resolved(key, session_id, &integration).await {
+                    Some(binding) => Some(self.bound_credential(key, &integration, &binding).await?),
+                    None => self.credential(key, catalog, &r.provider_id).await,
+                }
+            }
         };
         // The requested variant stays in the resolved ref (`"default"` included, as a switched session
         // model carries it); `withVariant` treats `"default"` as no overlay.
@@ -1142,4 +1268,44 @@ impl Models {
 fn account_binding_key(session: &str, integration: &str) -> String {
     // JSON encoding keeps provider/session separators unambiguous.
     format!("credential-binding:{}", serde_json::json!([session, integration]))
+}
+
+/// `(session, integration)` of a [`account_binding_key`] row.
+fn account_binding_key_parts(key: &str) -> Option<(String, String)> {
+    let rest = key.strip_prefix("credential-binding:")?;
+    let pairs: Vec<String> = serde_json::from_str(rest).ok()?;
+    match pairs.as_slice() {
+        [session, integration] => Some((session.clone(), integration.clone())),
+        _ => None,
+    }
+}
+
+/// One session's credential assignment, as stored in rally's kv.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AccountBinding {
+    /// Stable credential id (absent on rows written before ids were stored).
+    pub id: Option<String>,
+    pub label: Option<String>,
+}
+
+/// Reads both binding shapes: `{"id","label"}` and the legacy bare label string.
+fn account_binding_parse(value: &Value) -> Option<AccountBinding> {
+    match value {
+        Value::String(label) if !label.is_empty() => Some(AccountBinding { id: None, label: Some(label.clone()) }),
+        Value::Object(map) => {
+            let id = map.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            let label = map.get("label").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            (id.is_some() || label.is_some()).then_some(AccountBinding { id, label })
+        }
+        _ => None,
+    }
+}
+
+/// What [`Models::migrate_account_bindings`] changed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MigrationReport {
+    /// Plain-label rows rewritten to `{id,label}`.
+    pub rewritten: usize,
+    /// `integration: label` of rows whose label no longer resolves (left untouched).
+    pub orphaned: Vec<String>,
 }

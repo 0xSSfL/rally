@@ -19,7 +19,7 @@ use super::subagent_view::{SUBAGENT_INSPECTOR_ROWS, SubagentInspector};
 use super::text::{WrapMode, layout};
 use super::theme::RunTheme;
 use super::types::*;
-use super::variant::model_info;
+use super::variant::{format_model_label_for, model_info};
 use crate::keymap::{Keybinds, Match, Stroke};
 use crate::util::locale::{self, width as sw};
 use std::time::{Duration, Instant};
@@ -44,6 +44,8 @@ pub enum FooterEvent {
     Agent(Option<String>),
     Catalog { agents: Vec<RunAgent>, references: Vec<RunReference>, commands: Option<Vec<RunCommand>> },
     Models(Vec<RunProvider>),
+    /// The session's account label (`None`: unbound), shown with the model in the statusline.
+    Account(Option<String>),
     Variants { variants: Vec<String>, current: Option<String> },
     QueuedPrompts(Vec<QueuedPrompt>),
 }
@@ -58,6 +60,8 @@ pub enum FooterAction {
     CycleVariant,
     AgentSelect(String),
     ModelSelect(ModelSel),
+    /// Move the open session to another saved credential of its integration (`session.account`).
+    AccountSelect(String),
     VariantSelect(Option<String>),
     Interrupt,
     QueuedAction(QueuedPromptAction, String),
@@ -206,7 +210,7 @@ impl Footer {
             variants: Vec::new(),
             current_variant: o.variant,
             theme: o.theme,
-            state: FooterState { phase: FooterPhase::Idle, status: String::new(), notice: String::new(), model: o.model_label, usage: None, first: o.first, interrupt: 0, exit: 0 },
+            state: FooterState { phase: FooterPhase::Idle, status: String::new(), notice: String::new(), model: o.model_label, account: None, usage: None, first: o.first, interrupt: 0, exit: 0 },
             view: FooterView::Prompt,
             subagent: SubagentState::default(),
             queued: Vec::new(),
@@ -303,6 +307,18 @@ impl Footer {
                 self.current_model = selection;
                 self.patch(FooterPatch { model: Some(label), ..Default::default() });
             }
+            FooterEvent::Account(account) => {
+                let account = account.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+                self.state.account = account.clone();
+                let label = relabel(
+                    &self.state.model,
+                    self.providers.as_deref(),
+                    self.current_model.as_ref(),
+                    self.current_variant.as_deref(),
+                    account.as_deref(),
+                );
+                self.patch(FooterPatch { model: Some(label), ..Default::default() });
+            }
             FooterEvent::TurnDuration(duration) => {
                 self.finish_startup();
                 let agent = self.turn_agent.take().unwrap_or_else(|| self.current_agent());
@@ -383,6 +399,10 @@ impl Footer {
             status: next.status.unwrap_or(prev.status.clone()),
             notice: next.notice.unwrap_or(prev.notice.clone()),
             model: next.model.unwrap_or(prev.model.clone()),
+            account: match next.account {
+                Some(a) => a,
+                None => prev.account.clone(),
+            },
             usage: match next.usage {
                 Some(u) => u,
                 None => prev.usage.clone(),
@@ -737,7 +757,7 @@ impl Footer {
 
     fn panel_open(&self) -> bool {
         matches!(self.view, FooterView::Permission(_) | FooterView::Form(_))
-            || (matches!(self.view, FooterView::Prompt) && matches!(self.route, PromptRoute::QueuedMenu | PromptRoute::SubagentMenu | PromptRoute::Command | PromptRoute::Agent | PromptRoute::Model | PromptRoute::Variant | PromptRoute::Settings))
+            || (matches!(self.view, FooterView::Prompt) && matches!(self.route, PromptRoute::QueuedMenu | PromptRoute::SubagentMenu | PromptRoute::Command | PromptRoute::Agent | PromptRoute::Model | PromptRoute::Variant | PromptRoute::Account | PromptRoute::Settings))
     }
 
     fn inspecting(&self) -> bool {
@@ -764,6 +784,7 @@ impl Footer {
             PromptRoute::Command => Some(Panel::new(PanelKind::Command)),
             PromptRoute::Agent => Some(Panel::new(PanelKind::Agent)),
             PromptRoute::Model => Some(Panel::new(PanelKind::Model)),
+            PromptRoute::Account => Some(Panel::new(PanelKind::Account)),
             PromptRoute::Variant => Some(Panel::new(PanelKind::Variant)),
             PromptRoute::Settings => Some(Panel::new(PanelKind::Settings)),
             PromptRoute::SubagentMenu => Some(Panel::new(PanelKind::Subagent)),
@@ -826,7 +847,7 @@ impl Footer {
         if self.route == PromptRoute::QueuedMenu && self.queued.is_empty() {
             self.close_panel();
         }
-        if !matches!(self.view, FooterView::Prompt) && matches!(self.route, PromptRoute::Command | PromptRoute::Agent | PromptRoute::Model | PromptRoute::Variant | PromptRoute::Settings | PromptRoute::QueuedMenu | PromptRoute::SubagentMenu) {
+        if !matches!(self.view, FooterView::Prompt) && matches!(self.route, PromptRoute::Command | PromptRoute::Agent | PromptRoute::Model | PromptRoute::Variant | PromptRoute::Account | PromptRoute::Settings | PromptRoute::QueuedMenu | PromptRoute::SubagentMenu) {
             self.close_panel();
         }
     }
@@ -887,7 +908,7 @@ impl Footer {
             FooterView::Permission(_) => self.base + PERMISSION_ROWS,
             FooterView::Form(_) => self.base + FORM_ROWS,
             FooterView::Prompt => match &self.route {
-                PromptRoute::Command | PromptRoute::Agent | PromptRoute::Model | PromptRoute::Variant | PromptRoute::Settings => 1 + panel.frame + panel.limit,
+                PromptRoute::Command | PromptRoute::Agent | PromptRoute::Model | PromptRoute::Variant | PromptRoute::Account | PromptRoute::Settings => 1 + panel.frame + panel.limit,
                 PromptRoute::QueuedMenu | PromptRoute::SubagentMenu => 1 + self.subagent_menu_rows,
                 PromptRoute::Subagent(_) => self.base + SUBAGENT_INSPECTOR_ROWS,
                 PromptRoute::Composer => prompt.padding * 2 + 1 + self.rows,
@@ -1012,7 +1033,14 @@ impl Footer {
         let prompt = self.prompt_active();
         let shell = self.shell();
         let model = self.current_model.as_ref().map(|m| model_info(self.providers.as_deref(), m));
-        let current = model.as_ref().map(|m| m.1.clone()).unwrap_or_else(|| self.state.model.trim().to_string());
+        // Without a catalog the model is the label as rendered, account segment included; the
+        // statusline shows the account as its own dimmed segment after the provider.
+        let account = self.state.account.clone().filter(|a| !a.trim().is_empty());
+        let current = model
+            .as_ref()
+            .map(|m| m.1.clone())
+            .or_else(|| account.as_deref().map(|a| strip_account(self.state.model.trim(), a)))
+            .unwrap_or_else(|| self.state.model.trim().to_string());
         let model_status = if !details || !prompt || shell || current.is_empty() { None } else { Some((current.clone(), self.current_variant.clone())) };
         let mut work = Vec::new();
         if details && prompt && !shell {
@@ -1047,6 +1075,7 @@ impl Footer {
             },
             cost: if details { Some(self.cost()).filter(|c| !c.is_empty()) } else { None },
             provider: if model_status_present(details, prompt, shell, &current) { model.as_ref().map(|m| m.0.clone()) } else { None },
+            account: if model_status_present(details, prompt, shell, &current) { account } else { None },
             menu,
             spinner: if self.busy() { Some(if self.settings.mono { "*".into() } else { "\u{25aa}".into() }) } else { None },
         };
@@ -1055,7 +1084,11 @@ impl Footer {
 
     /// The status text for "Show status" (`footerStatus()`).
     fn footer_status(&self) -> String {
-        let current = self.current_model.as_ref().map(|m| model_info(self.providers.as_deref(), m).1).unwrap_or_else(|| self.state.model.trim().to_string());
+        let current = self
+            .current_model
+            .as_ref()
+            .map(|m| model_info(self.providers.as_deref(), m).1)
+            .unwrap_or_else(|| relabel(self.state.model.trim(), None, None, None, self.state.account.as_deref()));
         let mut details = vec![if self.busy() { "running".to_string() } else { "idle".into() }, format!("agent {}", self.current_agent())];
         if !current.is_empty() {
             details.push(match &self.current_variant {
@@ -1097,6 +1130,7 @@ impl Footer {
             providers: self.providers.clone(),
             current_model: self.current_model.clone(),
             current_variant: self.current_variant.clone(),
+            current_account: self.state.account.clone(),
             settings: self.settings.clone(),
             current_subagent: match &self.route {
                 PromptRoute::Subagent(id) => Some(id.clone()),
@@ -1111,6 +1145,11 @@ impl Footer {
         match action {
             PanelAction::Agent => self.open_route(PromptRoute::Agent),
             PanelAction::Model => self.open_route(PromptRoute::Model),
+            PanelAction::Account => self.open_route(PromptRoute::Account),
+            PanelAction::PickAccount(id) => {
+                self.actions.push(FooterAction::AccountSelect(id));
+                self.close_panel();
+            }
             PanelAction::Editor => {
                 self.close_panel();
                 self.with_composer(|c, f| c.open_editor(f, None));
@@ -1739,6 +1778,27 @@ fn model_status_present(details: bool, prompt: bool, shell: bool, current: &str)
     details && prompt && !shell && !current.is_empty()
 }
 
+/// The statusline's model label with the session's account, rebuilt from the live catalog when the
+/// footer has one (a model switch changes the model in place; the account segment follows it).
+fn relabel(label: &str, providers: Option<&[RunProvider]>, model: Option<&ModelSel>, variant: Option<&str>, account: Option<&str>) -> String {
+    match model {
+        Some(m) => format_model_label_for(m, variant, providers, account),
+        None => match account {
+            Some(a) => strip_account(label, a),
+            None => label.to_string(),
+        },
+    }
+}
+
+/// Removes a trailing ` · account` segment from `Model · Provider · account[ · variant]` (no catalog to
+/// rebuild from): the account sits between the provider and the variant.
+fn strip_account(label: &str, account: &str) -> String {
+    match label.split_once(&format!(" · {account}")) {
+        Some((head, rest)) if rest.is_empty() || rest.starts_with(" · ") => format!("{head}{rest}"),
+        _ => label.to_string(),
+    }
+}
+
 impl Host for Footer {
     fn agents(&self) -> &[RunAgent] {
         &self.agents
@@ -1806,6 +1866,10 @@ impl Host for Footer {
 #[cfg(test)]
 #[path = "footer_golden.rs"]
 mod golden;
+
+#[cfg(test)]
+#[path = "footer_account.rs"]
+mod account_golden;
 
 /// OpenTUI's `RGBA.fromHex`: `#` optional, 3/4/6/8 hex digits; anything else is magenta.
 pub(crate) fn rgba_from_hex(hex: &str) -> Color {

@@ -1795,6 +1795,7 @@ impl App {
             "mcp" => {
                 self.mcp_sign_in(v);
             }
+            super::integration::SESSION_ACCOUNT => self.session_account_chosen(v),
             "diff-source" => self.diff_source_selected(v),
             "terminal" => {
                 self.dialogs.clear();

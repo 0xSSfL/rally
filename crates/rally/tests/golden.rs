@@ -1,5 +1,9 @@
 //! Golden tests: help, version, completions and parse errors captured from the real Effect CLI
 //! (`effect@4.1.0`) running upstream's `commands.ts` (see "Verification against the real Effect CLI" in the crate README).
+//!
+//! A deliberate help/completion change updates only the cases whose captured stdout carries the changed
+//! line, from rally's own output (the parse dump needs `RALLY_CLI_PARSE_DUMP`, which newer builds no
+//! longer print; a handler case is edited by hand).
 
 mod common;
 

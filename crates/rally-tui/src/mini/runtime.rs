@@ -13,7 +13,7 @@ use super::subagents::{Job, JobResult};
 use super::theme::{self as mtheme, RunTheme};
 use super::transport::{Out, Transport, Wait, ShellWait, blocker_status, event_id_from_message};
 use super::types::*;
-use super::variant::{cycle_variant, format_model_label, pick_variant, resolve_variant};
+use super::variant::{cycle_variant, format_model_label, format_model_label_for, pick_variant, resolve_variant};
 use super::verbosity::{change_writes, resolve_mini_settings};
 use crate::api::types::{Event, FormInfo, PermissionRequest, SessionInfo};
 use crate::api::{Client, sse::SseParser};
@@ -92,6 +92,11 @@ enum Msg {
     Session(Result<Resolved, String>),
     SessionInfo { first: bool, history: Vec<RunPrompt>, model: Option<ModelSel>, variant: Option<String> },
     NewSession(Result<Resolved, String>),
+    /// The session's account label (`None`: unbound), from `session.account` or after a switch.
+    Account(Option<String>),
+    AccountSwitchFailed(String),
+    /// Connects the saved accounts to the providers, so the model and account pickers can show them.
+    Accounts(Vec<Value>),
     Catalog { agents: Vec<RunAgent>, references: Vec<RunReference>, commands: Vec<RunCommand> },
     Models(Vec<RunProvider>),
     DefaultModel(Option<ModelSel>),
@@ -193,6 +198,10 @@ pub struct Runtime {
     default_model: Option<ModelSel>,
     variant: Option<String>,
     session_variant: Option<String>,
+    /// Test only: the message handlers must not spawn background work (no runtime behind them).
+    headless: bool,
+    /// The account (credential label) the session runs on, from `SessionInfo.account`.
+    account: Option<String>,
     providers: Vec<RunProvider>,
     variants: Vec<String>,
     shown: bool,
@@ -744,6 +753,12 @@ impl Runtime {
         if let Some(t) = self.transport.as_mut() {
             t.apply(&ev, Some(&loc));
         }
+        // A rename or a new login changes the labels the model picker and account picker show; a
+        // switch (from any client) changes which account this session spends.
+        if matches!(ev.kind.as_str(), "credential.updated" | "credential.switched") {
+            self.load_accounts();
+            self.refresh_account();
+        }
         self.apply_outs();
         self.check_shell();
     }
@@ -779,6 +794,7 @@ impl Runtime {
 
     fn on_session(&mut self, r: Resolved) {
         self.session_id = r.session.id.clone();
+        self.account = r.session.account.as_ref().map(|a| a.label.clone());
         self.session_title = r.session.title.clone();
         let t = self.session_title.clone();
         self.set_title(t.as_deref());
@@ -787,7 +803,8 @@ impl Runtime {
         self.model = r.model.clone();
         self.variant = r.variant.clone();
         self.footer.event(FooterEvent::Agent(self.agent.clone()));
-        if r.resume {
+        self.apply_account();
+        if r.resume && (!cfg!(test) || !self.headless) {
             let client = self.client.clone();
             let tx = self.tx.clone();
             let sid = self.session_id.clone();
@@ -811,6 +828,9 @@ impl Runtime {
     }
 
     fn after_session(&mut self) {
+        if cfg!(test) && self.headless {
+            return;
+        }
         self.ensure_stream();
         // `modelTask` and `initialCatalog`; the default model loads with the catalog refresh.
         self.load_models(false);
@@ -867,9 +887,15 @@ impl Runtime {
         let need_default = with_default && self.model.is_none();
         tokio::spawn(async move {
             let q = [("location[directory]", dir.clone())];
-            let (p, m) = tokio::join!(client.get_value("/api/provider", &q), client.get_value("/api/model", &q));
+            let (p, m, c) = tokio::join!(
+                client.get_value("/api/provider", &q),
+                client.get_value("/api/model", &q),
+                client.credentials()
+            );
             let list = |v: anyhow::Result<Value>| v.ok().and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned()).unwrap_or_default();
-            let providers = catalog::run_providers(&list(p), &list(m));
+            let mut providers = catalog::run_providers(&list(p), &list(m));
+            // The saved accounts ride along so the model picker's account suffix has them.
+            catalog::run_provider_accounts(&mut providers, &c.unwrap_or_default());
             let _ = tx.send(Msg::Models(providers));
             if need_default
                 && let Ok(Some(d)) = client.default_model(Some(&dir)).await
@@ -887,10 +913,54 @@ impl Runtime {
     fn model_events(&mut self) {
         let model = self.model.clone().or(self.default_model.clone());
         self.footer.event(FooterEvent::Variants { variants: self.variants.clone(), current: self.variant.clone() });
+        self.footer.event(FooterEvent::Account(self.account.clone()));
         if let Some(m) = model {
-            let label = format_model_label(&m, self.variant.as_deref(), Some(&self.providers));
+            let label = self.model_label(&m);
             self.footer.event(FooterEvent::Model { label, selection: Some(m) });
         }
+    }
+
+    /// `Model · Provider · Account[ · variant]` with this session's account.
+    fn model_label(&self, m: &ModelSel) -> String {
+        format_model_label_for(m, self.variant.as_deref(), Some(&self.providers), self.account.as_deref())
+    }
+
+    /// Pushes the session's account into the footer and rebuilds the model label with it. Session
+    /// messages and models arrive in any order (`Msg::Session` after every `Msg::Models` once the model
+    /// catalog is cached, and the reverse on a cold boot), so both entry points refresh this way
+    /// instead of relying on `model_events` alone. Only the account and the label change here: the
+    /// model, variant and their footer state stay exactly as the caller set them.
+    fn apply_account(&mut self) {
+        self.footer.event(FooterEvent::Account(self.account.clone()));
+        let Some(model) = self.model.clone().or(self.default_model.clone()) else { return };
+        let label = self.model_label(&model);
+        self.footer.event(FooterEvent::Model { label, selection: Some(model) });
+    }
+
+    /// Reads the session's account back from `session.account` and shows it.
+    fn refresh_account(&mut self) {
+        if self.session_id.is_empty() || cfg!(test) && self.headless {
+            return;
+        }
+        let (client, sid, tx) = (self.client.clone(), self.session_id.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            if let Ok(s) = client.session_get(&sid).await {
+                let _ = tx.send(Msg::Account(s.account.map(|a| a.label)));
+            }
+        });
+    }
+
+    /// The connect requests that list the saved accounts of the providers.
+    fn load_accounts(&self) {
+        if cfg!(test) && self.headless {
+            return;
+        }
+        let (client, tx) = (self.client.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            if let Ok(list) = client.credentials().await {
+                let _ = tx.send(Msg::Accounts(list));
+            }
+        });
     }
 
     fn preferences_path(&self) -> std::path::PathBuf {
@@ -949,7 +1019,7 @@ impl Runtime {
                             Some(v) => format!("variant {v}"),
                             None => "variant default".into(),
                         };
-                        let label = format_model_label(&m, self.variant.as_deref(), Some(&self.providers));
+                        let label = self.model_label(&m);
                         self.footer.cycle_result(Some((self.variant.clone(), label, Some(status))));
                     }
                     _ => self.footer.cycle_result(Some((self.variant.clone(), self.footer.state.model.clone(), Some("no variants available".into())))),
@@ -964,7 +1034,7 @@ impl Runtime {
                 self.variants = self.variants_for(Some(&m));
                 let saved = self.saved_variant(&m);
                 self.variant = resolve_variant(None, None, saved.as_deref(), &self.variants);
-                let label = format_model_label(&m, self.variant.as_deref(), Some(&self.providers));
+                let label = self.model_label(&m);
                 self.footer.apply_selection(Some(self.variants.clone()), Some(self.variant.clone()), Some(label), Some(format!("model {}", m.model_id)));
             }
             FooterAction::VariantSelect(v) => {
@@ -988,8 +1058,26 @@ impl Runtime {
                     Some(x) => format!("variant {x}"),
                     None => "variant default".into(),
                 };
-                let label = format_model_label(&m, self.variant.as_deref(), Some(&self.providers));
+                let label = self.model_label(&m);
                 self.footer.apply_selection(Some(self.variants.clone()), Some(self.variant.clone()), Some(label), Some(status));
+            }
+            FooterAction::AccountSelect(id) => {
+                if self.session_id.is_empty() || id.is_empty() {
+                    return;
+                }
+                let (client, sid, tx) = (self.client.clone(), self.session_id.clone(), self.tx.clone());
+                tokio::spawn(async move {
+                    match client.session_account(&sid, &id).await {
+                        Ok(()) => {
+                            if let Ok(s) = client.session_get(&sid).await {
+                                let _ = tx.send(Msg::Account(s.account.map(|a| a.label)));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Msg::AccountSwitchFailed(err_text(&e)));
+                        }
+                    }
+                });
             }
             FooterAction::Interrupt => self.interrupt(),
             FooterAction::QueuedAction(action, inbox) => {
@@ -1322,6 +1410,7 @@ impl Runtime {
                 self.transport = None;
                 self.shown = false;
                 self.session_id = r.session.id.clone();
+                self.account = r.session.account.as_ref().map(|a| a.label.clone());
                 self.session_title = r.session.title.clone();
                 let t = self.session_title.clone();
                 self.set_title(t.as_deref());
@@ -1336,8 +1425,11 @@ impl Runtime {
                 self.footer.event(FooterEvent::View(FooterView::Prompt));
                 self.footer.event(FooterEvent::QueuedPrompts(vec![]));
                 self.footer.event(FooterEvent::Patch(FooterPatch { phase: Some(FooterPhase::Idle), usage: Some(None), first: Some(true), ..Default::default() }));
+                self.apply_account();
                 self.footer.append(StreamCommit { kind: EntryKind::System, text: format!("new session {}", self.session_id), phase: Phase::Final, source: Source::System, ..Default::default() });
-                self.ensure_stream();
+                if !(cfg!(test) && self.headless) {
+                    self.ensure_stream();
+                }
             }
             Err(e) => {
                 self.footer.event(FooterEvent::Patch(FooterPatch { phase: Some(FooterPhase::Idle), status: Some("failed to start new session".into()), notice: Some(String::new()), ..Default::default() }));
@@ -1404,6 +1496,15 @@ impl Runtime {
                 self.after_session();
             }
             Msg::NewSession(r) => self.on_new_session(r),
+            Msg::Account(account) => {
+                self.account = account;
+                self.footer.event(FooterEvent::Account(self.account.clone()));
+            }
+            Msg::AccountSwitchFailed(e) => self.footer.set_notice(format!("switch account failed: {e}")),
+            Msg::Accounts(credentials) => {
+                crate::mini::catalog::run_provider_accounts(&mut self.providers, &credentials);
+                self.footer.event(FooterEvent::Models(self.providers.clone()));
+            }
             Msg::Catalog { agents, references, commands } => {
                 self.footer.event(FooterEvent::Catalog { agents, references, commands: Some(commands) });
             }
@@ -1943,6 +2044,8 @@ pub async fn run_mini(opts: TuiOptions, mini: MiniOptions) -> anyhow::Result<i32
         default_model: None,
         variant,
         session_variant: None,
+        headless: false,
+        account: None,
         providers: vec![],
         variants: vec![],
         shown: false,
@@ -2056,3 +2159,104 @@ pub async fn run_mini(opts: TuiOptions, mini: MiniOptions) -> anyhow::Result<i32
     }
     Ok(0)
 }
+/// Test fixtures: a bare runtime the message handlers can drive without a server. (Private fields,
+/// so it lives in this module; the tests below use it.)
+#[cfg(test)]
+mod test_support {
+    use super::*;
+
+    /// A [`Runtime`] with no server behind it: the footer and the message handlers are real, and every
+    /// request the runtime would send goes to an unused port and is never waited on.
+    pub(super) fn runtime() -> (Runtime, tokio::sync::mpsc::UnboundedReceiver<Msg>) {
+        let opts = TuiOptions { url: "http://127.0.0.1:1".into(), directory: "/work/proj".into(), version: "0.0.0".into(), channel: "test".into(), ..Default::default() };
+        let client = Client::new(&opts.url, opts.password.as_deref(), &opts.directory);
+        let doc: Value = serde_json::from_str(crate::theme::OPENCODE_V2).unwrap();
+        let resolved = crate::theme::resolve::resolve_document(&doc, crate::theme::Mode::Dark).unwrap();
+        let now = Instant::now();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let footer = Footer::new(
+            FooterOptions {
+                agents: vec![],
+                references: vec![],
+                agent: Some("build".into()),
+                model_label: "Default model".into(),
+                model: None,
+                variant: None,
+                first: true,
+                history: vec![],
+                theme: mtheme::resolve(&resolved, None, false),
+                settings: MiniSettings::default(),
+                keybinds: crate::keymap::Keybinds::new(None, 2000, true),
+                animations: false,
+                cursor_style: 0,
+                wrote: true,
+                startup: None,
+                directory: opts.directory.clone(),
+                image_preview: false,
+            },
+            120,
+            30,
+            4,
+            now,
+        );
+        let mut rt = Runtime {
+            trace: None,
+            client,
+            tx,
+            replay: true,
+            replay_limit: 200,
+            directory: opts.directory.clone(),
+            split: Split::new(120, 30, 4, 0),
+            footer,
+            settings: MiniSettings::default(),
+            colors: None,
+            session_id: String::new(),
+            session_title: None,
+            location: opts.directory.clone(),
+            agent: Some("build".into()),
+            model: None,
+            default_model: None,
+            variant: None,
+            session_variant: None,
+            headless: true,
+            account: None,
+            providers: vec![],
+            variants: vec![],
+            shown: false,
+            history: vec![],
+            local_rows: vec![],
+            resolving: false,
+            transport: None,
+            generation: 0,
+            booting: false,
+            hydrating: false,
+            buffered: vec![],
+            connect_task: None,
+            replaying: false,
+            replay_buffer: vec![],
+            queue: VecDeque::new(),
+            active: None,
+            token: 0,
+            admission_version: 0,
+            admissions_inflight: 0,
+            settling: false,
+            initial_input: None,
+            queue_started: false,
+            resize_at: None,
+            title_set: false,
+            wrote_exit: false,
+            done: false,
+            kitty: false,
+            pending_editor: None,
+            fatal: None,
+            config: crate::config::Config::load(),
+            opts,
+        };
+        rt.footer.apply_height();
+        (rt, rx)
+    }
+}
+
+#[cfg(test)]
+#[path = "runtime_order_tests.rs"]
+mod runtime_order_tests;
