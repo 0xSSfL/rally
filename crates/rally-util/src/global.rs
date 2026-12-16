@@ -62,7 +62,10 @@ impl Global {
         let config = env_nonempty("RALLY_CONFIG_DIR")
             .unwrap_or_else(|| env_nonempty("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join(APP));
         let state = env_nonempty("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local").join("state")).join(APP);
-        let tmp = std::env::temp_dir().join(APP);
+        // Scratch lives in rally's own cache dir, not the shared system temp dir: it is rally's
+        // directory, it survives a reboot mid-session, and it never collides with another app's
+        // `/tmp` files. An explicit `TMPDIR` still wins, so tests and sandboxes can redirect it.
+        let tmp = env_nonempty("TMPDIR").map(|d| d.join(APP)).unwrap_or_else(|| cache.join("tmp"));
         Global {
             home: crate::variable::env_var("TEST_HOME").map(PathBuf::from).unwrap_or(home),
             bin: cache.join("bin"),
