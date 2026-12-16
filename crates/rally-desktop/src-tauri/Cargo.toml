@@ -1,0 +1,40 @@
+[package]
+name = "rally-desktop"
+version = "0.1.0"
+description = "Rally desktop GUI (Tauri 2)"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Standalone crate: deliberately NOT a member of the root Cargo workspace.
+# Tauri needs webkit2gtk/gtk system libraries on Linux that the rest of rally
+# does not, so a workspace build must not depend on this crate.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+glib = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# `custom-protocol` makes generate_context! embed the built frontend (dist/)
+# and serve it from tauri://localhost. Without it, plain `cargo build` falls
+# back to devUrl (127.0.0.1:1420) and shows a blank/error page.
+tauri = { version = "2", features = ["custom-protocol", "unstable"] }
+
+# The embedded browser guest reads and drives the native webview on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+webkit2gtk = "2.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.fast-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

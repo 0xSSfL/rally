@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Rally">
+  <defs>
+    <linearGradient id="rally-g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5b8cff"/>
+      <stop offset="1" stop-color="#2456d8"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#0a0a0a"/>
+  <rect x="10" y="10" width="108" height="108" rx="22" fill="none" stroke="#346bf1" stroke-opacity=".35" stroke-width="2"/>
+  <!-- stylised R: stem, bowl, leg -->
+  <path d="M40 96V32h28c16 0 25 9 25 22 0 9-5 16-13 19l15 23H74L61 74h-6v22H40zm21-36h6c6 0 9-3 9-8s-3-8-9-8h-6v16z" fill="url(#rally-g)"/>
+  <path d="M40 32h28c16 0 25 9 25 22" fill="none" stroke="#fff" stroke-opacity=".12" stroke-width="2"/>
+</svg>

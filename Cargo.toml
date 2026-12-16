@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# Tauri desktop GUI is a standalone crate (own Cargo.lock / system deps): it must
+# not be pulled into the core workspace build.
+exclude = ["crates/rally-desktop"]
 
 [workspace.package]
 version = "2.3.1"

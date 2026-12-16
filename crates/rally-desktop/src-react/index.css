@@ -1,0 +1,387 @@
+@import "tailwindcss";
+
+/* --------------------------------------------------------------------------
+   Font — variable Inter, bundled locally with the desktop app.
+   -------------------------------------------------------------------------- */
+@font-face {
+  font-family: "Inter Variable";
+  src: url("../assets/fonts/inter-variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+/* OpenMono (SIL OFL 1.1, see assets/fonts/OpenMono-OFL.txt) is the code and
+   terminal face, the same split upstream uses: Inter for the interface,
+   a dedicated mono for everything that is code. */
+@font-face {
+  font-family: "OpenMono";
+  src: url("../assets/fonts/OpenMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "OpenMono";
+  src: url("../assets/fonts/OpenMono-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "OpenMono";
+  src: url("../assets/fonts/OpenMono-Italic.ttf") format("truetype");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+/* --------------------------------------------------------------------------
+   Theme tokens. Every --color-* becomes a bg-, text- or border- utility;
+   --font-*, --radius-* and --text-* map to font-, rounded- and text- utilities.
+   -------------------------------------------------------------------------- */
+@theme {
+  /* palette — dark, from RALLY_GUI_DARK_THEME_COLORS + index.css dark variant */
+  --color-canvas: #0a0a0a; /* index.css paints chrome/background true black (#000) */
+  --color-sidebar: #000000; /* palette.sidebar */
+  --color-surface: #111111; /* palette.surface */
+  --color-raised: #1e1e1e; /* palette.input / web-painted message surface */
+  --color-message: #141414; /* palette.messageSurface / accentSurface */
+  --color-foreground: #f5f5f5; /* palette.text */
+  --color-muted: #818181; /* palette.textMuted */
+  --color-border: rgb(255 255 255 / 8%); /* index.css dark --border (palette: #191919) */
+  --color-input: #1e1e1e; /* palette.input */
+  --color-accent: #346bf1; /* palette.accent / focus / messageAction */
+  --color-onaccent: #ffffff; /* palette.accentForeground */
+  --color-success: #3fba50;
+  --color-danger: #fb414a; /* palette.error */
+  --color-warning: #fe9a00; /* palette.warning */
+
+  /* Reference token names, so ported reference markup keeps its own class names.
+     Values are copied verbatim from RALLY_GUI_DARK_THEME_COLORS. */
+  --color-background: #0a0a0a; /* canvas */
+  --color-muted-foreground: #818181; /* textMuted */
+  --color-primary: #346bf1; /* focus / accent */
+  --color-sidebar-foreground: #f1f3f7; /* sidebarForeground */
+  --color-sidebar-muted-foreground: #a3a3a3; /* sidebarMutedForeground */
+  --color-sidebar-control-surface: #0a0a0a; /* sidebarControlSurface */
+  --color-sidebar-row-hover: #131313; /* sidebarRowHover */
+  --color-sidebar-row-active: #1a1b1b; /* sidebarRowActive */
+  --color-sidebar-border: #141414; /* sidebarBorder */
+  --color-message-action: #346bf1; /* messageAction */
+  --color-message-action-foreground: #ffffff; /* messageActionForeground */
+  --color-message-action-hover: #3061d9; /* messageActionHover */
+
+  /* typography — a proportional UI face leads the interface (the bundled
+     Inter, then the system's own UI fonts), while the monospace stack stays
+     for code, the terminal and ids. */
+  --font-sans:
+    "Inter Variable", Cantarell, "Noto Sans", -apple-system, BlinkMacSystemFont,
+    "Segoe UI", system-ui, sans-serif;
+  --font-mono:
+    "OpenMono", "JetBrainsMono Nerd Font", "Liberation Mono", ui-monospace,
+    "SF Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+
+  /* radii — reference --control-radius: 0.5rem (8px) */
+  --radius-lg: 0.625rem;
+  --radius-md: 0.5rem;
+  --radius-sm: 0.375rem;
+  --radius-control: 0.5rem;
+  --radius-full: 9999px;
+
+  /* Type scale. Every size is an absolute px value multiplied by
+     --app-font-scale (set by Settings → Appearance, default 1), so changing
+     the font size updates the whole UI without touching rem-based spacing.
+     Compact by design: body 13px, UI 12px, meta 11px, tiny meta 10px, chrome
+     headings 15-17px. Dense metadata (3xs/2xs) stays proportionally smaller
+     than body text, with line-heights sized to match their font. */
+  --text-3xs: calc(10px * var(--app-font-scale, 1));
+  --text-3xs--line-height: 1.4;
+  --text-2xs: calc(11px * var(--app-font-scale, 1));
+  --text-2xs--line-height: 1.36;
+  --text-10: calc(10px * var(--app-font-scale, 1));
+  --text-10--line-height: 1.4;
+  --text-11: calc(11px * var(--app-font-scale, 1));
+  --text-11--line-height: 1.36;
+  --text-12: calc(12px * var(--app-font-scale, 1));
+  --text-13: calc(13px * var(--app-font-scale, 1));
+  --text-14: calc(14px * var(--app-font-scale, 1));
+  --text-16: calc(16px * var(--app-font-scale, 1));
+  --text-20: calc(20px * var(--app-font-scale, 1));
+
+  /* Tailwind's default text utilities follow the same compact scale:
+     12/13/14/15/17/20/24px. */
+  --text-xs: calc(12px * var(--app-font-scale, 1));
+  --text-sm: calc(13px * var(--app-font-scale, 1));
+  --text-base: calc(14px * var(--app-font-scale, 1));
+  --text-lg: calc(15px * var(--app-font-scale, 1));
+  --text-xl: calc(17px * var(--app-font-scale, 1));
+  --text-2xl: calc(20px * var(--app-font-scale, 1));
+  --text-3xl: calc(24px * var(--app-font-scale, 1));
+
+  /* spacing */
+  --spacing: 0.25rem;
+  --spacing-0-5: 0.125rem;
+  --spacing-1-5: 0.375rem;
+}
+
+/* Light palette from RALLY_GUI_LIGHT_THEME_COLORS. Utilities reference the same
+   vars, so they flip with the data attribute without light-specific classes. */
+html[data-theme="light"] {
+  color-scheme: light;
+  --color-canvas: #fcfcfc;
+  --color-sidebar: #fafafa;
+  --color-surface: #ffffff;
+  --color-raised: #fcfcfc;
+  --color-message: #f4f4f5;
+  --color-foreground: #27272a;
+  --color-muted: #71717b;
+  --color-border: #e4e4e7;
+  --color-input: #d4d4d8;
+  --color-accent: #1b4ed8;
+  --color-onaccent: #ffffff;
+  --color-success: #3fba50;
+  --color-danger: #fb2c36;
+  --color-warning: #fe9a00;
+  /* reference aliases, light palette (RALLY_GUI_LIGHT_THEME_COLORS) */
+  --color-background: #fcfcfc;
+  --color-muted-foreground: #71717b;
+  --color-primary: #1b4ed8;
+  --color-sidebar-foreground: #27272a;
+  --color-sidebar-muted-foreground: #71717b;
+  --color-sidebar-control-surface: #f4f4f5;
+  --color-sidebar-row-hover: #fcfcfc;
+  --color-sidebar-row-active: #ffffff;
+  --color-sidebar-border: #e4e4e7;
+  --color-message-action: #1b4ed8;
+  --color-message-action-foreground: #ffffff;
+  --color-message-action-hover: #3160db;
+  --app-scrollbar-thumb: rgb(217 217 217);
+  --app-scrollbar-thumb-hover: rgb(191 191 191);
+}
+
+/* --------------------------------------------------------------------------
+   Base layer
+   -------------------------------------------------------------------------- */
+@layer base {
+  :root {
+    color-scheme: dark;
+    /* reference layout / scrollbar constants */
+    --workspace-topbar-height: 52px;
+    --chat-content-max-width: 46rem;
+    --thread-details-panel-width: 17.5rem;
+    --control-radius: 0.5rem;
+    --sidebar-content-inset: 0.5rem;
+    --sidebar-row-content-inset: 0.625rem;
+    --app-scrollbar-width: 6px;
+    --app-scrollbar-thumb: rgb(255 255 255 / 36%);
+    --app-scrollbar-thumb-hover: rgb(255 255 255 / 45%);
+  }
+
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html {
+    height: 100%;
+    background: var(--color-canvas);
+    color: var(--color-foreground);
+    /* Fixed rem baseline keeps spacing/layout identical; type is sized by the
+       --text-* tokens above, which respond to --app-font-scale. */
+    font-size: 13px;
+  }
+
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background: var(--color-canvas);
+    color: var(--color-foreground);
+    font-family: var(--font-sans);
+    font-size: var(--text-13);
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  button {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--color-accent) 35%, transparent);
+    color: var(--color-foreground);
+  }
+
+  [hidden] {
+    display: none !important;
+  }
+
+  /* scrollbars — reference: 6px, 36% white thumb in dark, rgb(217 217 217) in light */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--app-scrollbar-thumb) transparent;
+  }
+
+  ::-webkit-scrollbar {
+    width: var(--app-scrollbar-width);
+    height: var(--app-scrollbar-width);
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    border-radius: 3px;
+    background: var(--app-scrollbar-thumb);
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--app-scrollbar-thumb-hover);
+  }
+
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+}
+
+/* Keep Tailwind's text-xs/sm/base utilities mapped to the readable scale
+   even if utility generation order changes. Values come from @theme above. */
+@layer utilities {
+  .text-xs {
+    font-size: var(--text-xs);
+  }
+
+  .text-sm {
+    font-size: var(--text-sm);
+  }
+
+  .text-base {
+    font-size: var(--text-base);
+  }
+}
+
+/* Grain: the reference 256px fractalNoise tile, 0.035 alpha baked into the
+   SVG rect — matching the reference look without a second opacity layer. */
+:root {
+  --surface-grain: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.035'/%3E%3C/svg%3E");
+  --surface-grain-size: 256px 256px;
+}
+
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  pointer-events: none;
+  background-image: var(--surface-grain);
+  background-repeat: repeat;
+  background-size: var(--surface-grain-size);
+}
+
+/* --------------------------------------------------------------------------
+   Convenience components — prefer the theme utilities directly when possible.
+   -------------------------------------------------------------------------- */
+@layer components {
+  .card {
+    @apply rounded-lg border border-border bg-surface p-4;
+  }
+
+  .row {
+    @apply flex items-center justify-between gap-4 border-b border-border py-2 last:border-0;
+  }
+
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-md px-3 py-1.5 text-13 font-medium transition-colors;
+  }
+
+  .btn:hover {
+    @apply bg-raised;
+  }
+
+  .btn:disabled {
+    @apply pointer-events-none opacity-50;
+  }
+
+  .btn-primary {
+    @apply bg-accent text-onaccent;
+  }
+
+  .btn-primary:hover {
+    filter: brightness(1.1);
+  }
+
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-sm border border-border bg-raised px-2 py-0.5 text-11;
+  }
+
+  .dot {
+    @apply inline-block size-1.5 shrink-0 rounded-full bg-accent;
+  }
+
+  .muted {
+    @apply text-muted;
+  }
+
+  .empty {
+    @apply flex flex-col items-center justify-center gap-2 p-8 text-center text-12 text-muted;
+  }
+}
+
+/* Right panel in / out: a short slide from the window edge. The out
+ * animation keeps its end state while the panel waits to unmount. */
+@keyframes rally-panel-in {
+  from {
+    opacity: 0;
+    translate: 8px 0;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+@keyframes rally-panel-out {
+  from {
+    opacity: 1;
+    translate: 0 0;
+  }
+  to {
+    opacity: 0;
+    translate: 8px 0;
+  }
+}
+
+.rally-panel-in {
+  animation: rally-panel-in 150ms ease-out;
+}
+
+.rally-panel-out {
+  animation: rally-panel-out 140ms ease-in forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rally-panel-in,
+  .rally-panel-out {
+    animation: none;
+  }
+}
