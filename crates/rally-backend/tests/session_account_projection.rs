@@ -79,8 +79,10 @@ async fn the_session_reports_the_account_its_binding_names() {
     let data = h.get(&format!("/api/session/{session}")).await.json()["data"].clone();
     assert_eq!(data["account"]["integration"], json!("openai"));
     assert_eq!(data["account"]["label"], json!("OpenAI KH"));
-    // The credential is not stored here, so the binding is stale: the stored label stays and no id is invented.
+    // The credential is not stored here, so the binding is stale: the stored label stays, no id is invented,
+    // and the account is reported as missing rather than connected.
     assert_eq!(data["account"]["credentialID"], serde_json::Value::Null);
+    assert_eq!(data["account"]["missing"], json!(true));
 
     // The list carries the same projection.
     let list = h.get("/api/session").await.json()["data"].clone();

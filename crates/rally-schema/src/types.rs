@@ -289,7 +289,7 @@ pub struct SessionTime {
 
 /// The account (credential) a session is bound to, projected from its credential binding at read
 /// time. The label is the live credential's label when the binding still resolves; a stale binding
-/// keeps the stored label and reports no `credential_id`.
+/// keeps the stored label, reports no `credential_id`, and sets `missing`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionAccount {
     /// Integration the credential belongs to (`openai`, `anthropic`, ...).
@@ -299,6 +299,9 @@ pub struct SessionAccount {
     /// Stable credential id (`cred_...`) — the identity that must never change.
     #[serde(rename = "credentialID", skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
+    /// The binding names no live credential (it was removed): the label is stale.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 
 /// `Session.Info` (`schema/src/session.ts:31-59`).

@@ -106,7 +106,7 @@ fn account_is_dimmed(f: &mut Footer, account: &str) -> (String, Color, Color) {
 #[test]
 fn a_bound_session_renders_its_account_between_the_provider_and_the_variant() {
     let mut f = footer("GPT-5 · OpenAI · OpenAI KH · high");
-    f.event(FooterEvent::Account(Some("OpenAI KH".into())));
+    f.event(FooterEvent::Account(AccountLabel::new("OpenAI KH", false)));
     let text = statusline_text(&mut f);
     let at = text.find("OpenAI KH").unwrap_or_else(|| panic!("the account is rendered: {text:?}"));
     let provider = text.find("OpenAI").expect("the provider segment");
@@ -115,6 +115,38 @@ fn a_bound_session_renders_its_account_between_the_provider_and_the_variant() {
     let (_, account_fg, muted_fg) = account_is_dimmed(&mut f, "OpenAI KH");
     assert_eq!(account_fg, muted_fg, "the account is dimmed like the provider");
     assert_ne!(account_fg, f.theme.footer.text, "and not the plain text color");
+}
+
+/// The foreground color of the statusline run that starts `needle`.
+fn statusline_color(f: &mut Footer, needle: &str) -> Color {
+    let (buf, _) = f.render(Instant::now());
+    let y = (0..buf.height)
+        .rev()
+        .find(|y| (0..buf.width).any(|x| !matches!(buf.get(x, *y).glyph, Glyph::Empty)))
+        .expect("a rendered row");
+    let mut text = String::new();
+    let mut runs: Vec<(usize, Color)> = Vec::new();
+    for x in 0..buf.width {
+        let c = buf.get(x, y);
+        if let Glyph::Text(t) = &c.glyph {
+            runs.push((text.len(), c.fg));
+            text.push_str(t);
+        }
+    }
+    let at = text.find(needle).unwrap_or_else(|| panic!("{needle:?} is rendered: {text:?}"));
+    runs.iter().rev().find(|(offset, _)| *offset <= at).map(|(_, fg)| *fg).expect("the run at the needle")
+}
+
+#[test]
+fn a_binding_whose_credential_is_gone_is_marked_missing_in_the_warning_tone() {
+    let mut f = footer("GPT-5 · OpenAI · high");
+    f.event(FooterEvent::Account(AccountLabel::new("OpenAI KH", true)));
+    let text = statusline_text(&mut f);
+    assert!(text.contains("OpenAI KH (missing)"), "a stale binding is marked, not shown as live: {text:?}");
+    // Not dimmed like a live account: the footer's warning color.
+    let fg = statusline_color(&mut f, "OpenAI KH (missing)");
+    assert_eq!(fg, f.theme.footer.warning);
+    assert_ne!(fg, f.theme.footer.muted);
 }
 
 #[test]
@@ -132,7 +164,7 @@ fn an_unbound_session_renders_without_the_account() {
 #[test]
 fn a_clear_patch_account_removes_the_label_without_touching_the_model() {
     let mut f = footer("GPT-5 · OpenAI · high");
-    f.event(FooterEvent::Account(Some("OpenAI KH".into())));
+    f.event(FooterEvent::Account(AccountLabel::new("OpenAI KH", false)));
     assert_eq!(f.state.model, "GPT-5 · OpenAI · OpenAI KH · high");
     // `Some(None)` clears it: the label is rebuilt from the catalog, account-less, variant kept.
     f.patch(FooterPatch { account: Some(None), ..Default::default() });

@@ -204,14 +204,17 @@ impl CredentialStore for DbCredentials {
         let rows = self.rows()?;
         let Some(row) = rows.iter().find(|r| r.id == id) else { return Ok(()) };
         let integration = row.integration_id.clone();
+        let label = row.label.clone();
         let was_selected = integration.as_ref().is_some_and(|i| {
             selected(rows.iter().filter(|r| r.integration_id.as_ref() == Some(i))).is_some_and(|r| r.id == id)
         });
         self.before_change().await;
-        // One transaction: the replacement is active before anything observes `credential.updated`.
+        // One transaction: the replacement is active before anything observes `credential.updated`,
+        // and the session bindings that named the removed credential are gone with it.
         let removed_from = integration.clone();
         let switched = self.db.transaction(|c| {
             c.execute("DELETE FROM credential WHERE id = ?", [id])?;
+            remove_account_bindings(c, id, integration.as_deref(), &label)?;
             let (true, Some(integration)) = (was_selected, integration) else { return Ok(None) };
             let remaining: Vec<Row> = rows.into_iter().filter(|r| r.id != id && r.integration_id.as_deref() == Some(&integration)).collect();
             let next = replacement(remaining.iter()).map(|r| r.id.clone());
@@ -1150,6 +1153,9 @@ impl Models {
             integration: integration.to_string(),
             label: live.map(|row| row.label.clone()).or(stored.label).unwrap_or_default(),
             credential_id: live.map(|row| row.id.clone()),
+            // A binding that resolves to no live credential is reported, not hidden, and never
+            // rendered as a connected account.
+            missing: live.is_none(),
         })
     }
 
@@ -1299,6 +1305,39 @@ fn account_binding_parse(value: &Value) -> Option<AccountBinding> {
         }
         _ => None,
     }
+}
+
+/// Deletes the `credential-binding` rows that reference a removed credential, in the same
+/// transaction as the credential row: the stored id is the identity (whatever integration key it
+/// sits under), and a legacy label-only row is removed only for the removed credential's own
+/// integration and label (a same-named account of another integration is a different account).
+fn remove_account_bindings(
+    c: &rusqlite::Connection,
+    id: &str,
+    integration: Option<&str>,
+    label: &str,
+) -> anyhow::Result<usize> {
+    const PREFIX: &str = "credential-binding:";
+    // `prefix_end(PREFIX)`: ':' is the last code point, so ';' bounds the range.
+    const END: &str = "credential-binding;";
+    let rows: Vec<(String, String)> = {
+        let mut s = c.prepare("SELECT key, value FROM kv WHERE key >= ?1 AND key < ?2")?;
+        s.query_map([PREFIX, END], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    let mut removed = 0;
+    for (key, raw) in rows {
+        let Ok(value) = serde_json::from_str::<Value>(&raw) else { continue };
+        let Some(binding) = account_binding_parse(&value) else { continue };
+        let Some((_, binding_integration)) = account_binding_key_parts(&key) else { continue };
+        let references = match &binding.id {
+            Some(bound) => bound == id,
+            None => integration == Some(binding_integration.as_str()) && binding.label.as_deref() == Some(label),
+        };
+        if references {
+            removed += c.execute("DELETE FROM kv WHERE key = ?", [&key])?;
+        }
+    }
+    Ok(removed)
 }
 
 /// What [`Models::migrate_account_bindings`] changed.

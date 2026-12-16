@@ -1,5 +1,6 @@
 //! Statusline admission policy (`src/mini/footer.width.ts`).
 
+use super::types::AccountLabel;
 use crate::util::locale::{self, width as sw};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,6 +38,7 @@ const ORDER: [GroupId; 12] = [
 pub enum Tone {
     Text,
     Muted,
+    Warning,
     Agent,
     Status,
 }
@@ -66,8 +68,9 @@ pub struct StatusInput {
     pub context: Option<(String, String)>,
     pub cost: Option<String>,
     pub provider: Option<String>,
-    /// The session's account label (`OpenAI KH`): dimmed like the provider, right after it.
-    pub account: Option<String>,
+    /// The session's account segment (`OpenAI KH`): dimmed like the provider, right after it, and
+    /// in the warning tone when the binding no longer resolves.
+    pub account: Option<AccountLabel>,
     pub menu: Option<Action>,
     pub spinner: Option<String>,
 }
@@ -157,9 +160,9 @@ pub fn footer_statusline_policy(input: &StatusInput) -> Layout {
         stages.push(group(GroupId::Provider, p, Tone::Muted));
     }
     if let Some(a) = &input.account
-        && !a.is_empty()
+        && !a.text.trim().is_empty()
     {
-        stages.push(group(GroupId::Account, a, Tone::Muted));
+        stages.push(group(GroupId::Account, &a.text, if a.missing { Tone::Warning } else { Tone::Muted }));
     }
     if let Some(m) = &input.menu {
         stages.push(action(GroupId::Menu, m, false));
@@ -205,7 +208,7 @@ mod tests {
     #[test]
     fn the_session_account_is_its_own_dimmed_segment_after_the_provider() {
         let shot = screenshot();
-        let full = StatusInput { account: Some("OpenAI KH".into()), ..shot.clone() };
+        let full = StatusInput { account: AccountLabel::new("OpenAI KH", false), ..shot.clone() };
         let wide = footer_statusline_policy(&StatusInput { width: 200, ..full.clone() });
         assert_eq!(ids(&wide)[..], [GroupId::Agent, GroupId::Model, GroupId::Context, GroupId::Provider, GroupId::Account, GroupId::Cost, GroupId::Menu]);
         assert!(wide.text.contains("OpenAI KH"), "{}", wide.text);
@@ -217,7 +220,7 @@ mod tests {
         assert!(!ids(&without).contains(&GroupId::Account));
         assert_eq!(ids(&without)[..], [GroupId::Agent, GroupId::Model, GroupId::Context, GroupId::Provider, GroupId::Cost, GroupId::Menu]);
         // An empty label is not a segment.
-        assert!(!ids(&footer_statusline_policy(&StatusInput { width: 200, account: Some(String::new()), ..shot.clone() })).contains(&GroupId::Account));
+        assert!(!ids(&footer_statusline_policy(&StatusInput { width: 200, account: AccountLabel::new("", false), ..shot.clone() })).contains(&GroupId::Account));
         // A narrow line drops the account (and then more) before it drops the model: it is optional info.
         for width in 0..=sw(&wide.text) {
             let l = footer_statusline_policy(&StatusInput { width, ..full.clone() });

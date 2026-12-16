@@ -384,6 +384,24 @@ pub struct RunAccount {
     pub active: bool,
 }
 
+/// The session's account segment in the footer: the credential label as shown, and whether it
+/// still resolves to a live credential. A stale binding is marked `(missing)` and shown in the
+/// warning tone instead of reading as a connected account.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AccountLabel {
+    /// `label`, or `label (missing)` for a stale binding.
+    pub text: String,
+    pub missing: bool,
+}
+
+impl AccountLabel {
+    /// The segment for `label`; `None` when the label is empty.
+    pub fn new(label: &str, missing: bool) -> Option<Self> {
+        let text = crate::api::types::account_status_label(label, missing);
+        (!text.is_empty()).then_some(AccountLabel { text, missing })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ModelSel {
     pub provider_id: String,
@@ -411,8 +429,9 @@ pub struct FooterState {
     pub status: String,
     pub notice: String,
     pub model: String,
-    /// The account (credential label) the session is bound to, shown with the model.
-    pub account: Option<String>,
+    /// The account (credential label) the session is bound to, shown with the model; `missing`
+    /// when the binding no longer resolves.
+    pub account: Option<AccountLabel>,
     pub usage: Option<Usage>,
     pub first: bool,
     pub interrupt: u32,
@@ -427,7 +446,7 @@ pub struct FooterPatch {
     pub notice: Option<String>,
     pub model: Option<String>,
     /// `Some(None)` clears the account (the session fell back to the integration default).
-    pub account: Option<Option<String>>,
+    pub account: Option<Option<AccountLabel>>,
     /// `Some(None)` clears the usage (`"usage" in patch`).
     pub usage: Option<Option<Usage>>,
     pub first: Option<bool>,

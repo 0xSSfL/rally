@@ -147,7 +147,8 @@ pub struct SessionInfo {
 }
 
 /// The account a session is bound to (`SessionInfo.account`): the live credential label and, when
-/// the binding still resolves, its stable id.
+/// the binding still resolves, its stable id. A binding whose credential is gone keeps its stored
+/// label and reports `missing`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionAccount {
     #[serde(default)]
@@ -156,6 +157,26 @@ pub struct SessionAccount {
     pub label: String,
     #[serde(rename = "credentialID", default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
+    /// The binding names no live credential (it was removed): the label is stale.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+}
+
+impl SessionAccount {
+    /// The statusline text: the label, marked when it no longer resolves to a live account
+    /// (`OpenAI KH (missing)`) so a dead binding never reads as connected.
+    pub fn status_label(&self) -> String {
+        account_status_label(&self.label, self.missing)
+    }
+}
+
+/// [`SessionAccount::status_label`] for a bare label and stale flag; empty for an empty label.
+pub fn account_status_label(label: &str, missing: bool) -> String {
+    let label = label.trim();
+    if label.is_empty() {
+        return String::new();
+    }
+    if missing { format!("{label} (missing)") } else { label.to_string() }
 }
 
 impl SessionInfo {

@@ -499,7 +499,14 @@ fn meta_row(lines: &[String]) -> String {
 /// Bind the fixture session to a credential, as `session.get` projects it.
 fn bind_account(a: &mut App, credential_id: &str, label: &str) {
     let mut info = a.store.session("ses_test").cloned().expect("the fixture session");
-    info.account = Some(SessionAccount { integration: "anthropic".into(), label: label.into(), credential_id: Some(credential_id.into()) });
+    info.account = Some(SessionAccount { integration: "anthropic".into(), label: label.into(), credential_id: Some(credential_id.into()), missing: false });
+    a.store.remember(info);
+}
+
+/// Bind the fixture session to a credential that no longer exists, as the projection reports it.
+fn bind_missing_account(a: &mut App, label: &str) {
+    let mut info = a.store.session("ses_test").cloned().expect("the fixture session");
+    info.account = Some(SessionAccount { integration: "anthropic".into(), label: label.into(), credential_id: None, missing: true });
     a.store.remember(info);
 }
 
@@ -520,6 +527,17 @@ fn status_line_shows_the_session_account_between_provider_and_variant() {
     bind_account(&mut a, "cred_kh", "Anthropic KH");
     let lines = render(&mut a, 100, 40);
     assert_eq!(meta_row(&lines), "┃  Build · Claude Sonnet 4.5 Anthropic Anthropic KH · high", "{}", lines.join("\n"));
+}
+
+#[test]
+fn status_line_marks_an_account_whose_credential_is_gone() {
+    let mut a = app();
+    session(&mut a);
+    a.models.set_variant("anthropic/claude-sonnet", Some("high"));
+    bind_missing_account(&mut a, "Anthropic Gone");
+    // The dead binding is reported, never rendered as a connected account.
+    let lines = render(&mut a, 100, 40);
+    assert_eq!(meta_row(&lines), "┃  Build · Claude Sonnet 4.5 Anthropic Anthropic Gone (missing) · high", "{}", lines.join("\n"));
 }
 
 #[test]

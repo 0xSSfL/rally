@@ -6643,6 +6643,9 @@ pub struct SessionAccountInfo {
     pub label: String,
     #[serde(rename = "credentialID", default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
+    /// The binding names no live credential (it was removed): the label is stale.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

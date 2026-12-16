@@ -44,8 +44,8 @@ pub enum FooterEvent {
     Agent(Option<String>),
     Catalog { agents: Vec<RunAgent>, references: Vec<RunReference>, commands: Option<Vec<RunCommand>> },
     Models(Vec<RunProvider>),
-    /// The session's account label (`None`: unbound), shown with the model in the statusline.
-    Account(Option<String>),
+    /// The session's account segment (`None`: unbound), shown with the model in the statusline.
+    Account(Option<AccountLabel>),
     Variants { variants: Vec<String>, current: Option<String> },
     QueuedPrompts(Vec<QueuedPrompt>),
 }
@@ -308,14 +308,14 @@ impl Footer {
                 self.patch(FooterPatch { model: Some(label), ..Default::default() });
             }
             FooterEvent::Account(account) => {
-                let account = account.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+                let account = account.filter(|a| !a.text.trim().is_empty());
                 self.state.account = account.clone();
                 let label = relabel(
                     &self.state.model,
                     self.providers.as_deref(),
                     self.current_model.as_ref(),
                     self.current_variant.as_deref(),
-                    account.as_deref(),
+                    account.as_ref().map(|a| a.text.as_str()),
                 );
                 self.patch(FooterPatch { model: Some(label), ..Default::default() });
             }
@@ -1035,11 +1035,11 @@ impl Footer {
         let model = self.current_model.as_ref().map(|m| model_info(self.providers.as_deref(), m));
         // Without a catalog the model is the label as rendered, account segment included; the
         // statusline shows the account as its own dimmed segment after the provider.
-        let account = self.state.account.clone().filter(|a| !a.trim().is_empty());
+        let account = self.state.account.clone().filter(|a| !a.text.trim().is_empty());
         let current = model
             .as_ref()
             .map(|m| m.1.clone())
-            .or_else(|| account.as_deref().map(|a| strip_account(self.state.model.trim(), a)))
+            .or_else(|| account.as_ref().map(|a| strip_account(self.state.model.trim(), &a.text)))
             .unwrap_or_else(|| self.state.model.trim().to_string());
         let model_status = if !details || !prompt || shell || current.is_empty() { None } else { Some((current.clone(), self.current_variant.clone())) };
         let mut work = Vec::new();
@@ -1088,7 +1088,7 @@ impl Footer {
             .current_model
             .as_ref()
             .map(|m| model_info(self.providers.as_deref(), m).1)
-            .unwrap_or_else(|| relabel(self.state.model.trim(), None, None, None, self.state.account.as_deref()));
+            .unwrap_or_else(|| relabel(self.state.model.trim(), None, None, None, self.state.account.as_ref().map(|a| a.text.as_str())));
         let mut details = vec![if self.busy() { "running".to_string() } else { "idle".into() }, format!("agent {}", self.current_agent())];
         if !current.is_empty() {
             details.push(match &self.current_variant {
@@ -1130,7 +1130,7 @@ impl Footer {
             providers: self.providers.clone(),
             current_model: self.current_model.clone(),
             current_variant: self.current_variant.clone(),
-            current_account: self.state.account.clone(),
+            current_account: self.state.account.as_ref().map(|a| a.text.clone()),
             settings: self.settings.clone(),
             current_subagent: match &self.route {
                 PromptRoute::Subagent(id) => Some(id.clone()),
@@ -1760,6 +1760,7 @@ impl Footer {
                 let fg = match tone {
                     Tone::Text => t.text,
                     Tone::Muted => t.muted,
+                    Tone::Warning => t.warning,
                     Tone::Agent => agent,
                     Tone::Status => status_color,
                 };

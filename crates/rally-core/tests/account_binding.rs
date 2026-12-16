@@ -201,6 +201,7 @@ async fn a_bound_account_survives_its_rename_legacy_labels_resolve_and_the_migra
     assert_eq!(account.integration, "hms");
     assert_eq!(account.label, "OpenAI KH");
     assert_eq!(account.credential_id.as_deref(), Some(kh.id.as_str()));
+    assert!(!account.missing, "a live binding is not missing");
     // An unbound session reports none.
     let fresh = app.sessions.create(CreateInput { location: Some(location.clone()), title: Some("fresh".into()), ..Default::default() }).await.unwrap();
     assert!(engine.session_info(&fresh.id).await.unwrap().unwrap().account.is_none());
@@ -234,10 +235,13 @@ async fn a_bound_account_survives_its_rename_legacy_labels_resolve_and_the_migra
     // One-shot: a second run finds the marker and does nothing.
     assert_eq!(engine.models.migrate_account_bindings().await.unwrap(), MigrationReport::default());
 
-    // A stale binding leaves the stored label and no id rather than vanishing.
+    // A stale binding leaves the stored label and no id rather than vanishing, and is marked missing.
     engine.models.bind_account_id("ses_stale", "hms", "cred_gone", "OpenAI Gone").unwrap();
-    let stale = engine.models.account_projection("ses_stale", "hms").await;
-    assert_eq!(stale, Some(rally_schema::types::SessionAccount { integration: "hms".into(), label: "OpenAI Gone".into(), credential_id: None }));
+    let stale = engine.models.account_projection("ses_stale", "hms").await.expect("a stale binding is reported");
+    assert_eq!(stale.integration, "hms");
+    assert_eq!(stale.label, "OpenAI Gone", "the stored label is kept");
+    assert!(stale.missing, "the binding resolves to no live credential");
+    assert_eq!(stale.credential_id, None);
 
 }
 

@@ -30,6 +30,7 @@ fn resolved(account: Option<&str>, model: bool) -> Resolved {
                 integration: "openai".into(),
                 label: label.into(),
                 credential_id: Some("cred_kh".into()),
+                missing: false,
             }),
             ..Default::default()
         },

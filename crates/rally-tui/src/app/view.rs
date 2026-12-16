@@ -322,7 +322,10 @@ impl App {
         let provider = if term_w < 44 { String::new() } else { provider };
         // The session's account (the credential label it spends), shown after the provider and
         // before the variant. Optional: the width fallbacks below drop it before the model name.
-        let account = self.session().and_then(|s| s.account.as_ref()).map(|a| a.label.clone()).filter(|a| !a.trim().is_empty());
+        // A binding whose credential is gone is marked, never shown as a live account.
+        let binding = self.session().and_then(|s| s.account.as_ref());
+        let account_missing = binding.is_some_and(|a| a.missing);
+        let account = binding.map(|a| a.status_label()).filter(|a| !a.trim().is_empty());
         let variant = self.current_variant();
         // What the workspace's limits leave for the model, once it is running low.
         let limit = self.prompt_limit();
@@ -393,7 +396,7 @@ impl App {
         }
         if let Some(acct) = acct {
             segs.push(pad(1));
-            segs.push(s(acct, t.text.muted));
+            segs.push(s(acct, if account_missing { t.text.feedback.warning.base } else { t.text.muted }));
         }
         if let Some(v) = variant {
             segs.push(pad(1));

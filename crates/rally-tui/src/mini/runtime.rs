@@ -15,7 +15,7 @@ use super::transport::{Out, Transport, Wait, ShellWait, blocker_status, event_id
 use super::types::*;
 use super::variant::{cycle_variant, format_model_label, format_model_label_for, pick_variant, resolve_variant};
 use super::verbosity::{change_writes, resolve_mini_settings};
-use crate::api::types::{Event, FormInfo, PermissionRequest, SessionInfo};
+use crate::api::types::{Event, FormInfo, PermissionRequest, SessionAccount, SessionInfo};
 use crate::api::{Client, sse::SseParser};
 use crate::app::TuiOptions;
 use crate::keymap::{self, Keybinds};
@@ -92,8 +92,8 @@ enum Msg {
     Session(Result<Resolved, String>),
     SessionInfo { first: bool, history: Vec<RunPrompt>, model: Option<ModelSel>, variant: Option<String> },
     NewSession(Result<Resolved, String>),
-    /// The session's account label (`None`: unbound), from `session.account` or after a switch.
-    Account(Option<String>),
+    /// The session's account segment (`None`: unbound), from `session.account` or after a switch.
+    Account(Option<SessionAccount>),
     AccountSwitchFailed(String),
     /// Connects the saved accounts to the providers, so the model and account pickers can show them.
     Accounts(Vec<Value>),
@@ -200,8 +200,9 @@ pub struct Runtime {
     session_variant: Option<String>,
     /// Test only: the message handlers must not spawn background work (no runtime behind them).
     headless: bool,
-    /// The account (credential label) the session runs on, from `SessionInfo.account`.
-    account: Option<String>,
+    /// The account (credential label) the session runs on, from `SessionInfo.account`; a binding
+    /// whose credential is gone keeps its label with `missing`.
+    account: Option<AccountLabel>,
     providers: Vec<RunProvider>,
     variants: Vec<String>,
     shown: bool,
@@ -794,7 +795,7 @@ impl Runtime {
 
     fn on_session(&mut self, r: Resolved) {
         self.session_id = r.session.id.clone();
-        self.account = r.session.account.as_ref().map(|a| a.label.clone());
+        self.account = r.session.account.as_ref().and_then(|a| AccountLabel::new(&a.label, a.missing));
         self.session_title = r.session.title.clone();
         let t = self.session_title.clone();
         self.set_title(t.as_deref());
@@ -922,7 +923,7 @@ impl Runtime {
 
     /// `Model · Provider · Account[ · variant]` with this session's account.
     fn model_label(&self, m: &ModelSel) -> String {
-        format_model_label_for(m, self.variant.as_deref(), Some(&self.providers), self.account.as_deref())
+        format_model_label_for(m, self.variant.as_deref(), Some(&self.providers), self.account.as_ref().map(|a| a.text.as_str()))
     }
 
     /// Pushes the session's account into the footer and rebuilds the model label with it. Session
@@ -945,7 +946,7 @@ impl Runtime {
         let (client, sid, tx) = (self.client.clone(), self.session_id.clone(), self.tx.clone());
         tokio::spawn(async move {
             if let Ok(s) = client.session_get(&sid).await {
-                let _ = tx.send(Msg::Account(s.account.map(|a| a.label)));
+                let _ = tx.send(Msg::Account(s.account));
             }
         });
     }
@@ -1070,7 +1071,7 @@ impl Runtime {
                     match client.session_account(&sid, &id).await {
                         Ok(()) => {
                             if let Ok(s) = client.session_get(&sid).await {
-                                let _ = tx.send(Msg::Account(s.account.map(|a| a.label)));
+                                let _ = tx.send(Msg::Account(s.account));
                             }
                         }
                         Err(e) => {
@@ -1410,7 +1411,7 @@ impl Runtime {
                 self.transport = None;
                 self.shown = false;
                 self.session_id = r.session.id.clone();
-                self.account = r.session.account.as_ref().map(|a| a.label.clone());
+                self.account = r.session.account.as_ref().and_then(|a| AccountLabel::new(&a.label, a.missing));
                 self.session_title = r.session.title.clone();
                 let t = self.session_title.clone();
                 self.set_title(t.as_deref());
@@ -1497,7 +1498,7 @@ impl Runtime {
             }
             Msg::NewSession(r) => self.on_new_session(r),
             Msg::Account(account) => {
-                self.account = account;
+                self.account = account.as_ref().and_then(|a| AccountLabel::new(&a.label, a.missing));
                 self.footer.event(FooterEvent::Account(self.account.clone()));
             }
             Msg::AccountSwitchFailed(e) => self.footer.set_notice(format!("switch account failed: {e}")),
