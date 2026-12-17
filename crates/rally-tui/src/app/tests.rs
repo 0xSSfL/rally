@@ -567,10 +567,10 @@ fn model_picker_rows_carry_the_account_suffix_only_with_several_connections() {
     seed_accounts(&mut a, &[("cred_so", "Anthropic So")]);
     assert_eq!(titles(&mut a), vec!["Claude Sonnet 4.5".to_string()], "one saved connection is not a choice");
     seed_accounts(&mut a, &[("cred_so", "Anthropic So"), ("cred_kh", "Anthropic KH")]);
-    assert_eq!(titles(&mut a), vec!["Claude Sonnet 4.5 · Anthropic So".to_string()]);
+    assert_eq!(titles(&mut a), vec!["Claude Sonnet 4.5 · So".to_string()]);
     // A bound session reports its own account while the row is that session's.
     bind_account(&mut a, "cred_kh", "Anthropic KH");
-    assert_eq!(titles(&mut a), vec!["Claude Sonnet 4.5 · Anthropic KH".to_string()]);
+    assert_eq!(titles(&mut a), vec!["Claude Sonnet 4.5 · KH".to_string()]);
 }
 
 #[test]

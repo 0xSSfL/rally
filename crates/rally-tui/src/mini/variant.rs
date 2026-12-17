@@ -31,7 +31,7 @@ pub fn format_model_label_for(model: &ModelSel, variant: Option<&str>, providers
 /// The trailing account suffix of a model-picker row (`· KH`), shown only when the provider has
 /// more than one saved connection: with one account the choice is not a choice.
 pub fn account_suffix(provider: Option<&RunProvider>, account: &str) -> Option<String> {
-    let account = account.trim();
+    let account = crate::util::short_account(account, provider.map(|p| p.name.as_str()).unwrap_or_default());
     (provider.is_some_and(|p| p.accounts.len() > 1) && !account.is_empty()).then(|| format!(" · {account}"))
 }
 
@@ -135,6 +135,8 @@ mod tests {
         assert_eq!(account_suffix(Some(&p[0]), "So"), None, "one saved connection is not a choice");
         p[0].accounts.push(RunAccount { id: "cred_b".into(), label: "KH".into(), active: false });
         assert_eq!(account_suffix(Some(&p[0]), "KH").as_deref(), Some(" · KH"));
+        // The provider is already on the row: `OpenAI KH` reads `KH`.
+        assert_eq!(account_suffix(Some(&p[0]), "OpenAI KH").as_deref(), Some(" · KH"));
         assert_eq!(account_suffix(Some(&p[0]), ""), None);
         assert_eq!(account_suffix(None, "KH"), None);
     }

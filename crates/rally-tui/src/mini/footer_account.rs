@@ -229,7 +229,7 @@ fn the_model_picker_shows_the_account_only_for_a_provider_with_several_connectio
     };
     let suffix = |p: &RunProvider| crate::mini::variant::account_suffix(Some(p), "OpenAI KH");
     let multi = provider();
-    assert_eq!(suffix(&multi).as_deref(), Some(" · OpenAI KH"));
+    assert_eq!(suffix(&multi).as_deref(), Some(" · KH"), "the provider is already on the row");
     let mut single = provider();
     single.accounts.truncate(1);
     assert_eq!(suffix(&single), None, "one saved connection is not a choice");

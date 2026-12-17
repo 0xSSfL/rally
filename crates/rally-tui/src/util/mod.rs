@@ -54,3 +54,18 @@ mod tests {
         assert!(s1 > s2);
     }
 }
+
+/// Short account label for pickers: `OpenAI KH` with provider `OpenAI` reads `KH`, because the
+/// provider is already on the row. A label that is only the provider name (or has no such prefix)
+/// stays whole, so nothing ever renders empty.
+pub fn short_account(label: &str, provider_name: &str) -> String {
+    let label = label.trim();
+    let name = provider_name.trim();
+    if name.is_empty() {
+        return label.to_string();
+    }
+    match label.strip_prefix(name) {
+        Some(rest) if !rest.trim().is_empty() => rest.trim().to_string(),
+        _ => label.to_string(),
+    }
+}

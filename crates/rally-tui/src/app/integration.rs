@@ -673,7 +673,10 @@ impl App {
             .filter(|a| a.integration == id)
             .map(|a| a.label.clone())
             .or_else(|| credentials.first().map(|c| s(c, "label").to_string()))?;
-        (!label.trim().is_empty()).then(|| format!(" · {label}"))
+        // The provider is already on the row (`… OpenAI`), so the account reads `KH`, not
+        // `OpenAI KH`: `GPT-6.3-Astra · KH OpenAI`.
+        let label = crate::util::short_account(&label, &s(&integration, "name"));
+        (!label.is_empty()).then(|| format!(" · {label}"))
     }
 
     /// "Switch account for this session": the current provider integration's saved connections.
