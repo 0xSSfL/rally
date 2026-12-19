@@ -103,6 +103,38 @@ Files can travel the same way — no SSH needed:
 rally connect share scraping    # send this project to the scraping server through the relay
 ```
 
+### Voice dictation
+
+`alt+v` in the prompt records from the microphone, transcribes it locally and puts the text at the
+cursor; press it again to stop, or `esc` to cancel. The transcript is sent automatically once speech
+ends (`autoSend` defaults to `true`); set `autoSend` to `false` to only insert it (if a dialog is
+open, the text is inserted and kept instead of sent).
+
+Every key is optional, in the `voice` block of `cli.json` (`~/.config/rally/cli.json`):
+
+```json
+{
+  "voice": {
+    "python": "~/Work/voice-agent/.venv/bin/python",
+    "sourceDir": "~/Work/voice-agent/src",
+    "model": "base.en",
+    "modelDir": "~/Work/voice-agent/models/whisper",
+    "autoSend": true,
+    "thresholdDb": -40,
+    "silenceMs": 900,
+    "noSpeechMs": 6000,
+    "maxMs": 30000,
+    "device": null,
+    "keepWav": false,
+    "wavDir": null
+  }
+}
+```
+
+`RALLY_VOICE_PYTHON`, `RALLY_VOICE_SOURCE`, `RALLY_VOICE_MODEL_DIR` and `RALLY_VOICE_MODEL` override the
+interpreter, the `voice_agent` source folder, the model folder and the model name. Recording needs
+`arecord` (ALSA), with `parec` as the fallback.
+
 ### Fleets & machines
 
 rally manages one machine per session — your laptop, or any machine you connected

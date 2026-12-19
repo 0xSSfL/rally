@@ -271,12 +271,14 @@ restarts at step 1, and no PR exists until it passes.
 ## Project overview
 
 A coding agent in Rust: a CLI, a TUI, a local API/web server, and a
-self-hosted relay for reaching your other machines. A Cargo workspace of 18
+self-hosted relay for reaching your other machines. A Cargo workspace of 19
 crates:
 
 - `crates/rally` — the binary: CLI (`src/cli/`), commands
   (`src/commands/`), `run`/`serve`/TUI entry points, login picker.
 - `crates/rally-tui` — the terminal interface (sessions, editor, panels).
+- `crates/rally-voice` — voice dictation: microphone capture, energy VAD, and
+  the warm local speech-to-text worker.
 - `crates/rally-backend`, `rally-server`, `rally-schema`, `rally-storage`,
   `rally-core` — the API surface: sessions, events, jobs, the SQLite store.
 - `crates/rally-ai`, `rally-tools`, `rally-mcp`, `rally-plugin`,

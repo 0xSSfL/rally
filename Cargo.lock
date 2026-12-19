@@ -3578,6 +3578,7 @@ dependencies = [
  "rally-codemode",
  "rally-core",
  "rally-util",
+ "rally-voice",
  "rand 0.9.5",
  "ratatui",
  "regex",
@@ -3658,6 +3659,17 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "rally-voice"
+version = "2.3.1"
+dependencies = [
+ "anyhow",
+ "rally-util",
+ "serde",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]

@@ -142,6 +142,9 @@ pub(super) const INPUT: &[&str] = &[
     "input.word.backward",
     "input.delete.word.forward",
     "input.delete.word.backward",
+    // Not an `input.*` id: `dispatch` falls through to `run_command` for it. It sits here so the
+    // key is offered only while the prompt is active.
+    "voice.dictate",
 ];
 
 impl App {
@@ -187,6 +190,19 @@ impl App {
     /// Entry point for a key press.
     pub fn on_key(&mut self, s: Stroke) {
         self.dirty = true;
+        // While recording or transcribing, a plain escape stops the microphone before any other
+        // escape binding (interrupt, dialog close, autocomplete hide) can consume it: otherwise
+        // the capture would keep running with no visible way to stop it, and a transcript already
+        // being produced would be auto-sent instead of discarded.
+        if matches!(self.voice.phase, super::voice::Phase::Recording | super::voice::Phase::Transcribing)
+            && s.name == "escape"
+            && !s.ctrl
+            && !s.meta
+            && !s.super_
+        {
+            self.cancel_voice();
+            return;
+        }
         // Copy mode is modal: its keys never reach a binding or the prompt (priority above all).
         if self.copy_mode_key(&s) {
             return;

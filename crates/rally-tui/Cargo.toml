@@ -9,6 +9,8 @@ rally-util = { path = "../rally-util" }
 rally-codemode = { path = "../rally-codemode" }
 # The single provider-usage aggregation shared with `rally usage` (plain serde data + pure functions).
 rally-core = { path = "../rally-core" }
+# Voice dictation: microphone capture, VAD and the warm speech-to-text worker.
+rally-voice = { path = "../rally-voice" }
 tokio.workspace = true
 futures.workspace = true
 ratatui.workspace = true

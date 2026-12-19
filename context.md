@@ -55,6 +55,7 @@ moved aside as `rally.db.legacy-<timestamp>` — never deleted.
 
 ```
 crates/rally-tui      ratatui UI: sessions, transcripts, dialogs, the mini client
+crates/rally-voice    microphone capture, energy VAD, warm local STT worker (voice dictation)
 crates/rally          binary: CLI spec, commands, wizard
 crates/rally-server   HTTP server, SSE, session lifecycle
 crates/rally-core     sessions, messages, prompts, v1 import, claude agent bridge
@@ -64,7 +65,7 @@ crates/rally-storage  SQLite
 crates/rally-connect  relay: presence, multi-account, encrypted file sync
 ```
 
-18 crates total. `crates/rally-ai/src/catalog/` is where providers and models live;
+19 crates total. `crates/rally-ai/src/catalog/` is where providers and models live;
 `crates/rally-tools/src/tools/subagent.rs` is where one model can dispatch another.
 
 ## Providers and integrations

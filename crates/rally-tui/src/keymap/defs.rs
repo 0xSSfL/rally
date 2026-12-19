@@ -45,6 +45,7 @@ pub const DEFINITIONS: &[(&str, &str, &str)] = &[
     ("diff.mark_reviewed", "m", "Toggle selected diff file reviewed"),
     ("diff.help", "?,shift+?,shift+/", "Show more diff viewer shortcuts"),
     ("prompt.editor", "<leader>v", "Open external editor"),
+    ("voice.dictate", "alt+v", "Dictate a prompt (record, transcribe, send)"),
     ("theme.switch", "none", "List available themes"),
     ("theme.switch_mode", "none", "Switch between light and dark theme mode"),
     ("theme.mode.lock", "none", "Lock or unlock theme mode"),

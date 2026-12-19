@@ -619,9 +619,9 @@ mod tests {
         // 247 upstream definitions (including the unbound `speed.cycle` / `speed.list`) plus the five
         // the fleet rail adds (`fleet.focus`, `fleet.rail` — the rail's keyboard mode — `fleet.refresh`,
         // `fleet.next`, `fleet.previous`), `session.import` (rally's import picker), `provider.add` (a
-        // custom provider in one key) and `copy.mode` (keyboard copy mode). The nine `fleet.jump.N`
-        // (`alt+1…9`) are gone: `ctrl+tab` cycles the rail instead. Removing leader+digit sequences did
-        // not remove ids.
-        assert_eq!(defs::DEFINITIONS.len(), 255);
+        // custom provider in one key), `copy.mode` (keyboard copy mode) and `voice.dictate` (voice
+        // dictation). The nine `fleet.jump.N` (`alt+1…9`) are gone: `ctrl+tab` cycles the rail instead.
+        // Removing leader+digit sequences did not remove ids.
+        assert_eq!(defs::DEFINITIONS.len(), 256);
     }
 }

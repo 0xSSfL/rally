@@ -1,6 +1,7 @@
 //! Screen rendering: root layout, home, session view, prompt box, sidebar, tabs, toasts,
 //! permission/form prompts, autocomplete popup and overlays.
 
+use super::voice::Phase;
 use super::{App, Route};
 use crate::api::sse::ConnStatus;
 use crate::api::types::*;
@@ -271,6 +272,22 @@ impl App {
                     cursor = Some(((1 + padx + ccol.min(inner)) as u16, (1 + i - start) as u16));
                 }
             }
+        }
+        // Voice dictation: one row only while the microphone is live, so the idle prompt box
+        // (and the cursor offset computed above) stays exactly as it was.
+        match self.voice.phase {
+            Phase::Recording => {
+                let mut segs = vec![bar.clone(), pad(padx)];
+                segs.push(s("● listening ", t.text.feedback.error.base));
+                segs.push(s(self.voice.meter(), t.text.feedback.error.base));
+                segs.push(pad(1));
+                segs.push(s(format!("{} stop · esc cancel", self.keybinds.shortcut("voice.dictate")), t.text.muted));
+                out.push(SLine::new(segs).with_bg(Some(bg)));
+            }
+            Phase::Transcribing => {
+                out.push(SLine::new(vec![bar.clone(), pad(padx), s("… transcribing", t.text.muted)]).with_bg(Some(bg)));
+            }
+            Phase::Idle => {}
         }
         out.push(SLine::new(vec![bar.clone()]).with_bg(Some(bg)));
         // Metadata row.

@@ -982,6 +982,7 @@ impl App {
             }
             "prompt.queue" => self.submit("queue"),
             "prompt.paste" => self.paste_clipboard(),
+            "voice.dictate" => self.toggle_voice(),
             _ => return false,
         }
         self.dirty = true;

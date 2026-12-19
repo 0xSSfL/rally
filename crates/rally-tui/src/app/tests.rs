@@ -1472,3 +1472,102 @@ fn wheel_scroll_speed_and_acceleration() {
     }
     assert!(pos(&app) > 30, "a fast streak moved {} lines", pos(&app));
 }
+
+// ---- voice dictation ----
+
+fn voice_event(session: u64, kind: rally_voice::EventKind) -> rally_voice::Event {
+    rally_voice::Event { session, kind }
+}
+
+#[test]
+fn alt_v_resolves_to_voice_dictate() {
+    let a = app();
+    let stroke = Stroke { name: "v".into(), meta: true, ..Default::default() };
+    assert_eq!(a.keybinds.match_command("voice.dictate", std::slice::from_ref(&stroke)), crate::keymap::Match::Full);
+}
+
+#[test]
+fn transcript_inserts_at_the_cursor_with_a_separator() {
+    let mut a = app();
+    a.voice.session_id = Some(7);
+    a.voice.auto_send = false;
+    a.editor.insert("fix the parser");
+    a.on_voice_event(voice_event(7, rally_voice::EventKind::Transcript(" in parser.ts ".into())));
+    assert_eq!(a.editor.text, "fix the parser in parser.ts");
+    assert_eq!(a.editor.cursor, a.editor.text.len());
+    // The text before the cursor already ends in whitespace: no second space.
+    a.editor.insert(" ");
+    a.on_voice_event(voice_event(7, rally_voice::EventKind::Transcript("now".into())));
+    assert_eq!(a.editor.text, "fix the parser in parser.ts now");
+}
+
+#[test]
+fn empty_transcript_toasts_no_speech() {
+    let mut a = app();
+    a.voice.session_id = Some(3);
+    a.on_voice_event(voice_event(3, rally_voice::EventKind::Transcript("   ".into())));
+    let toast = a.toast.clone().unwrap();
+    assert_eq!((toast.variant.as_str(), toast.message.as_str()), ("info", "No speech detected"));
+    assert!(a.editor.is_empty());
+    // A `NoSpeech` event says the same thing.
+    a.toast = None;
+    a.on_voice_event(voice_event(3, rally_voice::EventKind::NoSpeech));
+    assert_eq!(a.toast.unwrap().message, "No speech detected");
+}
+
+#[test]
+fn stale_voice_session_events_are_ignored() {
+    let mut a = app();
+    a.voice.session_id = Some(4);
+    a.on_voice_event(voice_event(3, rally_voice::EventKind::Transcript("old".into())));
+    assert!(a.editor.is_empty());
+    assert!(a.toast.is_none());
+}
+
+#[test]
+fn transcript_while_a_dialog_is_open_is_kept_not_sent() {
+    let mut a = app();
+    a.voice.session_id = Some(9);
+    a.voice.auto_send = true;
+    a.run_command("help.show", None);
+    assert!(!a.dialogs.is_empty());
+    a.on_voice_event(voice_event(9, rally_voice::EventKind::Transcript("hello".into())));
+    assert_eq!(a.editor.text, "hello");
+    assert_eq!(a.toast.as_ref().map(|t| t.message.as_str()), Some("Transcript ready"));
+}
+
+#[test]
+fn voice_indicator_renders_only_while_capturing() {
+    let mut a = app();
+    assert!(!contains(&render(&mut a, 100, 30), "listening"));
+    a.voice.phase = super::voice::Phase::Recording;
+    a.voice.level = 1.0;
+    let joined = render(&mut a, 100, 30).join("\n");
+    assert!(joined.contains("● listening ████████ alt+v stop · esc cancel"), "{joined}");
+    a.voice.phase = super::voice::Phase::Transcribing;
+    assert!(contains(&render(&mut a, 100, 30), "… transcribing"));
+    a.voice.phase = super::voice::Phase::Idle;
+    let joined = render(&mut a, 100, 30).join("\n");
+    assert!(!joined.contains("listening") && !joined.contains("transcribing"), "{joined}");
+}
+
+#[test]
+fn escape_cancels_a_recording() {
+    let mut a = app();
+    a.voice.phase = super::voice::Phase::Recording;
+    // Only a plain escape: a modified one keeps its own meaning.
+    a.on_key(Stroke::ctrl("escape"));
+    assert_eq!(a.voice.phase, super::voice::Phase::Recording);
+    a.on_key(Stroke::key("escape"));
+    assert_eq!(a.voice.phase, super::voice::Phase::Idle);
+}
+
+#[test]
+fn escape_cancels_transcription_too() {
+    // The transcript is already being produced: cancelling must discard it rather than let
+    // auto-send submit words the user backed out of.
+    let mut a = app();
+    a.voice.phase = super::voice::Phase::Transcribing;
+    a.on_key(Stroke::key("escape"));
+    assert_eq!(a.voice.phase, super::voice::Phase::Idle);
+}

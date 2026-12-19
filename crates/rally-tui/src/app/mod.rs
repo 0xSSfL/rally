@@ -39,6 +39,7 @@ pub mod terminal;
 pub mod update;
 pub mod usage;
 pub mod view;
+pub mod voice;
 pub mod workspace;
 
 use crate::api::sse::{ConnStatus, SseMsg};
@@ -434,6 +435,8 @@ pub struct App {
     /// Transcript wheel scrolling: acceleration and the fractional remainder.
     pub wheel: input::Wheel,
     pub placeholder: usize,
+    /// Voice dictation: the recording in flight and the warm STT worker behind it.
+    pub voice: voice::Voice,
     pub permission_ui: Option<PermissionUi>,
     pub form_ui: Option<FormUi>,
     /// Open tabs, each naming the machine it lives on (`plan/control-plane/multi-env-tabs.md`, M4).
@@ -659,6 +662,7 @@ impl App {
             interrupt_at: None,
             wheel: Default::default(),
             placeholder: rand::random_range(0..3),
+            voice: Default::default(),
             permission_ui: None,
             form_ui: None,
             tabs: Vec::new(),
@@ -2249,6 +2253,7 @@ impl App {
         }
         self.turn_tick();
         self.fleet_tick();
+        self.poll_voice();
         if self.theme_needs_reload() {
             self.reload_theme();
         }
@@ -2283,6 +2288,8 @@ impl App {
     /// Whether any animation needs periodic redraws.
     pub fn animating(&self) -> bool {
         self.running() || self.toast.is_some() || self.pending_deadline.is_some() || self.connection != ConnStatus::Connected
+            // A dictation in progress redraws the level meter as events arrive.
+            || self.voice.phase != voice::Phase::Idle
             || self.migration.is_some()
             || self.store.active.values().any(|v| *v)
             || !self.busy.is_empty()
