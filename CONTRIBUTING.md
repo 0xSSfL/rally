@@ -16,7 +16,9 @@ and small focused pull requests are welcome.
 ## Development setup
 
 Rally is developed and tested on Linux x86_64. You need Rust 1.88 or newer
-(via [rustup](https://rustup.rs)) and a C compiler (`gcc` or `clang`).
+(via [rustup](https://rustup.rs)), a C compiler (`gcc` or `clang`), and
+CMake + libclang for the default build's native speech-to-text
+(`cargo build -p rally --no-default-features` skips those two).
 
 ```sh
 git clone https://github.com/0xSSfL/rally.git
@@ -39,8 +41,8 @@ The desktop GUI and web UI have extra requirements; see
 4. Run the relevant tests before pushing:
 
    ```sh
-   cargo test -p <crate-you-changed>
-   cargo test --workspace --no-fail-fast   # full suite, before a large PR
+   cargo test --locked -p <crate-you-changed>
+   cargo test --locked --workspace --no-fail-fast   # full suite, before a large PR
    ```
 
    Some tests are skipped unless optional upstream/Bun fixtures are present;
@@ -55,7 +57,8 @@ requests, not direct pushes.
 
 ## Guidelines
 
-- Match the style of the surrounding code; run `cargo fmt` on Rust changes.
+- Match the style of the surrounding code. Format only the files you
+  touched (`rustfmt <file>`); do not reformat the whole tree.
 - Working features are on by default. Do not add experimental toggles or
   "coming soon" pages for unfinished work — ship it working or leave it out.
 - Never commit secrets, credentials, personal data, private infrastructure
