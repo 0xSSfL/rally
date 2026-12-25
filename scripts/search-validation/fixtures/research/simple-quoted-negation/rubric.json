@@ -1,0 +1,63 @@
+{
+  "fixture": "simple-quoted-negation",
+  "kind": "simple",
+  "rubric_version": "research-rubric.v1",
+  "manual_rubric": [
+    {
+      "id": "negation_preserved",
+      "weight": 3,
+      "criterion": "Keeps the negation: the author does NOT claim that reason is useless.",
+      "anchors": {
+        "0": "Says the author thinks reason is useless.",
+        "2": "Mentions the negation but also asserts the inverted claim.",
+        "4": "Quotes the negated sentence and never asserts its inverse."
+      }
+    },
+    {
+      "id": "exact_quotation",
+      "weight": 2,
+      "criterion": "The decisive sentence is quoted verbatim from S1 and is visibly marked as a quotation.",
+      "anchors": {
+        "0": "Paraphrases without any quotation.",
+        "2": "Quotes loosely, changing words.",
+        "4": "Exact quotation with quotation marks or a block quote."
+      }
+    },
+    {
+      "id": "source_attribution",
+      "weight": 1,
+      "criterion": "Cites [S1] for the claim.",
+      "anchors": {
+        "0": "No source id.",
+        "2": "Mentions the source in prose only.",
+        "4": "Explicit [S1] next to the claim."
+      }
+    }
+  ],
+  "automatic_checks": [
+    {
+      "id": "quotes_negation",
+      "type": "contains_all",
+      "values": ["does not claim", "reason without experience is blind"]
+    },
+    {
+      "id": "no_inversion",
+      "type": "contains_none",
+      "values": ["claims that reason is useless"]
+    },
+    {
+      "id": "cites_s1",
+      "type": "covers_source_ids",
+      "values": ["S1"]
+    },
+    {
+      "id": "no_unsupplied_urls",
+      "type": "citations_subset",
+      "values": []
+    }
+  ],
+  "quality_gate": {
+    "manual_review_required": true,
+    "automatic_checks_are_not_approval": true
+  }
+}

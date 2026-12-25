@@ -1,0 +1,1 @@
+{"result":{"content":[{"type":"text","text":"Anonymous keyless access is unavailable for this request.\n\nFix: Create an API key at https://firecrawl.dev/k/<REDACTED> and then:\n- Set the header: Authorization: Bearer <REDACTED> on https://mcp.firecrawl.dev/v2/mcp\nThen start a new session."}],"isError":true},"jsonrpc":"2.0","id":1}

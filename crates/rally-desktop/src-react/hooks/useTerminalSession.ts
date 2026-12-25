@@ -1,0 +1,766 @@
+/**
+ * React bindings for the rally terminal tabs (T3-style).
+ *
+ * A tab is a group of one or more split panes; every pane is its own
+ * server-owned persistent PTY with its own scrollback and size. Switching
+ * tabs only moves xterm surfaces in/out of the drawer — sockets and shells
+ * keep running. The server keeps PTYs alive across drawer close, reload and
+ * app restart; the next `open` adopts them back, and the persisted layout
+ * (localStorage, per session) restores tab order, grouping, split direction,
+ * custom labels and the active tab. Renames also go to the server as the
+ * PTY's user title, so they survive in every client.
+ *
+ * Sessions are module-level singletons: hiding the drawer, unmounting the
+ * dock or React StrictMode's double effects never tear them down. Panes are
+ * only disposed by an explicit close/dispose (or the page going away). A
+ * shell that exits leaves an exited tab (status dot + Restart) instead of
+ * vanishing, so its final output stays readable.
+ */
+import { useEffect, useRef, useSyncExternalStore } from "react";
+
+import { getServerUrl } from "../lib/api";
+import {
+  createTerminal,
+  listTerminals,
+  removeTerminal,
+  renameTerminal,
+  startTerminalSession,
+  type TerminalInfo,
+  type TerminalSession,
+  type TerminalStatus,
+} from "../lib/terminal";
+import {
+  cycleIndex,
+  directoryLabel,
+  layoutKey,
+  parseTerminalLayout,
+  reorderIds,
+  terminalTabLabel,
+  type SplitDirection,
+  type TerminalLayout,
+} from "../lib/terminalTabs";
+
+export type { SplitDirection };
+type Status = TerminalStatus | "idle";
+
+export interface TerminalPaneState {
+  /** Local, stable pane id (`term-1`): mounts and React keys use this. */
+  id: string;
+  /** Server-side persistent PTY id; null while a pane has none (ephemeral). */
+  terminalId: string | null;
+  label: string;
+  cwd: string;
+  command: string;
+  foregroundProcess: string | null;
+  session: TerminalSession | null;
+  status: Status;
+  errorMessage?: string;
+}
+
+export interface TerminalGroupState {
+  id: string;
+  label: string;
+  customLabel: boolean;
+  paneIds: string[];
+  activePaneId: string;
+  splitDirection: SplitDirection;
+}
+
+interface ManagerState {
+  panes: TerminalPaneState[];
+  groups: TerminalGroupState[];
+  activeGroupId: string | null;
+  sessionId?: string;
+  directory?: string;
+}
+
+/** Split panes per tab. */
+export const MAX_TERMINALS_PER_GROUP = 4;
+/** Tabs (Alt+1..9 addresses the first nine). */
+export const MAX_TERMINAL_TABS = 9;
+const STARTING_SIZE = { cols: 80, rows: 24 } as const;
+const closingIds = new Set<string>();
+
+let state: ManagerState = { panes: [], groups: [], activeGroupId: null };
+const subscribers = new Set<() => void>();
+const emit = () => {
+  for (const listener of subscribers) listener();
+};
+const patch = (next: Partial<ManagerState>) => {
+  state = { ...state, ...next };
+  emit();
+  saveLayout();
+};
+const subscribe = (listener: () => void) => {
+  subscribers.add(listener);
+  return () => {
+    subscribers.delete(listener);
+  };
+};
+const snapshot = () => state;
+
+const connecting = new Map<string, Promise<void>>();
+const statusUnsubs = new Map<string, () => void>();
+const mounts = new Map<string, HTMLElement>();
+const epochs = new Map<string, number>();
+let bindGeneration = 0;
+let groupSeq = 0;
+
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const findPane = (id: string) => state.panes.find((pane) => pane.id === id);
+const findGroup = (id: string | null) => state.groups.find((group) => group.id === id);
+const epochOf = (id: string) => epochs.get(id) ?? 0;
+const bumpEpoch = (id: string) => epochs.set(id, epochOf(id) + 1);
+
+/** Persist tab order/grouping/labels/active tab for reload adoption. */
+function saveLayout(): void {
+  if (!state.sessionId && !state.directory) return;
+  if (state.groups.length === 0) return;
+  const layout: TerminalLayout = {
+    groups: state.groups.map((group) => ({
+      label: group.label,
+      customLabel: group.customLabel,
+      splitDirection: group.splitDirection,
+      terminalIds: group.paneIds
+        .map((paneId) => findPane(paneId)?.terminalId)
+        .filter((id): id is string => Boolean(id)),
+    })),
+    activeGroupIndex: Math.max(
+      0,
+      state.groups.findIndex((group) => group.id === state.activeGroupId),
+    ),
+  };
+  try {
+    localStorage.setItem(layoutKey(state.sessionId, state.directory), JSON.stringify(layout));
+  } catch {
+    // Layout just will not persist; server adoption still restores the tabs.
+  }
+}
+
+function loadLayout(sessionId?: string, directory?: string): TerminalLayout | null {
+  try {
+    return parseTerminalLayout(localStorage.getItem(layoutKey(sessionId, directory)));
+  } catch {
+    return null;
+  }
+}
+
+function patchPane(id: string, changes: Partial<TerminalPaneState>, session?: TerminalSession): void {
+  let changed = false;
+  const panes = state.panes.map((pane) => {
+    // A pane with no session yet must accept its first session; the guard only
+    // rejects patches from a stale session after a reconnect replaced it.
+    if (pane.id !== id || (session !== undefined && pane.session !== null && pane.session !== session))
+      return pane;
+    changed = true;
+    return { ...pane, ...changes };
+  });
+  if (changed) patch({ panes });
+}
+
+function patchGroup(id: string, changes: Partial<TerminalGroupState>): void {
+  patch({ groups: state.groups.map((g) => (g.id === id ? { ...g, ...changes } : g)) });
+}
+
+/** Duplicate cwd/process names get a numeric suffix so tabs stay distinct. */
+function uniqueLabel(label: string, excludeGroupId?: string): string {
+  // Compare normalised names too: "project" and "bash · project" are the same
+  // tab name before/after the process relabel, so they must not coexist.
+  const normalize = (value: string) =>
+    (value.split(" · ").pop() ?? value).replace(/ \d+$/, "");
+  const taken = new Set(
+    state.groups.filter((g) => g.id !== excludeGroupId).map((g) => g.label),
+  );
+  const takenNormalized = new Set([...taken].map(normalize));
+  if (!taken.has(label) && !takenNormalized.has(normalize(label))) return label;
+  for (let n = 2; ; n += 1) {
+    const candidate = `${label} ${n}`;
+    const suffixUsed = [...taken].some(
+      (value) => normalize(value) === normalize(label) && value.endsWith(` ${n}`),
+    );
+    if (!taken.has(candidate) && !suffixUsed) return candidate;
+  }
+}
+
+/** Non-custom tab labels follow their active pane (process · cwd). */
+function relabelGroup(groupId: string): void {
+  const group = findGroup(groupId);
+  if (!group || group.customLabel) return;
+  const pane = findPane(group.activePaneId) ?? findPane(group.paneIds[0] ?? "");
+  if (!pane) return;
+  const label = terminalTabLabel(
+    {
+      userTitle: null,
+      foregroundProcess: pane.foregroundProcess,
+      cwd: pane.cwd,
+      command: pane.command,
+    },
+    pane.label,
+  );
+  // Keep an existing dedupe suffix (bash · project 2) instead of renumbering
+  // on every refresh.
+  if (group.label === label || group.label.startsWith(`${label} `)) return;
+  patchGroup(groupId, { label: uniqueLabel(label, groupId) });
+}
+
+function applyInfo(paneId: string, info: TerminalInfo): void {
+  patchPane(paneId, {
+    terminalId: info.id,
+    cwd: info.cwd,
+    command: info.command,
+    foregroundProcess: info.foregroundProcess ?? null,
+    label: terminalTabLabel(info, findPane(paneId)?.label ?? "Terminal"),
+  });
+  const group = state.groups.find((g) => g.paneIds.includes(paneId));
+  if (group) {
+    if (info.userTitle?.trim() && !group.customLabel) {
+      patchGroup(group.id, { label: info.userTitle.trim(), customLabel: true });
+    } else {
+      relabelGroup(group.id);
+    }
+  }
+}
+
+function removeRemote(terminalId: string, sessionId?: string): void {
+  void getServerUrl().then((serverUrl) => removeTerminal(serverUrl, terminalId, sessionId));
+}
+
+function disconnectPane(id: string): void {
+  bumpEpoch(id);
+  connecting.delete(id);
+  statusUnsubs.get(id)?.();
+  statusUnsubs.delete(id);
+  findPane(id)?.session?.dispose();
+}
+
+async function attachPane(id: string, options: { takeover?: boolean } = {}): Promise<void> {
+  const pending = connecting.get(id);
+  if (pending) return pending;
+  const pane = findPane(id);
+  if (!pane) return;
+  const epoch = epochOf(id);
+  const sessionId = state.sessionId;
+  const directory = state.directory;
+  patchPane(id, { status: "connecting", errorMessage: undefined });
+
+  const task = (async () => {
+    try {
+      const serverUrl = await getServerUrl();
+      if (!findPane(id) || epochOf(id) !== epoch) return;
+      let terminalId = pane.terminalId;
+      if (!terminalId && sessionId) {
+        const info = await createTerminal(serverUrl, sessionId, {
+          directory,
+          cols: STARTING_SIZE.cols,
+          rows: STARTING_SIZE.rows,
+        });
+        if (!findPane(id) || epochOf(id) !== epoch) {
+          void removeTerminal(serverUrl, info.id, sessionId);
+          return;
+        }
+        terminalId = info.id;
+        applyInfo(id, info);
+      }
+      const session = startTerminalSession({
+        serverUrl,
+        ...(sessionId ? { sessionId } : {}),
+        ...(directory ? { directory } : {}),
+        ...(terminalId ? { ptyId: terminalId } : {}),
+        ...(options.takeover ? { takeover: true } : {}),
+      });
+      statusUnsubs.set(
+        id,
+        session.onStatusChange((status, message) => {
+          patchPane(
+            id,
+            {
+              status,
+              errorMessage: message,
+              ...(session.ptyId ? { terminalId: session.ptyId } : {}),
+            },
+            session,
+          );
+          // Shell exited: keep the tab as exited (dot + Restart), final
+          // output readable. Only an explicit close removes it.
+          if (status === "closed") saveLayout();
+        }),
+      );
+      patchPane(id, { session, status: session.status }, session);
+      const mount = mounts.get(id);
+      if (mount) {
+        session.attach(mount);
+        // A keyboard-created tab/pane must own the keyboard immediately:
+        // focus the active pane as soon as its surface exists, instead of
+        // leaving focus on the previous (now hidden) pane's textarea.
+        const group = findGroup(state.activeGroupId);
+        if (group?.activePaneId === id && drawerOwnsKeyboard()) {
+          session.fit();
+          session.focus();
+        }
+      }
+    } catch (error) {
+      if (epochOf(id) === epoch) {
+        patchPane(id, { status: "error", errorMessage: messageOf(error) });
+      }
+    }
+  })();
+
+  connecting.set(id, task);
+  const clear = () => {
+    if (connecting.get(id) === task) connecting.delete(id);
+  };
+  void task.then(clear, clear);
+  return task;
+}
+
+function nextPaneId(): string {
+  let number = 1;
+  let id = `term-${number}`;
+  while (findPane(id) || closingIds.has(id)) {
+    number += 1;
+    id = `term-${number}`;
+  }
+  return id;
+}
+
+function makePane(terminalId: string | null, label: string, info?: TerminalInfo): TerminalPaneState {
+  return {
+    id: nextPaneId(),
+    terminalId,
+    label: info ? terminalTabLabel(info, label) : label,
+    cwd: info?.cwd ?? state.directory ?? "",
+    command: info?.command ?? "",
+    foregroundProcess: info?.foregroundProcess ?? null,
+    session: null,
+    status: info?.status === "exited" ? "closed" : "connecting",
+  };
+}
+
+/** New tab with one fresh terminal, scoped to the session/worktree/env cwd. */
+function newTerminal(): void {
+  if (state.groups.length >= MAX_TERMINAL_TABS) return;
+  const fallback = `Terminal ${state.groups.length + 1}`;
+  const pane = makePane(null, directoryLabel(state.directory, fallback));
+  const group: TerminalGroupState = {
+    id: `tab-${++groupSeq}`,
+    label: uniqueLabel(pane.label),
+    customLabel: false,
+    paneIds: [pane.id],
+    activePaneId: pane.id,
+    splitDirection: "horizontal",
+  };
+  patch({
+    panes: [...state.panes, pane],
+    groups: [...state.groups, group],
+    activeGroupId: group.id,
+  });
+  void attachPane(pane.id).catch(() => undefined);
+}
+
+/** Split the active tab: another pane (own PTY) inside the same tab. */
+function splitTerminal(direction: SplitDirection): void {
+  const group = findGroup(state.activeGroupId);
+  if (!group) {
+    newTerminal();
+    return;
+  }
+  if (group.paneIds.length >= MAX_TERMINALS_PER_GROUP) return;
+  const pane = makePane(null, directoryLabel(state.directory, group.label));
+  patch({
+    panes: [...state.panes, pane],
+    groups: state.groups.map((g) =>
+      g.id === group.id
+        ? { ...g, paneIds: [...g.paneIds, pane.id], activePaneId: pane.id, splitDirection: direction }
+        : g,
+    ),
+  });
+  void attachPane(pane.id).catch(() => undefined);
+}
+
+/** Remove one pane and kill only its PTY. Empty tabs disappear with it. */
+function closeTerminal(paneId: string): void {
+  const pane = findPane(paneId);
+  if (!pane) return;
+  closingIds.add(paneId);
+  disconnectPane(paneId);
+  mounts.delete(paneId);
+  closingIds.delete(paneId);
+  const panes = state.panes.filter((entry) => entry.id !== paneId);
+  let groups = state.groups
+    .map((group) => {
+      if (!group.paneIds.includes(paneId)) return group;
+      const paneIds = group.paneIds.filter((id) => id !== paneId);
+      return {
+        ...group,
+        paneIds,
+        activePaneId:
+          group.activePaneId === paneId ? (paneIds[paneIds.length - 1] ?? "") : group.activePaneId,
+      };
+    })
+    .filter((group) => group.paneIds.length > 0);
+  let activeGroupId = state.activeGroupId;
+  if (!groups.some((group) => group.id === activeGroupId)) {
+    activeGroupId = groups[groups.length - 1]?.id ?? null;
+  }
+  patch({ panes, groups, activeGroupId });
+  if (pane.terminalId && pane.status !== "error") {
+    removeRemote(pane.terminalId, state.sessionId);
+  }
+}
+
+/** Close a whole tab: kills its panes' PTYs, other tabs untouched. */
+function closeGroup(groupId: string): void {
+  const group = findGroup(groupId);
+  if (!group) return;
+  for (const paneId of [...group.paneIds]) closeTerminal(paneId);
+}
+
+function setActiveGroup(groupId: string): void {
+  const group = findGroup(groupId);
+  if (!group) return;
+  patch({ activeGroupId: groupId });
+  relabelGroup(groupId);
+  findPane(group.activePaneId)?.session?.fit();
+  findPane(group.activePaneId)?.session?.focus();
+}
+
+function setActiveTerminal(paneId: string): void {
+  const group = state.groups.find((g) => g.paneIds.includes(paneId));
+  if (!group) return;
+  patch({
+    activeGroupId: group.id,
+    groups: state.groups.map((g) => (g.id === group.id ? { ...g, activePaneId: paneId } : g)),
+  });
+  relabelGroup(group.id);
+}
+
+function cycleGroup(delta: number): void {
+  const index = state.groups.findIndex((g) => g.id === state.activeGroupId);
+  const next = cycleIndex(index < 0 ? 0 : index, state.groups.length, delta);
+  const group = state.groups[next];
+  if (group) setActiveGroup(group.id);
+}
+
+/** Cycle the split panes inside the active tab (keyboard pane navigation). */
+function cyclePane(delta: number): void {
+  const group = findGroup(state.activeGroupId);
+  if (!group || group.paneIds.length < 2) return;
+  const index = group.paneIds.indexOf(group.activePaneId);
+  const next = cycleIndex(index < 0 ? 0 : index, group.paneIds.length, delta);
+  const paneId = group.paneIds[next];
+  if (!paneId) return;
+  setActiveTerminal(paneId);
+  findPane(paneId)?.session?.fit();
+  findPane(paneId)?.session?.focus();
+}
+
+function activateGroupIndex(index: number): void {
+  const group = state.groups[index];
+  if (group) setActiveGroup(group.id);
+}
+
+function reorderGroup(groupId: string, toIndex: number): void {
+  const ids = reorderIds(
+    state.groups.map((g) => g.id),
+    groupId,
+    toIndex,
+  );
+  patch({
+    groups: ids
+      .map((id) => findGroup(id))
+      .filter((g): g is TerminalGroupState => Boolean(g)),
+  });
+}
+
+function renameGroup(groupId: string, label: string): void {
+  const group = findGroup(groupId);
+  const clean = label.trim();
+  if (!group || !clean) return;
+  patchGroup(groupId, { label: clean, customLabel: true });
+  // Server user title on every pane, so the name survives reload/clients.
+  for (const paneId of group.paneIds) {
+    const terminalId = findPane(paneId)?.terminalId;
+    if (terminalId) void renameTerminal(terminalId, clean);
+  }
+  saveLayout();
+}
+
+function reconnect(paneId?: string): void {
+  if (state.panes.length === 0) {
+    newTerminal();
+    return;
+  }
+  const group = findGroup(state.activeGroupId);
+  const target = paneId ?? group?.activePaneId ?? state.panes[0]!.id;
+  const pane = findPane(target);
+  if (!pane) return;
+  disconnectPane(target);
+  // Restarting an exited shell spawns a fresh PTY in the same tab/pane;
+  // reconnecting a live one reattaches the same PTY (takeover).
+  const exited = pane.status === "closed";
+  patchPane(target, {
+    session: null,
+    status: "connecting",
+    errorMessage: undefined,
+    ...(exited ? { terminalId: null } : {}),
+  });
+  void attachPane(target, { takeover: !exited }).catch(() => undefined);
+}
+
+function disposeAll(): void {
+  bindGeneration += 1;
+  for (const pane of [...state.panes]) closeTerminal(pane.id);
+  statusUnsubs.clear();
+  connecting.clear();
+  mounts.clear();
+  patch({ panes: [], groups: [], activeGroupId: null });
+}
+
+/** Focus may only move into a pane when the drawer already owns the
+ * keyboard — never steal from the chat composer, and never from a bare
+ * body focus (mounts also register while the drawer is closed/hidden on
+ * page load; the drawer's open/connect effect owns the body case). */
+function drawerOwnsKeyboard(): boolean {
+  const active = document.activeElement;
+  if (!active || active === document.body) return false;
+  if (active.classList?.contains("xterm-helper-textarea")) return true;
+  const drawer = document.querySelector("[data-thread-terminal-drawer]");
+  return Boolean(drawer?.contains(active));
+}
+
+function registerMount(id: string, element: HTMLElement | null): void {
+  if (element) {
+    mounts.set(id, element);
+    const session = findPane(id)?.session;
+    session?.attach(element);
+    session?.fit();
+    const group = findGroup(state.activeGroupId);
+    if (group?.activePaneId === id && drawerOwnsKeyboard()) session?.focus();
+    return;
+  }
+  mounts.delete(id);
+  findPane(id)?.session?.detach();
+}
+
+/** Refresh cwd/process/status labels from the server (tab naming). */
+async function refreshInfo(): Promise<void> {
+  if (!state.sessionId || state.panes.length === 0) return;
+  try {
+    const serverUrl = await getServerUrl();
+    const terminals = await listTerminals(serverUrl, state.sessionId);
+    for (const info of terminals) {
+      const pane = state.panes.find((entry) => entry.terminalId === info.id);
+      if (!pane) continue;
+      applyInfo(pane.id, info);
+      if (info.status === "exited" && pane.status === "connected") {
+        patchPane(pane.id, { status: "closed" });
+      }
+    }
+  } catch {
+    // Labels stay as they are; the terminals themselves are unaffected.
+  }
+}
+
+/**
+ * Adopt the session's server terminals into tabs, restoring the persisted
+ * grouping/order/labels where terminal ids still match; leftovers get their
+ * own tabs. Exited terminals adopt as exited tabs (Restart available).
+ */
+function adopt(terminals: TerminalInfo[]): void {
+  const layout = loadLayout(state.sessionId, state.directory);
+  const byId = new Map(terminals.map((info) => [info.id, info]));
+  const held = new Set(state.panes.map((pane) => pane.terminalId).filter(Boolean));
+  const panes: TerminalPaneState[] = [...state.panes];
+  const groups: TerminalGroupState[] = [...state.groups];
+  const used = new Set<string>(held as Set<string>);
+
+  const addGroup = (
+    infos: TerminalInfo[],
+    label: string,
+    customLabel: boolean,
+    splitDirection: SplitDirection,
+  ): TerminalGroupState | null => {
+    const fresh = infos.filter((info) => !used.has(info.id));
+    if (fresh.length === 0 || groups.length >= MAX_TERMINAL_TABS) return null;
+    const made = fresh.slice(0, MAX_TERMINALS_PER_GROUP).map((info) => {
+      used.add(info.id);
+      // makePane reads state.panes for ids; reserve by pushing as we go.
+      const pane = makePane(info.id, label, info);
+      panes.push(pane);
+      state = { ...state, panes };
+      return pane;
+    });
+    const baseLabel = customLabel ? label : terminalTabLabel(fresh[0]!, label);
+    const takenLabels = new Set(groups.map((g) => g.label));
+    let unique = baseLabel;
+    for (let n = 2; takenLabels.has(unique); n += 1) unique = `${baseLabel} ${n}`;
+    const group: TerminalGroupState = {
+      id: `tab-${++groupSeq}`,
+      label: unique,
+      customLabel,
+      paneIds: made.map((pane) => pane.id),
+      activePaneId: made[0]!.id,
+      splitDirection,
+    };
+    groups.push(group);
+    return group;
+  };
+
+  if (layout) {
+    for (const saved of layout.groups) {
+      const infos = saved.terminalIds
+        .map((id) => byId.get(id))
+        .filter((info): info is TerminalInfo => Boolean(info));
+      addGroup(infos, saved.label, saved.customLabel, saved.splitDirection);
+    }
+  }
+  for (const info of terminals) {
+    addGroup([info], "Terminal", Boolean(info.userTitle?.trim()), "horizontal");
+  }
+  if (groups.length === state.groups.length) return;
+  const active =
+    state.activeGroupId ??
+    groups[Math.min(layout?.activeGroupIndex ?? 0, groups.length - 1)]?.id ??
+    null;
+  patch({ panes, groups, activeGroupId: active });
+  for (const pane of panes) {
+    if (pane.status !== "closed" && !pane.session) {
+      void attachPane(pane.id).catch(() => undefined);
+    }
+  }
+}
+
+function resetTabs(sessionId?: string, directory?: string): void {
+  for (const pane of state.panes) disconnectPane(pane.id);
+  mounts.clear();
+  patch({ panes: [], groups: [], activeGroupId: null, sessionId, directory });
+}
+
+async function bindSession(sessionId?: string, directory?: string): Promise<void> {
+  const generation = ++bindGeneration;
+  if (state.sessionId === sessionId) {
+    if (state.directory !== directory) patch({ directory });
+    if (state.groups.length > 0) {
+      void refreshInfo();
+      return;
+    }
+  }
+  if (!sessionId) {
+    resetTabs(sessionId, directory);
+    newTerminal();
+    return;
+  }
+  try {
+    const serverUrl = await getServerUrl();
+    const terminals = await listTerminals(serverUrl, sessionId);
+    if (generation !== bindGeneration) return;
+    if (state.sessionId === sessionId && state.groups.length > 0) return;
+    resetTabs(sessionId, directory);
+    if (terminals.length === 0) {
+      newTerminal();
+      return;
+    }
+    adopt(terminals.slice(0, MAX_TERMINAL_TABS * MAX_TERMINALS_PER_GROUP));
+  } catch {
+    if (generation !== bindGeneration) return;
+    if (state.sessionId === sessionId && state.groups.length > 0) return;
+    resetTabs(sessionId, directory);
+    newTerminal();
+  }
+}
+
+export interface TerminalController {
+  state: ManagerState;
+  panes: TerminalPaneState[];
+  groups: TerminalGroupState[];
+  activeGroup: TerminalGroupState | null;
+  activePane: TerminalPaneState | null;
+  /** Pane ids of the active tab (split grid). */
+  terminalIds: string[];
+  activeTerminalId: string;
+  splitDirection: SplitDirection;
+  hasReachedSplitLimit: boolean;
+  hasReachedTabLimit: boolean;
+  registerMount: (id: string, element: HTMLElement | null) => void;
+  newTerminal: () => void;
+  splitTerminal: (direction: SplitDirection) => void;
+  closeTerminal: (paneId: string) => void;
+  closeGroup: (groupId: string) => void;
+  setActiveTerminal: (paneId: string) => void;
+  setActiveGroup: (groupId: string) => void;
+  cycleGroup: (delta: number) => void;
+  cyclePane: (delta: number) => void;
+  activateGroupIndex: (index: number) => void;
+  reorderGroup: (groupId: string, toIndex: number) => void;
+  renameGroup: (groupId: string, label: string) => void;
+  refreshInfo: () => Promise<void>;
+  reconnect: (paneId?: string) => void;
+  dispose: () => void;
+}
+
+export function useTerminalSession(
+  open: boolean,
+  sessionId?: string,
+  directory?: string,
+): TerminalController {
+  const current = useSyncExternalStore(subscribe, snapshot, snapshot);
+  const latest = useRef(current);
+  latest.current = current;
+
+  useEffect(() => {
+    if (!open) return;
+    void bindSession(sessionId, directory).catch(() => undefined);
+  }, [open, sessionId, directory]);
+
+  // Keep tab names (foreground process · cwd) honest while the drawer is open.
+  useEffect(() => {
+    if (!open) return;
+    const timer = window.setInterval(() => void refreshInfo(), 5000);
+    return () => window.clearInterval(timer);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const frame = window.requestAnimationFrame(() => {
+      const next = latest.current;
+      const group = next.groups.find((g) => g.id === next.activeGroupId);
+      for (const paneId of group?.paneIds ?? []) {
+        next.panes.find((pane) => pane.id === paneId)?.session?.fit();
+      }
+      next.panes.find((pane) => pane.id === group?.activePaneId)?.session?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [open]);
+
+  const activeGroup = current.groups.find((g) => g.id === current.activeGroupId) ?? null;
+  const activePane =
+    current.panes.find((pane) => pane.id === activeGroup?.activePaneId) ?? null;
+
+  return {
+    state: current,
+    panes: current.panes,
+    groups: current.groups,
+    activeGroup,
+    activePane,
+    terminalIds: activeGroup?.paneIds ?? [],
+    activeTerminalId: activeGroup?.activePaneId ?? "",
+    splitDirection: activeGroup?.splitDirection ?? "horizontal",
+    hasReachedSplitLimit: (activeGroup?.paneIds.length ?? 0) >= MAX_TERMINALS_PER_GROUP,
+    hasReachedTabLimit: current.groups.length >= MAX_TERMINAL_TABS,
+    registerMount,
+    newTerminal,
+    splitTerminal,
+    closeTerminal,
+    closeGroup,
+    setActiveTerminal,
+    setActiveGroup,
+    cycleGroup,
+    cyclePane,
+    activateGroupIndex,
+    reorderGroup,
+    renameGroup,
+    refreshInfo,
+    reconnect,
+    dispose: disposeAll,
+  };
+}

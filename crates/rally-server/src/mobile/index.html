@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en" data-skin="d" data-mode="system">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#fcfcfc">
+<title>Rally</title>
+<link rel="manifest" href="/mobile/manifest.webmanifest">
+<link rel="icon" href="/mobile/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/mobile/style.css">
+</head>
+<body>
+<div id="app">
+  <header id="appbar">
+    <img class="logo" src="/mobile/icon.svg" alt="" width="30" height="30">
+    <div class="brand"><strong>Rally</strong><span id="conn"><i class="dot"></i>connecting…</span></div>
+    <button id="theme-btn" class="icon-btn" aria-label="Toggle light or dark" title="Light / dark">☾</button>
+  </header>
+
+  <main>
+    <!-- Sessions / home -->
+    <section id="view-sessions" class="view">
+      <h1 id="greeting">Hello</h1>
+      <p class="sub">Your PC sessions, in your pocket.</p>
+      <label class="search">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>
+        <input id="search" type="search" placeholder="Search sessions" autocomplete="off">
+      </label>
+      <div class="section-row needs-row" id="needs-row" hidden><h2>Needs you</h2><span class="muted" id="needs-count"></span></div><div id="approvals"></div>
+      <div class="section-row"><h2>Recents</h2><span id="session-count" class="muted"></span></div>
+      <p id="list-error" class="error" hidden></p>
+      <ul id="sessions"></ul>
+      <p class="hint">Same sessions as Rally on your PC. Pair again anytime with <code>rally pair</code>.</p>
+    </section>
+
+    <!-- Approvals -->
+    <section id="view-approvals" class="view" hidden>
+      <h1 class="page-title">Waiting on you</h1>
+      <p class="sub">Approvals from agents running on your PC.</p>
+      <div id="approvals-page"></div>
+      <div id="approvals-empty" class="empty" hidden>
+        <div class="empty-mark">✓</div>
+        <strong>Nothing waiting</strong>
+        <span>When an agent needs your OK, it shows up here.</span>
+      </div>
+    </section>
+
+    <!-- More -->
+    <section id="view-more" class="view" hidden>
+      <h1 class="page-title">More</h1>
+      <div class="group">
+        <div class="group-row"><span>Connection</span><span id="conn-more" class="muted">connecting…</span></div>
+        <button id="install" class="group-row tap" hidden><span>Install app</span><span class="chev">›</span></button>
+        <button id="notify" class="group-row tap" hidden><span>Approval notifications</span><span class="chev">›</span></button>
+      </div>
+      <h2 class="group-title">Design</h2>
+      <div class="skin-picker" role="radiogroup" aria-label="Design option">
+        <button class="skin-card" data-skin-choice="a" role="radio"><span class="swatch sw-a"></span><strong>A · Calm</strong><small>Warm, quiet, Claude-style calm</small></button>
+        <button class="skin-card" data-skin-choice="b" role="radio"><span class="swatch sw-b"></span><strong>B · Rally Dark</strong><small>Style C blue, focused dark</small></button>
+        <button class="skin-card" data-skin-choice="c" role="radio"><span class="swatch sw-c"></span><strong>C · Tonal</strong><small>Android Material expressive</small></button>
+        <button class="skin-card" data-skin-choice="d" role="radio"><span class="swatch sw-d"></span><strong>D · Dense</strong><small>Project-grouped, status-first, T3-style density</small></button>
+      </div>
+      <h2 class="group-title">Appearance</h2>
+      <div class="segmented" role="radiogroup" aria-label="Appearance">
+        <button data-mode-choice="system" role="radio">System</button>
+        <button data-mode-choice="light" role="radio">Light</button>
+        <button data-mode-choice="dark" role="radio">Dark</button>
+      </div>
+      <p class="hint">Phone is a remote for Rally on your PC — the PC must stay on. Credentials never leave the PC.</p>
+    </section>
+
+    <!-- Thread -->
+    <section id="view-thread" class="view" hidden>
+      <div id="thread-bar">
+        <button id="back" class="icon-btn" aria-label="Back to sessions">←</button>
+        <div class="thread-titles"><strong id="thread-title">Session</strong><span id="thread-status" class="muted"></span></div>
+        <button id="stop" class="stop-btn" hidden>■ Stop</button>
+      </div>
+      <div id="messages"></div>
+      <p id="thread-error" class="error" hidden></p>
+      <div id="thread-approvals"></div>
+      <form id="composer">
+        <textarea id="draft" rows="1" placeholder="Message Rally…" autocomplete="off" aria-label="Message Rally"></textarea>
+        <div class="composer-row">
+          <button type="button" id="attach" class="icon-btn small" aria-label="Attachments">+</button>
+          <span class="chip" id="chip-model">PC model</span><span class="chip" id="chip-perm">Supervised</span><span class="composer-hint">Runs on your PC</span>
+          <button id="send" class="send-btn" type="submit" aria-label="Send" disabled>↑</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <nav id="tabbar" aria-label="Main">
+    <button class="tab" data-tab="sessions"><span class="tab-icon">▤</span>Sessions</button>
+    <button class="tab" data-tab="approvals"><span class="tab-icon">✓</span>Approvals<span id="approval-badge" class="badge" hidden></span></button>
+    <button id="new" class="new-btn" aria-label="New session">+</button>
+    <button class="tab" data-tab="more"><span class="tab-icon">•••</span>More</button>
+  </nav>
+  <div id="toast" role="status" hidden></div>
+</div>
+<script src="/mobile/app.js"></script>
+</body>
+</html>

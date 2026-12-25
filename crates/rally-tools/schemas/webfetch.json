@@ -1,0 +1,121 @@
+{
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "url": {
+        "type": "string",
+        "description": "The HTTP or HTTPS URL to fetch content from. Omit when using sourceID or listSources."
+      },
+      "sourceID": {
+        "type": "string",
+        "pattern": "^src_[0-9a-fA-F]{8,64}$",
+        "description": "A source handle from an earlier webfetch in this session. Follow up with range, full, pattern, section or query instead of fetching the page again."
+      },
+      "listSources": {
+        "type": "boolean",
+        "description": "List this session's retained sources (recovery after compaction). Cannot be combined with url or sourceID."
+      },
+      "format": {
+        "type": "string",
+        "enum": ["text", "markdown", "html"],
+        "description": "The format to return the content in. Defaults to markdown. A sourceID follow-up keeps the format the source was fetched with."
+      },
+      "timeout": {
+        "type": "number",
+        "exclusiveMinimum": 0,
+        "maximum": 120,
+        "description": "Optional timeout in seconds for a URL fetch (maximum: 120)"
+      },
+      "query": {
+        "type": "string",
+        "description": "Return exact passages ranked for this query, with neighbouring qualifiers, negations and footnotes."
+      },
+      "passages": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50,
+        "description": "Maximum passages (query, default 3) or matches (pattern, default 50) returned."
+      },
+      "section": {
+        "type": "string",
+        "description": "Section locator: a heading title, or a number such as 335 or § 335."
+      },
+      "pattern": {
+        "type": "string",
+        "description": "Regular expression; each match is returned with its paragraph or sentence context."
+      },
+      "range": {
+        "type": "object",
+        "properties": {
+          "start": { "type": "integer", "minimum": 0 },
+          "end": { "type": "integer", "minimum": 0 }
+        },
+        "required": ["start", "end"],
+        "additionalProperties": false,
+        "description": "UTF-8 byte range into the stored source (end exclusive); boundaries snap to characters."
+      },
+      "full": {
+        "type": "boolean",
+        "description": "Page through the full stored source with offset/limit."
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Byte offset to start from (full-source paging)."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Maximum bytes to return (full-source paging)."
+      }
+    },
+    "anyOf": [
+      { "required": ["url"] },
+      { "required": ["sourceID"] },
+      { "required": ["listSources"] }
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "url": { "type": "string" },
+          "finalUrl": { "type": "string" },
+          "contentType": { "type": "string" },
+          "format": { "type": "string", "enum": ["text", "markdown", "html"] },
+          "sourceID": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+          "range": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "start": { "type": "integer" },
+                  "end": { "type": "integer" },
+                  "lineStart": { "type": "integer" },
+                  "lineEnd": { "type": "integer" }
+                },
+                "required": ["start", "end", "lineStart", "lineEnd"],
+                "additionalProperties": false
+              },
+              { "type": "null" }
+            ]
+          },
+          "output": { "type": "string" }
+        },
+        "required": ["url", "contentType", "output"],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {
+          "sources": { "type": "array", "items": { "type": "object" } },
+          "output": { "type": "string" }
+        },
+        "required": ["sources", "output"],
+        "additionalProperties": false
+      }
+    ]
+  }
+}

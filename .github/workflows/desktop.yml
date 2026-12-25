@@ -1,0 +1,62 @@
+name: Desktop GUI (Tauri)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/rally-desktop/**"
+      - ".github/workflows/desktop.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libgtk-3-dev \
+            libglib2.0-dev \
+            libgdk-pixbuf-2.0-dev \
+            libpango1.0-dev \
+            libcairo2-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            patchelf \
+            squashfs-tools \
+            fuse
+          sudo modprobe fuse || true
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/rally-desktop/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: crates/rally-desktop
+        run: npm install
+
+      - name: Build desktop app (AppImage)
+        working-directory: crates/rally-desktop
+        run: npm run desktop:build
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: rally-desktop-linux
+          path: crates/rally-desktop/src-tauri/target/fast-release/bundle/appimage/*.AppImage
+          if-no-files-found: error

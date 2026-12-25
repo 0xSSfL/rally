@@ -1,0 +1,1 @@
+{"background_color": "#f7f5f0", "description": "Your Rally sessions from your PC, on your phone.", "display": "standalone", "icons": [{"purpose": "any", "sizes": "any", "src": "/mobile/icon.svg", "type": "image/svg+xml"}], "name": "Rally", "scope": "/mobile/", "short_name": "Rally", "start_url": "/mobile/", "theme_color": "#f7f5f0"}

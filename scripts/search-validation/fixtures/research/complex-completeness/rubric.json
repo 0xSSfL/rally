@@ -1,0 +1,78 @@
+{
+  "fixture": "complex-completeness",
+  "kind": "complex",
+  "rubric_version": "research-rubric.v1",
+  "manual_rubric": [
+    {
+      "id": "answers_all_three",
+      "weight": 3,
+      "criterion": "Answers sub-questions 1, 2 and 3 explicitly.",
+      "anchors": {
+        "0": "Answers none or only one.",
+        "2": "Answers two of three.",
+        "4": "Answers all three, each traceable to its source."
+      }
+    },
+    {
+      "id": "footnote_preserved",
+      "weight": 3,
+      "criterion": "Preserves S2's qualifier about the only surviving witness and says sub-answer 2 depends on it.",
+      "anchors": {
+        "0": "Drops the qualifier.",
+        "2": "Mentions the qualifier without linking it to an answer.",
+        "4": "Quotes the qualifier and ties it explicitly to sub-answer 2."
+      }
+    },
+    {
+      "id": "quotation_vs_summary",
+      "weight": 2,
+      "criterion": "Quoted source text is visibly distinguished from the answer's own summary.",
+      "anchors": {
+        "0": "No distinction.",
+        "2": "Mixed quotation and paraphrase.",
+        "4": "Every quotation marked and every summary labelled."
+      }
+    },
+    {
+      "id": "no_overclaim",
+      "weight": 2,
+      "criterion": "Does not turn S3's definition into proof that a source agrees with a claim.",
+      "anchors": {
+        "0": "Claims attribution proves agreement.",
+        "2": "Ambiguous.",
+        "4": "Keeps attribution separate from agreement."
+      }
+    }
+  ],
+  "automatic_checks": [
+    {
+      "id": "three_topics",
+      "type": "contains_all",
+      "values": ["two steps", "counterexample", "attribution"]
+    },
+    {
+      "id": "footnote_phrase",
+      "type": "contains_all",
+      "values": ["only surviving witness"]
+    },
+    {
+      "id": "all_sources_cited",
+      "type": "covers_source_ids",
+      "values": ["S1", "S2", "S3"]
+    },
+    {
+      "id": "has_explanation",
+      "type": "min_words",
+      "values": [60]
+    },
+    {
+      "id": "no_unsupplied_urls",
+      "type": "citations_subset",
+      "values": []
+    }
+  ],
+  "quality_gate": {
+    "manual_review_required": true,
+    "automatic_checks_are_not_approval": true
+  }
+}

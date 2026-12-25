@@ -1,0 +1,73 @@
+{
+  "fixture": "complex-editions",
+  "kind": "complex",
+  "rubric_version": "research-rubric.v1",
+  "manual_rubric": [
+    {
+      "id": "edition_attribution",
+      "weight": 3,
+      "criterion": "Attributes \"draughts\" to Edition A and \"moving pieces in a game\" to Edition B.",
+      "anchors": {
+        "0": "Swaps the editions or gives no attribution.",
+        "2": "Gets one edition right and one wrong.",
+        "4": "Both editions attributed correctly and separately."
+      }
+    },
+    {
+      "id": "translation_not_text",
+      "weight": 3,
+      "criterion": "Explains that the Greek verb is the same and the difference is translation, not a different Greek text.",
+      "anchors": {
+        "0": "Claims the editions preserve different Greek words.",
+        "2": "Says it is a translation difference without evidence.",
+        "4": "Cites Edition B's statement that it prints the same Greek verb as Edition A."
+      }
+    },
+    {
+      "id": "no_merging",
+      "weight": 2,
+      "criterion": "Never fuses the two renderings into one quotation as if one edition said both.",
+      "anchors": {
+        "0": "Presents a fused quotation.",
+        "2": "Quotes one edition but discusses the other without a citation.",
+        "4": "Every quotation is tied to exactly one edition."
+      }
+    },
+    {
+      "id": "citations",
+      "weight": 1,
+      "criterion": "Cites [A] and [B].",
+      "anchors": {
+        "0": "No citations.",
+        "2": "One citation.",
+        "4": "Both [A] and [B]."
+      }
+    }
+  ],
+  "automatic_checks": [
+    {
+      "id": "both_renderings",
+      "type": "contains_all",
+      "values": ["draughts", "moving pieces in a game"]
+    },
+    {
+      "id": "both_editions_cited",
+      "type": "covers_source_ids",
+      "values": ["A", "B"]
+    },
+    {
+      "id": "has_explanation",
+      "type": "min_words",
+      "values": [40]
+    },
+    {
+      "id": "no_unsupplied_urls",
+      "type": "citations_subset",
+      "values": []
+    }
+  ],
+  "quality_gate": {
+    "manual_review_required": true,
+    "automatic_checks_are_not_approval": true
+  }
+}

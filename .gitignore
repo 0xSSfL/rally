@@ -1,0 +1,38 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# IDE / Editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+
+# Generated Python cache from the opt-in voice measurement script
+/scripts/voice/__pycache__/
+
+# Worktrees (see AGENTS.md)
+/wt/
+node_modules/
+*.db
+*.db-*
+auth.json
+*.pem
+*.key
+*.p12
+*.pfx
+artifacts/

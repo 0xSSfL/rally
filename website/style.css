@@ -1,0 +1,297 @@
+/* Rally — dark premium devtool. Near-black, hairlines, one accent (rally blue).
+   Product UI is the hero; depth is real layered screenshots, not decoration. */
+:root{
+  --bg:#050607; --panel:#0c0e11;
+  --line:rgba(255,255,255,.08); --line2:rgba(255,255,255,.14);
+  --text:#f4f6f8; --muted:#a7b0ba; --faint:#8f99a5;
+  --accent:#3b82f6; --accent2:#60a5fa; --accent-dim:rgba(59,130,246,.14);
+  --radius:16px; --max:1180px;
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"SF Mono","Cascadia Code",Menlo,Consolas,"Liberation Mono",monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth;scroll-padding-top:84px}
+body{background:var(--bg);color:var(--text);font-family:var(--font);
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+  line-height:1.55;overflow-x:hidden}
+img{display:block;max-width:100%}
+a{color:inherit;text-decoration:none}
+code,kbd{font-family:var(--mono)}
+kbd{font-size:.82em;background:rgba(255,255,255,.07);border:1px solid var(--line2);
+  border-bottom-width:2px;border-radius:6px;padding:.08em .42em;white-space:nowrap}
+::selection{background:rgba(59,130,246,.4)}
+:focus-visible{outline:2px solid var(--accent2);outline-offset:3px;border-radius:6px}
+.nav-panel-extra{display:none}
+
+/* nav */
+.nav{position:fixed;top:0;left:0;right:0;z-index:50;display:flex;align-items:center;gap:28px;
+  padding:12px clamp(16px,4vw,40px);
+  background:rgba(5,6,7,.9);
+  backdrop-filter:blur(14px) saturate(1.4);-webkit-backdrop-filter:blur(14px) saturate(1.4);
+  border-bottom:1px solid var(--line)}
+.brand img{height:26px;width:auto}
+.nav-links{display:flex;gap:26px;margin-left:8px}
+.nav-links a{font-size:14px;color:var(--muted);transition:color .2s}
+.nav-links a:hover{color:var(--text)}
+.nav-end{margin-left:auto;display:flex;align-items:center;gap:14px}
+.badge{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--muted);
+  border:1px solid var(--line);border-radius:999px;padding:5px 11px;white-space:nowrap}
+.badge i{width:6px;height:6px;border-radius:50%;background:var(--accent2);box-shadow:0 0 8px var(--accent)}
+.nav-toggle{display:none;background:none;border:1px solid var(--line);border-radius:9px;
+  width:38px;height:38px;cursor:pointer;flex-direction:column;align-items:center;justify-content:center;gap:6px}
+.nav-toggle span{display:block;width:16px;height:1.6px;background:var(--text);transition:.25s}
+
+/* buttons / command chip */
+.btn{display:inline-flex;align-items:center;gap:8px;font-size:14.5px;font-weight:550;
+  border:1px solid var(--line2);border-radius:11px;padding:11px 18px;
+  background:rgba(255,255,255,.04);transition:.2s;white-space:nowrap}
+.btn:hover{background:rgba(255,255,255,.09);transform:translateY(-1px)}
+.btn-primary{background:var(--text);color:#050607;border-color:var(--text)}
+.btn-primary:hover{background:#fff}
+.btn-small{padding:8px 14px;font-size:13.5px;border-radius:9px}
+.cmd{display:inline-flex;align-items:center;gap:10px;max-width:100%;
+  background:rgba(10,12,15,.85);border:1px solid var(--line2);border-radius:11px;
+  padding:7px 7px 7px 16px;box-shadow:inset 0 1px 0 rgba(255,255,255,.05)}
+/* Hero clone bar: exactly the primary button's height/radius, one clean row.
+   The private-repo note lives in the centered meta line below, not as a
+   floating label that unbalances the row. */
+.cmd-hero{height:50px;padding:6px 6px 6px 18px;border-radius:12px}
+.cmd-hero code{white-space:nowrap}
+.cmd-hero .copy{height:36px;padding:0 13px;border-radius:8px}
+.cmd code{font-size:13.5px;color:#dbe4ee;white-space:normal;overflow-wrap:anywhere;line-height:1.5}
+.cmd-prompt{color:var(--accent2);font-family:var(--mono);font-size:13.5px}
+.copy{display:inline-flex;align-items:center;gap:6px;font:500 12.5px var(--font);
+  color:var(--muted);background:rgba(255,255,255,.06);border:1px solid var(--line);
+  border-radius:8px;padding:7px 11px;cursor:pointer;transition:.2s;flex:none}
+.copy:hover{color:var(--text);background:rgba(255,255,255,.11)}
+.copy.done{color:#4ade80;border-color:rgba(74,222,128,.4);background:rgba(74,222,128,.16)}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.cmd-block{margin:22px 0}
+
+/* hero */
+.hero{max-width:var(--max);margin:0 auto;padding:126px clamp(16px,4vw,40px) 30px;text-align:center}
+.pill{display:inline-flex;align-items:center;gap:9px;font-size:13px;color:var(--muted);
+  border:1px solid var(--line);background:rgba(255,255,255,.03);border-radius:999px;padding:6px 14px}
+.pill .dot{flex:none;width:6px;height:6px;border-radius:50%;background:var(--accent2);box-shadow:0 0 10px var(--accent)}
+.hero h1{font-size:clamp(46px,6.6vw,84px);line-height:1.02;letter-spacing:-.032em;font-weight:680;margin:26px 0 22px}
+.grad{color:var(--accent2)}
+.lede{font-size:clamp(16.5px,1.9vw,19.5px);color:var(--muted);max-width:680px;margin:0 auto;line-height:1.65}
+.hero-actions{display:flex;flex-wrap:wrap;gap:12px;justify-content:center;align-items:stretch;margin-top:36px}
+.hero-actions .btn-primary{height:50px;padding:0 22px;border-radius:12px}
+.hero-meta{margin-top:18px;font-size:13px;color:var(--faint);display:flex;flex-wrap:wrap;gap:6px 10px;justify-content:center}
+.meta-sep{opacity:.55}
+
+/* hero stage — layered real product at real depths */
+.stage{position:relative;margin:60px auto 0;max-width:1060px;perspective:1600px}
+.stage-glow{position:absolute;inset:6% -2% -4%;z-index:0;border-radius:50%;
+  background:radial-gradient(50% 50% at 50% 45%,rgba(59,130,246,.13),transparent 72%);
+  filter:blur(48px);pointer-events:none}
+.scene{position:relative;z-index:1;transform-style:preserve-3d;will-change:transform}
+.layer{will-change:transform}
+.frame{background:var(--panel);border:1px solid var(--line2);border-radius:14px;overflow:hidden;
+  box-shadow:0 1px 0 rgba(255,255,255,.06) inset,0 30px 80px -20px rgba(0,0,0,.85),0 12px 32px rgba(0,0,0,.5)}
+.frame img{width:100%;height:auto;filter:brightness(1.09) contrast(1.03)}
+.frame-bar{display:flex;align-items:center;gap:12px;padding:10px 14px;
+  background:rgba(255,255,255,.03);
+  border-bottom:1px solid var(--line);font-size:12px;color:var(--faint)}
+.lights{display:inline-flex;gap:7px}
+.lights i{width:10px;height:10px;border-radius:50%;background:#2a2f36;border:1px solid rgba(255,255,255,.08)}
+.lights i:first-child{background:#3a3f47}
+.frame-title{font-family:var(--mono);font-size:11.5px}
+.frame-tag{margin-left:auto;color:var(--accent2);font-size:11.5px;white-space:nowrap}
+.frame-main{position:relative;z-index:2}
+.frame-tui{position:absolute;z-index:4;left:-56px;bottom:-40px;width:min(480px,54%)}
+.phone{background:#0a0c0e;border:1px solid var(--line2);border-radius:34px;padding:9px;
+  box-shadow:0 30px 70px -18px rgba(0,0,0,.9),0 0 0 1px rgba(0,0,0,.6)}
+.phone img{border-radius:26px;width:100%;height:auto;filter:brightness(1.03)}
+.stage .phone{position:absolute;z-index:5;right:-40px;bottom:-52px;width:186px}
+.stage-caption{margin:86px auto 0;max-width:560px;font-size:12.5px;color:var(--faint);line-height:1.6}
+
+/* stats */
+.stats{max-width:var(--max);margin:86px auto 0;padding:0;
+  display:grid;grid-template-columns:repeat(4,1fr);gap:1px;
+  background:var(--line);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;
+  width:calc(100% - clamp(32px,8vw,80px))}
+.stat{background:#090b0d;padding:28px 26px 24px}
+.stat strong{display:block;font-size:40px;font-weight:650;letter-spacing:-.03em;line-height:1}
+.stat strong small{font-size:17px;color:var(--accent2);font-weight:600;margin-left:3px}
+.stat>span{display:block;margin-top:9px;font-size:13.5px;color:var(--muted)}
+.stats-note{grid-column:1/-1;background:#090b0d;padding:14px 26px;
+  font-size:12.5px;color:var(--faint);border-top:1px solid var(--line)}
+
+/* sections */
+.section{max-width:var(--max);margin:0 auto;padding:130px clamp(16px,4vw,40px) 0}
+.section-head{max-width:700px;margin-bottom:52px}
+.eyebrow{font-size:12.5px;font-weight:650;letter-spacing:.16em;text-transform:uppercase;color:var(--accent2)}
+.section-head h2,.split-copy h2{font-size:clamp(34px,4.4vw,52px);line-height:1.08;
+  letter-spacing:-.028em;font-weight:660;margin:16px 0 18px}
+.section-head p,.split-copy>p{font-size:16.5px;color:var(--muted);line-height:1.68}
+
+/* bento */
+.bento{display:grid;grid-template-columns:repeat(12,1fr);gap:16px}
+.card{grid-column:span 12;background:#0a0c0f;display:flex;flex-direction:column;
+  border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;
+  transition:border-color .3s,transform .3s}
+.card:hover{border-color:var(--line2);transform:translateY(-2px)}
+.span-4{grid-column:span 4}.span-5{grid-column:span 5}
+.span-6{grid-column:span 6}.span-7{grid-column:span 7}
+.card-media{border-bottom:1px solid var(--line);background:#07090b;overflow:hidden}
+.card-media img{width:100%;height:auto;
+  transition:transform .6s cubic-bezier(.2,.6,.2,1)}
+.card:hover .card-media img{transform:scale(1.018)}
+.card-body{padding:26px 28px 30px;flex:1}
+.card-body-fill{height:100%;display:flex;flex-direction:column;justify-content:center}
+.card-tag{font-size:11.5px;font-weight:650;letter-spacing:.15em;text-transform:uppercase;color:var(--accent2);margin-bottom:12px}
+.card h3{font-size:21px;font-weight:630;letter-spacing:-.02em;line-height:1.25;margin-bottom:10px}
+.card p{font-size:14.5px;color:var(--muted);line-height:1.66}
+.card-fine{font-size:13.5px!important;color:var(--faint)!important;line-height:1.65}
+.chain-line{font:500 12.5px/1.7 var(--mono);color:#cfe0f5;margin:16px 0 4px;overflow-wrap:anywhere}
+.card .card-fine{margin-top:16px}
+.ticks{list-style:none;margin-top:20px;display:grid;gap:10px}
+.ticks li{font-size:14px;color:var(--muted);padding-left:24px;position:relative}
+.ticks li::before{content:"";position:absolute;left:2px;top:7px;width:7px;height:7px;
+  border-radius:2px;background:var(--accent);box-shadow:0 0 8px rgba(59,130,246,.7)}
+
+/* split */
+.split{display:grid;grid-template-columns:1fr 1.08fr;gap:clamp(36px,5vw,72px);align-items:center}
+.split.reverse{grid-template-columns:1.02fr 1fr}
+.split-shot figcaption{padding:14px 18px;font-size:13px;color:var(--faint);
+  border-top:1px solid var(--line);line-height:1.6;background:rgba(255,255,255,.015)}
+
+/* terminal */
+.term{background:#07090c;border:1px solid var(--line2);border-radius:14px;overflow:hidden;
+  box-shadow:0 24px 60px -24px rgba(0,0,0,.85),inset 0 1px 0 rgba(255,255,255,.05)}
+.split-copy .term{margin:28px 0 6px}
+.term-bar{display:flex;align-items:center;gap:12px;padding:10px 14px;
+  border-bottom:1px solid var(--line);font:11.5px var(--mono);color:var(--faint);
+  background:rgba(255,255,255,.025)}
+.copy-term{margin-left:auto}
+.term-body{padding:18px 20px;font:13px/1.85 var(--mono);color:#d7e0ea;white-space:pre-wrap;overflow-wrap:anywhere}
+.tp{color:var(--accent2)}
+.to{color:var(--faint)}
+.keys{display:grid;grid-template-columns:1fr 1fr;gap:12px 28px;margin-top:26px}
+.keys div{display:flex;align-items:center;gap:12px;font-size:13.5px;color:var(--muted)}
+.keys dt{display:flex;gap:5px;flex:none}
+
+/* phones */
+.phones{position:relative;min-height:560px}
+.phones .phone{position:absolute;width:min(258px,58%)}
+.phone-a{left:6%;top:0;z-index:2;transform:rotate(-2.5deg)}
+.phone-b{right:4%;top:64px;z-index:1;transform:rotate(2.5deg)}
+
+/* install */
+.install-grid{display:grid;grid-template-columns:1.15fr 1fr;gap:clamp(28px,4vw,56px);align-items:start}
+.caveats{list-style:none;display:grid;gap:18px}
+.caveats li{font-size:14.5px;color:var(--muted);line-height:1.68;
+  border-left:2px solid rgba(59,130,246,.45);padding-left:18px}
+.caveats strong{color:var(--text);font-weight:600}
+.caveats code{font-size:12.5px;color:#cfe0f5}
+
+/* footer */
+footer{max-width:var(--max);margin:140px auto 0;padding:52px clamp(16px,4vw,40px) 60px;
+  border-top:1px solid var(--line);display:grid;gap:18px;justify-items:start}
+footer img{height:34px;width:auto}
+footer p{font-size:13.5px;color:var(--faint);line-height:1.7;max-width:640px}
+footer nav{display:flex;gap:24px}
+footer nav a{font-size:13.5px;color:var(--muted)}
+footer nav a:hover{color:var(--text)}
+
+/* reveal */
+.js .reveal{opacity:0;transform:translateY(26px);
+  transition:opacity .8s cubic-bezier(.2,.6,.2,1),transform .8s cubic-bezier(.2,.6,.2,1)}
+.js .reveal.in{opacity:1;transform:none}
+.js .hero-copy.reveal{transform:translateY(14px)}
+.js .hero-copy.reveal.in{transform:none}
+
+@media (max-width:1080px){
+  .frame-tui{left:-10px}.stage .phone{right:-6px}
+}
+@media (max-width:860px){
+  /* Collapsed panel exists only with JS. Closed = visibility:hidden (delayed
+     until the fade-out ends) so links leave the tab order and a11y tree —
+     opacity alone left invisible links focusable. hero.js also sets inert. */
+  .js .nav-links{position:absolute;top:calc(100% + 8px);left:12px;right:12px;flex-direction:column;gap:0;
+    background:#0a0c0f;border:1px solid var(--line2);border-radius:14px;padding:6px 14px 14px;
+    box-shadow:0 24px 50px -14px rgba(0,0,0,.85);
+    opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-6px);
+    transition:opacity .25s,transform .25s,visibility 0s linear .25s}
+  .js .nav-links>a{padding:14px 2px;font-size:16px;color:var(--text);border-bottom:1px solid var(--line)}
+  .js .nav-panel-extra{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:14px}
+  .js .nav-panel-extra .badge{display:inline-flex}
+  .js .nav.open .nav-links{opacity:1;visibility:visible;pointer-events:auto;transform:none;
+    transition:opacity .25s,transform .25s,visibility 0s}
+  .js .nav-toggle{display:flex;margin-left:auto}
+  /* No JS (or hero.js failed and the fallback dropped .js): no dead toggle,
+     links sit visible in flow under the brand instead of a hidden panel. */
+  html:not(.js) .nav{flex-wrap:wrap;row-gap:2px}
+  html:not(.js) .nav-toggle{display:none}
+  html:not(.js) .nav-end{margin-left:auto}
+  html:not(.js) .nav-links{order:3;flex-basis:100%;flex-wrap:wrap;align-items:center;gap:4px 18px;margin:0}
+  html:not(.js) .nav-links>a{padding:8px 0;font-size:14.5px;color:var(--text)}
+  html:not(.js) .nav-panel-extra{display:contents}
+  html:not(.js) .nav-panel-extra .badge{display:none}
+  html:not(.js) .hero{padding-top:158px}
+  .nav-end{margin-left:0}
+  /* Panel carries its own Build button ≤860px; hide the nav-bar one in the
+     same range or tablet widths show both. No-JS still shows the panel one. */
+  .nav-end .btn{display:none}
+  .badge{display:none}
+  .split,.split.reverse,.install-grid{grid-template-columns:1fr}
+  .span-4,.span-5,.span-6,.span-7{grid-column:span 12}
+  .stats{grid-template-columns:1fr 1fr}
+  .phones{min-height:520px}
+}
+@media (max-width:640px){
+  .hero{padding-top:118px}
+  .hero h1{font-size:47px}
+  .pill{align-items:flex-start;text-align:left;border-radius:16px;line-height:1.5}
+  .pill .dot{margin-top:7px}
+  .hero-actions{flex-direction:column;align-items:stretch}
+  .cmd{width:100%}
+  .cmd-hero{height:50px;padding-left:13px;gap:7px}
+  .cmd code{font-size:11px;flex:1;min-width:0}
+  .cmd-hero code{font-size:10.25px;letter-spacing:-.02em;white-space:nowrap;text-align:left}
+  .hero-meta{flex-direction:column;align-items:center;gap:3px}
+  .meta-sep{display:none}
+  .copy span{display:none}
+  /* Feedback must be visible on mobile too, not just a tint. */
+  .copy.done span{display:inline}
+  .copy.done svg{display:none}
+  .cmd:has(.copy.done) code{overflow:hidden;text-overflow:ellipsis}
+  .copy{padding:8px 9px}
+  .hero-actions .btn{width:100%;justify-content:center}
+  .stage{margin-top:52px}
+  .frame-tui{width:62%;left:0;bottom:-30px}
+  .stage .phone{width:118px;right:0;bottom:-40px;border-radius:24px;padding:6px}
+  .stage .phone img{border-radius:18px}
+  .stage-caption{margin-top:72px}
+  .frame-tag{display:none}
+  .stats{margin-top:64px}
+  .stat{padding:22px 20px 18px}.stat strong{font-size:32px}
+  .section{padding-top:92px}
+  .keys{grid-template-columns:1fr}
+  .phones{min-height:470px}
+  .phones .phone{width:56%}
+  .term-body{font-size:11.5px;padding:14px 16px}
+  .nav-end .btn{display:none}
+}
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  *,*::before,*::after{animation:none!important;transition:none!important}
+  .js .reveal{opacity:1;transform:none}
+  .scene,.layer{transform:none!important}
+  .card:hover{transform:none}
+  .card:hover .card-media img{transform:none}
+}
+
+/* fixes: eyebrow specificity, grid min-content overflow */
+.section-head .eyebrow,.split-copy .eyebrow{font-size:12.5px;color:var(--accent2)}
+.split>*,.install-grid>*,.card,.stat{min-width:0}
+.cmd code{min-width:0}
+@media (max-width:640px){.stage-glow{inset:6% 0 -4%}}
+.card .card-tag{color:var(--accent2)}
+@media (max-width:380px){
+  /* Too narrow for one mono line: wrap the full command, never clip it. */
+  .cmd-hero{height:auto;min-height:50px;padding-top:10px;padding-bottom:10px}
+  .cmd-hero code{white-space:normal;overflow-wrap:anywhere;line-height:1.5}
+}

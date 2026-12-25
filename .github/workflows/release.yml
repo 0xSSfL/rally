@@ -1,0 +1,697 @@
+# Rally release — LINUX ONLY (no macOS, no Windows, no signing).
+#
+# Replaces the old two-workflow split (release.yml + release-glibc2.17.yml) with one
+# workflow that builds every Linux asset and publishes them together, so a release is
+# never visible half-complete (the old flow published first and added the glibc 2.17
+# archives minutes later, rewriting SHA256SUMS under install.sh / `rally upgrade`).
+#
+# Asset contract (crates/rally/src/release.rs archive_name/binary_entry/checksum_for,
+# scripts/install.sh detect_platform/main):
+#   rally-<tag>-linux-x64.tar.gz            -> rally-<tag>-linux-x64/rally
+#   rally-<tag>-linux-arm64.tar.gz          -> rally-<tag>-linux-arm64/rally
+#   rally-<tag>-linux-x64-glibc2.17.tar.gz  -> rally-<tag>-linux-x64-glibc2.17/rally
+#   rally-<tag>-linux-arm64-glibc2.17.tar.gz
+#   rally-desktop-<tag>-linux-x64.AppImage / .deb / .rpm   (Tauri GUI, x64 only)
+#   SHA256SUMS                              (sha256sum format, covers ALL assets above)
+#
+# Triggers:
+#   push tag vX.Y.Z[-pre]        -> verify, build, PUBLISH the GitHub release.
+#   workflow_dispatch (default)  -> DRY RUN: verify + build + naming/checksum checks,
+#                                   artifacts uploaded to the run, nothing published.
+#   workflow_dispatch publish=true + tag=vX.Y.Z
+#                                -> (re)build that existing tag and publish/replace
+#                                   its release assets (the old rebuild path).
+#
+# NOTE: scripts/release-package.py (used by the old workflows) does not exist in this
+# tree, so packaging is inline tar/sha256sum below. If that script is restored on
+# main, prefer it and delete the inline packaging steps.
+#
+# CARGO_TARGET_DIR is never set (AGENTS.md / docs/BUILDING.md: one tree, one cache).
+
+name: Release (Linux)
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to (re)build, e.g. v0.3.0. Empty = dry-run the dispatched ref.'
+        required: false
+        type: string
+        default: ''
+      publish:
+        description: 'Publish the GitHub release (requires tag). Default false = dry run, artifacts only.'
+        required: false
+        type: boolean
+        default: false
+
+# Least privilege: only the publish job gets contents: write.
+permissions:
+  contents: read
+
+env:
+  # Pinned, not `stable` (old workflow's rule): a rebuild of an old tag must use the
+  # compiler it was written against. Keep in step with ci.yml.
+  RUST_VERSION: "1.100.0"
+  CARGO_TERM_COLOR: always
+  ZIG_VERSION: "0.13.0"
+  ZIGBUILD_VERSION: "0.25.1"
+  # Workspace Cargo.toml version == the UPSTREAM (OpenCode) compatibility version
+  # rally reports as `(upstream X.Y.Z)` — it is NOT rally's release version.
+  # The setup job fails if Cargo.toml drifts from this pin without a deliberate bump
+  # here + docs/BUILDING.md + scripts/build-web-ui.sh.
+  UPSTREAM_VERSION: "2.3.1"
+  # Set to "true" only if rally ever unifies its release version with the workspace
+  # Cargo version (requires decoupling the upstream version via OPENCODE_VERSION first). Until then tag==Cargo would either block every real release
+  # or falsify the reported upstream version, so the strict equality enforced is
+  # tag == tauri.conf.json == desktop Cargo.toml == package.json == CHANGELOG.
+  REQUIRE_TAG_EQUALS_CARGO: "false"
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------------------
+  setup:
+    name: setup
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      pre: ${{ steps.resolve.outputs.pre }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
+      short_sha: ${{ steps.resolve.outputs.short_sha }}
+      expected_assets: ${{ steps.resolve.outputs.expected_assets }}
+    steps:
+      # Dispatch dry-run with no tag builds the dispatched ref; everything else
+      # builds the tag's commit, never main.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          fetch-depth: 1
+
+      - name: Resolve tag, version and publish mode
+        id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_PUBLISH: ${{ github.event.inputs.publish }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          publish=false
+          if [ "$EVENT" = "push" ]; then
+            tag="$REF_NAME"; publish=true; checkout_ref="$tag"
+          elif [ -n "${INPUT_TAG:-}" ]; then
+            tag="$INPUT_TAG"; checkout_ref="$tag"
+            [ "${INPUT_PUBLISH:-false}" = "true" ] && publish=true
+          else
+            # Synthetic dry-run tag: valid prerelease shape for the naming contract,
+            # never published (publish stays false, enforced below).
+            gui_version="$(python3 -c "import json;print(json.load(open('crates/rally-desktop/src-tauri/tauri.conf.json'))['version'])")"
+            tag="v${gui_version}-dryrun.$(git rev-parse --short=7 HEAD)"
+            checkout_ref="$REF_NAME"
+            if [ "${INPUT_PUBLISH:-false}" = "true" ]; then
+              echo "error: publish=true requires an explicit existing tag input" >&2; exit 1
+            fi
+          fi
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "error: '$tag' is not a release tag; expected vMAJOR.MINOR.PATCH[-pre] (e.g. v0.3.0)" >&2
+            exit 1
+          fi
+          version="${tag#v}"
+          case "$version" in *-*) pre=true ;; *) pre=false ;; esac
+          sha="$(git rev-parse --short=7 HEAD)"
+          expected="rally-$tag-linux-x64.tar.gz rally-$tag-linux-arm64.tar.gz rally-$tag-linux-x64-glibc2.17.tar.gz rally-$tag-linux-arm64-glibc2.17.tar.gz rally-desktop-$tag-linux-x64.AppImage rally-desktop-$tag-linux-x64.deb rally-desktop-$tag-linux-x64.rpm"
+          echo "tag=$tag version=$version pre=$pre publish=$publish ref=$checkout_ref commit=$sha"
+          {
+            echo "tag=$tag"; echo "version=$version"; echo "pre=$pre"
+            echo "publish=$publish"; echo "checkout_ref=$checkout_ref"
+            echo "short_sha=$sha"; echo "expected_assets=$expected"
+          } >>"$GITHUB_OUTPUT"
+
+      # Version consistency. Strict when a real tag is involved (push, or dispatch
+      # with a tag — including publish=false rehearsals); warn-only for the
+      # synthetic dry-run so it works on an unbumped tree.
+      - name: Check version consistency
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          strict=true
+          if [ "$EVENT" = "workflow_dispatch" ] && [ -z "${INPUT_TAG:-}" ]; then strict=false; fi
+          python3 - "$strict" <<'PY'
+          import json, os, re, sys
+          strict = sys.argv[1] == "true"
+          version, tag = os.environ["VERSION"], os.environ["TAG"]
+          def toml_version(path, section):
+              # tomllib is 3.11+; runner python3 may be older (dry-run 2026-12-24
+              # died on ubuntu-22.04's 3.10). Fall back to a section-scoped scan.
+              try:
+                  import tomllib
+                  data = tomllib.load(open(path, "rb"))
+                  for key in section:
+                      data = data[key]
+                  return data["version"]
+              except ModuleNotFoundError:
+                  current = []
+                  for line in open(path):
+                      line = line.strip()
+                      if line.startswith("[") and line.endswith("]"):
+                          current = [p.strip().strip('"') for p in line[1:-1].split(".")]
+                      elif current == section:
+                          m = re.match(r'version\s*=\s*"([^"]+)"', line)
+                          if m:
+                              return m.group(1)
+                  raise SystemExit(f"no version in [{'.'.join(section)}] of {path}")
+          cargo = toml_version("Cargo.toml", ["workspace", "package"])
+          tauri = json.load(open("crates/rally-desktop/src-tauri/tauri.conf.json"))["version"]
+          desktop = toml_version("crates/rally-desktop/src-tauri/Cargo.toml", ["package"])
+          pkg = json.load(open("crates/rally-desktop/package.json"))["version"]
+          changelog = None
+          if os.path.exists("CHANGELOG.md"):
+              m = re.search(r"^## \[?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\]?", open("CHANGELOG.md").read(), re.M)
+              changelog = m.group(1) if m else None
+          print(f"tag={tag} tauri={tauri} desktop-cargo={desktop} package.json={pkg} "
+                f"changelog={changelog} workspace-cargo(upstream)={cargo} pin={os.environ['UPSTREAM_VERSION']}")
+          problems = []
+          # Rally's own version must agree everywhere a user can see it.
+          for name, v in [("tauri.conf.json", tauri), ("desktop Cargo.toml", desktop),
+                          ("package.json", pkg), ("CHANGELOG.md top release", changelog)]:
+              if v != version:
+                  problems.append(f"{name} is {v!r}, tag version is {version!r}")
+          # Upstream compat version must match its pin (drift = unreviewed upstream bump).
+          if cargo != os.environ["UPSTREAM_VERSION"]:
+              problems.append(f"workspace Cargo version {cargo} != UPSTREAM_VERSION pin "
+                              f"{os.environ['UPSTREAM_VERSION']} (bump both + BUILDING.md + build-web-ui.sh together)")
+          if os.environ.get("REQUIRE_TAG_EQUALS_CARGO") == "true" and cargo != version:
+              problems.append(f"REQUIRE_TAG_EQUALS_CARGO=true but Cargo {cargo} != tag {version}")
+          if problems:
+              for p in problems:
+                  print(("error: " if strict else "warning: ") + p, file=sys.stderr)
+              if strict:
+                  sys.exit(1)
+              print("dry-run only: version mismatches above must be fixed before tagging")
+          else:
+              print("version consistency OK")
+          PY
+
+      # The naming contract, asserted against the sources that consume it, so a
+      # rename in release.rs / install.sh breaks the release here instead of
+      # breaking `rally upgrade` / install.sh for users after publishing.
+      - name: Verify install.sh / upgrade asset-naming contract
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          EXPECTED: ${{ steps.resolve.outputs.expected_assets }}
+        run: |
+          set -euo pipefail
+          fail() { echo "error: naming contract: $1" >&2; exit 1; }
+          # release.rs: archive_name / binary_entry / PLATFORM / SHA256SUMS lookup
+          grep -q 'format!("rally-{tag}-{platform}.{ext}")' crates/rally/src/release.rs \
+            || fail "release.rs archive_name no longer builds rally-<tag>-<platform>.<ext>"
+          grep -q 'format!("rally-{tag}-{platform}/{exe}")' crates/rally/src/release.rs \
+            || fail "release.rs binary_entry no longer builds rally-<tag>-<platform>/rally"
+          grep -q 'Some("linux-x64")' crates/rally/src/release.rs || fail "release.rs PLATFORM linux-x64 gone"
+          grep -q 'Some("linux-arm64")' crates/rally/src/release.rs || fail "release.rs PLATFORM linux-arm64 gone"
+          grep -q 'asset("SHA256SUMS")' crates/rally/src/release.rs || fail "upgrade no longer reads SHA256SUMS"
+          # install.sh: platform names, archive + inner path + sums entry it fetches
+          grep -q "printf 'linux-%s\\\\n'" scripts/install.sh || fail "install.sh linux-<arch> platform gone"
+          grep -q "printf 'linux-%s-glibc2.17\\\\n'" scripts/install.sh || fail "install.sh glibc2.17 platform gone"
+          grep -q 'name="rally-$tag-$platform"' scripts/install.sh || fail "install.sh archive name changed"
+          grep -q '"$base/$name.tar.gz"' scripts/install.sh || fail "install.sh no longer fetches <name>.tar.gz"
+          grep -q 'new="$tmp/$name/rally"' scripts/install.sh || fail "install.sh inner path changed"
+          grep -q '"$base/SHA256SUMS"' scripts/install.sh || fail "install.sh no longer fetches SHA256SUMS"
+          # Every CLI asset the consumers can request must be in the expected set.
+          for p in linux-x64 linux-arm64 linux-x64-glibc2.17 linux-arm64-glibc2.17; do
+            case " $EXPECTED " in *" rally-$TAG-$p.tar.gz "*) ;; *) fail "expected assets missing rally-$TAG-$p.tar.gz" ;; esac
+          done
+          echo "naming contract OK; expected assets: $EXPECTED"
+
+  # ---------------------------------------------------------------------------
+  # Gate: `rally upgrade` installs these binaries automatically, so nothing is
+  # built for release unless the suite passes on the exact commit (old rule).
+  verify:
+    name: verify
+    needs: setup
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.setup.outputs.checkout_ref }}
+          fetch-depth: 0 # git describe in crates/rally/build.rs sees the tag
+
+      # Debug build is ~15 GB, image has ~14 GB free: reclaim preinstalled toolchains.
+      - name: Free disk space
+        run: |
+          df -h / | tail -1
+          for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+                     /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                     /usr/local/lib/node_modules /opt/az; do
+            sudo rm -rf "$dir" 2>/dev/null || true
+          done
+          sudo apt-get clean
+          df -h / | tail -1
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      # --locked: release built from exactly the tree the tests ran against.
+      # Tests needing $RALLY_SCRATCH are skipped here by design (docs/BUILDING.md).
+      - run: cargo test --workspace --no-fail-fast --locked
+
+  # ---------------------------------------------------------------------------
+  # Web UI archive, built once, shared by all CLI rows. continue-on-error is the
+  # documented rule: if it fails, binaries ship without it (serve answers 404).
+  web-ui:
+    name: web UI
+    needs: setup
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    continue-on-error: true
+    env:
+      UPSTREAM_REPO: anomalyco/opencode
+      # Pinned upstream v2.3.1 (scripts/build-web-ui.sh). Bump with UPSTREAM_VERSION.
+      UPSTREAM_COMMIT: c769de83007e3584b5b395176c9fcde2d3231e88
+      BUN_VERSION: 1.4.4
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.setup.outputs.checkout_ref }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Check out upstream at the pinned commit
+        run: |
+          set -euo pipefail
+          git init upstream
+          git -C upstream remote add origin "https://github.com/$UPSTREAM_REPO.git"
+          git -C upstream fetch --depth 1 origin "$UPSTREAM_COMMIT"
+          git -C upstream checkout FETCH_HEAD
+          [ "$(git -C upstream rev-parse HEAD)" = "$UPSTREAM_COMMIT" ] || {
+            echo "error: upstream HEAD is not the pinned $UPSTREAM_COMMIT" >&2; exit 1; }
+      - run: bun install
+        working-directory: upstream
+      - name: Build the web UI archive
+        run: |
+          set -euo pipefail
+          BUN=bun scripts/build-web-ui.sh upstream 2>&1 | tee web-ui-build.log
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-ui
+          path: crates/rally/web-ui/app-archive.bin
+          if-no-files-found: error
+      - name: Report the failure
+        if: failure()
+        run: |
+          {
+            echo "### The web UI build failed"
+            echo "Release binaries are being built **without** the web UI; \`rally serve\` will 404 web pages."
+            echo '```'; tail -n 40 web-ui-build.log 2>/dev/null || echo "see failed step"; echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # CLI: 4 Linux variants.
+  # arm64 via cargo-zigbuild, NOT ubuntu-24.04-arm: a native 24.04 runner links
+  # glibc 2.39, but install.sh hands plain linux-arm64 to every system with
+  # glibc >= 2.35 — those users would get a binary that cannot start, and
+  # `rally upgrade` would replace a working binary with it. zigbuild pins the
+  # exact floor per row (2.35 regular / 2.17 legacy), same as the old workflows,
+  # on one runner type. (ubuntu-22.04-arm exists but is deprecated with 22.04.)
+  build-cli:
+    name: build CLI (${{ matrix.platform }})
+    needs: [setup, verify, web-ui]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64,              target: x86_64-unknown-linux-gnu,  zig: false, glibc: '',     smoke: true }
+          - { platform: linux-arm64,            target: aarch64-unknown-linux-gnu, zig: true,  glibc: '2.35', smoke: false, lto: thin }
+          - { platform: linux-x64-glibc2.17,    target: x86_64-unknown-linux-gnu,  zig: true,  glibc: '2.17', smoke: true,  lto: fat }
+          - { platform: linux-arm64-glibc2.17,  target: aarch64-unknown-linux-gnu, zig: true,  glibc: '2.17', smoke: false, lto: thin }
+    runs-on: ubuntu-22.04 # native x64 floor = glibc 2.35, matching install.sh's threshold
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.setup.outputs.checkout_ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}-zig${{ env.ZIG_VERSION }}-zigbuild${{ env.ZIGBUILD_VERSION }}
+          cache-on-failure: true
+
+      - name: Download the web UI archive
+        continue-on-error: true # absent when web-ui job failed: build without it
+        uses: actions/download-artifact@v8
+        with:
+          name: web-ui
+          path: web-ui-artifact
+      - name: Point the build at the web UI archive
+        run: |
+          set -euo pipefail
+          if [ -s web-ui-artifact/app-archive.bin ]; then
+            abs="$(cd web-ui-artifact && pwd)/app-archive.bin"
+            echo "RALLY_WEB_UI_ARCHIVE=$abs" >>"$GITHUB_ENV"
+            echo "web UI archive: $abs ($(wc -c <"$abs") bytes)"
+          else
+            echo "no web UI archive; building without it (docs/BUILDING.md)"
+          fi
+
+      - name: Install zig and cargo-zigbuild
+        if: matrix.zig
+        run: |
+          set -euo pipefail
+          pip install "ziglang==$ZIG_VERSION"
+          cargo install cargo-zigbuild --version "$ZIGBUILD_VERSION" --locked
+
+      # RALLY_RELEASE_PLATFORM is build-time (option_env! in release.rs): without it
+      # a glibc2.17 install would upgrade itself to the 2.35 build and break.
+      # Set explicitly on every row so PLATFORM never depends on cfg inference.
+      - name: Build (native)
+        if: ${{ !matrix.zig }}
+        env:
+          RALLY_RELEASE_PLATFORM: ${{ matrix.platform }}
+          RALLY_BUILD_VERSION: ${{ needs.setup.outputs.version }}+${{ needs.setup.outputs.short_sha }}
+        run: cargo build --release --locked -p rally --target ${{ matrix.target }}
+      # arm64 rows: thin LTO + parallel codegen. Fat LTO/codegen-units=1 cross-link
+      # was killed (exit 143, ~50 min, dry-run 51596915552) on the x64 runner;
+      # x64 rows keep the full release profile.
+      - name: Build (zigbuild, glibc ${{ matrix.glibc }})
+        if: matrix.zig
+        env:
+          RALLY_RELEASE_PLATFORM: ${{ matrix.platform }}
+          RALLY_BUILD_VERSION: ${{ needs.setup.outputs.version }}+${{ needs.setup.outputs.short_sha }}
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.lto == 'thin' && '16' || '1' }}
+        run: cargo zigbuild --release --locked -p rally --target ${{ matrix.target }}.${{ matrix.glibc }}
+
+      - name: Smoke test (x64 rows run on this runner)
+        if: matrix.smoke
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/rally"
+          out="$("$bin" --version </dev/null)"
+          echo "$out"
+          case "$out" in *"v${{ needs.setup.outputs.version }}+"*) ;; *)
+            echo "error: --version does not report ${{ needs.setup.outputs.version }}" >&2; exit 1 ;; esac
+
+      # arm64 rows cannot execute here: prove architecture + glibc floor instead.
+      # Floor check also runs on the x64 zigbuild row (proves the 2.17 link).
+      - name: Check architecture and glibc floor
+        if: matrix.zig
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/rally"
+          test -s "$bin"
+          case "${{ matrix.target }}" in
+            aarch64*) sudo apt-get update -qq && sudo apt-get install -y -qq binutils-aarch64-linux-gnu
+                      readelf=aarch64-linux-gnu-readelf; want=AArch64 ;;
+            *)        readelf=readelf; want='X86-64' ;;
+          esac
+          "$readelf" -h "$bin" | grep -E 'Class:|Machine:'
+          "$readelf" -h "$bin" | grep -q "$want" || { echo "error: $bin is not $want" >&2; exit 1; }
+          info="$("$readelf" --version-info "$bin")"
+          required="$(printf '%s\n' "$info" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sed 's/^GLIBC_//' | sort -Vu || true)"
+          [ -n "$required" ] || { echo "error: no GLIBC_* requirements found; cannot prove floor" >&2; exit 1; }
+          highest="$(printf '%s\n' "$required" | tail -n 1)"
+          echo "glibc required: $(printf '%s ' $required) (highest $highest, floor ${{ matrix.glibc }})"
+          if [ "$(printf '%s\n%s\n' "$highest" "${{ matrix.glibc }}" | sort -V | tail -n 1)" != "${{ matrix.glibc }}" ]; then
+            echo "error: $bin requires glibc $highest > ${{ matrix.glibc }}" >&2; exit 1
+          fi
+          printf '%s\n' "$info" | grep -q GLIBC_PRIVATE && {
+            echo "error: $bin requires GLIBC_PRIVATE (unstable across glibc versions)" >&2; exit 1; } || true
+          echo "architecture + glibc floor OK"
+
+      - name: Package (contract layout)
+        env:
+          TAG: ${{ needs.setup.outputs.tag }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          name="rally-$TAG-$PLATFORM"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/rally" "dist/$name/rally"
+          chmod 755 "dist/$name/rally"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+          rm -rf "dist/$name"
+          # Archive must contain exactly the entry release.rs/install.sh extract.
+          listing="$(tar -tzf "dist/$name.tar.gz")"
+          echo "$listing"
+          [ "$listing" = "$name/rally" ] || [ "$listing" = "$name/
+          $name/rally" ] || { echo "error: archive layout is not $name/rally" >&2; exit 1; }
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rally-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Tauri GUI: AppImage + deb + rpm, x64 only. tauri.conf.json bundle.targets is
+  # "all" (= deb/rpm/appimage on Linux); --bundles pins the set explicitly so a
+  # config change cannot silently add/drop a format. No arm64 GUI: cross-building
+  # Tauri/webkit2gtk is not practical; revisit with a native arm runner if needed.
+  # Unsigned (Linux-only decision): no signing secrets anywhere in this workflow.
+  build-gui:
+    name: build GUI (AppImage/deb/rpm)
+    needs: [setup, verify]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.setup.outputs.checkout_ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/rally-desktop/src-tauri
+          key: gui-linux-x64
+
+      # Same system deps as .github/workflows/desktop.yml, plus rpm tooling.
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libgtk-3-dev libglib2.0-dev libgdk-pixbuf-2.0-dev libpango1.0-dev \
+            libcairo2-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+            patchelf squashfs-tools fuse rpm file
+          sudo modprobe fuse || true
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: crates/rally-desktop/package-lock.json
+      - name: Install frontend dependencies (locked)
+        working-directory: crates/rally-desktop
+        run: npm ci
+      - name: Frontend tests + typecheck
+        working-directory: crates/rally-desktop
+        run: |
+          npm test
+          npm run typecheck
+
+      # Release profile (not desktop.yml's fast-release): fat-ish LTO + strip as
+      # configured in src-tauri/Cargo.toml [profile.release]. beforeBuildCommand
+      # in tauri.conf.json runs `npm run build` (tsc + vite) itself.
+      - name: Build Tauri bundles
+        working-directory: crates/rally-desktop
+        env:
+          # AppImage bundling on GH runners: linuxdeploy needs this to run
+          # without a working FUSE mount in some images.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npx tauri build --bundles appimage,deb,rpm
+
+      # Tauri's own filenames embed productName/version/arch with spaces and its
+      # own scheme; rename to the release scheme so checksums, notes and users
+      # see one predictable name per format. Exactly one of each must exist.
+      - name: Collect and rename bundles
+        env:
+          TAG: ${{ needs.setup.outputs.tag }}
+        run: |
+          set -euo pipefail
+          bundle=crates/rally-desktop/src-tauri/target/release/bundle
+          find "$bundle" -type f | sort
+          mkdir -p dist
+          collect() { # <glob-dir> <pattern> <dest>
+            mapfile -t hits < <(find "$bundle/$1" -maxdepth 1 -type f -name "$2" 2>/dev/null)
+            [ "${#hits[@]}" -eq 1 ] || { echo "error: expected exactly 1 $2 in $bundle/$1, found ${#hits[@]}" >&2; exit 1; }
+            cp "${hits[0]}" "dist/$3"
+            echo "${hits[0]} -> dist/$3"
+          }
+          collect appimage '*.AppImage' "rally-desktop-$TAG-linux-x64.AppImage"
+          collect deb      '*.deb'      "rally-desktop-$TAG-linux-x64.deb"
+          collect rpm      '*.rpm'      "rally-desktop-$TAG-linux-x64.rpm"
+          chmod 755 "dist/rally-desktop-$TAG-linux-x64.AppImage"
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rally-desktop-linux-x64
+          path: dist/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Shared final check for both modes: exact asset set, archive layout, one
+  # SHA256SUMS over everything, verified with sha256sum -c. Dry-run stops here
+  # (artifacts on the run); publish uploads the same verified dist/.
+  assemble:
+    name: assemble + verify assets
+    needs: [setup, build-cli, build-gui]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: rally-*
+          path: dist
+          merge-multiple: true
+      - name: Verify exact asset set and write SHA256SUMS
+        env:
+          TAG: ${{ needs.setup.outputs.tag }}
+          EXPECTED: ${{ needs.setup.outputs.expected_assets }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          actual="$(cd dist && ls | sort | tr '\n' ' ' | sed 's/ $//')"
+          want="$(printf '%s\n' $EXPECTED | sort | tr '\n' ' ' | sed 's/ $//')"
+          [ "$actual" = "$want" ] || {
+            echo "error: asset set mismatch" >&2; echo "  want: $want" >&2; echo "  got:  $actual" >&2; exit 1; }
+          for p in linux-x64 linux-arm64 linux-x64-glibc2.17 linux-arm64-glibc2.17; do
+            listing="$(tar -tzf "dist/rally-$TAG-$p.tar.gz")"
+            case "$listing" in "rally-$TAG-$p/rally"|"rally-$TAG-$p/
+          rally-$TAG-$p/rally") ;; *) echo "error: rally-$TAG-$p.tar.gz layout: $listing" >&2; exit 1 ;; esac
+          done
+          # One SHA256SUMS, sha256sum format ("<hash>  <file>"), every asset.
+          (cd dist && sha256sum $EXPECTED > SHA256SUMS)
+          cat dist/SHA256SUMS
+          (cd dist && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-dist-${{ needs.setup.outputs.tag }}
+          path: dist/*
+          if-no-files-found: error
+      - name: Summary
+        env:
+          TAG: ${{ needs.setup.outputs.tag }}
+          PUBLISH: ${{ needs.setup.outputs.publish }}
+        run: |
+          {
+            echo "### Rally $TAG (Linux) — $([ "$PUBLISH" = true ] && echo publishing || echo 'DRY RUN, not published')"
+            echo '```'; ls -l dist; echo; cat dist/SHA256SUMS; echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  publish:
+    name: publish GitHub release
+    needs: [setup, assemble]
+    if: needs.setup.outputs.publish == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # the only write permission in the workflow; GITHUB_TOKEN only
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.setup.outputs.tag }}
+          fetch-depth: 0 # generate-notes needs history/tags
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-dist-${{ needs.setup.outputs.tag }}
+          path: dist
+
+      # Notes = CHANGELOG excerpt for this version + install/asset guide +
+      # GitHub-generated notes (PRs/commits since previous tag). Fetched via the
+      # generate-notes API because `gh release create --generate-notes` cannot be
+      # combined reliably with a custom --notes-file across gh versions.
+      - name: Build release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.setup.outputs.tag }}
+          VERSION: ${{ needs.setup.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > changelog-excerpt.md
+          import os, re, sys
+          version = os.environ["VERSION"]
+          text = open("CHANGELOG.md").read() if os.path.exists("CHANGELOG.md") else ""
+          m = re.search(rf"^## \[?{re.escape(version)}\]?.*?\n(.*?)(?=^## \[?\d|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              sys.exit(f"error: CHANGELOG.md has no section for {version}; write it before tagging")
+          print(m.group(1).strip())
+          PY
+          generated="$(gh api "repos/$REPO/releases/generate-notes" -f tag_name="$TAG" --jq .body || true)"
+          {
+            echo "## Rally $TAG — Linux"
+            echo
+            cat changelog-excerpt.md
+            echo
+            echo "## Install"
+            echo
+            echo '```sh'
+            echo "curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/install.sh | bash"
+            echo '```'
+            echo
+            echo "Or download the archive for your machine, verify it with \`sha256sum -c SHA256SUMS --ignore-missing\`,"
+            echo "and put \`rally-$TAG-<platform>/rally\` on your PATH. Existing installs: \`rally upgrade\`."
+            echo
+            echo "| File | Runs on |"
+            echo "|---|---|"
+            echo "| \`rally-$TAG-linux-x64.tar.gz\` | Linux x86_64, glibc 2.35+ |"
+            echo "| \`rally-$TAG-linux-arm64.tar.gz\` | Linux ARM64, glibc 2.35+ |"
+            echo "| \`rally-$TAG-linux-x64-glibc2.17.tar.gz\` | Linux x86_64, glibc 2.17+ (older distros) |"
+            echo "| \`rally-$TAG-linux-arm64-glibc2.17.tar.gz\` | Linux ARM64, glibc 2.17+ |"
+            echo "| \`rally-desktop-$TAG-linux-x64.AppImage\` | Desktop GUI, x86_64 (portable) |"
+            echo "| \`rally-desktop-$TAG-linux-x64.deb\` | Desktop GUI, Debian/Ubuntu x86_64 |"
+            echo "| \`rally-desktop-$TAG-linux-x64.rpm\` | Desktop GUI, Fedora/RHEL x86_64 |"
+            echo "| \`SHA256SUMS\` | Checksums for all files above |"
+            echo
+            echo "Linux only. Musl (Alpine) is not supported. GUI packages are unsigned."
+            if [ -n "$generated" ]; then echo; echo "---"; echo; printf '%s\n' "$generated"; fi
+          } > release-notes.md
+          cat release-notes.md
+
+      # Not a draft: install.sh follows releases/latest, which ignores drafts.
+      # Existing release (rebuild of a tag): replace assets + notes in place.
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.setup.outputs.tag }}
+          PRE: ${{ needs.setup.outputs.pre }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*)
+          [ ${#files[@]} -eq 8 ] || { echo "error: expected 7 assets + SHA256SUMS, found ${#files[@]}" >&2; exit 1; }
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "release $TAG exists; replacing assets and notes"
+            gh release upload "$TAG" "${files[@]}" --repo "$REPO" --clobber
+            gh release edit "$TAG" --repo "$REPO" --title "Rally $TAG" --notes-file release-notes.md
+          else
+            args=(--repo "$REPO" --title "Rally $TAG" --notes-file release-notes.md --verify-tag)
+            [ "$PRE" = "true" ] && args+=(--prerelease)
+            gh release create "$TAG" "${files[@]}" "${args[@]}"
+          fi
+          echo "release URL: $(gh release view "$TAG" --repo "$REPO" --json url --jq .url)"
+          gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name'

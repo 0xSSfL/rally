@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rally — your agents, your machine, your rules</title>
+<meta name="description" content="Rally is a fast Rust coding agent for your terminal, desktop, phone, and fleet. One local server, every surface, everything on by default.">
+<link rel="icon" href="assets/rally-wordmark-dark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script>/* Gate JS-only hiding (reveal, collapsed mobile nav) behind .js, but only
+   provisionally: if hero.js never runs (blocked/failed), drop .js after 3s so
+   the page falls back to the fully visible no-JS layout instead of staying
+   hidden. hero.js clears this timer and re-asserts .js when it runs. */
+document.documentElement.classList.add("js");
+window.__rallyJsFallback=setTimeout(function(){document.documentElement.classList.remove("js")},3000)</script>
+</head>
+<body>
+<p class="visually-hidden" id="copyStatus" role="status" aria-live="polite"></p>
+<header class="nav" id="nav">
+  <a class="brand" href="#top" aria-label="Rally home"><img src="assets/rally-wordmark-dark.svg" alt="" width="92" height="40"></a>
+  <button class="nav-toggle" id="navToggle" aria-expanded="false" aria-controls="navLinks" aria-label="Menu">
+    <span></span><span></span>
+  </button>
+  <nav class="nav-links" id="navLinks" aria-label="Primary">
+    <a href="#features">Features</a>
+    <a href="#keyboard">Terminal</a>
+    <a href="#phone">Phone</a>
+    <a href="#install">Install</a>
+    <span class="nav-panel-extra">
+      <span class="badge badge-panel"><i></i>Open source · pre-release</span>
+      <a class="btn btn-small" href="#install">Build from source</a>
+    </span>
+  </nav>
+  <div class="nav-end">
+    <span class="badge"><i></i>Open source · pre-release</span>
+    <a class="btn btn-small" href="#install">Build from source</a>
+  </div>
+</header>
+
+<main id="top">
+
+  <!-- ============ HERO ============ -->
+  <section class="hero">
+    <div class="hero-copy reveal in">
+      <p class="pill"><span class="dot"></span> A fast Rust coding agent — terminal, desktop, phone, fleet</p>
+      <h1>Your agents.<br>Your machine.<br><span class="grad">Your rules.</span></h1>
+      <p class="lede">One local server behind every surface you work on. Start a session
+      in the terminal, watch it from the desktop, approve it from your phone —
+      with your providers, your keys, and nothing phoning home.</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="#features">See it working
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 4v16m0 0 6-6m-6 6-6-6"/></svg>
+        </a>
+        <div class="cmd cmd-hero" role="group" aria-label="Clone command">
+          <span class="cmd-prompt" aria-hidden="true">$</span>
+          <code id="cloneCmd">git clone https://github.com/0xSSfL/rally.git</code>
+          <button class="copy" data-copy="git clone https://github.com/0xSSfL/rally.git" aria-label="Copy clone command">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
+            <span>Copy</span>
+          </button>
+        </div>
+      </div>
+      <p class="hero-meta"><span>MIT licensed</span><span class="meta-sep" aria-hidden="true">·</span><span>Everything on by default</span><span class="meta-sep" aria-hidden="true">·</span><span>No web-search setup</span></p>
+    </div>
+
+    <div class="stage" id="stage">
+      <div class="stage-glow" aria-hidden="true"></div>
+      <div class="scene" id="scene">
+        <figure class="frame frame-main layer" data-depth="4">
+          <div class="frame-bar"><span class="lights"><i></i><i></i><i></i></span>
+            <span class="frame-title">rally — desktop</span>
+            <span class="frame-tag">subagent working · live</span></div>
+          <img src="assets/gui-dark.webp" width="1440" height="900" fetchpriority="high"
+               alt="Rally desktop GUI in dark mode: a subagent working in the thread and in the left panel">
+        </figure>
+
+        <figure class="frame frame-tui layer" data-depth="10">
+          <div class="frame-bar"><span class="lights"><i></i><i></i><i></i></span>
+            <span class="frame-title">rally — terminal UI</span></div>
+          <img src="assets/tui.webp" width="1200" height="606" alt="Rally terminal UI: chats on top, environments pinned to the bottom">
+        </figure>
+
+        <figure class="phone layer" data-depth="14">
+          <img src="assets/mobile.webp" width="520" height="1125" alt="Rally phone app: sessions and an approval card">
+        </figure>
+
+
+      </div>
+      <p class="stage-caption">The real GUI, TUI and phone app — demo data, mock API. Move your cursor — the three surfaces sit at real depths.</p>
+    </div>
+  </section>
+
+  <!-- ============ STATS STRIP ============ -->
+  <section class="stats reveal" aria-label="Measured speed and size">
+    <div class="stat"><strong>0.73<small>s</small></strong>
+      <span><code>run</code> with one tool call</span></div>
+    <div class="stat"><strong>50<small>ms</small></strong>
+      <span>server ready after start</span></div>
+    <div class="stat"><strong>29<small>MB</small></strong>
+      <span>idle server memory</span></div>
+    <div class="stat"><strong>103<small>MB</small></strong>
+      <span>one binary, web UI included</span></div>
+    <p class="stats-note">Medians measured 2026-11-17 on Linux x86_64 against the official
+    upstream 2.2.7 release binary (1.92&nbsp;s · 284&nbsp;ms · 147&nbsp;MB · 259&nbsp;MB),
+    same mock model on both sides.</p>
+  </section>
+
+  <!-- ============ BENTO ============ -->
+  <section class="section" id="features">
+    <div class="section-head reveal">
+      <p class="eyebrow">Everything on</p>
+      <h2>Shipped means switched on.</h2>
+      <p>No Features page, no activate/deactivate toggles. If it is below, it is already
+      running — opting out is advanced config only, and the honest exceptions are named.</p>
+    </div>
+
+    <div class="bento">
+      <article class="card span-7 reveal">
+        <div class="card-media"><img src="assets/terminal-crop.webp" width="1000" height="450" loading="lazy"
+          alt="Terminal multiplexer with split panes and tabs inside the Rally GUI"></div>
+        <div class="card-body">
+          <p class="card-tag">Terminal multiplexer</p>
+          <h3>Real PTYs, split like you mean it</h3>
+          <p>Tabs and nested splits in the dock, <kbd>Ctrl+J</kbd> flips chat ⇄ terminal,
+          and copy follows focus — terminal focus copies the terminal, chat focus copies the chat.
+          Your own tabs are never sandboxed.</p>
+        </div>
+      </article>
+
+      <article class="card span-5 reveal">
+        <div class="card-media"><img src="assets/scheduler-crop.webp" width="740" height="493" loading="lazy"
+          alt="Scheduler in Settings: automations with next and last runs"></div>
+        <div class="card-body">
+          <p class="card-tag">Scheduler</p>
+          <h3>Automations where you can see them</h3>
+          <p>Cron, interval and one-off triggers in each schedule's own time zone — next run,
+          history, pause, run-now. The agent can create them too; shell and code still ask first.</p>
+        </div>
+      </article>
+
+      <article class="card span-5 reveal">
+        <div class="card-media"><img src="assets/team-crop.webp" width="472" height="454" loading="lazy"
+          alt="Team board with tasks, claims, a review, and worktrees"></div>
+        <div class="card-body">
+          <p class="card-tag">Subagents, live</p>
+          <h3>Watch them work, not just finish</h3>
+          <p>A dispatched subagent is a card in the thread and a row in the left panel.
+          Click while it works to read its partial transcript; click after for the full work.
+          Tool groups collapse — and turn red when one failed, so failure never hides.</p>
+        </div>
+      </article>
+
+      <article class="card span-7 reveal">
+        <div class="card-media"><img src="assets/appearance-crop.webp" width="660" height="452" loading="lazy"
+          alt="Appearance settings: five theme families, Rally selected"></div>
+        <div class="card-body">
+          <p class="card-tag">Appearance</p>
+          <h3>A theme system, not a dark-mode switch</h3>
+          <p>Five families — Rally, Cobalt, Sage, Violet, Sand — each pairing a light and a
+          dark palette, with accent circles, contrast/glass sliders, a theme editor with
+          JSON export, and safe custom CSS that reports every rejected line. Switching
+          family never moves your layout.</p>
+        </div>
+      </article>
+
+      <article class="card span-4 reveal">
+        <div class="card-body card-body-fill">
+          <p class="card-tag">Web search · no key</p>
+          <h3>Search works out of the box</h3>
+          <p>No API key, no setup, no consent form. Five built-in providers run automatically —
+          keyed first, then the keyless chain — falling back on rate limits, timeouts and
+          empty results.</p>
+          <p class="chain-line">Keyless chain: Parallel → Exa → Tavily → TinyFish → Firecrawl</p>
+          <ul class="ticks">
+            <li>Deduplicated, reranked, domain-capped</li>
+            <li>Snippets trimmed for the model's token budget</li>
+            <li>15-minute exact-query cache</li>
+            <li>Your keyed providers run first when you have keys</li>
+          </ul>
+          <p class="card-fine">A key can raise limits; it is never required to start, and
+          search never waits for a consent form.</p>
+        </div>
+      </article>
+
+      <article class="card span-4 reveal">
+        <div class="card-media"><img src="assets/sandbox-crop.webp" width="326" height="252" loading="lazy"
+          alt="Sandbox denial card asking to allow a blocked host"></div>
+        <div class="card-body">
+          <p class="card-tag">Sandbox per agent</p>
+          <h3>Every agent in its own jail</h3>
+          <p>Bubblewrap, on by default: workspace-only writes, home and secrets unmounted,
+          network through an allowlist. A blocked host queues an approval card scoped to
+          that session — approving one agent grants another nothing.</p>
+          <p class="card-fine">Approvals are scoped to that session and host; nothing
+          carries over silently to the next agent.</p>
+        </div>
+      </article>
+
+      <article class="card span-4 reveal">
+        <div class="card-media"><img src="assets/providers-crop.webp" width="530" height="410" loading="lazy"
+          alt="Provider catalog: add an account per service"></div>
+        <div class="card-body">
+          <p class="card-tag">Every provider</p>
+          <h3>Account 1, Account 2, your call</h3>
+          <p>ChatGPT/Codex, Claude, Zen, Copilot, local runtimes, any OpenAI-compatible
+          endpoint. Each account keeps its own credential and model list — choosing a
+          model chooses the account. One model can dispatch another as a subagent.</p>
+        </div>
+      </article>
+
+      <article class="card span-6 reveal">
+        <div class="card-media"><img src="assets/voice-crop.webp" width="670" height="400" loading="lazy"
+          alt="Voice model catalog: six installable Whisper models with size and RAM"></div>
+        <div class="card-body">
+          <p class="card-tag">Voice · local</p>
+          <h3>Dictation that never uploads</h3>
+          <p>Six installable whisper.cpp models with exact size, RAM and licence shown before
+          any download. Honest about Darija: stock Whisper has no Darija mode, quality is
+          weak today, and no catalog entry pretends otherwise.</p>
+        </div>
+      </article>
+
+      <article class="card span-6 reveal">
+        <div class="card-body card-body-fill">
+          <p class="card-tag">Browser agent</p>
+          <h3>The agent drives the browser you see</h3>
+          <p>Profiles, downloads, snapshot with compact refs, click, fill, screenshot,
+          console and network views — only after you explicitly enable it in the pane.
+          Opening the pane is not consent, incognito never attaches, and password or token
+          values are scrubbed from snapshots, never returned.</p>
+          <p class="chain-line">snapshot · click · fill · screenshot · console · network</p>
+          <ul class="ticks">
+            <li>Consent-gated, default off, remembered</li>
+            <li>Unsupported operations fail honestly — never faked</li>
+            <li>Skills &amp; plugins indexed in <kbd>Ctrl+K</kbd> search</li>
+            <li>Profiles and downloads stay in the pane you opened</li>
+          </ul>
+          <p class="card-fine">You watch the same pane the agent drives — no hidden
+          headless session doing things behind your back.</p>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <!-- ============ KEYBOARD ============ -->
+  <section class="section split" id="keyboard">
+    <div class="split-copy reveal">
+      <p class="eyebrow">Terminal UI</p>
+      <h2>Keyboard first.<br>Mouse optional.</h2>
+      <p>The full agent in your terminal: a left rail with chats on top and environments
+      pinned to the bottom, split panes that are real PTYs, a fleet rail for your other
+      machines, and a leader-key keymap. Ordinary shell keys are never stolen.</p>
+      <div class="term" aria-label="Example commands">
+        <div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span>~/your-project</span></div>
+        <pre class="term-body"><code><span class="tp">$</span> rally
+<span class="to">  chats on top · environments below · ctrl+space for everything</span>
+<span class="tp">$</span> rally run "fix the failing test"
+<span class="to">  one-shot run, prints the answer</span>
+<span class="tp">$</span> rally pair --remote
+<span class="to">  pair your phone from anywhere — encrypted, no VPN</span></code></pre>
+      </div>
+      <dl class="keys">
+        <div><dt><kbd>Ctrl+Space</kbd> <kbd>n</kbd></dt><dd>New session</dd></div>
+        <div><dt><kbd>Ctrl+Space</kbd> <kbd>m</kbd></dt><dd>Model picker</dd></div>
+        <div><dt><kbd>Ctrl+Space</kbd> <kbd>t</kbd></dt><dd>Terminal pane</dd></div>
+        <div><dt><kbd>Ctrl+D</kbd></dt><dd>Voice dictation</dd></div>
+        <div><dt><kbd>Ctrl+1…9</kbd></dt><dd>Jump to session</dd></div>
+        <div><dt><kbd>Ctrl+K</kbd></dt><dd>Search (GUI)</dd></div>
+      </dl>
+    </div>
+    <figure class="frame split-shot reveal">
+      <div class="frame-bar"><span class="lights"><i></i><i></i><i></i></span>
+        <span class="frame-title">rally — TUI</span><span class="frame-tag">189.9 tok/s · demo model</span></div>
+      <img src="assets/tui.webp" width="1200" height="606" loading="lazy"
+           alt="Rally terminal UI answering a codebase question">
+      <figcaption>Streaming tool output, permission prompts, model and effort pickers —
+      the TUI starts a background server, so the GUI and phone connect instantly later.</figcaption>
+    </figure>
+  </section>
+
+  <!-- ============ PHONE ============ -->
+  <section class="section split reverse" id="phone">
+    <div class="phones reveal">
+      <figure class="phone phone-a"><img src="assets/mobile.webp" width="520" height="1125" loading="lazy"
+        alt="Rally phone app: sessions, recents, and an approval waiting"></figure>
+      <figure class="phone phone-b"><img src="assets/mobile-thread.webp" width="520" height="1125" loading="lazy"
+        alt="Rally phone app: a thread with an approval card"></figure>
+    </div>
+    <div class="split-copy reveal">
+      <p class="eyebrow">Phone</p>
+      <h2>Your PC is the brain.<br>The phone is the remote.</h2>
+      <p>Providers, keys and sessions never move to the phone. Pair once by QR code and
+      prompt, watch, stop and approve work from anywhere — approval cards included,
+      live. Pairing codes are single-use and expire in five minutes.</p>
+      <div class="cmd cmd-block">
+        <span class="cmd-prompt" aria-hidden="true">$</span><code>rally pair --remote</code>
+        <button class="copy" data-copy="rally pair --remote" aria-label="Copy pair command">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
+          <span>Copy</span>
+        </button>
+      </div>
+      <p class="card-fine">Honest limits today: no closed-app push notifications yet, and
+      plain-HTTP LAN pairing is not an installable app context — remote pairing (HTTPS) is.
+      Other machines join the same way: an encrypted relay that only ever sees ciphertext
+      turns them into hands while your PC stays the brain.</p>
+    </div>
+  </section>
+
+  <!-- ============ INSTALL ============ -->
+  <section class="section install" id="install">
+    <div class="section-head reveal">
+      <p class="eyebrow">Install</p>
+      <h2>Pre-release, honestly.</h2>
+      <p>No packaged release is published yet — the first packaged release
+      (v0.3.0, Linux) is being prepared. Until it lands, building from source is the way in.</p>
+    </div>
+    <div class="install-grid">
+      <div class="term reveal">
+        <div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span>build from source</span>
+          <button class="copy copy-term" data-copy="git clone https://github.com/0xSSfL/rally.git && cd rally && cargo build --release -p rally && install -Dm755 target/release/rally ~/.local/bin/rally && rally --version" aria-label="Copy build commands">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
+            <span>Copy</span>
+          </button>
+        </div>
+        <pre class="term-body"><code><span class="tp">$</span> git clone https://github.com/0xSSfL/rally.git &amp;&amp; cd rally
+<span class="to"># needs Rust 1.88+, a C compiler, CMake and libclang
+# (CMake + libclang build the native whisper.cpp voice engine)</span>
+<span class="tp">$</span> cargo build --release -p rally
+<span class="to"># no CMake/libclang? --no-default-features skips native voice;
+# dictation then uses the Python compatibility backend</span>
+<span class="tp">$</span> install -Dm755 target/release/rally ~/.local/bin/rally
+<span class="to"># ~/.local/bin must be on your PATH for the next lines</span>
+<span class="tp">$</span> rally --version
+<span class="tp">$</span> rally   <span class="to"># open the terminal UI</span></code></pre>
+      </div>
+      <ul class="caveats reveal">
+        <li><strong>Build prerequisites.</strong> Rust 1.88+, a C compiler, and — for the
+        native whisper.cpp voice engine, on by default — CMake and libclang. Without
+        those two, build with <code>--no-default-features</code> and dictation falls back
+        to the Python compatibility backend. Then put the binary on your
+        <code>PATH</code> (for example <code>~/.local/bin/rally</code>) before using the
+        bare <code>rally</code> commands elsewhere on this page.</li>
+        <li><strong>Open source.</strong> Clone the public repository and build from source; packaged releases will appear on GitHub Releases.</li>
+        <li><strong>MIT licensed.</strong> See the LICENSE file in the repository; bundled third-party material is listed in THIRD_PARTY_NOTICES.md.</li>
+        <li><strong>Static website.</strong> Plain HTML/CSS/JS, no build step and no external requests.</li>
+      </ul>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <img src="assets/rally-wordmark-dark.svg" alt="rally" width="110" height="48">
+  <p>A fast Rust coding agent for your terminal, desktop, phone, and fleet.<br>
+  Screenshots use demo data (browser-mode GUI against a mock API); native desktop,
+  microphone and browser-guest behaviour are validated on native hardware.</p>
+  <nav aria-label="Footer"><a href="#features">Features</a><a href="#keyboard">Terminal</a><a href="#phone">Phone</a><a href="#install">Install</a></nav>
+</footer>
+
+<script src="hero.js" defer></script>
+</body>
+</html>

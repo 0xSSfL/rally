@@ -1,0 +1,543 @@
+@import "tailwindcss";
+
+/* --------------------------------------------------------------------------
+   Font — variable Inter, bundled locally with the desktop app.
+   -------------------------------------------------------------------------- */
+@font-face {
+  font-family: "Inter Variable";
+  src: url("../assets/fonts/inter-variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  /* Latin + punctuation only: Arabic (and other scripts Inter lacks) must
+     fall through to the Arabic faces in --font-sans instead of rendering
+     with mismatched synthesized glyphs. */
+  unicode-range:
+    U+0000-00FF, U+0100-024F, U+1E00-1EFF, U+2000-206F, U+2070-209F,
+    U+20A0-20BF, U+2100-214F, U+2190-21FF, U+FEFF, U+FFFD;
+}
+
+/* OpenMono (SIL OFL 1.1, see assets/fonts/OpenMono-OFL.txt) is the code and
+   terminal face, the same split upstream uses: Inter for the interface,
+   a dedicated mono for everything that is code. WOFF2 (converted from the
+   upstream TTFs with fontTools, full glyph set, no subsetting): 385 KB for
+   the three faces instead of 1.67 MB of TTF in every bundle. */
+@font-face {
+  font-family: "OpenMono";
+  src: url("../assets/fonts/OpenMono-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "OpenMono";
+  src: url("../assets/fonts/OpenMono-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "OpenMono";
+  src: url("../assets/fonts/OpenMono-Italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+/* --------------------------------------------------------------------------
+   Theme tokens. Every --color-* becomes a bg-, text- or border- utility;
+   --font-*, --radius-* and --text-* map to font-, rounded- and text- utilities.
+   -------------------------------------------------------------------------- */
+@theme {
+  /* palette — Style C (approved mockup), dark. Mockup names in comments:
+     bg / side / card / inset / border / text / soft / muted / accent /
+     active / amber / green / red / userbg / composerborder. Every text
+     token below is >= 4.5:1 on every surface token (canvas, sidebar,
+     surface, inset, raised, message, active); the few values stepped off
+     the mockup for that floor are noted inline. */
+  --color-canvas: #111113; /* bg */
+  --color-sidebar: #131315; /* side */
+  --color-surface: #1a1a1d; /* card */
+  --color-inset: #161618; /* inset — recessed wells: composer, code, inputs */
+  --color-raised: #1d1d21; /* one step above card (userbg value) */
+  --color-message: #1d1d21; /* userbg */
+  --color-active: #1c2a44; /* active row / selected pill */
+  --color-foreground: #f2f2f3; /* text */
+  --color-soft: #cfcfd4; /* soft — secondary text, still near-foreground */
+  /* Mockup muted #8b8b93 is 4.24:1 on active; stepped up one notch so
+     muted text passes on the active row too (4.65:1; canvas 6.11:1). */
+  --color-muted: #92929b;
+  --color-border: #26262a;
+  --color-composer-border: #2f4a7d; /* composerborder */
+  --color-input: #161618; /* inset */
+  /* Mockup accent #3b82f6 carries white text at only 3.68:1, so the fill
+     darkens to #2f6fe4 (white on it 4.65:1; as a focus ring / icon on
+     canvas 4.06:1, above the 3:1 non-text floor). Accent as *text* needs
+     the opposite step: this lighter blue is >= 5.6:1 on every surface,
+     including active. The .text-accent override in the utilities layer
+     below routes existing text-accent classes here. */
+  --color-accent: #2f6fe4;
+  --color-accent-text: #60a5fa;
+  --color-onaccent: #ffffff;
+  --color-success: #4ade80; /* green */
+  --color-danger: #f87171; /* red */
+  --color-warning: #e5b84b; /* amber */
+
+  /* Reference token names, so ported reference markup keeps its own class
+     names. Values follow the Style C mapping above. */
+  --color-background: #111113; /* canvas */
+  --color-muted-foreground: #92929b; /* muted */
+  --color-primary: #2f6fe4; /* accent fill */
+  --color-sidebar-foreground: #f2f2f3; /* text */
+  --color-sidebar-muted-foreground: #92929b; /* muted */
+  --color-sidebar-control-surface: #161618; /* inset */
+  --color-sidebar-row-hover: #1a1a1d; /* card */
+  --color-sidebar-row-active: #1c2a44; /* active */
+  --color-sidebar-border: #26262a; /* border */
+  --color-message-action: #2f6fe4; /* accent fill */
+  --color-message-action-foreground: #ffffff;
+  --color-message-action-hover: #2b6ae0; /* darker step; white on it 4.95:1 */
+
+  /* Style C elevation: one soft, deep shadow for cards / popovers.
+     xl/2xl are remapped so existing dialog/toast shadow utilities pick
+     up the same look instead of Tailwind's defaults. */
+  --shadow-card: 0 10px 28px rgb(0 0 0 / 40%);
+  --shadow-xl: 0 10px 28px rgb(0 0 0 / 40%);
+  --shadow-2xl: 0 10px 28px rgb(0 0 0 / 40%);
+
+  /* typography — a proportional UI face leads the interface (the bundled
+     Inter, then the system's own UI fonts), while the monospace stack stays
+     for code, the terminal and ids. */
+  --font-sans:
+    "Inter Variable", "Noto Sans Arabic", "Noto Kufi Arabic", "Geeza Pro",
+    Cantarell, "Noto Sans", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    Tahoma, system-ui, sans-serif;
+  --font-mono:
+    "OpenMono", "JetBrainsMono Nerd Font", "Noto Sans Mono", "Liberation Mono",
+    ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas,
+    "Noto Sans Arabic", monospace;
+
+  /* radii — Style C, in px (the 13px root font-size would shrink rem
+     values): card 10, control/pill 8, small 6, bubble/composer 14. */
+  --radius-lg: 10px; /* card */
+  --radius-md: 8px;
+  --radius-sm: 6px;
+  --radius-control: 8px;
+  --radius-bubble: 14px;
+  --radius-composer: 14px;
+  --radius-pill: 8px;
+  --radius-full: 9999px;
+
+  /* Type scale. Absolute px values; UI zoom is the Tauri webview zoom
+     (lib/fontSize.ts), which scales spacing and type together.
+     Compact by design: body 13px, UI 12px, meta 11px, tiny meta 10px, chrome
+     headings 15-17px. Dense metadata (3xs/2xs) stays proportionally smaller
+     than body text, with line-heights sized to match their font. */
+  --text-3xs: 10px;
+  --text-3xs--line-height: 1.4;
+  --text-2xs: 11px;
+  --text-2xs--line-height: 1.36;
+  --text-10: 10px;
+  --text-10--line-height: 1.4;
+  --text-11: 11px;
+  --text-11--line-height: 1.36;
+  --text-12: 12px;
+  --text-13: 13px;
+  --text-14: 14px;
+  --text-16: 16px;
+  --text-20: 20px;
+
+  /* Tailwind's default text utilities follow the same compact scale:
+     12/13/14/15/17/20/24px. */
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-lg: 15px;
+  --text-xl: 17px;
+  --text-2xl: 20px;
+  --text-3xl: 24px;
+  --text-4xl: 30px;
+  --text-4xl--line-height: 1.15;
+
+  /* spacing */
+  --spacing: 0.25rem;
+  --spacing-0-5: 0.125rem;
+  --spacing-1-5: 0.375rem;
+}
+
+/* Style C, light. Utilities reference the same vars, so they flip with the
+   data attribute without light-specific classes. Same 4.5:1 text floor as
+   dark; stepped values noted inline. */
+html[data-theme="light"] {
+  color-scheme: light;
+  --color-canvas: #fafafa; /* bg */
+  --color-sidebar: #f2f2f4; /* side */
+  --color-surface: #ffffff; /* card */
+  --color-inset: #f4f4f6; /* inset */
+  --color-raised: #f4f4f6; /* one step off card (inset value) */
+  --color-message: #ececf0; /* userbg */
+  --color-active: #dbeafe; /* active row / selected pill */
+  --color-foreground: #17171a; /* text */
+  --color-soft: #3f3f46; /* soft */
+  --color-muted: #666670;
+  --color-border: #e2e2e6;
+  --color-composer-border: #a8c2f0; /* composerborder */
+  --color-input: #f4f4f6; /* inset */
+  --color-accent: #2563eb; /* fill; white on it 5.17:1 */
+  /* As text the fill blue drops to 4.24:1 on active (4.02:1 on an
+     accent/15 tint), so text takes the darker step: >= 5.49:1 on every
+     surface, 5.21:1 on the tint. */
+  --color-accent-text: #1d4ed8;
+  --color-onaccent: #ffffff;
+  --color-success: #166534; /* green */
+  --color-danger: #b91c1c; /* red */
+  /* Mockup amber #92660a is 4.17:1 on active; stepped down one notch
+     (4.54:1 on active, 5.30:1 on canvas). */
+  --color-warning: #8a610a;
+  /* reference aliases, Style C light */
+  --color-background: #fafafa; /* canvas */
+  --color-muted-foreground: #666670; /* muted */
+  --color-primary: #2563eb; /* accent fill */
+  --color-sidebar-foreground: #17171a; /* text */
+  --color-sidebar-muted-foreground: #666670; /* muted */
+  --color-sidebar-control-surface: #f4f4f6; /* inset */
+  --color-sidebar-row-hover: #fafafa; /* bg */
+  --color-sidebar-row-active: #dbeafe; /* active */
+  --color-sidebar-border: #e2e2e6; /* border */
+  --color-message-action: #2563eb; /* accent fill */
+  --color-message-action-foreground: #ffffff;
+  --color-message-action-hover: #1d4ed8; /* darker step; white on it 6.70:1 */
+  /* Same geometry as dark, much lighter alpha on a near-white canvas. */
+  --shadow-card: 0 10px 28px rgb(23 23 26 / 12%);
+  --shadow-xl: 0 10px 28px rgb(23 23 26 / 12%);
+  --shadow-2xl: 0 10px 28px rgb(23 23 26 / 12%);
+  --app-scrollbar-thumb: #c9c9cf;
+  --app-scrollbar-thumb-hover: #b5b5bd;
+}
+
+/* --------------------------------------------------------------------------
+   Base layer
+   -------------------------------------------------------------------------- */
+@layer base {
+  :root {
+    color-scheme: dark;
+    /* reference layout / scrollbar constants */
+    --workspace-topbar-height: 52px;
+    --chat-content-max-width: 46rem;
+    --thread-details-panel-width: 17.5rem;
+    --control-radius: 8px;
+    --sidebar-content-inset: 0.5rem;
+    --sidebar-row-content-inset: 0.625rem;
+    --app-scrollbar-width: 6px;
+    /* Appearance (lib/appearance.ts overrides both at runtime): panel
+       slide duration and glass surface opacity. Defaults match the
+       pre-appearance design — 150ms panels, solid surfaces. */
+    --panel-animation-ms: 150ms;
+    --glass-opacity: 1;
+    /* neutral greys from the Style C family, no tint */
+    --app-scrollbar-thumb: #333338;
+    --app-scrollbar-thumb-hover: #45454d;
+  }
+
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html {
+    height: 100%;
+    background: var(--color-canvas);
+    color: var(--color-foreground);
+    /* Fixed rem baseline keeps spacing/layout identical; type is sized by
+       the --text-* tokens above. */
+    font-size: 13px;
+  }
+
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background: var(--color-canvas);
+    color: var(--color-foreground);
+    font-family: var(--font-sans);
+    font-size: var(--text-13);
+    /* Style C body rhythm (mockup message text runs looser, ~1.62) */
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  button {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--color-accent) 35%, transparent);
+    color: var(--color-foreground);
+  }
+
+  [hidden] {
+    display: none !important;
+  }
+
+  /* scrollbars — 6px, neutral thumb per theme (see --app-scrollbar-*) */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--app-scrollbar-thumb) transparent;
+  }
+
+  ::-webkit-scrollbar {
+    width: var(--app-scrollbar-width);
+    height: var(--app-scrollbar-width);
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    border-radius: 3px;
+    background: var(--app-scrollbar-thumb);
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--app-scrollbar-thumb-hover);
+  }
+
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+}
+
+/* Visible keyboard focus, guaranteed. The base-layer :focus-visible above
+   loses to every `outline-none` utility (utilities layer beats base layer
+   regardless of specificity), and outline-none is all over the chrome — so
+   Tab focus was often invisible. This rule is deliberately unlayered, which
+   outranks layered utilities, and only fires for :focus-visible, so mouse
+   clicks stay ring-free. Elements that draw their own focus ring opt out via
+   their ring utility; text fields opt out because they signal focus with
+   border colour / a focus-within ring on their container instead (and
+   browsers treat even a mouse click into a field as :focus-visible). */
+:focus-visible:not(input):not(textarea):not(select):not([contenteditable]):not(
+    .focus-visible\:ring
+  ):not(.focus-visible\:ring-1):not(.focus-visible\:ring-2):not(
+    .focus-visible\:ring-4
+  ):not(.focus-visible\:ring-8) {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+/* A mouse/programmatic focus that is not :focus-visible gets no outline,
+   even where outline-none was dropped in favour of the rule above. */
+:focus:not(:focus-visible):not(input):not(textarea):not(select):not(
+    [contenteditable]
+  ) {
+  outline: none;
+}
+
+/* Keep Tailwind's text-xs/sm/base utilities mapped to the readable scale
+   even if utility generation order changes. Values come from @theme above. */
+@layer utilities {
+  /* Accent-coloured text uses the text token (see --color-accent-text);
+     bg-accent / border-accent / ring-accent keep the fill colour. The
+     primary alias is the same fill, so its text form routes here too. */
+  .text-accent,
+  .text-primary {
+    color: var(--color-accent-text);
+  }
+
+  .hover\:text-accent:hover,
+  .hover\:text-primary:hover,
+  .group:hover .group-hover\:text-accent,
+  .group:hover .group-hover\:text-primary,
+  .focus-visible\:text-accent:focus-visible,
+  .focus-visible\:text-primary:focus-visible {
+    color: var(--color-accent-text);
+  }
+
+  .text-xs {
+    font-size: var(--text-xs);
+  }
+
+  .text-sm {
+    font-size: var(--text-sm);
+  }
+
+  .text-base {
+    font-size: var(--text-base);
+  }
+}
+
+/* Style C is a clean, flat look: the old fractalNoise grain overlay
+   (body::after, --surface-grain) is removed — nothing else referenced it. */
+
+/* --------------------------------------------------------------------------
+   Convenience components — prefer the theme utilities directly when possible.
+   -------------------------------------------------------------------------- */
+@layer components {
+  /* An LTR island (inline code, a path, a URL, a number) inside RTL text.
+     Pair with dir="ltr" on the element: isolation keeps the island's own
+     punctuation order from being rearranged by the surrounding Arabic, and
+     keeps the Arabic from being rearranged by the island. See lib/bidi.ts. */
+  .bidi-isolate {
+    unicode-bidi: isolate;
+  }
+
+  .card {
+    @apply rounded-lg border border-border bg-surface p-4;
+  }
+
+  .row {
+    @apply flex items-center justify-between gap-4 border-b border-border py-2 last:border-0;
+  }
+
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-md px-3 py-1.5 text-13 font-medium transition-colors;
+  }
+
+  .btn:hover {
+    @apply bg-raised;
+  }
+
+  .btn:disabled {
+    @apply pointer-events-none opacity-50;
+  }
+
+  .btn-primary {
+    @apply bg-accent text-onaccent;
+  }
+
+  .btn-primary:hover {
+    /* darker step, not brightness(): brightening the fill would drop
+       white-on-accent below 4.5:1 */
+    background: var(--color-message-action-hover);
+  }
+
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-sm border border-border bg-raised px-2 py-0.5 text-11;
+  }
+
+  .dot {
+    @apply inline-block size-1.5 shrink-0 rounded-full bg-accent;
+  }
+
+  .muted {
+    @apply text-muted;
+  }
+
+  .empty {
+    @apply flex flex-col items-center justify-center gap-2 p-8 text-center text-12 text-muted;
+  }
+}
+
+/* Glass surfaces (Settings › Appearance › Glass opacity), deliberately
+ * bounded to two targets: the sidebar (lib/appearance.ts alphas only the
+ * --color-sidebar token) and the real Card component (.rally-card in
+ * components/ui.tsx, whose designed 40% surface tint scales with
+ * --glass-opacity). --color-surface/inset/raised/message stay solid, so
+ * the composer, popovers, dialogs and bubbles never turn see-through.
+ * At glass 100 the card tint is exactly the pre-appearance bg-surface/40.
+ * Unlayered on purpose: it must outrank the bg-surface/40 utility. */
+.rally-card {
+  background-color: color-mix(
+    in srgb,
+    var(--color-surface) calc(40% * var(--glass-opacity, 1)),
+    transparent
+  );
+}
+
+html[data-glass="true"] .bg-sidebar,
+html[data-glass="true"] .rally-card {
+  backdrop-filter: blur(14px) saturate(1.25);
+  -webkit-backdrop-filter: blur(14px) saturate(1.25);
+}
+
+/* Right panel in / out: a short slide from the window edge. The out
+ * animation keeps its end state while the panel waits to unmount.
+ * Duration is the Appearance panel-animation slider (reduce-motion
+ * forces the var to 0ms and the kill switch below still applies). */
+@keyframes rally-panel-in {
+  from {
+    opacity: 0;
+    translate: 8px 0;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+@keyframes rally-panel-out {
+  from {
+    opacity: 1;
+    translate: 0 0;
+  }
+  to {
+    opacity: 0;
+    translate: 8px 0;
+  }
+}
+
+.rally-panel-in {
+  animation: rally-panel-in var(--panel-animation-ms, 150ms) ease-out;
+}
+
+.rally-panel-out {
+  animation: rally-panel-out var(--panel-animation-ms, 150ms) ease-in forwards;
+}
+
+/* Reduced motion, from the OS preference or from Settings → Appearance
+   (the settings store sets data-reduce-motion / .rally-reduce-motion on
+   <html>). Durations collapse rather than `animation: none` so elements
+   that rely on an animation's end state still settle there. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .rally-panel-in,
+  .rally-panel-out {
+    animation: none;
+  }
+}
+
+html[data-reduce-motion="true"] *,
+html[data-reduce-motion="true"] *::before,
+html[data-reduce-motion="true"] *::after,
+html.rally-reduce-motion *,
+html.rally-reduce-motion *::before,
+html.rally-reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+html[data-reduce-motion="true"] .rally-panel-in,
+html[data-reduce-motion="true"] .rally-panel-out,
+html.rally-reduce-motion .rally-panel-in,
+html.rally-reduce-motion .rally-panel-out {
+  animation: none;
+}

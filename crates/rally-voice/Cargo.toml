@@ -1,0 +1,27 @@
+[package]
+name = "rally-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["native-stt"]
+# The native backend is whisper.cpp (via whisper-rs) running in rally's own
+# warm helper process. CPU only: no OpenMP, GPU or other framework feature is
+# enabled, and hound is only needed to decode the WAV the helper reads.
+native-stt = ["dep:hound", "dep:whisper-rs"]
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+libc = "0.2"
+reqwest = { workspace = true, features = ["blocking"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+rally-util = { path = "../rally-util" }
+
+# Native STT backend. default-features = false keeps it CPU-only.
+whisper-rs = { version = "=0.16.0", default-features = false, optional = true }
+hound = { version = "3.5", optional = true }

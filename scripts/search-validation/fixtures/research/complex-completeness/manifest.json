@@ -1,0 +1,7 @@
+{
+  "sources": [
+    {"id": "S1", "path": "sources/s1.md", "title": "The practice", "edition": "fixture", "url": null},
+    {"id": "S2", "path": "sources/s2.md", "title": "A counterexample", "edition": "fixture", "url": null},
+    {"id": "S3", "path": "sources/s3.md", "title": "Definition", "edition": "fixture", "url": null}
+  ]
+}

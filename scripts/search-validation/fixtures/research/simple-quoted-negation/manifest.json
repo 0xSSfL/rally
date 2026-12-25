@@ -1,0 +1,11 @@
+{
+  "sources": [
+    {
+      "id": "S1",
+      "path": "sources/s1.md",
+      "title": "On Attention (synthetic fixture source)",
+      "edition": "fixture edition",
+      "url": null
+    }
+  ]
+}

@@ -1,0 +1,279 @@
+import { Link, useParams } from "@tanstack/react-router";
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { Composer, Transcript, type SendPayload } from "../components/chat";
+import { Icon } from "../components/icons";
+import { SubagentStatusChip } from "../components/SubagentStatus";
+import { showLocalToast } from "../components/Notifications";
+import { SandboxBadge } from "../components/SandboxBadge";
+import { useSessionQueue } from "../hooks/useSessionQueue";
+import {
+  errorMessage,
+  getSession,
+  inboxItemText,
+  interruptSession,
+  listAllMessages,
+  listMessages,
+  listModels,
+  runSessionCommand,
+  sendPrompt,
+  setSessionModel,
+  type MessageInfo,
+  type SessionInfo,
+} from "../lib/api";
+import {
+  downloadTextFile,
+  exportFilename,
+  sessionInfoToMarkdown,
+} from "../lib/exportSession";
+import { selectedEnvironment } from "../lib/environments";
+import { isEventForSession, useLiveRefresh, useRemote } from "../lib/hooks";
+import { sidebarChildStatus, subagentBannerHint } from "../lib/subagentPanel";
+
+export default function ThreadPage() {
+  const { id } = useParams({ from: "/thread/$id" });
+  const { data: session, reload: reloadSession } = useRemote<SessionInfo | null>(
+    () => getSession(id),
+    null,
+    [id],
+  );
+  const { data: models } = useRemote(listModels, [], []);
+  const {
+    data: messages,
+    error: messagesError,
+    reload,
+  } = useRemote<MessageInfo[]>(() => listMessages(id), [], [id]);
+  // A subagent child knows its parent: fetch it for the banner/back link.
+  const parentID = session?.parentID ?? null;
+  const { data: parent } = useRemote<SessionInfo | null>(
+    () => (parentID ? getSession(parentID) : Promise.resolve(null)),
+    null,
+    [parentID],
+  );
+  const queue = useSessionQueue(id);
+  const [error, setError] = useState("");
+  // Optimistic "a reply is on its way" flag, cleared once the turn settles.
+  const [awaitingReply, setAwaitingReply] = useState(false);
+  const replyBaseline = useRef(0);
+
+  // No polling: SSE events for this session (or a child spawned from it)
+  // trigger a max-wait-debounced reload; a reconnect reloads too, since
+  // events emitted while the stream was down are gone. The session row
+  // reloads with the transcript so a subagent's status/outcome flips
+  // live (working → done/failed) without navigating away.
+  const reloadAll = useCallback(() => {
+    reload();
+    reloadSession();
+  }, [reload, reloadSession]);
+  useLiveRefresh(reloadAll, true, { filter: (event) => isEventForSession(event, id) });
+
+  const last = messages[messages.length - 1];
+  const streaming = last?.type === "assistant" && last.time?.completed === undefined;
+  const busy = awaitingReply || queue.items.length > 0 || streaming;
+  // Honest subagent status for the banner: a streaming/busy turn is
+  // working; otherwise the session row decides (outcome, else unknown).
+  const childStatus =
+    session && parentID
+      ? streaming || busy
+        ? ("working" as const)
+        : sidebarChildStatus(session, false)
+      : null;
+  const agentName =
+    typeof session?.metadata?.agentName === "string"
+      ? session.metadata.agentName
+      : session?.agent;
+  const parentTitle = parent?.title?.trim();
+
+  // The optimistic flag clears when the inbox took the prompt (queued behind a
+  // running turn) or when a new assistant message has completed.
+  useEffect(() => {
+    if (!awaitingReply) return;
+    if (queue.items.length > 0) {
+      setAwaitingReply(false);
+      return;
+    }
+    if (
+      messages.length > replyBaseline.current &&
+      last?.type === "assistant" &&
+      last.time?.completed !== undefined
+    ) {
+      setAwaitingReply(false);
+    }
+  }, [awaitingReply, queue.items.length, messages.length, last]);
+
+  const onSend = useCallback(
+    async ({ text, model, files, agents, skills, command }: SendPayload) => {
+      setError("");
+      replyBaseline.current = messages.length;
+      setAwaitingReply(true);
+      // A model picked in the composer must actually apply to the session,
+      // not just display. Only call when it differs from the session's.
+      if (
+        model &&
+        (model.id !== session?.model?.id || model.providerID !== session?.model?.providerID)
+      ) {
+        await setSessionModel(id, model);
+      }
+      // A server slash command executes on the session; it is never sent
+      // as prompt text. Its failure keeps the draft (return false).
+      if (command) {
+        try {
+          await runSessionCommand(id, command.name, command.text, { files, agents, skills });
+        } catch (cause) {
+          setError(`Could not run /${command.name}: ${errorMessage(cause)}`);
+          setAwaitingReply(false);
+          reload();
+          return false;
+        }
+        reload();
+        return true;
+      }
+      const sent = await sendPrompt(id, text, { files, agents, skills });
+      if (!sent) {
+        setError("Could not send the message. Check the server connection.");
+        setAwaitingReply(false);
+      }
+      reload();
+      return sent;
+    },
+    [id, messages.length, reload, session?.model?.id, session?.model?.providerID],
+  );
+
+  const onStop = useCallback(async () => {
+    await interruptSession(id);
+    setAwaitingReply(false);
+    reload();
+  }, [id, reload]);
+
+  const [exporting, setExporting] = useState(false);
+  // Export the session as Obsidian-friendly Markdown. Fetches the message
+  // list fresh (every message, paged through the server cursor) rather than
+  // exporting possibly-stale screen state; if that fetch fails, the loaded
+  // transcript is still better than nothing. Saving is a blob download —
+  // the dialog plugin has no save capability and there is no fs plugin
+  // (see downloadTextFile).
+  const onExport = useCallback(async () => {
+    if (exporting) return;
+    setExporting(true);
+    setError("");
+    try {
+      const fresh = await listAllMessages(id).catch(() => null);
+      const toExport = fresh && fresh.length > 0 ? fresh : messages;
+      if (toExport.length === 0) {
+        setError("Nothing to export yet — this thread has no messages.");
+        return;
+      }
+      const filename = exportFilename(session?.title);
+      downloadTextFile(filename, sessionInfoToMarkdown(session, id, toExport));
+      showLocalToast({ title: "Exported session", body: filename });
+    } catch {
+      setError("Could not export this thread.");
+    } finally {
+      setExporting(false);
+    }
+  }, [exporting, id, messages, session]);
+
+  const queued = queue.items.map((item) => ({ id: item.id, text: inboxItemText(item) }));
+
+  return (
+    <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
+      <header className="flex h-12 min-w-0 shrink-0 items-center gap-2 overflow-hidden border-b border-border px-3">
+        {parentID ? (
+          <Link
+            to="/thread/$id"
+            params={{ id: parentID }}
+            aria-label="Back to parent thread"
+            title={parentTitle ? `Back to ${parentTitle}` : "Back to parent thread"}
+            className="grid size-8 shrink-0 place-items-center rounded-md text-muted outline-none hover:bg-surface hover:text-foreground"
+          >
+            <Icon name="arrowLeft" className="size-4" />
+          </Link>
+        ) : (
+          <Link
+            to="/"
+            aria-label="Back to conversation"
+            className="grid size-8 shrink-0 place-items-center rounded-md text-muted outline-none hover:bg-surface hover:text-foreground"
+          >
+            <Icon name="arrowLeft" className="size-4" />
+          </Link>
+        )}
+        <h1 className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
+          {session?.title ?? "Thread"}
+        </h1>
+        <SandboxBadge />
+        <span
+          className="hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-border px-1.5 py-0.5 text-11 text-muted min-[700px]:flex"
+          title={
+            selectedEnvironment().id === "local"
+              ? "Workspace on this PC (control) · providers configured here"
+              : `Workspace in ${selectedEnvironment().name} · providers stay on this PC (control)`
+          }
+        >
+          <Icon name={selectedEnvironment().id === "local" ? "monitor" : "globe"} className="size-3" />
+          {selectedEnvironment().id === "local" ? "Local" : selectedEnvironment().name}
+        </span>
+        {session?.agent && <span className="hidden shrink-0 whitespace-nowrap text-xs text-muted min-[900px]:block">{session.agent}</span>}
+        <button
+          type="button"
+          onClick={() => void onExport()}
+          disabled={exporting}
+          title="Export this session as Markdown (Obsidian-ready)"
+          className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-border px-2 text-xs font-medium text-muted outline-none hover:bg-surface hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-50"
+        >
+          <Icon name="download" className="size-3.5" />
+          {exporting ? "Exporting…" : "Export .md"}
+        </button>
+      </header>
+      {parentID && childStatus && (
+        <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border bg-surface/60 px-3 py-2 text-xs text-muted">
+          <span className="flex items-center gap-1.5 font-medium text-foreground">
+            <Icon name="bot" className="size-3.5 shrink-0 opacity-70" />
+            Subagent{agentName ? <span className="font-normal text-muted">· {agentName}</span> : null}
+          </span>
+          <SubagentStatusChip status={childStatus} />
+          <Link
+            to="/thread/$id"
+            params={{ id: parentID }}
+            className="min-w-0 truncate rounded outline-none hover:text-foreground hover:underline focus-visible:ring-1 focus-visible:ring-primary"
+          >
+            {parentTitle ? `Parent: ${parentTitle}` : "Parent thread"}
+          </Link>
+          <span className="w-full text-muted sm:w-auto sm:flex-1 sm:text-right">
+            {subagentBannerHint(childStatus)}
+          </span>
+        </div>
+      )}
+      <Transcript messages={messages} sessionID={id} onChildSettled={reload} directory={session?.location?.directory} />
+      {/* The root font is 13px, so max-w-2xl is 546px and the composer's own
+          --chat-content-max-width cap (46rem) is 598px — both below the
+          composer's 600px "wide" density threshold, so wide (send hint, full
+          effort label) was unreachable even with the right panel closed and
+          its reserve cleared. On roomy windows widen this column to 672px,
+          overriding the cap locally; when the panel reserves its column the
+          available width still shrinks the composer into compact/tight. */}
+      <div className="min-w-0 shrink-0 px-3 pb-5 pt-2 min-[900px]:px-6 min-[900px]:[--chat-content-max-width:672px]">
+        <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-2 min-[900px]:max-w-[672px]">
+          <Composer
+            voiceEnabled
+            contextKey={id}
+            onSend={onSend}
+            models={models}
+            directory={session?.location?.directory}
+            busy={busy}
+            onStop={onStop}
+            queued={queued}
+            onCancelQueued={queue.cancel}
+          />
+          {error && <p className="text-sm text-muted">{error}</p>}
+          {messagesError && (
+            <p className="text-sm text-muted" role="status">
+              {messages.length > 0
+                ? "Could not refresh — showing the last loaded transcript."
+                : "Could not load this thread. Check the server connection."}
+            </p>
+          )}
+        </div>
+      </div>
+    </main>
+  );
+}

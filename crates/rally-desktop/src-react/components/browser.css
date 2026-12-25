@@ -1,0 +1,75 @@
+/* Browser pane (components/BrowserPane.tsx).
+
+   The page content is a plain embedded iframe; the pane only styles the
+   toolbar chrome, the loading hairline and the narrow-panel address layout. */
+
+.browser-pane {
+  container: browser-pane / inline-size;
+}
+
+.browser-toolbar {
+  position: relative;
+}
+
+/* Thin accent hairline while a page loads, matching the reference chrome. */
+.browser-loading .browser-toolbar::after {
+  content: "";
+  position: absolute;
+  right: 0.75rem;
+  bottom: -1px;
+  left: 0.75rem;
+  height: 2px;
+  border-radius: 9999px;
+  background: var(--color-accent);
+  opacity: 0.7;
+}
+
+/* The address wrapper draws the focus ring; the inner input stays quiet. */
+.browser-address input:focus-visible {
+  outline: none;
+}
+
+/* Narrow panels move the address to its own row before it gets squeezed. */
+@container browser-pane (max-width: 24rem) {
+  .browser-toolbar {
+    flex-wrap: wrap;
+  }
+
+  /* Keep the agent state visible (dot + short label) without squeezing
+     the address bar out of a narrow panel. */
+  .browser-agent-pill {
+    padding-inline: 0.375rem;
+  }
+
+  .browser-agent-pill-label {
+    max-width: 4.5rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .browser-address {
+    order: -1;
+    flex-basis: 100%;
+  }
+}
+
+/* The loading hairline sweeps while a page is in flight; a static bar reads
+   as decoration, not progress. */
+.browser-loading .browser-toolbar::after {
+  animation: browser-loading-sweep 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes browser-loading-sweep {
+  from {
+    opacity: 0.25;
+  }
+  to {
+    opacity: 0.9;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .browser-loading .browser-toolbar::after {
+    animation: none;
+  }
+}

@@ -1,0 +1,1 @@
+{"inputSchema":{"type":"object","properties":{"generationID":{"type":"string"}},"required":["generationID"],"additionalProperties":false},"outputSchema":{"type":"object","properties":{"generationID":{"type":"string"},"status":{"type":"string","enum":["closed"]}},"required":["generationID","status"],"additionalProperties":false}}

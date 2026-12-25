@@ -1,0 +1,58 @@
+[package]
+name = "rally-desktop"
+version = "0.3.0"
+description = "Rally desktop GUI (Tauri 2)"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Standalone crate: deliberately NOT a member of the root Cargo workspace.
+# Tauri needs webkit2gtk/gtk system libraries on Linux that the rest of rally
+# does not, so a workspace build must not depend on this crate.
+[workspace]
+
+[features]
+default = ["native-stt"]
+# Mirror the TUI: the native whisper.cpp runtime is the default voice
+# backend. `--no-default-features` keeps the Python compatibility backend
+# and needs no CMake/libclang.
+native-stt = ["rally-voice/native-stt"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+glib = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# `custom-protocol` makes generate_context! embed the built frontend (dist/)
+# and serve it from tauri://localhost. Without it, plain `cargo build` falls
+# back to devUrl (127.0.0.1:1420) and shows a blank/error page.
+tauri = { version = "2", features = ["custom-protocol", "unstable"] }
+# Native folder picker for the Add-project dialog (and the Files pane).
+# Registered in lib.rs; the webview gets only `dialog:allow-open`.
+tauri-plugin-dialog = "2"
+# Voice dictation runs Tauri-locally, exactly like the TUI: microphone
+# capture, VAD and the warm STT worker live in rally-voice, never on the
+# rally server. rally-util only resolves the shared config/data paths.
+rally-voice = { path = "../../rally-voice", default-features = false }
+rally-util = { path = "../../rally-util" }
+
+# The embedded browser guest reads and drives the native webview on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+webkit2gtk = "2.0"
+# Snapshot PNG encoding: webkit2gtk returns a cairo surface, but
+# `Surface::write_to_png` is behind cairo-rs's `png` feature.
+cairo-rs = { version = "0.18", features = ["png"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.fast-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

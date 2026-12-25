@@ -1,0 +1,7 @@
+Staff a team from the ladder, not from memory.
+
+- The spawn brief gives the task kind and a short ladder of legal models, cheapest first. Choose the cheapest rung that can do the job: lookups and single-file edits take the bottom rung, a bounded implementation the middle, anything that must reason about the whole system the top.
+- Never choose a model above the parent's own price. If no rung fits, spawn on the parent's model and say why in one line.
+- The allowlist (`experimental.subagent_models`) is a hard bound: a model outside it is refused. Do not try to work around a refusal; pick from the ladder.
+- The reviewer, when the team has one, takes a model from a different provider when the ladder offers one.
+- Price comes from the models tool's `cost` field, in USD per million tokens. You are responsible for what the team costs; the human sees the bill.

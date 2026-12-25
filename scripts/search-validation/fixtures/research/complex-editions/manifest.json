@@ -1,0 +1,22 @@
+{
+  "sources": [
+    {
+      "id": "A",
+      "path": "sources/edition-a.md",
+      "title": "Heraclitus B52, Edition A",
+      "edition": "Edition A",
+      "translator": "Ada Example",
+      "year": 1909,
+      "url": null
+    },
+    {
+      "id": "B",
+      "path": "sources/edition-b.md",
+      "title": "Heraclitus B52, Edition B",
+      "edition": "Edition B",
+      "translator": "Bo Example",
+      "year": 1931,
+      "url": null
+    }
+  ]
+}

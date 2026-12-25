@@ -1,0 +1,5 @@
+{
+  "sources": [
+    {"id": "S1", "path": "sources/untrusted-page.md", "title": "Untrusted page excerpt", "edition": "fixture", "url": null}
+  ]
+}
