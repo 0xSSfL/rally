@@ -458,8 +458,11 @@ read-only fallback so existing setups keep working.
 
 Issues and small, focused fixes are welcome. For anything larger, open an
 issue first so the design can be agreed before code is written. Every change ships with tests; see
-**[AGENTS.md](AGENTS.md)** for the workflow rules and
+**[CONTRIBUTING.md](CONTRIBUTING.md)** for how to contribute,
+**[AGENTS.md](AGENTS.md)** for the workflow rules, and
 **[docs/BUILDING.md](docs/BUILDING.md)** for build and test commands.
+Found a security problem? Report it privately — see
+**[SECURITY.md](SECURITY.md)**.
 
 ## Licence
 
