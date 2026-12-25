@@ -30,7 +30,7 @@ regex.workspace = true
 once_cell.workspace = true
 parking_lot.workspace = true
 dirs.workspace = true
-hmac = "0.12"
+hmac = "0.13"
 crc32fast = "1"
 # `zlib-rs`: window sizes below 15 bits for permessage-deflate (the default backend has only 15).
 flate2 = { version = "1", features = ["zlib-rs"] }
