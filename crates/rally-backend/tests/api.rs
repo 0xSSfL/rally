@@ -263,7 +263,7 @@ async fn skills_and_commands() {
     assert_eq!(browser["path"], "skill://browser/SKILL.md");
     let content = browser["content"].as_str().unwrap();
     assert!(content.starts_with("# In-app browser\n"), "{content}");
-    assert!(content.ends_with("Report only observed values — if you did not see it, say so."));
+    assert!(content.ends_with("- Final check: claimed tab/URL/values came from returned results; failed/unrun steps are named; nothing unsupported claimed."));
     let agents = h.get("/api/agent").await.json();
     for agent in agents["data"].as_array().unwrap() {
         let rules = agent["permissions"].as_array().unwrap();
