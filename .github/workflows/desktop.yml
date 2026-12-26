@@ -67,7 +67,7 @@ jobs:
           scripts/verify-appimage-media.sh "$appimage"
 
       - name: Upload AppImage
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rally-desktop-linux
           path: crates/rally-desktop/src-tauri/target/fast-release/bundle/appimage/*.AppImage
