@@ -406,6 +406,15 @@ pub fn is_payload_too_large(message: &str) -> bool {
 
 const QUOTA_CODES: &[&str] = &[
     "insufficient_quota",
+    "insufficient_credits",
+    "insufficient_credit",
+    "credits_exhausted",
+    "credit_exhausted",
+    "out_of_credits",
+    "no_credits",
+    "payment_required",
+    // A numeric `code: 402` in the error body is Payment Required, whatever the HTTP status was.
+    "402",
     "usage_not_included",
     "billing_error",
     "gousagelimiterror",
@@ -453,7 +462,14 @@ static RATE_LIMIT_TEXT: Lazy<Regex> =
 // their own and rejected after `token_` (Cerebras's per-minute throttle `token_quota_exceeded` is a rate limit) and
 // after `rate` (an exhausted request rate limit stays retryable, #59816).
 static QUOTA_TEXT: Lazy<Regex> = Lazy::new(|| {
-    re(r"(?i)insufficient[-_\s]?(?:quota|balance)|budget exceeded|usage limit|package has expired|plan does not yet include")
+    re(r"(?i)insufficient[-_\s]?(?:quota|balance|credits?)|budget exceeded|usage limit|package has expired|plan does not yet include")
+});
+// Credit exhaustion is unambiguous at any status: providers report it as HTTP 402, as a 400 whose
+// body carries `code: 402`, and as an error event inside an HTTP 200 stream. Unlike the generic
+// quota wording above (only trusted on a 429), this must classify in all three shapes, or the
+// step retries a dead account as an unknown/invalid-request failure and never fails over.
+static CREDIT_TEXT: Lazy<Regex> = Lazy::new(|| {
+    re(r"(?i)insufficient[-_\s]?credits?|out of credits?|no credits? (?:remaining|left)|credits? (?:exhausted|depleted)|credit limit (?:exceeded|reached)|payment required|add (?:more )?credits?")
 });
 static QUOTA_EXCEEDED_TEXT: Lazy<Regex> = Lazy::new(|| re(r"(?i)quota[-_\s]?exceeded"));
 static LIMIT_EXHAUSTED_TEXT: Lazy<Regex> = Lazy::new(|| re(r"(?i)limit exhausted"));
@@ -513,7 +529,14 @@ fn provider_codes_value(decoded: &Value) -> Vec<String> {
     let response = as_obj(obj.get("response"));
     let response_error = response.and_then(|r| as_obj(r.get("error")));
     let exception = as_obj(obj.get("exception"));
-    let mut out: Vec<String> = obj.get("code").and_then(Value::as_str).map(String::from).into_iter().collect();
+    // Codes arrive as strings (`"insufficient_credits"`) and as numbers (`402`); keep both.
+    let code_text = |v: Option<&Value>| match v {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    let mut out: Vec<String> = code_text(obj.get("code")).into_iter().collect();
+    out.extend(code_text(error.and_then(|e| e.get("code"))));
     out.extend(aws_error_type(obj.get("__type")));
     out.extend(aws_error_type(obj.get("code")));
     let mut values: Vec<Option<&Value>> = vec![
@@ -610,7 +633,7 @@ pub fn classify_provider_failure(input: ProviderFailure) -> AIError {
     if has(CONTENT_POLICY_CODES) || (client_scoped && CONTENT_POLICY_TEXT.is_match(&input.message)) {
         return make(ErrorKind::ContentPolicy);
     }
-    if status == Some(402) || has(QUOTA_CODES) || (status == Some(429) && quota_text(&text)) {
+    if status == Some(402) || has(QUOTA_CODES) || CREDIT_TEXT.is_match(&text) || (status == Some(429) && quota_text(&text)) {
         return make(ErrorKind::QuotaExceeded { retry_after_ms: input.retry_after_ms });
     }
     if status == Some(401) || status == Some(403) || has(AUTH_CODES) || (status == Some(400) && AUTH_TEXT.is_match(&text)) {
@@ -826,6 +849,27 @@ mod tests {
         assert_eq!(classify("nope", Some(404), None).tag(), "InvalidRequest");
         assert_eq!(classify("weird", None, None).tag(), "UnknownProvider");
         assert_eq!(classify("too big", Some(413), None).classification(), Some(FailureClassification::PayloadTooLarge));
+    }
+
+    // Credit exhaustion arrives as 402, as a 400 with `code: 402` in the body, and as an error
+    // event in a 200 stream (no status). All three are quota: non-retryable on this account, so
+    // health is recorded and the router can fail over instead of retrying the dead default.
+    #[test]
+    fn insufficient_credits_is_quota_at_any_status() {
+        let cases = [
+            (Some(402), r#"{"error":{"code":"insufficient_credits","message":"Insufficient credits"}}"#),
+            (Some(400), r#"{"error":{"code":402,"message":"Insufficient credits. Add more credits to continue."}}"#),
+            (Some(400), r#"{"error":{"message":"Your account is out of credits"}}"#),
+            (None, r#"{"error":{"code":"insufficient_credits","message":"Insufficient credits"}}"#),
+            (Some(200), r#"{"error":{"code":"insufficient_credits","message":"Insufficient credits"}}"#),
+        ];
+        for (status, body) in cases {
+            let e = classify("Insufficient credits", status, Some(body));
+            assert_eq!(e.tag(), "QuotaExceeded", "status {status:?} body {body}");
+            assert!(!e.is_retryable(), "status {status:?} must not retry the same account");
+        }
+        // An ordinary 400 stays an invalid request.
+        assert_eq!(classify("bad parameter", Some(400), Some(r#"{"error":{"code":400,"message":"bad parameter"}}"#)).tag(), "InvalidRequest");
     }
 
     #[test]

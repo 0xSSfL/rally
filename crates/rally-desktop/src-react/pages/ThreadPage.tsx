@@ -1,5 +1,5 @@
 import { Link, useParams } from "@tanstack/react-router";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useMemo } from "react";
 
 import { Composer, Transcript, type SendPayload } from "../components/chat";
 import { Icon } from "../components/icons";
@@ -15,6 +15,7 @@ import {
   listAllMessages,
   listMessages,
   listModels,
+  renameSession,
   runSessionCommand,
   sendPrompt,
   setSessionModel,
@@ -103,7 +104,7 @@ export default function ThreadPage() {
   }, [awaitingReply, queue.items.length, messages.length, last]);
 
   const onSend = useCallback(
-    async ({ text, model, files, agents, skills, command }: SendPayload) => {
+    async ({ text, promptId, model, files, agents, skills, command }: SendPayload) => {
       setError("");
       replyBaseline.current = messages.length;
       setAwaitingReply(true);
@@ -137,7 +138,7 @@ export default function ThreadPage() {
         reload();
         return true;
       }
-      const sent = await sendPrompt(id, text, { files, agents, skills });
+      const sent = await sendPrompt(id, text, { id: promptId, files, agents, skills });
       if (!sent) {
         setError(
           model?.variant
@@ -161,6 +162,25 @@ export default function ThreadPage() {
   }, [id, reload]);
 
   const [exporting, setExporting] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const renameCancelledRef = useRef(false);
+  const commitRename = async () => {
+    if (renameCancelledRef.current) {
+      renameCancelledRef.current = false;
+      setRenaming(false);
+      return;
+    }
+    const title = titleDraft.trim();
+    setRenaming(false);
+    if (!title || title === session?.title) return;
+    try {
+      await renameSession(id, title);
+      reloadSession();
+    } catch (cause) {
+      setError(`Could not rename thread: ${errorMessage(cause)}`);
+    }
+  };
   // Export the session as Obsidian-friendly Markdown. Fetches the message
   // list fresh (every message, paged through the server cursor) rather than
   // exporting possibly-stale screen state; if that fetch fails, the loaded
@@ -189,6 +209,10 @@ export default function ThreadPage() {
   }, [exporting, id, messages, session]);
 
   const queued = queue.items.map((item) => ({ id: item.id, text: inboxItemText(item) }));
+  const deliveredPromptIds = useMemo(
+    () => new Set(messages.map((m) => m.id)),
+    [messages],
+  );
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
@@ -212,9 +236,37 @@ export default function ThreadPage() {
             <Icon name="arrowLeft" className="size-4" />
           </Link>
         )}
-        <h1 className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
-          {session?.title ?? "Thread"}
-        </h1>
+        {renaming ? (
+          <input
+            autoFocus
+            value={titleDraft}
+            aria-label="Thread title"
+            onChange={(event) => setTitleDraft(event.currentTarget.value)}
+            onBlur={() => void commitRename()}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") event.currentTarget.blur();
+              if (event.key === "Escape") { renameCancelledRef.current = true; setRenaming(false); }
+            }}
+            className="h-8 min-w-0 flex-1 rounded-md border border-border bg-canvas px-2 text-sm font-medium text-foreground outline-none focus:border-accent/60"
+          />
+        ) : (
+          <h1 className="group/title flex min-w-0 flex-1 items-center gap-1 text-sm font-medium text-foreground">
+            <span className="min-w-0 truncate">{session?.title ?? "Thread"}</span>
+            <button
+              type="button"
+              aria-label="Rename thread"
+              title="Rename thread"
+              onClick={() => {
+                renameCancelledRef.current = false;
+                setTitleDraft(session?.title ?? "");
+                setRenaming(true);
+              }}
+              className="grid size-6 shrink-0 place-items-center rounded text-muted opacity-0 outline-none transition-opacity hover:bg-surface hover:text-foreground focus-visible:opacity-100 group-hover/title:opacity-100"
+            >
+              <Icon name="edit" className="size-3" />
+            </button>
+          </h1>
+        )}
         <SandboxBadge />
         <span
           className="hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-border px-1.5 py-0.5 text-11 text-muted min-[700px]:flex"
@@ -258,7 +310,7 @@ export default function ThreadPage() {
           </span>
         </div>
       )}
-      <Transcript messages={messages} sessionID={id} onChildSettled={reload} directory={session?.location?.directory} />
+      <Transcript messages={messages} sessionID={id} onChildSettled={reload} directory={session?.location?.directory} busy={busy} />
       {/* The root font is 13px, so max-w-2xl is 546px and the composer's own
           --chat-content-max-width cap (46rem) is 598px — both below the
           composer's 600px "wide" density threshold, so wide (send hint, full
@@ -277,6 +329,7 @@ export default function ThreadPage() {
             busy={busy}
             onStop={onStop}
             queued={queued}
+            deliveredPromptIds={deliveredPromptIds}
             onCancelQueued={queue.cancel}
           />
           {error && <p className="text-sm text-muted">{error}</p>}

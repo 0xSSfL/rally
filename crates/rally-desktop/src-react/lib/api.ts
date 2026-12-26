@@ -163,9 +163,17 @@ export interface StoredFileAttachment {
   mention?: { start: number; end: number; text: string };
 }
 
+/** Token usage of one assistant step, as reported by the provider. */
+export interface MessageTokens {
+  input?: number;
+  output?: number;
+  reasoning?: number;
+  cache?: { read?: number; write?: number };
+}
+
 export interface MessageInfo {
   id: string;
-  /** `user | assistant | synthetic | …`; synthetic carries subagent results. */
+  /** `user | assistant | synthetic | idle | compaction | …`; synthetic carries subagent results. */
   type: string;
   text?: string;
   agent?: string;
@@ -175,7 +183,19 @@ export interface MessageInfo {
   files?: StoredFileAttachment[];
   /** Synthetic subagent results: `{ source, childID, agent, state }`. */
   metadata?: Record<string, unknown>;
-  time?: { created?: number; completed?: number };
+  /**
+   * Step timing (epoch ms). Assistant steps carry `firstToken` (first
+   * streamed output token) and `streamed` (response body fully streamed)
+   * once known; `completed` lands when the step finishes. See
+   * lib/turnMetrics.ts for how a turn aggregates these.
+   */
+  time?: { created?: number; firstToken?: number; streamed?: number; completed?: number };
+  /** Assistant steps: provider-reported cost in USD, when known. */
+  cost?: number;
+  /** Assistant steps: provider-reported token usage, when known. */
+  tokens?: MessageTokens;
+  /** Assistant steps: finish reason (`stop`, `tool-calls`, …). */
+  finish?: string;
   [key: string]: unknown;
 }
 
@@ -400,10 +420,30 @@ export interface PermissionInfo {
   [key: string]: unknown;
 }
 
+/**
+ * Rally's own identity block on `GET /api/info`, beside the
+ * upstream-compatible fields. Absent on services that predate the
+ * handshake — that absence is exactly how the GUI detects an old
+ * background service (see lib/serviceVersion.ts).
+ */
+export interface RallyServiceInfo {
+  /** Rally build, e.g. `0.3.0+abc1234`; absent on unstamped dev builds. */
+  build?: string;
+  /** Upstream-compatible version the service reports as `version`. */
+  version?: string;
+  /** Handshake protocol revision; bumped when required fields change. */
+  handshake?: number;
+  /** Feature capabilities this service build provides. */
+  capabilities?: string[];
+}
+
 export interface ServerInfo {
   version?: string;
   hostname?: string | null;
   pid?: number;
+  urls?: string[];
+  capabilities?: { persistentPty?: boolean | null };
+  rally?: RallyServiceInfo;
   [key: string]: unknown;
 }
 
@@ -1920,6 +1960,9 @@ export async function removeWorktree(input: {
 
 /** Attachments and mentions that can ride along with a prompt. */
 export interface SendPromptExtras {
+  /** Client-generated prompt id: a retry with the same id reconciles on
+   *  the server instead of queueing a duplicate (lib/promptQueue.ts). */
+  id?: string;
   files?: PromptFileInput[];
   agents?: { name: string; mention?: { start: number; end: number; text: string } }[];
   skills?: { id: string; mention?: { start: number; end: number; text: string } }[];
@@ -1940,6 +1983,7 @@ export async function sendPrompt(
   extras?: SendPromptExtras,
 ): Promise<boolean> {
   const body: Record<string, unknown> = { text };
+  if (extras?.id) body.id = extras.id;
   if (extras?.files?.length) body.files = extras.files;
   if (extras?.agents?.length) body.agents = extras.agents;
   if (extras?.skills?.length) body.skills = extras.skills;
@@ -1974,6 +2018,14 @@ export async function runSessionCommand(
   await api<unknown>(`/session/${encodeURIComponent(id)}/command`, {
     method: "POST",
     body,
+  });
+}
+
+/** `PATCH /api/session/{id}` — optional rename; never required to start. */
+export async function renameSession(id: string, title: string): Promise<void> {
+  await api<unknown>(`/session/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: { title },
   });
 }
 

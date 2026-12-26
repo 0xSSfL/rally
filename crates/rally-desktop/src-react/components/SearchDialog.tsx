@@ -43,7 +43,7 @@ import { requestOpenThreadTile } from "../lib/threadTiles";
 import { resolvedAppearanceMode, updateAppearance } from "../lib/appearance";
 import { THEMES } from "../lib/theme";
 import { Icon, type IconName } from "./icons";
-import { openNewTaskDialog } from "./NewTaskDialog";
+import { requestNewThread } from "../lib/newThread";
 import { Kbd } from "./ui";
 
 type SearchTab = "all" | "threads" | "projects" | "models" | "commands";
@@ -314,7 +314,7 @@ export function SearchDialog({
       run,
     });
     const list: SearchResult[] = [
-      command("new-thread", "New thread", "Suggestions", "plus", () => openNewTaskDialog()),
+      command("new-thread", "New thread", "Suggestions", "plus", () => { requestNewThread(); void navigate({ to: "/" }); }),
       command("view-conversation", "Conversation", "Views", "chat", () => void navigate({ to: "/" })),
       command("view-usage", "Usage", "Views", "chart", () => void navigate({ to: "/usage" })),
       command("view-pulls", "Pull requests", "Views", "pull", () => void navigate({ to: "/pull-requests" })),

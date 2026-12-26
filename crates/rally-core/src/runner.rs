@@ -35,6 +35,10 @@ use crate::step::{self, Outcome, StepError, ToolCall, ToolRun, ToolRunner};
 
 pub const CONTINUE_AFTER_OUTPUT_LIMIT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
 
+/// Synthetic instruction after a step that ended with no visible text (reasoning/tool output
+/// only): one bounded chance to produce the final answer the user is waiting for.
+pub const FINAL_ANSWER_PROMPT: &str = "Your last response contained no visible answer for the user (reasoning and tool output are not shown as your reply). Do not call any tools. Reply now with your final answer in visible text: what you did, what you found, and the result or next step.";
+
 /// Whether the router's configuration problem has already been announced. Process-wide on purpose:
 /// the config is read from disk each turn, so without this a single typo would be repeated in every
 /// session's transcript forever.
@@ -1762,10 +1766,15 @@ impl Engine {
     /// Nothing is written when neither mechanism is armed: an untouched install must not start
     /// creating health records on every step.
     async fn record_router_success(&self, router: &Router, served: &ModelRef) {
-        if !router.is_active() && !router.account_scheduler() {
-            return;
-        }
         let key = health::Key::new(served.provider_id.clone(), router.current_account().map(str::to_string), served.id.clone());
+        if !router.is_active() && !router.account_scheduler() {
+            // Nothing is written for an untouched install; only a recorded failure (e.g. a quota
+            // cooldown written while the router was off) is cleared by a success.
+            let recorded = health::Health::load(&self.app.global).get(&key).is_some_and(|r| r.state != health::State::Ok);
+            if !recorded {
+                return;
+            }
+        }
         if let Err(e) = router::record_success(&self.app.global, key) {
             tracing::warn!(error = %e, "router: could not persist the recovery");
         }
@@ -1802,6 +1811,8 @@ impl Engine {
         };
         let mut recover_continuation = true;
         let mut recover_overflow = true;
+        // One bounded final-answer retry per step (see `Outcome::EmptyFinal`).
+        let mut empty_final_retried = false;
         // One preflight per loop entry: after a switch the new model gets its own check, but a model
         // that is healthy must not be re-checked on every retry within the same attempt.
         let mut preflighted = false;
@@ -1883,6 +1894,9 @@ impl Engine {
             let step_limit = loaded.sel.agent.steps.is_some_and(|s| step >= s);
             let (mut request, _) = self.request(&loaded, step_limit);
             let shaped = self.shape_primary(&loaded, &mut request).await.map_err(DrainError::Failed)?;
+            if empty_final_retried {
+                request.tool_choice = Some(ToolChoice::from_str("none"));
+            }
             let key = loaded.sel.location.key.clone();
             let location_key = key.clone();
             // `webSocket: "session"` + `model.transport === "websocket"` (model-request.ts): the session's socket
@@ -1942,7 +1956,7 @@ impl Engine {
                 slots,
                 cost,
                 request,
-                tool_choice_none: step_limit,
+                tool_choice_none: step_limit || empty_final_retried,
                 tools: self.tool_runner(&loaded, &assistant, shaped.tools),
                 retry_hook,
                 http_hook: shaped.http,
@@ -1978,6 +1992,27 @@ impl Engine {
             })
             .await;
             match outcome {
+                Ok(Outcome::EmptyFinal) => {
+                    if empty_final_retried {
+                        // Still nothing visible after the bounded retry: an honest error the
+                        // user can act on, never a silent successful idle.
+                        return Err(DrainError::Failed(
+                            crate::errors::StepFailed(SessionError::new(
+                                "provider.invalid-output",
+                                "The model finished without a visible answer, even after being asked again. Try again, or switch to another model.",
+                            ))
+                            .into(),
+                        ));
+                    }
+                    empty_final_retried = true;
+                    self.app.bus.commit_one(SessionEvent::Synthetic {
+                        session_id: session_id.clone(),
+                        text: FINAL_ANSWER_PROMPT.into(),
+                        description: None,
+                        metadata: None,
+                    })?;
+                    assistant = rally_schema::id::message();
+                }
                 Ok(Outcome::Completed { needs_continuation }) => {
                     // The model in effect answered: clear any cooldown it carried, so the registry
                     // reflects what is actually broken rather than what once was. Recording it here
@@ -1996,7 +2031,10 @@ impl Engine {
                         return Err(DrainError::Failed(crate::errors::StepFailed(error).into()));
                     }
                     let reason = router::classify_session(&error);
-                    let from = (router.is_active() || router.account_scheduler()).then(|| serving.clone());
+                    let from = (router.is_active()
+                        || router.account_scheduler()
+                        || health::State::from_kind(&error.kind) == Some(health::State::QuotaExhausted))
+                    .then(|| serving.clone());
                     match self
                         .router_failure(router, &session_id, &location_key, reason, &error, from.as_ref())
                         .await?
@@ -2066,7 +2104,10 @@ impl Engine {
                     // Non-retryable provider failures (bad key, exhausted quota, overload) arrive here
                     // rather than as `Outcome::Retry`; they are the main case the router exists for.
                     let reason = router::classify_session(&f.0);
-                    let from = (router.is_active() || router.account_scheduler()).then(|| serving.clone());
+                    let from = (router.is_active()
+                        || router.account_scheduler()
+                        || health::State::from_kind(&f.0.kind) == Some(health::State::QuotaExhausted))
+                    .then(|| serving.clone());
                     match self
                         .router_failure(router, &session_id, &location_key, reason, &f.0, from.as_ref())
                         .await?

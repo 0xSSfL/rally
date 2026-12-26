@@ -314,6 +314,7 @@ pub fn install(engine: &Arc<Engine>, opts: &rally_server::ServerOptions) {
         ready: true,
         cwd: opts.cwd.clone(),
         version: opts.version.clone(),
+        rally_build: opts.rally_build.clone(),
         tmp_dir: opts.tmp_dir.clone(),
         web_ui: None,
         ..Default::default()
