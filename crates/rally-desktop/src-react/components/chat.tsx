@@ -891,13 +891,18 @@ export function Composer({
   const [dismissedUsageBanner, setDismissedUsageBanner] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
-    void getUsageLimits()
-      .then((raw) => {
-        if (!cancelled) setUsageLimits(parseUsageLimits(raw));
-      })
-      .catch(() => undefined);
+    const refresh = () => {
+      void getUsageLimits()
+        .then((raw) => {
+          if (!cancelled) setUsageLimits(parseUsageLimits(raw));
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 60_000);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
     };
   }, [modelOpen]);
 

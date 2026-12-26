@@ -269,9 +269,9 @@ function ThreadRow({
             title={`Open ${title} in a tile beside the main thread`}
             aria-label={`Open ${title} in a tile`}
             onClick={() => requestOpenThreadTile(session.id)}
-            className="grid size-5 place-items-center rounded text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+            className="grid size-6 place-items-center rounded text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
           >
-            <Icon name="split" className="size-3" />
+            <Icon name="split" className="size-4" />
           </button>
           {onTogglePin && (
             <button
@@ -279,9 +279,9 @@ function ThreadRow({
               title={pinned ? "Unpin thread" : "Pin thread"}
               aria-label={pinned ? `Unpin ${title}` : `Pin ${title}`}
               onClick={() => onTogglePin(session)}
-              className="grid size-5 place-items-center rounded text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+              className="grid size-6 place-items-center rounded text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
             >
-              <Icon name="pin" className={`size-3 ${pinned ? "text-accent" : ""}`} />
+              <Icon name="pin" className={`size-4 ${pinned ? "text-accent" : ""}`} />
             </button>
           )}
           {onToggleHide && (
@@ -290,9 +290,9 @@ function ThreadRow({
               title={hidden ? "Unhide thread" : "Hide thread"}
               aria-label={hidden ? `Unhide ${title}` : `Hide ${title}`}
               onClick={() => onToggleHide(session)}
-              className="grid size-5 place-items-center rounded text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+              className="grid size-6 place-items-center rounded text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
             >
-              <Icon name="archive" className="size-3" />
+              <Icon name="archive" className="size-4" />
             </button>
           )}
         </span>
@@ -667,7 +667,7 @@ export function Sidebar({
     [partition, threadStatus, organize.filter],
   );
   const visibleRecent = showAllRecent
-    ? filteredPartition.recent.slice(0, 30)
+    ? filteredPartition.recent
     : filteredPartition.recent.slice(0, 8);
   const baseTitle = useRef<string | null>(null);
   useEffect(() => {
@@ -1224,6 +1224,8 @@ export function Sidebar({
                               icon="settings"
                               label="Project settings"
                               onClick={() => {
+                                setActiveProjectId(project.id, project.worktree ?? project.canonical);
+                                setActiveId(project.id);
                                 setMenuFor(null);
                                 void navigate({ to: "/settings/$section", params: { section: "projects" } });
                               }}
@@ -1766,7 +1768,7 @@ export function Sidebar({
                     />
                     {showAllRecent
                       ? "Show fewer"
-                      : `Show more (${Math.min(filteredPartition.recent.length, 30) - 8} more)`}
+                      : `Show more (${filteredPartition.recent.length - 8} more)`}
                   </button>
                 )}
                 {filteredPartition.hidden.length > 0 && (
@@ -1892,9 +1894,9 @@ function SidebarRailLink({ to, icon, label }: { to: string; icon: IconName; labe
       to={to as "/settings" | "/pull-requests" | "/usage"}
       title={label}
       aria-label={label}
-      className="grid size-8 place-items-center rounded-lg text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+      className="grid size-9 place-items-center rounded-lg text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
     >
-      <Icon name={icon} className="size-4" />
+      <Icon name={icon} className="size-[18px]" />
     </Link>
   );
 }

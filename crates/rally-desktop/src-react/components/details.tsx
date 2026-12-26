@@ -120,7 +120,7 @@ const PANEL_TABS: ReadonlyArray<{ id: PanelTab; label: string; icon: IconName }>
 const DOCK_STRIP = 60;
 const PANEL_STORAGE_KEY = "rally.right-panel-width";
 const PANEL_MIN_WIDTH = 320;
-const PANEL_DEFAULT_WIDTH = 560;
+const PANEL_DEFAULT_WIDTH = 480;
 const PANEL_MAX_VW = 0.7;
 const CONVERSATION_MIN_WIDTH = 240;
 /** Agent browser is attached by default; mount its host from launch. */
@@ -210,6 +210,7 @@ function DetailsTab({
         <input
           value={launcherQuery}
           onChange={(event) => setLauncherQuery(event.currentTarget.value)}
+          data-panel-launcher-search=""
           placeholder="Search panels"
           aria-label="Search panels"
           className="h-10 w-full rounded-xl border border-border bg-canvas px-3 text-sm text-foreground outline-none placeholder:text-muted focus:border-accent/60"
@@ -497,7 +498,12 @@ function RightPanel({
             type="button"
             aria-label="New tab"
             title="New tab — open a panel"
-            onClick={() => onSelect("details")}
+            onClick={() => {
+              onSelect("details");
+              window.requestAnimationFrame(() =>
+                document.querySelector<HTMLInputElement>("[data-panel-launcher-search]")?.focus(),
+              );
+            }}
             className="grid size-7 place-items-center rounded-md text-muted outline-none hover:bg-canvas hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
           >
             <Icon name="plus" className="size-[18px]" />

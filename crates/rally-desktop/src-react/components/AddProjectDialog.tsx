@@ -493,11 +493,11 @@ export default function AddProjectDialog({ request, onClose }: AddProjectDialogP
             <div
               role="dialog"
               aria-modal="true"
-              aria-label="Add project"
+              aria-label={tab === "create" ? "Create project" : tab === "add" ? "Add project" : "Open project"}
               className="pointer-events-auto flex max-h-[85vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-border bg-canvas shadow-2xl"
             >
               <header className="shrink-0 border-b border-border px-5 pt-4">
-                <h2 className="text-base font-semibold text-foreground">Add project</h2>
+                <h2 className="text-base font-semibold text-foreground">{tab === "create" ? "Create project" : tab === "add" ? "Add project" : "Open project"}</h2>
                 <p className="mt-1 pb-3 text-sm text-muted">
                   {tab === "open"
                     ? "Choose a project rally already knows."
