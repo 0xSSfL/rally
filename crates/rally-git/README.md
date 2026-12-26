@@ -125,7 +125,7 @@ Behavior that matches upstream:
   fallback is the default branch, and only while that branch is checked out.
 - Patches are batched into a single `git diff`. Each file has a 10 MB cap and the total is 10 MB;
   beyond that, files get `empty_patch`.
-- Untracked files are batched through a throwaway `GIT_INDEX_FILE` (`$TMPDIR/opencode-untracked-<uuid>.{list,index}`)
+- Untracked files are batched through a throwaway `GIT_INDEX_FILE` (`$TMPDIR/rally-untracked-<uuid>.{list,index}`)
   using `add --intent-to-add`. Per-file `diff --no-index` is the fallback.
 - `locale_compare` approximates ICU root collation: punctuation, then digits, then letters;
   case-insensitive first, with lowercase before uppercase.
@@ -205,7 +205,7 @@ upstream:
 - **Pack**
   - Runs only with at least 2048 loose objects or at least 16 local packs. Packs with `.keep`
     or `.promisor` files are not counted.
-  - Requires the `opencode-pack.lock` file, created with `wx`; a lock older than 1 h is stale.
+  - Requires both `rally-pack.lock` and the legacy `opencode-pack.lock` files (cross-tool exclusion with older builds), created with `wx`; a lock older than 1 h is stale.
   - Sweeps `tmp_*` files and packs that have no index.
   - Runs `-c pack.threads=2 -c pack.windowMemory=64m pack-objects -q --non-empty` with an
     explicit list of object IDs. It checks that every listed object is in the new pack indexes

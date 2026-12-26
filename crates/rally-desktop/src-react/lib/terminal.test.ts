@@ -7,10 +7,16 @@ vi.mock("@xterm/addon-fit", () => ({ FitAddon: class {} }));
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
 import {
+  adoptableTerminals,
   controlType,
   encodeTerminalFrame,
+  ephemeralCreateBody,
+  ephemeralLocationQuery,
+  paneNeedsReviveOnOpen,
   persistentConnectUrl,
+  terminalCloseOutcome,
   terminalKeyAction,
+  terminalRetryAction,
   toTerminalInfo,
 } from "./terminal";
 
@@ -133,5 +139,81 @@ describe("toTerminalInfo", () => {
     expect(toTerminalInfo({ title: "x" })).toBeNull();
     expect(toTerminalInfo(null)).toBeNull();
     expect(toTerminalInfo("pty_1")).toBeNull();
+  });
+});
+
+describe("terminal lifecycle state machine", () => {
+  it("genuine shell exit is exited state, never a dead connection-closed pane", () => {
+    expect(terminalCloseOutcome(1000, "ephemeral", false)).toBe("exited");
+    expect(terminalCloseOutcome(1000, "persistent", true)).toBe("exited");
+    // Ephemeral 4404: this surface created the PTY, so it exited/was removed.
+    expect(terminalCloseOutcome(4404, "ephemeral", false)).toBe("exited");
+    expect(terminalCloseOutcome(4404, "persistent", true)).toBe("exited");
+  });
+
+  it("persistent attach refused before attached is in-use (takeover), not exited", () => {
+    expect(terminalCloseOutcome(4404, "persistent", false)).toBe("in-use");
+  });
+
+  it("dropped socket / server restart retries the same PTY (scrollback replay)", () => {
+    expect(terminalCloseOutcome(1006, "persistent", true)).toBe("retry");
+    expect(terminalCloseOutcome(1012, "ephemeral", false)).toBe("retry");
+    expect(terminalCloseOutcome(1011, "persistent", false)).toBe("retry");
+  });
+
+  it("PTY lost on server restart recreates a fresh shell once, then fails honestly", () => {
+    const base = { httpStatus: 404, retriesLeft: 5, recreated: false };
+    // Brief handoff-adoption window: keep retrying the same id first.
+    expect(terminalRetryAction({ ...base, notFoundCount: 1 })).toBe("retry");
+    expect(terminalRetryAction({ ...base, notFoundCount: 3 })).toBe("recreate");
+    expect(terminalRetryAction({ ...base, notFoundCount: 3, recreated: true })).toBe("fail");
+    expect(
+      terminalRetryAction({ httpStatus: 404, notFoundCount: 1, retriesLeft: 0, recreated: false }),
+    ).toBe("recreate");
+  });
+
+  it("definitive 4xx (bad cwd/auth) fails fast; transient failures retry then fail", () => {
+    expect(
+      terminalRetryAction({ httpStatus: 400, notFoundCount: 0, retriesLeft: 8, recreated: false }),
+    ).toBe("fail");
+    expect(
+      terminalRetryAction({ httpStatus: 429, notFoundCount: 0, retriesLeft: 8, recreated: false }),
+    ).toBe("retry");
+    expect(
+      terminalRetryAction({ httpStatus: undefined, notFoundCount: 0, retriesLeft: 1, recreated: false }),
+    ).toBe("retry");
+    expect(
+      terminalRetryAction({ httpStatus: undefined, notFoundCount: 0, retriesLeft: 0, recreated: false }),
+    ).toBe("fail");
+  });
+
+  it("reopening revives exited/error panes and never adopts exited terminals", () => {
+    expect(paneNeedsReviveOnOpen("closed")).toBe(true);
+    expect(paneNeedsReviveOnOpen("error")).toBe(false); // manual Reconnect only: never steal another window's PTY
+    expect(paneNeedsReviveOnOpen("connected")).toBe(false);
+    expect(paneNeedsReviveOnOpen("connecting")).toBe(false);
+    const infos = [
+      { id: "pty_1", status: "exited" as const },
+      { id: "pty_2", status: "running" as const },
+    ];
+    expect(adoptableTerminals(infos).map((i) => i.id)).toEqual(["pty_2"]);
+    expect(adoptableTerminals([infos[0]!])).toEqual([]);
+  });
+
+  it("ephemeral create uses the configured shell (no hardcoded bash) in project cwd", () => {
+    expect(ephemeralCreateBody("/home/u/dotfiles")).toEqual({
+      title: "Terminal",
+      cwd: "/home/u/dotfiles",
+    });
+    expect(ephemeralCreateBody(undefined)).toEqual({ title: "Terminal" });
+    expect(ephemeralCreateBody("/x")).not.toHaveProperty("command");
+    expect(ephemeralCreateBody("/x")).not.toHaveProperty("env");
+  });
+
+  it("ephemeral location scope is named consistently for ownership/ticket checks", () => {
+    expect(ephemeralLocationQuery("/home/u/my proj")).toBe(
+      "?location[directory]=%2Fhome%2Fu%2Fmy%20proj",
+    );
+    expect(ephemeralLocationQuery(undefined)).toBe("");
   });
 });

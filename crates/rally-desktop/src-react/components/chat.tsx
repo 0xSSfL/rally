@@ -71,6 +71,18 @@ import { forkSession } from "../lib/turns";
 import { pushPromptHistory, readPromptHistory } from "../lib/composer";
 import { composerLayout } from "../lib/composerLayout";
 import {
+  cycleVariant,
+  normalizeVariant,
+  persistVariant,
+  readPersistedVariant,
+  resolveVariant,
+  variantForModelChange,
+  variantIds,
+  variantLabel,
+  variantShortLabel,
+  type ModelVariantChoice,
+} from "../lib/modelVariants";
+import {
   CONTEXT_CHIP_EVENT,
   drainPendingContextChips,
   formatChipsForPrompt,
@@ -105,6 +117,16 @@ import {
 import { fileUrl } from "../lib/files";
 import { generatedImageRelativePath } from "../lib/imageGeneration";
 import { getPrefs, getSubmitMode, usePrefs } from "../lib/prefs";
+import {
+  failoverLine,
+  fetchProviderHealth,
+  healthForModel,
+  healthStateLabel,
+  parseFailoverNotice,
+  retryLabel,
+  type ProviderFailover,
+  type ProviderHealth,
+} from "../lib/providerHealth";
 import { mergeSlashCommands, parseServerCommand } from "../lib/skillsPlugins";
 import {
   clampMatchIndex,
@@ -139,8 +161,7 @@ import {
   normalizeToolPart,
   parseSyntheticImage,
   parseSyntheticSubagent,
-  planAssistantParts,
-  planTranscriptRows,
+  planTurnBlocks,
   pruneLiveFragments,
   questionAnswers,
   statusLabel,
@@ -158,6 +179,7 @@ import {
   type NormalizedTool,
   type SyntheticImageResult,
   type AssistantGroupEntry,
+  type TurnBlock,
   type SyntheticState,
   type ToolStatus,
 } from "../lib/toolpart";
@@ -211,8 +233,13 @@ export function Hero() {
 
 export interface SendPayload {
   text: string;
+  /**
+   * The picked model, with `variant` set when a non-Default reasoning
+   * effort is chosen (lib/modelVariants.ts). Receivers must apply it
+   * (create / setSessionModel) before prompting and surface a rejection
+   * with the draft kept — never downgrade the variant silently.
+   */
   model: ModelRef | null;
-  effort: Effort;
   files: PromptFileInput[];
   agents: PromptAgentInput[];
   skills: PromptSkillInput[];
@@ -236,9 +263,6 @@ export interface PromptSkillInput {
   id: string;
   mention: { start: number; end: number; text: string };
 }
-
-const EFFORTS = ["low", "medium", "high"] as const;
-type Effort = (typeof EFFORTS)[number];
 
 type Trigger = "/" | "@" | "$";
 
@@ -317,6 +341,8 @@ interface ModelOption {
   cost?: ModelCostTier[];
   /** Free by the evidence rule in lib/usage.ts (zero cost / `free` token). */
   free?: boolean;
+  /** Catalog reasoning-effort variants in catalog order, when offered. */
+  variants?: { id: string }[];
 }
 
 /** Virtual group id for the cross-provider Free group. */
@@ -354,6 +380,7 @@ function toModelOption(model: ModelInfo): ModelOption {
     providerID: model.providerID ?? "",
     capabilitiesInput: model.capabilities?.input,
     modelID: model.modelID,
+    variants: model.variants,
     cost,
     free: isFreeModel({
       id: model.id,
@@ -523,7 +550,10 @@ export function Composer({
   // Restore this thread's persisted draft (see lib/draftStash.ts).
   const [text, setText] = useState(() => (contextKey ? readDraft(contextKey) : ""));
   const [caret, setCaret] = useState(0);
-  const [effort, setEffort] = useState<Effort>("medium");
+  // Reasoning effort: a catalog variant id, or null = Default. The offered
+  // ids come from the selected model (lib/modelVariants.ts), never a
+  // hard-coded ladder — DeepSeek offers low/high/max, with no medium.
+  const [variant, setVariant] = useState<ModelVariantChoice>(null);
   const [modelId, setModelId] = useState("");
   const [modelProviderId, setModelProviderId] = useState("");
   // The open thread's model, published by the route bridge (undefined on the
@@ -535,6 +565,7 @@ export function Composer({
   const sessionId = activeSession?.id;
   const sessionModelId = activeSession?.model?.id ?? "";
   const sessionModelProviderId = activeSession?.model?.providerID ?? "";
+  const sessionModelVariant = activeSession?.model?.variant ?? null;
   // A manual pick wins over a late-arriving session value (the sessions list
   // can load after the composer mounts); switching threads resets it.
   const modelTouchedRef = useRef(false);
@@ -548,14 +579,66 @@ export function Composer({
     // No session model (home composer): fall back to the Settings default
     // model preference, resolving its provider from the catalog when known.
     const fallbackId = sessionModelId || getPrefs().defaultModel;
-    setModelId(fallbackId);
-    setModelProviderId(
+    const fallbackProviderId =
       sessionModelProviderId ||
-        models.find((model) => model.id === fallbackId)?.providerID ||
-        "",
-    );
-  }, [sessionId, sessionModelId, sessionModelProviderId, models]);
+      models.find((model) => model.id === fallbackId)?.providerID ||
+      "";
+    setModelId(fallbackId);
+    setModelProviderId(fallbackProviderId);
+    if (sessionModelId) {
+      // The session's own variant is the truth for this thread (a missing
+      // or "default" variant is Default), even before the catalog loads.
+      setVariant(normalizeVariant(sessionModelVariant));
+    } else if (fallbackId) {
+      // Home composer: restore this model's remembered effort, validated
+      // against the catalog once it is known (a stale id resets to
+      // Default; it is never mapped to a near effort or sent as-is).
+      const catalogEntry = models.find(
+        (model) =>
+          model.id === fallbackId &&
+          (!fallbackProviderId || model.providerID === fallbackProviderId),
+      );
+      const persisted = readPersistedVariant(
+        fallbackProviderId,
+        fallbackId,
+        catalogEntry ? catalogEntry.variants : undefined,
+      );
+      setVariant((current) =>
+        persisted.present
+          ? persisted.variant
+          : catalogEntry
+            ? resolveVariant(current, catalogEntry.variants)
+            : current,
+      );
+    } else {
+      setVariant(null);
+    }
+  }, [sessionId, sessionModelId, sessionModelProviderId, sessionModelVariant, models]);
   const [modelOpen, setModelOpen] = useState(false);
+  const [providerHealth, setProviderHealth] = useState<ProviderHealth | null>(null);
+  const [healthOpen, setHealthOpen] = useState(false);
+  const [healthNow, setHealthNow] = useState(() => Date.now());
+  // Poll while mounted so a failover during this session lights the chip
+  // without a remount; the tick keeps the countdown honest.
+  useEffect(() => {
+    let cancelled = false;
+    const load = () => {
+      fetchProviderHealth()
+        .then((health) => {
+          if (!cancelled) setProviderHealth(health);
+        })
+        .catch(() => {
+          if (!cancelled) setProviderHealth(null);
+        });
+      setHealthNow(Date.now());
+    };
+    load();
+    const timer = window.setInterval(load, 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [sessionId]);
   const [effortOpen, setEffortOpen] = useState(false);
   const [effortIndex, setEffortIndex] = useState(0);
   // Density follows the composer's measured width (sidebar + right panel
@@ -928,6 +1011,20 @@ export function Composer({
     // A session model missing from the catalog still shows its real id;
     // "Default model" is only for a genuinely unset choice.
     (modelId || "Default model");
+  // Effort options are exactly the selected model's catalog variants,
+  // Default first. The control hides when the model offers none (the
+  // Default model included) — unless a non-Default variant is already
+  // chosen (e.g. adopted from the session), so it can always be reset.
+  const selectedVariantIds =
+    modelId === "" ? [] : variantIds(selectedModelOption?.variants);
+  const effortOptions: ModelVariantChoice[] = [null, ...selectedVariantIds];
+  const showEffortControl = selectedVariantIds.length > 0 || variant !== null;
+  const selectedHealth = healthForModel(
+    providerHealth,
+    selectedModelOption?.providerID ?? (modelProviderId || undefined),
+    modelId || undefined,
+  );
+  const healthActionable = selectedHealth !== undefined && !selectedHealth.available;
 
   // Vision warning: only when the selected model's declared input kinds
   // are known and an attached image/PDF is not among them. Unknown
@@ -1131,6 +1228,7 @@ export function Composer({
 
   useDismiss(modelOpen, () => setModelOpen(false));
   useDismiss(effortOpen, () => setEffortOpen(false));
+  useDismiss(healthOpen, () => setHealthOpen(false));
   useEffect(() => {
     if (!effortOpen) return;
     const onPointerDown = (event: PointerEvent) => {
@@ -1213,6 +1311,22 @@ export function Composer({
     modelTouchedRef.current = true;
     setModelId(option.id);
     setModelProviderId(option.providerID);
+    // Effort follows the model, never a silent mapping: the new model's
+    // remembered choice wins, else the current variant is kept only when
+    // offered, else Default (the Default model offers none). Re-picking
+    // the current model leaves the session's variant untouched.
+    if (option.id !== modelId || option.providerID !== modelProviderId) {
+      setVariant(
+        variantForModelChange(
+          variant,
+          option.variants,
+          option.id
+            ? readPersistedVariant(option.providerID, option.id, option.variants)
+            : { present: false, variant: null },
+        ),
+      );
+    }
+    setEffortOpen(false);
     setModelOpen(false);
     modelTriggerRef.current?.focus();
   };
@@ -1584,8 +1698,31 @@ export function Composer({
     return () => window.removeEventListener(CONTEXT_CHIP_EVENT, drain);
   }, []);
 
+  /** Explicit effort pick: apply it and remember it for this model. */
+  const selectVariant = (next: ModelVariantChoice) => {
+    modelTouchedRef.current = true;
+    setVariant(next);
+    if (modelId) {
+      persistVariant(
+        modelProviderId || selectedModelOption?.providerID || "",
+        modelId,
+        next,
+      );
+    }
+  };
+
   const cycleEffort = () => {
-    setEffort((current) => EFFORTS[(EFFORTS.indexOf(current) + 1) % EFFORTS.length] ?? "medium");
+    if (selectedVariantIds.length === 0) {
+      // Nothing to cycle: say so instead of inventing an effort.
+      setComposerError(
+        modelId === ""
+          ? "Pick a model first — the Default model has no reasoning-effort options here."
+          : `${selectedModelName} offers no reasoning-effort options.`,
+      );
+      return;
+    }
+    // Default -> catalog ids in order -> Default (wraps after max).
+    selectVariant(cycleVariant(variant, selectedModelOption?.variants));
   };
 
   /**
@@ -1765,7 +1902,13 @@ export function Composer({
       modelProviderId ||
       models.find((candidate) => candidate.id === modelId)?.providerID ||
       "";
-    return { id: modelId, providerID };
+    // Non-Default effort rides on the ref; Default omits the variant,
+    // which the server treats as no overlay. A chosen variant is sent
+    // as-is — if the server rejects it, the send fails honestly instead
+    // of silently running at a downgraded effort.
+    return variant === null
+      ? { id: modelId, providerID }
+      : { id: modelId, providerID, variant };
   };
 
   const submit = async (valueOverride?: string) => {
@@ -1819,7 +1962,6 @@ export function Composer({
       const result = await onSend({
         text: sentText,
         model: modelRef(),
-        effort,
         files,
         agents,
         skills,
@@ -2483,29 +2625,34 @@ export function Composer({
               )}
               <Icon name="chevronDown" className="size-3.5 shrink-0" />
             </button>
+            {showEffortControl && (
             <div data-effort-menu="true" className="relative shrink-0">
               <button
                 type="button"
                 onClick={() => {
-                  setEffortIndex(EFFORTS.indexOf(effort));
+                  setEffortIndex(Math.max(0, effortOptions.indexOf(variant)));
                   setEffortOpen((open) => !open);
                   setModelOpen(false);
                 }}
                 onKeyDown={(event) => {
                   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                     event.preventDefault();
-                    setEffortIndex(EFFORTS.indexOf(effort));
+                    setEffortIndex(Math.max(0, effortOptions.indexOf(variant)));
                     setEffortOpen(true);
                   }
                 }}
                 aria-haspopup="listbox"
                 aria-expanded={effortOpen}
-                aria-label={`Reasoning effort: ${effort}`}
+                aria-label={`Reasoning effort: ${variantLabel(variant)}`}
                 className="flex h-8 items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-canvas px-2.5 text-2xs text-muted outline-none transition-colors hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary"
-                title="Reasoning effort"
+                title={`Reasoning effort: ${variantLabel(variant)}`}
               >
                 <Icon name="bolt" className="size-3.5 shrink-0" />
-                {layout.effortLabel === "full" ? `effort: ${effort}` : effort}
+                {layout.effortLabel === "full"
+                  ? `effort: ${variantShortLabel(variant)}`
+                  : layout.effortLabel === "short"
+                    ? variantShortLabel(variant)
+                    : null}
                 <Icon name="chevronDown" className="size-3.5 shrink-0" />
               </button>
               {effortOpen && (
@@ -2516,27 +2663,32 @@ export function Composer({
                     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                       event.preventDefault();
                       const delta = event.key === "ArrowDown" ? 1 : -1;
-                      setEffortIndex((index) => (index + delta + EFFORTS.length) % EFFORTS.length);
+                      setEffortIndex(
+                        (index) =>
+                          (index + delta + effortOptions.length) % effortOptions.length,
+                      );
                     } else if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
-                      const next = EFFORTS[effortIndex];
-                      if (next) setEffort(next);
+                      // Default (null) is a real choice, not "no selection".
+                      if (effortIndex >= 0 && effortIndex < effortOptions.length) {
+                        selectVariant(effortOptions[effortIndex] ?? null);
+                      }
                       setEffortOpen(false);
                       areaRef.current?.focus();
                     }
                   }}
-                  className="absolute bottom-full left-0 z-40 mb-2 w-44 overflow-hidden rounded-xl border border-border bg-surface p-1 shadow-xl"
+                  className="absolute bottom-full left-0 z-40 mb-2 w-52 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-border bg-surface p-1 shadow-xl"
                 >
-                  {EFFORTS.map((option, index) => (
+                  {effortOptions.map((option, index) => (
                     <button
-                      key={option}
+                      key={option ?? "default"}
                       type="button"
                       role="option"
-                      aria-selected={option === effort}
+                      aria-selected={option === variant}
                       autoFocus={index === effortIndex}
                       onMouseEnter={() => setEffortIndex(index)}
                       onClick={() => {
-                        setEffort(option);
+                        selectVariant(option);
                         setEffortOpen(false);
                         areaRef.current?.focus();
                       }}
@@ -2545,13 +2697,76 @@ export function Composer({
                       }`}
                     >
                       <Icon name="bolt" className="size-3.5 shrink-0" />
-                      <span className="flex-1 capitalize">{option}</span>
-                      {option === effort && <Icon name="check" className="size-3.5 shrink-0" />}
+                      <span className="flex-1">{variantLabel(option)}</span>
+                      {option === variant && <Icon name="check" className="size-3.5 shrink-0" />}
                     </button>
                   ))}
                 </div>
               )}
             </div>
+            )}
+            {healthActionable && selectedHealth && (
+              <div data-health-menu="true" className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setHealthOpen((open) => !open)}
+                  aria-haspopup="dialog"
+                  aria-expanded={healthOpen}
+                  aria-label={`Provider health: ${healthStateLabel(selectedHealth.state)}${retryLabel(selectedHealth.retryAt, healthNow) ? `, ${retryLabel(selectedHealth.retryAt, healthNow)}` : ""}`}
+                  title="Provider health"
+                  className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 text-2xs text-amber-600 outline-none transition-colors hover:bg-amber-500/15 focus-visible:ring-1 focus-visible:ring-primary dark:text-amber-400"
+                >
+                  <span aria-hidden="true" className="size-2 rounded-full bg-amber-500" />
+                  {healthStateLabel(selectedHealth.state)}
+                  {layout.density !== "tight" && retryLabel(selectedHealth.retryAt, healthNow)
+                    ? ` · ${retryLabel(selectedHealth.retryAt, healthNow)}`
+                    : ""}
+                </button>
+                {healthOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="Provider health"
+                    className="absolute bottom-full left-0 z-40 mb-2 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-surface p-3 shadow-xl"
+                  >
+                    <p className="text-xs font-medium text-foreground">
+                      {selectedHealth.providerID}
+                      {selectedHealth.account ? ` · account ${selectedHealth.account}` : ""} /{" "}
+                      {selectedHealth.modelID}
+                    </p>
+                    <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-muted">
+                      <dt>Health</dt>
+                      <dd>{healthStateLabel(selectedHealth.state)}</dd>
+                      {retryLabel(selectedHealth.retryAt, healthNow) && (
+                        <>
+                          <dt>Retry</dt>
+                          <dd>{retryLabel(selectedHealth.retryAt, healthNow)}</dd>
+                        </>
+                      )}
+                      <dt>Next fallback</dt>
+                      <dd>
+                        {selectedHealth.nextFallback
+                          ? `${selectedHealth.nextFallback} (configured chain)`
+                          : providerHealth?.failoverEnabled
+                            ? "policy tier (decided at switch time)"
+                            : "failover off"}
+                      </dd>
+                      {selectedHealth.quota && (
+                        <>
+                          <dt>Quota</dt>
+                          <dd>
+                            {selectedHealth.quota.remaining !== undefined
+                              ? `${Math.round(selectedHealth.quota.remaining).toLocaleString()} left · `
+                              : ""}
+                            source {selectedHealth.quota.source}
+                            {selectedHealth.quota.stale ? " · stale" : ""}
+                          </dd>
+                        </>
+                      )}
+                    </dl>
+                  </div>
+                )}
+              </div>
+            )}
             {voiceEnabled && (
               <button
                 type="button"
@@ -3130,7 +3345,7 @@ function Chip({
 }
 
 const PRE_CLASS =
-  "bidi-isolate max-h-64 overflow-auto whitespace-pre-wrap rounded bg-surface p-2 text-left font-mono text-11 text-foreground/90";
+  "bidi-isolate max-h-44 overflow-auto whitespace-pre-wrap break-words rounded-md bg-surface px-2.5 py-2 text-left font-mono text-11 leading-[1.5] text-foreground/90";
 
 interface LightboxImage {
   src: string;
@@ -3395,7 +3610,7 @@ function ToolDetail({
                 )}
               </div>
               {file.patch && (
-                <pre dir="ltr" className={`${PRE_CLASS} mt-0.5 max-h-48`}>
+                <pre dir="ltr" className={`${PRE_CLASS} mt-0.5 max-h-40`}>
                   {file.patch}
                 </pre>
               )}
@@ -3411,8 +3626,8 @@ function ToolDetail({
               <dt className="shrink-0 font-mono text-3xs text-muted">{row.key}</dt>
               {row.multiline ? (
                 <dd>
-                  <pre dir="ltr" className={`${PRE_CLASS} max-h-40`}>
-                    {row.value}
+                  <pre dir="ltr" className={`${PRE_CLASS} max-h-36`}>
+                    {row.value.trimEnd()}
                   </pre>
                 </dd>
               ) : (
@@ -3425,15 +3640,29 @@ function ToolDetail({
         </dl>
       )}
       {tool.inputRaw !== null && (
-        <pre dir="ltr" className={`${PRE_CLASS} max-h-40`}>
-          {tool.inputRaw}
+        <pre dir="ltr" className={`${PRE_CLASS} max-h-36`}>
+          {tool.inputRaw.trimEnd()}
         </pre>
       )}
 
       {output && (
-        <pre dir="ltr" className={PRE_CLASS}>
-          {output}
-        </pre>
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-3xs text-muted">output</span>
+            <button
+              type="button"
+              aria-label="Copy tool output"
+              title="Copy output"
+              onClick={() => void copyText(output)}
+              className="ml-auto flex min-h-5 items-center rounded px-1.5 text-3xs text-muted outline-none hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary"
+            >
+              Copy
+            </button>
+          </div>
+          <pre dir="ltr" className={`${PRE_CLASS} mt-0.5 max-h-44`}>
+            {output.trimEnd()}
+          </pre>
+        </div>
       )}
       {outputFiles.map((file, index) => {
         const uri = file.uri ?? "";
@@ -3655,7 +3884,7 @@ function ToolGroup({
             if (entry.kind === "thought") {
               return (
                 <details
-                  key={`thought:${entry.index}`}
+                  key={`thought:${"messageId" in entry ? entry.messageId : ""}:${entry.index}`}
                   className="rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted"
                 >
                   <summary className="block min-h-6 cursor-pointer select-none py-0.5 outline-none focus-visible:ring-2 focus-visible:ring-primary">
@@ -3672,7 +3901,7 @@ function ToolGroup({
               const childID = subagentSpawn(tool)?.childID;
               return (
                 <SubagentCard
-                  key={tool.id || index}
+                  key={tool.id || `${"messageId" in entry ? entry.messageId : ""}:${index}`}
                   tool={tool}
                   childStore={stores.childStore}
                   synthetic={childID ? stores.syntheticByChild.get(childID) : undefined}
@@ -3681,7 +3910,7 @@ function ToolGroup({
             }
             return (
               <ToolCard
-                key={tool.id || index}
+                key={tool.id || `${"messageId" in entry ? entry.messageId : ""}:${index}`}
                 tool={tool}
                 progressStore={stores.progressStore}
                 onOpenImage={onOpenImage}
@@ -3868,6 +4097,51 @@ function SubagentCard({
         <p dir="auto" className="border-t border-danger/30 bg-danger/5 px-2 py-1 text-xs text-danger">
           {tool.error.message}
         </p>
+      )}
+    </div>
+  );
+}
+
+/** One collapsed provider-failover line; details expand on click. */
+function FailoverNoticeCard({ event }: { event: ProviderFailover }) {
+  const [open, setOpen] = useState(false);
+  const now = Date.now();
+  return (
+    <div className="rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className="flex w-full items-center gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent"
+      >
+        <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-amber-500" />
+        <span className="min-w-0 flex-1 truncate">{failoverLine(event, now)}</span>
+        <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+      </button>
+      {open && (
+        <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+          <dt>From</dt>
+          <dd>
+            {event.fromProvider}/{event.fromModel}
+            {event.fromAccount ? ` · account ${event.fromAccount}` : ""}
+          </dd>
+          <dt>Serving</dt>
+          <dd>
+            {event.toProvider}/{event.toModel}
+            {event.toAccount ? ` · account ${event.toAccount}` : ""}
+          </dd>
+          <dt>Reason</dt>
+          <dd>
+            {event.reason}
+            {event.errorKind ? ` · ${event.errorKind}` : ""}
+          </dd>
+          {retryLabel(event.retryAt, now) && (
+            <>
+              <dt>Retry</dt>
+              <dd>{retryLabel(event.retryAt, now)}</dd>
+            </>
+          )}
+        </dl>
       )}
     </div>
   );
@@ -4072,6 +4346,93 @@ interface TranscriptStores {
   childStore: ChildStore;
   progressStore: ProgressStore;
   syntheticByChild: Map<string, SyntheticInfo>;
+}
+
+
+/** One visible assistant part (narration, file, visible tool card). */
+function AssistantPartBlock({
+  block,
+  stores,
+  onOpenImage,
+  showReasoning,
+}: {
+  block: Extract<TurnBlock<MessageInfo>, { kind: "assistant-part" }>;
+  stores: TranscriptStores;
+  onOpenImage: OpenImage;
+  showReasoning: boolean;
+}) {
+  const { part, message, streaming, lastText } = block;
+  if (part.type === "reasoning") {
+    if (!showReasoning || !part.text) return null;
+    return (
+      <details className="rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted">
+        <summary className="block min-h-6 cursor-pointer select-none py-0.5">Thinking</summary>
+        <div className="mt-1.5 border-t border-border/50 pt-1.5">
+          <Markdown text={part.text} />
+        </div>
+      </details>
+    );
+  }
+  if (part.type === "tool") {
+    // Subagent/image cards stay visible (see planAssistantParts).
+    const tool = normalizeToolPart(part);
+    if (!tool) return null;
+    if (isSubagentTool(tool)) {
+      const childID = subagentSpawn(tool)?.childID;
+      return (
+        <SubagentCard
+          tool={tool}
+          childStore={stores.childStore}
+          synthetic={childID ? stores.syntheticByChild.get(childID) : undefined}
+        />
+      );
+    }
+    return <ToolCard tool={tool} progressStore={stores.progressStore} onOpenImage={onOpenImage} />;
+  }
+  if (part.type === "file") {
+    return (
+      <div className="flex flex-col items-start gap-2">
+        <StoredFileView
+          file={storedFileFromPart(part as Record<string, unknown>)}
+          onOpenImage={onOpenImage}
+        />
+      </div>
+    );
+  }
+  if (part.type === "text" && part.text) {
+    return (
+      <div dir="auto" className="min-w-0 text-sm leading-[1.65] text-foreground">
+        <Markdown text={part.text} />
+        {streaming && lastText && (
+          <span
+            aria-hidden="true"
+            className="ml-0.5 inline-block h-3.5 w-1.5 translate-y-0.5 animate-pulse rounded-[1px] bg-accent"
+          />
+        )}
+      </div>
+    );
+  }
+  void message;
+  return null;
+}
+
+/** Vertical rhythm per block kind: turns breathe, steps stay tight. */
+function turnBlockSpacing(block: TurnBlock<MessageInfo>): string {
+  switch (block.kind) {
+    case "message":
+      return block.message.type === "user" ? "mt-7" : "mt-4";
+    case "synthetic-group":
+      return "mt-4";
+    case "assistant-part":
+      return block.part.type === "text" ? "mt-3.5" : "mt-3";
+    case "tool-group":
+      return "mt-2.5";
+    case "assistant-actions":
+      return "mt-1.5";
+    case "assistant-working":
+    case "assistant-error":
+      return "mt-3";
+  }
 }
 
 const MessageRow = memo(function MessageRow({
@@ -4567,6 +4928,8 @@ const MessageRow = memo(function MessageRow({
     );
   }
   if (message.type === "synthetic") {
+    const failover = parseFailoverNotice(message);
+    if (failover) return <FailoverNoticeCard event={failover} />;
     const result = parseSyntheticSubagent(message);
     if (result) {
       return (
@@ -4611,114 +4974,44 @@ const MessageRow = memo(function MessageRow({
     );
   }
 
-  const parts = message.content ?? [];
-  const text = assistantText(message);
-  const streaming = message.time?.completed === undefined;
-  const renderable = parts.some(
-    (part) =>
-      part.type === "tool" ||
-      part.type === "file" ||
-      (part.type === "text" && typeof part.text === "string" && part.text.length > 0) ||
-      (showReasoning && part.type === "reasoning" && typeof part.text === "string" && part.text.trim()),
-  );
-  if (!renderable && !streaming) return null;
-
-  // Parts render in stream order: reasoning, tool calls and text interleaved
-  // exactly as produced, keyed by part id where the server provides one.
-  // Consecutive tool calls collapse into one group behind a summary.
-  let lastTextIndex = -1;
-  parts.forEach((part, index) => {
-    if (part.type === "text" && part.text) lastTextIndex = index;
-  });
-
+  // Assistant messages render as turn blocks (see planTurnBlocks): the
+  // transcript aggregates tool runs across step messages, and a lone
+  // message row uses the same blocks so both paths stay identical.
+  const blocks = planTurnBlocks([message], { includeReasoning: showReasoning });
+  if (blocks.length === 0) return null;
   return (
-    <article className="group flex min-w-0 flex-col gap-2">
-      {planAssistantParts(parts, { includeReasoning: showReasoning }).map((entry) => {
-        if (entry.kind === "tool-group") {
-          return (
-            <ToolGroup
-              key={entry.key}
-              entries={entry.entries}
+    <article className="group flex min-w-0 flex-col">
+      {blocks.map((block) => (
+        <div key={block.key} className={`min-w-0 first:mt-0 ${turnBlockSpacing(block)}`}>
+          {block.kind === "tool-group" ? (
+            <ToolGroup entries={block.entries} stores={stores} onOpenImage={onOpenImage} />
+          ) : block.kind === "assistant-part" ? (
+            <AssistantPartBlock
+              block={block}
               stores={stores}
               onOpenImage={onOpenImage}
+              showReasoning={showReasoning}
             />
-          );
-        }
-        const { part, index } = entry;
-        const key = part.id ?? `${message.id}:${index}`;
-        if (part.type === "reasoning") {
-          if (!showReasoning || !part.text) return null;
-          return (
-            <details
-              key={key}
-              className="rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted"
+          ) : block.kind === "assistant-actions" ? (
+            <MessageActions message={block.message} text={assistantText(block.message)} />
+          ) : block.kind === "assistant-error" ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-danger/50 bg-danger/10 px-3 py-2 text-sm text-danger"
             >
-              <summary className="block min-h-6 cursor-pointer select-none py-0.5">Thinking</summary>
-              <div className="mt-1.5 border-t border-border/50 pt-1.5">
-                <Markdown text={part.text} />
-              </div>
-            </details>
-          );
-        }
-        if (part.type === "tool") {
-          // Subagent/image cards stay visible (see planAssistantParts).
-          const tool = normalizeToolPart(part);
-          if (!tool) return null;
-          if (isSubagentTool(tool)) {
-            const childID = subagentSpawn(tool)?.childID;
-            return (
-              <SubagentCard
-                key={tool.id || key}
-                tool={tool}
-                childStore={stores.childStore}
-                synthetic={childID ? stores.syntheticByChild.get(childID) : undefined}
-              />
-            );
-          }
-          return (
-            <ToolCard
-              key={tool.id || key}
-              tool={tool}
-              progressStore={stores.progressStore}
-              onOpenImage={onOpenImage}
-            />
-          );
-        }
-        if (part.type === "file") {
-          return (
-            <div key={key} className="flex flex-col items-start gap-2">
-              <StoredFileView
-                file={storedFileFromPart(part as Record<string, unknown>)}
-                onOpenImage={onOpenImage}
-              />
+              <span className="font-medium">Turn failed.</span> {block.errorText}
             </div>
-          );
-        }
-        if (part.type === "text" && part.text) {
-          return (
-            <div key={key} dir="auto" className="min-w-0 text-sm leading-relaxed text-foreground">
-              <Markdown text={part.text} />
-              {streaming && index === lastTextIndex && (
-                <span
-                  aria-hidden="true"
-                  className="ml-0.5 inline-block h-3.5 w-1.5 translate-y-0.5 animate-pulse rounded-[1px] bg-accent"
-                />
-              )}
-            </div>
-          );
-        }
-        return null;
-      })}
-      {streaming && !renderable && (
-        <p className="flex items-center gap-2 text-xs text-muted" role="status">
-          <span
-            aria-hidden="true"
-            className="size-3 animate-spin rounded-full border border-muted border-t-transparent"
-          />
-          Working…
-        </p>
-      )}
-      {text.length > 0 && !streaming && <MessageActions message={message} text={text} />}
+          ) : block.kind === "assistant-working" ? (
+            <p className="flex items-center gap-2 text-xs text-muted" role="status">
+              <span
+                aria-hidden="true"
+                className="size-3 animate-spin rounded-full border border-muted border-t-transparent"
+              />
+              Working…
+            </p>
+          ) : null}
+        </div>
+      ))}
     </article>
   );
 });
@@ -4956,7 +5249,8 @@ export function Transcript({
   const childStore = childStoreRef.current;
   const progressStore = progressStoreRef.current;
 
-  const { rows, syntheticByChild, childIDs, toolIDs } = useMemo(() => {
+  const showReasoning = usePrefs().showReasoning;
+  const { blocks, syntheticByChild, childIDs, toolIDs } = useMemo(() => {
     const synthetic = new Map<string, SyntheticInfo>();
     const children = new Set<string>();
     const tools = new Set<string>();
@@ -4980,12 +5274,12 @@ export function Transcript({
       }
     }
     return {
-      rows: planTranscriptRows(mergedMessages),
+      blocks: planTurnBlocks(mergedMessages, { includeReasoning: showReasoning }),
       syntheticByChild: synthetic,
       childIDs: children,
       toolIDs: tools,
     };
-  }, [mergedMessages]);
+  }, [mergedMessages, showReasoning]);
 
   const stores = useMemo<TranscriptStores>(
     () => ({ childStore, progressStore, syntheticByChild }),
@@ -5448,34 +5742,60 @@ export function Transcript({
       )}
       <div
         ref={contentRef}
-        className="mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col gap-6 px-6 py-8"
+        className="mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col px-4 py-6 sm:px-6 sm:py-8"
       >
-        {rows.map((row) =>
-          row.kind === "synthetic-group" ? (
-            <SyntheticResultCard
-              key={row.key}
-              childID={row.childID}
-              agent={row.agent}
-              state={row.state}
-              results={row.results.map(({ message, result }) => ({
-                message,
-                body: result.body,
-              }))}
-            />
-          ) : (
-            <MessageRow
-              key={row.message.id}
-              message={row.message}
-              stores={stores}
-              onOpenImage={openImage}
-              directory={directory}
-              sessionID={sessionID}
-            />
-          ),
-        )}
+        {blocks.map((block) => (
+          <div key={block.key} className={`min-w-0 first:mt-0 ${turnBlockSpacing(block)}`}>
+            {block.kind === "synthetic-group" ? (
+              <SyntheticResultCard
+                childID={block.childID}
+                agent={block.agent}
+                state={block.state}
+                results={block.results.map(({ message, result }) => ({
+                  message,
+                  body: result.body,
+                }))}
+              />
+            ) : block.kind === "message" ? (
+              <MessageRow
+                message={block.message}
+                stores={stores}
+                onOpenImage={openImage}
+                directory={directory}
+                sessionID={sessionID}
+              />
+            ) : block.kind === "tool-group" ? (
+              <ToolGroup entries={block.entries} stores={stores} onOpenImage={openImage} />
+            ) : block.kind === "assistant-part" ? (
+              <AssistantPartBlock
+                block={block}
+                stores={stores}
+                onOpenImage={openImage}
+                showReasoning={showReasoning}
+              />
+            ) : block.kind === "assistant-actions" ? (
+              <MessageActions message={block.message} text={assistantText(block.message)} />
+            ) : block.kind === "assistant-error" ? (
+              <div
+                role="alert"
+                className="rounded-lg border border-danger/50 bg-danger/10 px-3 py-2 text-sm text-danger"
+              >
+                <span className="font-medium">Turn failed.</span> {block.errorText}
+              </div>
+            ) : (
+              <p className="flex items-center gap-2 text-xs text-muted" role="status">
+                <span
+                  aria-hidden="true"
+                  className="size-3 animate-spin rounded-full border border-muted border-t-transparent"
+                />
+                Working…
+              </p>
+            )}
+          </div>
+        ))}
       </div>
       {(permissions.length > 0 || permissionError) && (
-        <div className="sticky bottom-4 z-20 flex flex-col gap-2 px-6 pb-2">
+        <div className="sticky bottom-4 z-20 flex flex-col gap-2 px-4 pb-2 sm:px-6">
           {permissionError && (
             <p
               role="alert"

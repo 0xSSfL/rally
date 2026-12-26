@@ -365,6 +365,15 @@ pub fn to_llm_message(message: &SessionMessage, model: &ModelRef, key: &str) -> 
             }
             vec![Message { id: Some(id.clone()), role: Role::User, content, metadata: None, provider_metadata: None, native: None }]
         }
+        // Owner-facing notices (provider failover lines) are transcript-only: never model context.
+        SessionMessage::Synthetic { metadata, .. }
+            if metadata
+                .as_ref()
+                .and_then(|m| m.get("notice"))
+                .is_some_and(|notice| notice == "provider-failover") =>
+        {
+            vec![]
+        }
         SessionMessage::Synthetic { id, text, .. } => vec![msg(id, Role::User, text.clone())],
         SessionMessage::Skill { id, text, .. } => vec![msg(id, Role::User, text.clone())],
         SessionMessage::System { text, .. } => vec![Message::system(text.clone())],
@@ -450,6 +459,30 @@ mod tests {
             ContentPart::Text(t) => t.text,
             other => panic!("expected a text placeholder, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn failover_notice_never_enters_model_context() {
+        let mut metadata = rally_schema::types::Metadata::new();
+        metadata.insert("notice".into(), serde_json::json!("provider-failover"));
+        let notice = SessionMessage::Synthetic {
+            id: "msg_1".into(),
+            metadata: Some(metadata),
+            time: rally_schema::message::Created { created: 1 },
+            text: "Switched a/m1 → b/m2 · rate limit".into(),
+            description: Some("Provider failover".into()),
+        };
+        let model = ModelRef { provider_id: "b".into(), id: "m2".into(), variant: None };
+        assert!(to_llm_message(&notice, &model, "b").is_empty());
+        // A plain synthetic still lowers as before.
+        let plain = SessionMessage::Synthetic {
+            id: "msg_2".into(),
+            metadata: None,
+            time: rally_schema::message::Created { created: 2 },
+            text: "hello".into(),
+            description: None,
+        };
+        assert_eq!(to_llm_message(&plain, &model, "b").len(), 1);
     }
 
     #[test]

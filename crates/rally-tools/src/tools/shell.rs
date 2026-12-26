@@ -49,10 +49,94 @@ pub fn description(shell: Option<&str>) -> String {
             "Commands still running after their timeout move to the background.",
             "Background commands return immediately, and you will be notified when they complete.",
             "The current session ID is available in the OPENCODE_SESSION_ID environment variable.",
+            "Never drive the user's desktop from shell: no xdotool, wmctrl, ydotool or other host mouse/keyboard/window-focus automation, and never use shell to operate a browser. Browser work goes through the browser tools, which control only the agent's isolated browser tab and never steal the user's focus or page. Host GUI automation is refused unless the user personally runs it.",
+            "Put temporary artifacts (screenshots, downloads, scratch files) under /tmp/rally/, never /tmp/opencode/.",
         ]
         .map(String::from),
     );
     parts.join(" ")
+}
+
+
+/// Host GUI-automation commands that take over the user's mouse, keyboard
+/// or window focus. The agent controls only its isolated browser tab via
+/// the browser tools; driving the desktop from shell is refused outright
+/// (owner rule after an agent focused the app and typed into the user's
+/// browser with xdotool/wmctrl). This is a guard against the innocent
+/// agent path, not a hard boundary (`bash -c`, scripts can still bypass).
+const HOST_GUI_AUTOMATION: [&str; 3] = ["xdotool", "wmctrl", "ydotool"];
+
+/// Wrappers that execute the following command word.
+const COMMAND_WRAPPERS: [&str; 10] = [
+    "sudo", "env", "command", "exec", "nohup", "time", "nice", "timeout", "stdbuf", "xargs",
+];
+
+fn word_basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// The first host GUI-automation program a parsed command would execute,
+/// if any. Matches the scanner's command words (assignments/redirects
+/// stripped, quotes removed) and unwraps `sudo`/`env DISPLAY=:0`/
+/// `timeout 5`/… so the canonical forms refuse, while mentions
+/// (`echo xdotool`, `grep -r xdotool src`, `command -v xdotool`) stay legal.
+pub fn host_gui_automation<'a>(
+    commands: impl IntoIterator<Item = &'a [String]>,
+) -> Option<&'static str> {
+    for words in commands {
+        let mut rest: &[String] = words;
+        loop {
+            let Some(first) = rest.first() else { break };
+            let base = word_basename(first);
+            if let Some(found) = HOST_GUI_AUTOMATION.iter().find(|name| **name == base) {
+                return Some(found);
+            }
+            if !COMMAND_WRAPPERS.contains(&base) {
+                break;
+            }
+            // `command -v/-V xdotool` prints a path; it does not execute.
+            if base == "command" && rest.get(1).is_some_and(|w| w == "-v" || w == "-V") {
+                break;
+            }
+            rest = &rest[1..];
+            // Skip wrapper flags, env assignments and durations
+            // (`env DISPLAY=:0 …`, `timeout 5 …`, `nice -n 5 …`).
+            while let Some(word) = rest.first() {
+                let assignment = word.split_once('=').is_some_and(|(name, _)| {
+                    !name.is_empty()
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
+                let duration = word.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '.');
+                // Wrapper flags that take a value (`env -u FOO`,
+                // `sudo -u user`, `nice -n 5`, `timeout -k 5`): consume
+                // the value too, or it would mask the real command word.
+                // Wrapper-specific: `sudo -n` takes no value, `nice -n`
+                // does; consuming the wrong token would mask the command.
+                let flag_with_value = match base {
+                    "env" => matches!(word.as_str(), "-u" | "-C" | "--unset" | "--chdir"),
+                    "sudo" => matches!(
+                        word.as_str(),
+                        "-u" | "-g" | "-p" | "-C" | "-D" | "-R" | "-T" | "-t" | "--user"
+                            | "--group" | "--prompt" | "--chdir"
+                    ),
+                    "nice" => word == "-n",
+                    "timeout" => matches!(word.as_str(), "-k" | "-s" | "--kill-after" | "--signal"),
+                    "stdbuf" => matches!(word.as_str(), "-i" | "-o" | "-e"),
+                    "xargs" => matches!(word.as_str(), "-n" | "-P" | "-I" | "-d" | "-a" | "-E" | "-s"),
+                    _ => false,
+                };
+                if flag_with_value {
+                    rest = &rest[usize::min(2, rest.len())..];
+                } else if word.starts_with('-') || assignment || duration {
+                    rest = &rest[1..];
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    None
 }
 
 /// A finished command's result as its call or job reports it (`Output`).
@@ -257,6 +341,19 @@ impl ShellTool {
         let timeout = invocation.timeout;
         let parsed = parse::scan(&invocation.command, &invocation.shell, &invocation.cwd, &ctx.global.home)
             .map_err(|message| ToolError::with_cause(leaf, ErrorCause::Error(message)))?;
+        if let Some(program) =
+            host_gui_automation(parsed.commands.iter().map(|c| c.words.as_slice()))
+        {
+            return Err(ToolError::with_cause(
+                leaf,
+                ErrorCause::Error(format!(
+                    "Refused: {program} drives the user's desktop (mouse/keyboard/window focus). \
+                     Use the browser tools instead — they control only the agent's isolated \
+                     browser tab and never steal the user's focus or page. If the user wants \
+                     host GUI automation, they can run it personally."
+                )),
+            ));
+        }
         let directories: Vec<_> = parsed
             .directories
             .iter()
@@ -634,9 +731,45 @@ mod tests {
         // 2.3.1 (#63699, #63718).
         assert_eq!(
             description(None),
-            "Execute a shell command and return its output. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Rely on automatic truncation unless filtering the output is more useful. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. The current session ID is available in the OPENCODE_SESSION_ID environment variable."
+            "Execute a shell command and return its output. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Rely on automatic truncation unless filtering the output is more useful. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. The current session ID is available in the OPENCODE_SESSION_ID environment variable. Never drive the user's desktop from shell: no xdotool, wmctrl, ydotool or other host mouse/keyboard/window-focus automation, and never use shell to operate a browser. Browser work goes through the browser tools, which control only the agent's isolated browser tab and never steal the user's focus or page. Host GUI automation is refused unless the user personally runs it. Put temporary artifacts (screenshots, downloads, scratch files) under /tmp/rally/, never /tmp/opencode/."
         );
         assert!(description(Some("bash")).contains(&format!("Commands run on {} using bash. Quote", os_name())));
+    }
+
+    #[test]
+    fn host_gui_automation_is_refused_by_command_word() {
+        let check = |command: &str| {
+            let parsed = crate::shell::parse::scan(
+                command,
+                "/bin/bash",
+                "/tmp",
+                std::path::Path::new("/home/user"),
+            )
+            .unwrap();
+            host_gui_automation(parsed.commands.iter().map(|c| c.words.as_slice()))
+        };
+        // Canonical and wrapped forms refuse.
+        assert_eq!(check("xdotool mousemove 1 2 click 1"), Some("xdotool"));
+        assert_eq!(check("DISPLAY=:0 xdotool type hi"), Some("xdotool"));
+        assert_eq!(check("wmctrl -ia 0x123 && xdotool key Return"), Some("wmctrl"));
+        assert_eq!(check("sudo xdotool type hi"), Some("xdotool"));
+        assert_eq!(check("env DISPLAY=:0 xdotool type hi"), Some("xdotool"));
+        assert_eq!(check("command xdotool type hi"), Some("xdotool"));
+        assert_eq!(check("timeout 5 ydotool type hi"), Some("ydotool"));
+        assert_eq!(check("env -u FOO xdotool type hi"), Some("xdotool"));
+        assert_eq!(check("sudo -u user xdotool type hi"), Some("xdotool"));
+        assert_eq!(check("sudo -n xdotool type hi"), Some("xdotool"));
+        assert_eq!(check("env -C /tmp xdotool type hi"), Some("xdotool"));
+        assert_eq!(check("sudo -p prompt xdotool type hi"), Some("xdotool"));
+        assert_eq!(check("nice -n 5 xdotool type hi"), Some("xdotool"));
+        assert_eq!(check("/usr/bin/ydotool type hi"), Some("ydotool"));
+        assert_eq!(check("'xdotool' type hi"), Some("xdotool"));
+        // Mentions and lookalikes stay legal shell work.
+        assert_eq!(check("echo xdotool wmctrl"), None);
+        assert_eq!(check("grep -r xdotool src"), None);
+        assert_eq!(check("command -v xdotool"), None);
+        assert_eq!(check("sudo grep xdotool file"), None);
+        assert_eq!(check("cargo test"), None);
     }
 
     fn info(pid: Option<u32>) -> rally_schema::message::ShellInfo {

@@ -12,6 +12,9 @@ use super::scan::{self, Dialect, ScanOutcome};
 pub struct ScanCommand {
     pub resource: String,
     pub save: String,
+    /// Command words from the command word on (assignments/redirects
+    /// stripped, quotes removed) — for command-word policy checks.
+    pub words: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -256,7 +259,7 @@ pub fn scan(command: &str, shell: &str, cwd: &str, home: &Path) -> Result<ScanRe
             let head: String = item.resource.chars().take(prefix_end).collect();
             let separator =
                 item.resource.chars().nth(prefix_end).filter(|next| matches!(next, '\t' | '\n')).unwrap_or(' ');
-            output.commands.push(ScanCommand { save: format!("{head}{separator}*"), resource: item.resource });
+            output.commands.push(ScanCommand { save: format!("{head}{separator}*"), resource: item.resource, words: item.words.clone() });
             continue;
         }
         let words: Vec<String> = match item.redirect_word_count {
@@ -322,7 +325,7 @@ pub fn scan(command: &str, shell: &str, cwd: &str, home: &Path) -> Result<ScanRe
             }
             _ => conventional,
         };
-        output.commands.push(ScanCommand { resource: item.resource, save });
+        output.commands.push(ScanCommand { resource: item.resource, save, words: item.words.clone() });
     }
     Ok(output)
 }
@@ -988,8 +991,12 @@ mod tests {
         scan(command, shell, "/workspace", Path::new("/home/user"))
     }
 
-    fn cmd(resource: &str, save: &str) -> ScanCommand {
-        ScanCommand { resource: resource.into(), save: save.into() }
+    fn cmd(resource: &str, save: &str, words: &[&str]) -> ScanCommand {
+        ScanCommand {
+            resource: resource.into(),
+            save: save.into(),
+            words: words.iter().map(|word| (*word).to_string()).collect(),
+        }
     }
 
     fn to_json(result: Result<ScanResult, String>) -> Value {
@@ -1067,7 +1074,7 @@ FOR {line}");
     #[test]
     fn lists_and_arity_prefixes() {
         assert_eq!(run("git status && npm run test -- --watch", "bash").unwrap(), ScanResult {
-            commands: vec![cmd("git status", "git status *"), cmd("npm run test -- --watch", "npm run test *")],
+            commands: vec![cmd("git status", "git status *", &["git", "status"]), cmd("npm run test -- --watch", "npm run test *", &["npm", "run", "test", "--", "--watch"])],
             directories: vec![],
         });
     }
@@ -1075,7 +1082,7 @@ FOR {line}");
     #[test]
     fn directories_are_separated_from_commands() {
         assert_eq!(run("cd 'src dir' && git status", "bash").unwrap(), ScanResult {
-            commands: vec![cmd("git status", "git status *")],
+            commands: vec![cmd("git status", "git status *", &["git", "status"])],
             directories: vec!["src dir".into()],
         });
         assert_eq!(run("cd ~/x", "/bin/bash").unwrap().directories, ["/home/user/x"]);
@@ -1083,7 +1090,7 @@ FOR {line}");
         // A dynamic `cd` keeps the command as a permission resource.
         let dynamic = run("cd $HOME", "bash").unwrap();
         assert!(dynamic.directories.is_empty());
-        assert_eq!(dynamic.commands, vec![cmd("cd $HOME", "cd *")]);
+        assert_eq!(dynamic.commands, vec![cmd("cd $HOME", "cd *", &["cd", "$HOME"])]);
     }
 
     #[test]
@@ -1091,9 +1098,9 @@ FOR {line}");
         let wrapped = run("command cd /outside; builtin cd /elsewhere; command -v cd", "bash").unwrap();
         assert_eq!(wrapped.directories, ["/outside", "/elsewhere"]);
         assert_eq!(wrapped.commands, vec![
-            cmd("command cd /outside", "command *"),
-            cmd("builtin cd /elsewhere", "builtin *"),
-            cmd("command -v cd", "command *"),
+            cmd("command cd /outside", "command *", &["command", "cd", "/outside"]),
+            cmd("builtin cd /elsewhere", "builtin *", &["builtin", "cd", "/elsewhere"]),
+            cmd("command -v cd", "command *", &["command", "-v", "cd"]),
         ]);
         let tilde = run("cd ~+/../outside && cd ~- && cd ~+1 && cd ~0 && cd ~__opencode_nonexistent_user__", "/bin/bash")
             .unwrap();
@@ -1113,29 +1120,26 @@ FOR {line}");
     #[test]
     fn heredoc_resource_is_the_whole_text() {
         let command = "cat <<'EOF'\nstatic body\nEOF";
-        assert_eq!(run(command, "bash").unwrap().commands, vec![cmd(command, "cat *")]);
+        assert_eq!(run(command, "bash").unwrap().commands, vec![cmd(command, "cat *", &["cat"])]);
     }
 
     #[test]
     fn declarations_produce_only_nested_commands() {
-        assert_eq!(run("export A=$(git rev-parse HEAD)", "bash").unwrap().commands, vec![cmd(
-            "git rev-parse HEAD",
-            "git rev-parse *"
-        )]);
+        assert_eq!(run("export A=$(git rev-parse HEAD)", "bash").unwrap().commands, vec![cmd("git rev-parse HEAD", "git rev-parse *", &["git", "rev-parse", "HEAD"])]);
     }
 
     #[test]
     fn redirects_and_method_calls_are_resources() {
         assert_eq!(run(">> ~/.zshrc <<< 'x'; export -p > ~/.bashrc", "/bin/zsh").unwrap().commands, vec![
-            cmd(">> ~/.zshrc <<< 'x'", ">> *"),
-            cmd("export -p > ~/.bashrc", "export *"),
+            cmd(">> ~/.zshrc <<< 'x'", ">> *", &[">>"]),
+            cmd("export -p > ~/.bashrc", "export *", &["export", "-p"]),
         ]);
         assert_eq!(
             run("[IO.File]::Delete(\"C:\\victim\"); $proc.Kill(); \"x\" >> ~/.bashrc", "pwsh").unwrap().commands,
             vec![
-                cmd("[IO.File]::Delete(\"C:\\victim\")", "[IO.File]::Delete(*"),
-                cmd("$proc.Kill()", "$proc.Kill(*"),
-                cmd("\"x\" >> ~/.bashrc", "\"x\" *"),
+                cmd("[IO.File]::Delete(\"C:\\victim\")", "[IO.File]::Delete(*", &["[IO.File]::Delete", "(\"C:\\victim\")"]),
+                cmd("$proc.Kill()", "$proc.Kill(*", &["$proc.Kill", "()"]),
+                cmd("\"x\" >> ~/.bashrc", "\"x\" *", &["x"]),
             ]
         );
     }
@@ -1149,12 +1153,12 @@ FOR {line}");
     fn powershell_directories_and_case() {
         let result = run("Set-Location -Path $HOME/src; Get-ChildItem", "pwsh").unwrap();
         assert_eq!(result.directories, ["/home/user/src"]);
-        assert_eq!(result.commands, vec![cmd("Get-ChildItem", "Get-ChildItem *")]);
+        assert_eq!(result.commands, vec![cmd("Get-ChildItem", "Get-ChildItem *", &["Get-ChildItem"])]);
         let literal = run("Set-Location -LiteralPath '..\\outside'; Get-ChildItem", "pwsh").unwrap();
         assert_eq!(literal.directories, ["..\\outside"]);
         let stack = run("Push-Location -StackName s /outside", "pwsh").unwrap();
         assert!(stack.directories.is_empty());
-        assert_eq!(stack.commands, vec![cmd("Push-Location -StackName s /outside", "Push-Location *")]);
+        assert_eq!(stack.commands, vec![cmd("Push-Location -StackName s /outside", "Push-Location *", &["Push-Location", "-StackName", "s", "/outside"])]);
     }
 
     #[test]

@@ -17,6 +17,7 @@ import {
   parseSyntheticSubagent,
   planAssistantParts,
   planTranscriptRows,
+  planTurnBlocks,
   pruneLiveFragments,
   questionAnswers,
   statusLabel,
@@ -951,5 +952,209 @@ describe("review fixes: visible spawn cards, empty thoughts, preparing", () => {
   it("streaming tools read as preparing, not running", () => {
     const streaming = tool({ name: "read", state: { status: "streaming", input: "{}" } });
     expect(summarizeToolGroup([streaming]).statusText).toBe("1 preparing");
+  });
+});
+
+describe("planTurnBlocks: one summary per turn across step messages", () => {
+  const toolPart = (id: string, name: string, status = "completed") => ({
+    type: "tool",
+    id,
+    name,
+    state: { status, input: {}, content: [], metadata: {} },
+  });
+  const step = (id: string, name: string, status = "completed") => ({
+    id,
+    type: "assistant",
+    time: { created: 1, completed: 2 },
+    content: [
+      { type: "reasoning", text: `thinking about ${name}` },
+      toolPart(`${id}-call`, name, status),
+    ],
+  });
+  const user = (id: string, text: string) => ({ id, type: "user", text, content: [] });
+  const answer = (id: string, text: string) => ({
+    id,
+    type: "assistant",
+    time: { created: 3, completed: 4 },
+    content: [{ type: "text", text }],
+  });
+
+  it("aggregates the owner-evidence turn into ONE collapsed summary", () => {
+    // GUI v0.3.0 exploded this into 7 rows (1 command · 1 thought, …);
+    // the TUI showed one summary for the same turn.
+    const blocks = planTurnBlocks([
+      user("u1", "can yu open please the browser"),
+      step("s1", "shell"),
+      step("s2", "read"),
+      step("s3", "shell"),
+      step("s4", "read"),
+      step("s5", "shell"),
+      step("s6", "shell"),
+      step("s7", "read"),
+      answer("a1", "Opened it for you."),
+    ]);
+    expect(blocks.map((block) => block.kind)).toEqual([
+      "message",
+      "tool-group",
+      "assistant-part",
+      "assistant-actions",
+    ]);
+    const group = blocks[1]!;
+    if (group.kind !== "tool-group") throw new Error("expected group");
+    expect(group.entries).toHaveLength(14);
+    const summary = summarizeToolGroup(
+      group.entries.flatMap((entry) => (entry.kind === "tool" ? [entry.tool] : [])),
+      group.entries.filter((entry) => entry.kind === "thought").length,
+    );
+    expect(summary.title).toBe("4 commands · 3 reads · 7 thoughts");
+    expect(summary.statusText).toBe("7 completed");
+    // Entries keep chronological order across messages for expansion.
+    expect(group.entries.map((entry) => entry.messageId)).toEqual([
+      "s1", "s1", "s2", "s2", "s3", "s3", "s4", "s4",
+      "s5", "s5", "s6", "s6", "s7", "s7",
+    ]);
+  });
+
+  it("narration stays before its tools and breaks runs between narrations", () => {
+    const blocks = planTurnBlocks([
+      user("u1", "check the project"),
+      {
+        id: "s1",
+        type: "assistant",
+        time: { created: 1, completed: 2 },
+        content: [
+          { type: "reasoning", text: "plan" },
+          { type: "text", text: "Checking the project first." },
+          toolPart("c1", "shell"),
+        ],
+      },
+      step("s2", "read"),
+      {
+        id: "s3",
+        type: "assistant",
+        time: { created: 3, completed: 4 },
+        content: [
+          { type: "text", text: "Now the config:" },
+          toolPart("c3", "grep"),
+        ],
+      },
+      answer("a1", "All good."),
+    ]);
+    expect(blocks.map((block) => block.kind)).toEqual([
+      "message",
+      "assistant-part", // narration first
+      "tool-group", // s1 thought+shell merged with s2 thought+read
+      "assistant-part", // second narration breaks the run
+      "tool-group",
+      "assistant-part",
+      "assistant-actions",
+    ]);
+    const first = blocks[2]!;
+    if (first.kind !== "tool-group") throw new Error("expected group");
+    expect(first.entries).toHaveLength(4);
+    const narration = blocks[1]!;
+    if (narration.kind !== "assistant-part") throw new Error("expected part");
+    expect((narration.part as { text?: string }).text).toBe("Checking the project first.");
+  });
+
+  it("user messages break aggregation; empty placeholders do not", () => {
+    const blocks = planTurnBlocks([
+      user("u1", "one"),
+      step("s1", "shell"),
+      {
+        id: "s2",
+        type: "assistant",
+        time: { created: 1, completed: 2 },
+        content: [{ type: "text", text: "" }, toolPart("c2", "read")],
+      },
+      user("u2", "two"),
+      step("s3", "shell"),
+    ]);
+    expect(blocks.map((block) => block.kind)).toEqual([
+      "message",
+      "tool-group",
+      "message",
+      "tool-group",
+    ]);
+    const merged = blocks[1]!;
+    if (merged.kind !== "tool-group") throw new Error("expected group");
+    expect(merged.entries).toHaveLength(3); // thought + shell + read
+  });
+
+  it("failed and running tools stay visible in the merged summary", () => {
+    const blocks = planTurnBlocks([
+      user("u1", "go"),
+      step("s1", "shell", "error"),
+      step("s2", "read", "running"),
+    ]);
+    const group = blocks[1]!;
+    if (group.kind !== "tool-group") throw new Error("expected group");
+    const summary = summarizeToolGroup(
+      group.entries.flatMap((entry) => (entry.kind === "tool" ? [entry.tool] : [])),
+      group.entries.filter((entry) => entry.kind === "thought").length,
+    );
+    expect(summary.failed).toBe(1);
+    expect(summary.active).toBe(1);
+    expect(summary.status).toBe("error");
+    expect(summary.statusText).toContain("1 failed");
+    expect(summary.statusText).toContain("1 running");
+  });
+
+  it("whitespace-only text never hijacks the turn actions row", () => {
+    const blocks = planTurnBlocks([
+      user("u1", "go"),
+      answer("a1", "Real narration."),
+      {
+        id: "s1",
+        type: "assistant",
+        time: { created: 1, completed: 2 },
+        content: [{ type: "text", text: "  \n " }, toolPart("c1", "shell")],
+      },
+    ]);
+    const actions = blocks.filter((block) => block.kind === "assistant-actions");
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({ message: { id: "a1" } });
+  });
+
+  it("failed assistant step with empty content surfaces its error", () => {
+    const blocks = planTurnBlocks([
+      user("u1", "go"),
+      {
+        id: "s1",
+        type: "assistant",
+        time: { created: 1, completed: 2 },
+        content: [],
+        error: { type: "provider.free-limit", message: "Free usage limit reached." },
+      },
+      { id: "i1", type: "idle", content: [], error: { message: "Free usage limit reached." } },
+    ]);
+    expect(blocks.map((block) => block.kind)).toEqual(["message", "assistant-error"]);
+    const err = blocks[1]!;
+    if (err.kind !== "assistant-error") throw new Error("expected error block");
+    expect(err.errorText).toBe("Free usage limit reached.");
+  });
+
+  it("error also surfaces when the message has renderable content", () => {
+    const blocks = planTurnBlocks([
+      user("u1", "go"),
+      {
+        id: "s1",
+        type: "assistant",
+        time: { created: 1, completed: 2 },
+        content: [{ type: "text", text: "Partial answer." }],
+        error: { type: "provider", message: "Stream cut." },
+      },
+    ]);
+    expect(blocks.some((b) => b.kind === "assistant-error")).toBe(true);
+    expect(blocks.some((b) => b.kind === "assistant-part")).toBe(true);
+  });
+
+  it("internal system messages never render", () => {
+    const blocks = planTurnBlocks([
+      user("u1", "go"),
+      answer("a1", "Done."),
+      { id: "sys1", type: "system", content: [{ type: "text", text: "The environment you are running in is now: x" }] },
+    ]);
+    expect(blocks.some((b) => b.kind === "message" && b.message.id === "sys1")).toBe(false);
   });
 });

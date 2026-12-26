@@ -6,9 +6,13 @@
 #   ./run-rally.sh [workspace]
 #
 # The workspace defaults to the current directory. The script verifies the
-# package checksums, starts the packaged `rally serve` on a free loopback
-# port with a fresh password, then opens the packaged desktop GUI against
-# that exact server. Closing the GUI stops the server started here.
+# package checksums, ensures the shared background service (the same server,
+# auth and projects the TUI uses, registered in
+# ~/.local/state/rally/service.json), then opens the packaged desktop GUI,
+# which discovers that registration itself. The shared service keeps
+# running after the GUI closes. Only if the service cannot start does the
+# script fall back to a private `rally serve` on a free loopback port with
+# a fresh password, stopped when the GUI closes.
 #
 # Environment overrides (mainly for tests):
 #   RALLY_BIN              path to the rally binary
@@ -89,6 +93,44 @@ fi
 
 # Browser-downloaded artifact zips do not always preserve executable bits.
 chmod +x "$rally_bin" "$appimage"
+
+# Shared background service first: GUI and TUI must see the same server,
+# auth and projects. `rally service start` ensures the managed service
+# (starting it if needed) and prints its URL; the GUI reads the service
+# registration for the port and password, so no RALLY_SERVER_URL is set.
+shared_url=""
+service_log="$(mktemp "${TMPDIR:-/tmp}/rally-package-service.XXXXXX.log")"
+if shared_url="$(cd "$workspace" && "$rally_bin" service start 2>"$service_log")" \
+  && [ -n "$shared_url" ]; then
+  rm -f "$service_log"
+  echo "Rally server (shared with the TUI): $shared_url"
+  echo "note: the shared service keeps its own projects; workspace argument ($workspace) does not scope it. Pick the project in the GUI sidebar." >&2
+  echo "Opening Rally desktop GUI..."
+  gui_log="$(mktemp "${TMPDIR:-/tmp}/rally-package-gui.XXXXXX.log")"
+  gui_started=$SECONDS
+  set +e
+  env -u RALLY_SERVER_URL "$appimage" >"$gui_log" 2>&1
+  gui_status=$?
+  set -e
+  gui_elapsed=$((SECONDS - gui_started))
+  cat "$gui_log" >&2
+  if [ "$gui_status" -ne 0 ] \
+    && [ "$gui_elapsed" -le 30 ] \
+    && [ -z "${APPIMAGE_EXTRACT_AND_RUN:-}" ] \
+    && grep -Eqi 'libfuse|fusermount|AppImages require FUSE|Cannot mount AppImage|fuse: device not found|dlopen.*libfuse' "$gui_log"; then
+    echo "AppImage could not mount; retrying with APPIMAGE_EXTRACT_AND_RUN=1..." >&2
+    set +e
+    APPIMAGE_EXTRACT_AND_RUN=1 env -u RALLY_SERVER_URL "$appimage" >"$gui_log" 2>&1
+    gui_status=$?
+    cat "$gui_log" >&2
+    set -e
+  fi
+  rm -f "$gui_log"
+  exit "$gui_status"
+fi
+echo "warning: shared background service unavailable; falling back to a private server" >&2
+cat "$service_log" >&2
+rm -f "$service_log"
 
 password="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
 if [ "${#password}" -lt 32 ]; then

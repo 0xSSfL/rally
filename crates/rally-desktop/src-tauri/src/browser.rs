@@ -85,6 +85,10 @@ const MAIN: &str = "main";
 /// a close that has not finished. No guest label is in any capability, so
 /// every guest stays without IPC.
 const LABEL: &str = "browser-guest";
+/// Label prefix of the isolated agent guest. It is a separate native
+/// webview from the user guest: agent navigation/clicks/typing can never
+/// hijack the page, scroll, form state or focus the user is looking at.
+const AGENT_LABEL: &str = "browser-agent-guest";
 /// The original persistent profile; its directory predates named profiles.
 const DEFAULT_PROFILE: &str = "default";
 /// The non-persistent profile.
@@ -185,6 +189,14 @@ pub struct BrowserState {
     /// results that have. A page script already running cannot be
     /// interrupted; that residual is documented.
     agent_epoch: AtomicU64,
+    /// Isolated agent guest state, independent of the user guest above.
+    agent_status: Mutex<BrowserStatus>,
+    agent_label: Mutex<String>,
+    agent_profile: Mutex<Option<String>>,
+    agent_generation: AtomicU64,
+    /// Recently reported downloads, for deduping the shared-context
+    /// handlers user+agent guests both register (see emit_download_once).
+    download_seen: Mutex<Vec<(String, std::time::Instant)>>,
 }
 
 impl Default for BrowserState {
@@ -200,6 +212,11 @@ impl Default for BrowserState {
             agent_enabled: AtomicBool::new(false),
             agent_attached_session: Mutex::new(None),
             agent_epoch: AtomicU64::new(0),
+            agent_status: Mutex::new(BrowserStatus::default()),
+            agent_label: Mutex::new(AGENT_LABEL.into()),
+            agent_profile: Mutex::new(None),
+            agent_generation: AtomicU64::new(0),
+            download_seen: Mutex::new(Vec::new()),
         }
     }
 }
@@ -276,6 +293,13 @@ impl BrowserState {
             .map(|label| label.clone())
             .unwrap_or_else(|_| LABEL.into())
     }
+
+    fn agent_label(&self) -> String {
+        self.agent_label
+            .lock()
+            .map(|label| label.clone())
+            .unwrap_or_else(|_| AGENT_LABEL.into())
+    }
 }
 
 /// One download lifecycle report for the frontend's downloads list.
@@ -316,6 +340,11 @@ impl BrowserProfile {
             Self::Default => LABEL.into(),
             profile => format!("{LABEL}-{}", profile.id()),
         }
+    }
+
+    /// Webview label for this profile's isolated agent guest.
+    fn agent_label(&self) -> String {
+        format!("{AGENT_LABEL}-{}", self.id())
     }
 
     /// Persistent data directory, or `None` for incognito. Default keeps
@@ -757,6 +786,102 @@ fn guest(app: &tauri::AppHandle) -> Result<Webview> {
         .ok_or_else(|| "Open a page in the browser first.".into())
 }
 
+fn agent_guest(app: &tauri::AppHandle) -> Result<Webview> {
+    let label = app.state::<BrowserState>().agent_label();
+    app.get_webview(&label)
+        .ok_or_else(|| "No agent browser tab is open. Call browser.tabs.open({url}) first.".into())
+}
+
+fn current_agent_view(app: &tauri::AppHandle, generation: u64) -> bool {
+    app.state::<BrowserState>()
+        .agent_generation
+        .load(Ordering::SeqCst)
+        == generation
+}
+
+/// Update the isolated agent guest status and push it to the main webview.
+/// This never touches the user guest status/address bar.
+fn update_agent(app: &tauri::AppHandle, f: impl FnOnce(&mut BrowserStatus)) {
+    if let Ok(mut status) = app.state::<BrowserState>().agent_status.lock() {
+        f(&mut status);
+        let _ = app.emit_to(MAIN, "browser-agent-state", status.clone());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sync_agent_status(view: &Webview, generation: u64) {
+    use webkit2gtk::WebViewExt;
+    let app = view.app_handle().clone();
+    let _ = view.with_webview(move |platform| {
+        if !current_agent_view(&app, generation) {
+            return;
+        }
+        let native = platform.inner();
+        update_agent(&app, |status| {
+            if let Some(url) = native.uri() {
+                status.url = url.to_string();
+            }
+            if let Some(title) = native.title() {
+                status.title = clip(&title, 300);
+            }
+            status.loading = native.is_loading();
+            status.can_go_back = native.can_go_back();
+            status.can_go_forward = native.can_go_forward();
+        });
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_agent_status(view: &Webview, generation: u64) {
+    if !current_agent_view(view.app_handle(), generation) {
+        return;
+    }
+    if let Ok(url) = view.url() {
+        update_agent(view.app_handle(), |status| status.url = url.to_string());
+    }
+}
+
+/// Explicit media settings for the guest (YouTube/MSE): do not rely on
+/// WebKitGTK defaults differing by distro/build. Playback itself is
+/// GStreamer; the AppImage must bundle its plugins (bundleMediaFramework
+/// + verify-appimage-media.sh), these settings only enable the APIs.
+fn configure_media(view: &Webview) {
+    #[cfg(target_os = "linux")]
+    {
+        use webkit2gtk::{SettingsExt, WebViewExt};
+        let _ = view.with_webview(|platform| {
+            if let Some(settings) = platform.inner().settings() {
+                settings.set_enable_media(true);
+                settings.set_enable_mediasource(true);
+                settings.set_enable_media_capabilities(true);
+                settings.set_enable_encrypted_media(true);
+                settings.set_enable_fullscreen(true);
+                settings.set_media_playback_allows_inline(true);
+                settings.set_media_playback_requires_user_gesture(true);
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = view;
+}
+
+/// Report a download once. User and agent guests share one WebContext
+/// per profile, so every guest creation registers another download
+/// closure on it and one download fires them all; identical
+/// state|url|path reports inside a short window are duplicates.
+fn emit_download_once(app: &tauri::AppHandle, event: BrowserDownloadEvent) {
+    let key = format!("{}|{}|{}", event.state, event.url, event.path);
+    let now = std::time::Instant::now();
+    if let Ok(mut seen) = app.state::<BrowserState>().download_seen.lock() {
+        seen.retain(|(_, at)| now.duration_since(*at) < Duration::from_secs(5));
+        if seen.iter().any(|(existing, _)| existing == &key) {
+            return;
+        }
+        seen.push((key, now));
+    }
+    let _ = app.emit_to(MAIN, "browser-download", event);
+}
+
 fn current_view(app: &tauri::AppHandle, generation: u64) -> bool {
     app.state::<BrowserState>()
         .view_generation
@@ -1005,6 +1130,7 @@ pub async fn browser_open(
     // the creation branch below builds this profile's guest. Bumping the
     // generation first silences the old guest's callbacks.
     if state.profile() != profile.id() {
+        close_agent_guest_locked(&app);
         if let Ok(view) = guest(&app) {
             state.view_generation.fetch_add(1, Ordering::SeqCst);
             view.close().map_err(|e| e.to_string())?;
@@ -1025,6 +1151,7 @@ pub async fn browser_open(
         s.can_go_forward = false;
         s.profile = profile_id;
     });
+    if let Ok(agent) = agent_guest(&app) { let _ = agent.hide(); }
     if let Ok(view) = guest(&app) {
         position(&view, bounds)?;
         view.show().map_err(|e| e.to_string())?;
@@ -1050,6 +1177,10 @@ pub async fn browser_open(
             &guest_label,
             tauri::WebviewUrl::External(url),
         )
+        // Never steal keyboard focus from the chat/composer (or another
+        // app) when the guest is created: the user clicks into the page
+        // explicitly if they want to type there.
+        .focused(false)
         .incognito(profile.is_incognito())
         // Windows only: without this, `extensions_path` is a no-op there.
         // Linux/macOS ignore it. Note WebView2 fixes environment options
@@ -1113,10 +1244,7 @@ pub async fn browser_open(
                             .unwrap_or_else(|| "download".into());
                         *destination = unique_destination(&dir, &suggested);
                         if report {
-                            let _ = download_app.emit_to(
-                                MAIN,
-                                "browser-download",
-                                BrowserDownloadEvent {
+                            emit_download_once(&download_app, BrowserDownloadEvent {
                                     state: "started".into(),
                                     url: url.to_string(),
                                     path: destination.display().to_string(),
@@ -1127,10 +1255,7 @@ pub async fn browser_open(
                     }
                     tauri::webview::DownloadEvent::Finished { url, path, success } => {
                         if report {
-                            let _ = download_app.emit_to(
-                                MAIN,
-                                "browser-download",
-                                BrowserDownloadEvent {
+                            emit_download_once(&download_app, BrowserDownloadEvent {
                                     state: if success { "finished" } else { "failed" }.into(),
                                     url: url.to_string(),
                                     path: path
@@ -1186,6 +1311,8 @@ pub async fn browser_open(
                 update(&app, |s| s.loading = false);
                 format!("Could not open the browser: {e}")
             })?;
+        configure_media(&view);
+        if let Ok(agent) = agent_guest(&app) { let _ = agent.hide(); }
         view.show().map_err(|e| e.to_string())?;
         // The position passed to add_child is ignored on Linux; place once the
         // widget exists so every platform ends up at the same rectangle.
@@ -1221,6 +1348,10 @@ pub async fn browser_bounds(
         // A hidden or collapsed pane measures 0x0; that is stale, not fatal.
         if validate(bounds).is_err() {
             return Ok(());
+        }
+        // Exactly one guest shown: showing the user's hides the agent's.
+        if let Ok(agent) = agent_guest(&app) {
+            let _ = agent.hide();
         }
         position(&view, bounds)?;
         view.show().map_err(|e| e.to_string())?;
@@ -1546,6 +1677,353 @@ pub async fn browser_close(caller: Webview, app: tauri::AppHandle) -> Result<()>
     Ok(())
 }
 
+/// Bounded loading watcher for the agent guest (see `watch_loading`).
+fn watch_agent_loading(app: &tauri::AppHandle, generation: u64) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(500));
+            if !current_agent_view(&app, generation) {
+                return;
+            }
+            if !app
+                .state::<BrowserState>()
+                .agent_status
+                .lock()
+                .map(|s| s.loading)
+                .unwrap_or(false)
+            {
+                return;
+            }
+            if let Ok(view) = agent_guest(&app) {
+                sync_agent_status(&view, generation);
+            } else {
+                return;
+            }
+        }
+    });
+}
+
+/// Destroy the isolated agent guest. Caller must hold `lifecycle`.
+fn close_agent_guest_locked(app: &tauri::AppHandle) {
+    let state = app.state::<BrowserState>();
+    state.agent_generation.fetch_add(1, Ordering::SeqCst);
+    if let Ok(view) = agent_guest(app) {
+        let _ = view.close();
+    }
+    if let Ok(mut profile) = state.agent_profile.lock() {
+        *profile = None;
+    }
+    update_agent(app, |status| *status = BrowserStatus::default());
+}
+
+/// Create or navigate the isolated agent guest, hidden and unfocused.
+/// It shares the selected persistent profile's data directory (so an
+/// explicitly consented logged-in dashboard task works) but is a
+/// separate native webview/tab from the user's guest: the user's page,
+/// scroll, form state and keyboard focus are never touched, and nothing
+/// is shown until the user explicitly reveals the agent tab.
+fn ensure_agent_guest(
+    app: &tauri::AppHandle,
+    url: tauri::Url,
+    bounds: Option<BrowserBounds>,
+    profile: Option<String>,
+) -> Result<BrowserStatus> {
+    let state = app.state::<BrowserState>();
+    state.ensure_agent_allowed()?;
+    let profile = match profile.as_deref() {
+        Some(id) => parse_profile(Some(id))?,
+        None => parse_profile(Some(&state.profile()))?,
+    };
+    if profile.is_incognito() {
+        return Err("Agent control is off in incognito".into());
+    }
+    let bounds = bounds.unwrap_or(BrowserBounds {
+        x: 0.0,
+        y: 0.0,
+        width: 1280.0,
+        height: 800.0,
+        viewport: None,
+    });
+    validate(bounds)?;
+    let _lifecycle = state
+        .lifecycle
+        .lock()
+        .map_err(|_| "The browser is unavailable.".to_string())?;
+    state.ensure_agent_allowed()?;
+    let current_profile = state
+        .agent_profile
+        .lock()
+        .map(|profile| profile.clone())
+        .unwrap_or(None);
+    if current_profile.as_deref() != Some(profile.id()) {
+        close_agent_guest_locked(app);
+    }
+    if let Ok(mut label) = state.agent_label.lock() {
+        *label = profile.agent_label();
+    }
+    if let Ok(mut stored) = state.agent_profile.lock() {
+        *stored = Some(profile.id().to_owned());
+    }
+    let profile_id = profile.id().to_owned();
+    update_agent(app, |status| {
+        status.url = url.to_string();
+        status.title = url.host_str().unwrap_or_default().into();
+        status.loading = true;
+        status.profile = profile_id;
+    });
+    if let Ok(view) = agent_guest(app) {
+        // Background navigation must not reveal or focus anything.
+        if let Err(error) = view.hide().and_then(|()| view.navigate(url)) {
+            close_agent_guest_locked(app);
+            return Err(error.to_string());
+        }
+    } else {
+        let window = match app.get_window(MAIN) {
+            Some(window) => window,
+            None => { close_agent_guest_locked(app); return Err("The browser is unavailable.".to_string()); }
+        };
+        let generation = state.agent_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let data = rally_util::Global::resolve().data;
+        let profile_dir = profile.dir(&data);
+        if let Some(dir) = &profile_dir {
+            if let Err(error) = std::fs::create_dir_all(dir) { close_agent_guest_locked(app); return Err(format!("Could not create the browser profile: {error}")); }
+        }
+        let extensions = extensions_dir(&data);
+        let _ = std::fs::create_dir_all(&extensions);
+        let nav_app = app.clone();
+        let new_window_app = app.clone();
+        let new_window_label = profile.agent_label();
+        let title_app = app.clone();
+        let load_app = app.clone();
+        let download_app = app.clone();
+        let mut builder = tauri::webview::WebviewBuilder::new(
+            profile.agent_label(),
+            tauri::WebviewUrl::External(url),
+        )
+        .focused(false)
+        .incognito(false)
+        .browser_extensions_enabled(true)
+        .extensions_path(&extensions)
+        .devtools(true)
+        .initialization_script(CONSOLE_HOOK)
+        .on_navigation(move |url| {
+            if !current_agent_view(&nav_app, generation) || !allowed_url(url) {
+                return false;
+            }
+            update_agent(&nav_app, |status| {
+                status.url = url.to_string();
+                status.loading = true;
+            });
+            watch_agent_loading(&nav_app, generation);
+            true
+        })
+        .on_new_window(move |url, _| {
+            if allowed_url(&url) && current_agent_view(&new_window_app, generation) {
+                if let Some(view) = new_window_app.get_webview(&new_window_label) {
+                    let _ = view.navigate(url);
+                }
+            }
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .on_download(move |_, event| {
+            let report = current_agent_view(&download_app, generation);
+            match event {
+                tauri::webview::DownloadEvent::Requested { url, destination } => {
+                    let dir = downloads_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let suggested = destination
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "download".into());
+                    *destination = unique_destination(&dir, &suggested);
+                    if report {
+                        emit_download_once(&download_app, BrowserDownloadEvent {
+                                state: "started".into(),
+                                url: url.to_string(),
+                                path: destination.display().to_string(),
+                            },
+                        );
+                    }
+                    true
+                }
+                tauri::webview::DownloadEvent::Finished { url, path, success } => {
+                    if report {
+                        emit_download_once(&download_app, BrowserDownloadEvent {
+                                state: if success { "finished" } else { "failed" }.into(),
+                                url: url.to_string(),
+                                path: path
+                                    .map(|path| path.display().to_string())
+                                    .unwrap_or_default(),
+                            },
+                        );
+                    }
+                    true
+                }
+                _ => true,
+            }
+        })
+        .on_document_title_changed(move |view, title| {
+            if !current_agent_view(&title_app, generation) {
+                return;
+            }
+            update_agent(&title_app, |status| status.title = clip(&title, 300));
+            sync_agent_status(&view, generation);
+        })
+        .on_page_load(move |view, payload| {
+            if !current_agent_view(&load_app, generation) {
+                return;
+            }
+            update_agent(&load_app, |status| {
+                status.url = payload.url().to_string();
+                status.loading = matches!(payload.event(), tauri::webview::PageLoadEvent::Started);
+            });
+            sync_agent_status(&view, generation);
+        });
+        if let Some(dir) = profile_dir {
+            builder = builder.data_directory(dir);
+        }
+        if let Some(identifier) = profile.data_store_identifier() {
+            builder = builder.data_store_identifier(identifier);
+        }
+        let view = window
+            .add_child(
+                builder,
+                tauri::LogicalPosition::new(bounds.x, bounds.y),
+                tauri::LogicalSize::new(bounds.width, bounds.height),
+            )
+            .map_err(|e| {
+                close_agent_guest_locked(app);
+                format!("Could not open the agent browser: {e}")
+            })?;
+        configure_media(&view);
+        // Position/size first (add_child geometry is ignored on Linux),
+        // then hide: hidden until the user explicitly reveals the tab,
+        // but with a real viewport for JS/screenshots. Any failure
+        // destroys the guest instead of leaving a visible overlay.
+        if let Err(error) = position(&view, bounds).and_then(|()| view.hide().map_err(|e| e.to_string())) {
+            close_agent_guest_locked(app);
+            return Err(error.to_string());
+        }
+    }
+    state
+        .agent_status
+        .lock()
+        .map(|status| status.clone())
+        .map_err(|e| e.to_string())
+}
+
+/// Open/navigate the isolated agent tab (hidden, unfocused).
+#[tauri::command]
+pub async fn browser_agent_open(
+    caller: Webview,
+    app: tauri::AppHandle,
+    url: String,
+    bounds: Option<BrowserBounds>,
+    profile: Option<String>,
+) -> Result<BrowserStatus> {
+    guard(&caller)?;
+    ensure_agent_guest(&app, normalize_url(&url)?, bounds, profile)
+}
+
+/// Show/hide the agent tab at the pane rectangle. Only the frontend's
+/// explicit "Show agent tab" action passes `visible: true`.
+#[tauri::command]
+pub async fn browser_agent_bounds(
+    caller: Webview,
+    app: tauri::AppHandle,
+    bounds: BrowserBounds,
+    visible: bool,
+) -> Result<()> {
+    guard(&caller)?;
+    let state = app.state::<BrowserState>();
+    let _lifecycle = state
+        .lifecycle
+        .lock()
+        .map_err(|_| "The browser is unavailable.".to_string())?;
+    let Ok(view) = agent_guest(&app) else {
+        return Ok(());
+    };
+    if visible {
+        if validate(bounds).is_err() {
+            return Ok(());
+        }
+        // Exactly one guest shown: revealing the agent's hides the user's.
+        if let Ok(user) = guest(&app) {
+            let _ = user.hide();
+        }
+        position(&view, bounds)?;
+        view.show().map_err(|e| e.to_string())?;
+        let generation = state.agent_generation.load(Ordering::SeqCst);
+        sync_agent_status(&view, generation);
+    } else {
+        view.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Close the isolated agent tab; the user guest is untouched.
+#[tauri::command]
+pub async fn browser_agent_close(caller: Webview, app: tauri::AppHandle) -> Result<()> {
+    guard(&caller)?;
+    let state = app.state::<BrowserState>();
+    let _lifecycle = state
+        .lifecycle
+        .lock()
+        .map_err(|_| "The browser is unavailable.".to_string())?;
+    close_agent_guest_locked(&app);
+    Ok(())
+}
+
+/// Back/forward/reload/stop in the isolated agent tab only.
+#[tauri::command]
+pub async fn browser_agent_action(
+    caller: Webview,
+    app: tauri::AppHandle,
+    action: String,
+) -> Result<()> {
+    guard(&caller)?;
+    app.state::<BrowserState>().ensure_agent_allowed()?;
+    if !matches!(action.as_str(), "back" | "forward" | "reload" | "stop") {
+        return Err("Unknown browser action.".into());
+    }
+    let view = agent_guest(&app)?;
+    #[cfg(target_os = "linux")]
+    {
+        use webkit2gtk::WebViewExt;
+        let code = match action.as_str() {
+            "back" => 0,
+            "forward" => 1,
+            "reload" => 2,
+            _ => 3,
+        };
+        view.with_webview(move |platform| {
+            let native = platform.inner();
+            match code {
+                0 => native.go_back(),
+                1 => native.go_forward(),
+                2 => native.reload(),
+                _ => native.stop_loading(),
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    view.eval(match action.as_str() {
+        "back" => "history.back()",
+        "forward" => "history.forward()",
+        "reload" => "location.reload()",
+        _ => "window.stop()",
+    })
+    .map_err(|e| e.to_string())?;
+    let generation = app
+        .state::<BrowserState>()
+        .agent_generation
+        .load(Ordering::SeqCst);
+    sync_agent_status(&view, generation);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Agent control
 // ---------------------------------------------------------------------------
@@ -1663,7 +2141,7 @@ const CONSOLE_CLEAR: &str = r#"(() => {
 fn eval_guest_best_effort(app: &tauri::AppHandle, script: &'static str) {
     let host = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Ok(view) = guest(&host) {
+        if let Ok(view) = agent_guest(&host) {
             let _ = view.eval(script);
         }
     });
@@ -1728,8 +2206,8 @@ fn evaluate(app: &tauri::AppHandle, epoch: u64, script: String) -> Result<String
     // re-captured here, or a consent/session change between entry and
     // this call would silently adopt the new epoch and run anyway.
     app.state::<BrowserState>().ensure_agent_epoch(epoch)?;
-    if guest(app).is_err() {
-        return Err("Open a page in the browser first.".into());
+    if agent_guest(app).is_err() {
+        return Err("No agent browser tab is open. Call browser.tabs.open({url}) first.".into());
     }
     let (sender, receiver) = std::sync::mpsc::channel::<Result<String>>();
     let sender = Mutex::new(Some(sender));
@@ -1742,7 +2220,7 @@ fn evaluate(app: &tauri::AppHandle, epoch: u64, script: String) -> Result<String
         let view = match host
             .state::<BrowserState>()
             .ensure_agent_epoch(epoch)
-            .and_then(|()| guest(&host))
+            .and_then(|()| agent_guest(&host))
         {
             Ok(view) => view,
             Err(error) => {
@@ -2117,8 +2595,8 @@ fn screenshot(app: &tauri::AppHandle, epoch: u64) -> Result<serde_json::Value> {
     app.state::<BrowserState>().ensure_agent_epoch(epoch)?;
     #[cfg(target_os = "linux")]
     {
-        if guest(app).is_err() {
-            return Err("Open a page in the browser first.".into());
+        if agent_guest(app).is_err() {
+            return Err("No agent browser tab is open. Call browser.tabs.open({url}) first.".into());
         }
         let (sender, receiver) = std::sync::mpsc::channel::<Result<Vec<u8>>>();
         let sender = Mutex::new(Some(sender));
@@ -2129,7 +2607,7 @@ fn screenshot(app: &tauri::AppHandle, epoch: u64) -> Result<serde_json::Value> {
             let view = match host
                 .state::<BrowserState>()
                 .ensure_agent_epoch(epoch)
-                .and_then(|()| guest(&host))
+                .and_then(|()| agent_guest(&host))
             {
                 Ok(view) => view,
                 Err(error) => {
@@ -2328,7 +2806,14 @@ fn agent_control_at_epoch(
     }
     if action == "open" {
         let raw = args.get("url").and_then(serde_json::Value::as_str).unwrap_or_default();
-        args["url"] = serde_json::json!(normalize_url(raw)?.as_str());
+        let status = ensure_agent_guest(app, normalize_url(raw)?, None, None)?;
+        app.state::<BrowserState>().ensure_agent_epoch(epoch)?;
+        return Ok(serde_json::json!({
+            "url": status.url,
+            "title": status.title,
+            "loading": status.loading,
+            "agentTab": true,
+        }));
     }
     args["action"] = serde_json::json!(action);
     let raw = evaluate(
@@ -2411,6 +2896,17 @@ pub fn browser_agent_set_enabled(
     }
     if !enabled && was_enabled {
         eval_guest_best_effort(&app, CONSOLE_CLEAR);
+        // Off the main thread: guest creation dispatches to main while
+        // holding lifecycle, so blocking here could deadlock it.
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let state = app.state::<BrowserState>();
+            if let Ok(_lifecycle) = state.lifecycle.lock() {
+                if !state.agent_enabled() {
+                    close_agent_guest_locked(&app);
+                }
+            };
+        });
     }
     Ok(())
 }

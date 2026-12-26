@@ -39,9 +39,11 @@ import {
   base64ByteLength,
   BLANK_TAB_BLOCKED_OPS,
   BrowserAgentAttach,
+  browserGuestVisibility,
   browserRpcPath,
   isStaleGeneration,
   mimeForDownloadName,
+  AGENT_CONSENT_VALUE,
   parseAgentConsent,
   parsePressKey,
   scrubBrowserAgentText,
@@ -287,7 +289,7 @@ function ToolButton({
 }
 
 /**
- * Agent attach (lib/browserAgent.ts): while this pane is open in the
+ * Agent attach (lib/browserAgent.ts): while consent is on in the
  * desktop app with a page loaded, the active session's agent may drive
  * this one guest through the `browser.*` tools — but only after explicit
  * consent: agent control defaults OFF, the first click on the toolbar
@@ -296,12 +298,12 @@ function ToolButton({
  * Opening the pane alone is not consent. The browser preview has no
  * native guest to drive, so it never attaches and the pill says so.
  *
- * The guest is a single tab: `tabs.open` navigates it, `tabs.close`
- * closes it (and the attach ends with it), and operations the WebKit
- * guest cannot perform fail with the typed `unsupported` outcome from
- * UNSUPPORTED_OPS instead of pretending. Page operations run through
- * the shell's `browser_agent_control` command; this component only maps
- * operation shapes to it and reports the tab state the shell emits.
+ * The agent gets its own isolated native guest/tab: `tabs.open`
+ * navigates that hidden, unfocused guest — never the user's page, tab,
+ * scroll, form state or keyboard focus — and it is revealed only when
+ * the user clicks "Show agent tab". `tabs.close`/Stop destroy only the
+ * agent guest. Operations the WebKit guest cannot perform fail with
+ * the typed `unsupported` outcome from UNSUPPORTED_OPS.
  */
 const AGENT_CONTROL_KEY = "rally.browser.agentControl";
 const AGENT_CONTENT_CAP = 60_000;
@@ -475,7 +477,7 @@ async function downscalePngBase64(data: string, maxWidth: number): Promise<strin
   }
 }
 
-export function BrowserPane() {
+export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   const [address, setAddress] = useState(savedPane?.url ?? "");
   const [url, setUrl] = useState(savedPane?.url ?? "");
   const [history, setHistory] = useState<BrowserHistory>(
@@ -487,6 +489,10 @@ export function BrowserPane() {
   const [loadError, setLoadError] = useState("");
   const [frameKey, setFrameKey] = useState(0);
   const [notice, setNotice] = useState("");
+  /** Isolated agent tab URL (separate guest; user page untouched). */
+  const [agentPage, setAgentPage] = useState<string | null>(null);
+  const [viewingAgent, setViewingAgent] = useState(false);
+  const [agentNativeStatus, setAgentNativeStatus] = useState<BrowserStatus | null>(null);
   const [listeners, setListeners] = useState<BrowserListener[]>([]);
   const [listenersLoading, setListenersLoading] = useState(false);
   const [listenersError, setListenersError] = useState(NATIVE ? "" : LISTENERS_UNAVAILABLE);
@@ -600,6 +606,7 @@ export function BrowserPane() {
   // the shell only opens http(s), so the blank tab is agent-side state and
   // stale status events for that URL must not resurrect it as the tab URL.
   const agentBlankedFromRef = useRef<string | null>(null);
+  const agentBlankIntentRef = useRef(false);
   // An agent-initiated navigation already bumped the tab generation
   // optimistically; the status mirror must not bump it a second time when
   // the shell reports the new URL, or the generation the agent was just
@@ -609,10 +616,7 @@ export function BrowserPane() {
     useState<Record<string, string>>(storedDownloadProfiles);
   const downloadProfilesRef = useRef(downloadProfiles);
   downloadProfilesRef.current = downloadProfiles;
-  const agentActionsRef = useRef<{
-    navigate: (input: string) => void;
-    goStartPage: () => void;
-  }>({ navigate: () => undefined, goStartPage: () => undefined });
+  const agentNativeStatusRef = useRef<BrowserStatus | null>(null);
   statusRef.current = status;
   downloadsRef.current = downloads;
   directoryRef.current = projectDirectory;
@@ -643,9 +647,7 @@ export function BrowserPane() {
     agentStatus === "attached" &&
     sessionID &&
     projectDirectory &&
-    NATIVE &&
-    Boolean(url) &&
-    Boolean(status?.url)
+    NATIVE
       ? sessionID
       : null;
   useEffect(() => {
@@ -666,10 +668,16 @@ export function BrowserPane() {
   }, []);
 
   const toggleAgentControl = useCallback(() => {
+    if (agentEnabledRef.current) {
+      agentBlankIntentRef.current = false;
+      setAgentPage(null);
+      setViewingAgent(false);
+      agentTabRef.current = { ...agentTabRef.current, open: false, loading: false };
+    }
     setAgentEnabled((current) => {
       const next = !current;
       try {
-        window.localStorage.setItem(AGENT_CONTROL_KEY, next ? "on" : "off");
+        window.localStorage.setItem(AGENT_CONTROL_KEY, next ? AGENT_CONSENT_VALUE : "off");
       } catch {
         // The toggle still applies for this mount.
       }
@@ -780,21 +788,47 @@ export function BrowserPane() {
       }
 
       const sync = () => void attachRef.current?.syncState().catch(() => undefined);
-      /** Wait briefly for a navigation the action may have started. */
-      const settle = async (budgetMs: number) => {
-        // Give a navigation the action triggered a moment to register
-        // as loading before deciding the page has settled.
-        if (budgetMs >= 800) {
-          await new Promise((resolve) => window.setTimeout(resolve, 200));
+      /**
+       * Wait for a navigation the action may have started. A short grace
+       * lets it register as loading; then poll tightly so a fast page
+       * returns in ~50ms steps, not 200ms+100ms quanta.
+       */
+      const settle = async (
+        budgetMs: number,
+        graceMs = 120,
+        extra?: Record<string, unknown>,
+      ) => {
+        if (graceMs > 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, graceMs));
         }
         const deadline = Date.now() + budgetMs;
         while (Date.now() < deadline) {
           throwIfAborted();
-          if (!statusRef.current?.loading && !agentTabRef.current.loading) break;
-          await new Promise((resolve) => window.setTimeout(resolve, 100));
+          if (!agentNativeStatusRef.current?.loading && !agentTabRef.current.loading) break;
+          await new Promise((resolve) => window.setTimeout(resolve, 50));
         }
         sync();
-        return { value: agentTab() };
+        return { value: { ...agentTab(), ...extra } };
+      };
+      /** Page diff from a guest action result, shaped for the tool output. */
+      const actionDiff = (result: unknown): Record<string, unknown> => {
+        const record = asRecord(result);
+        const lines = (value: unknown): string[] =>
+          asArray(value)
+            .filter((line): line is string => typeof line === "string")
+            // Schema caps each line at 2048; truncate here so a long
+            // paragraph can never fail decode after the action ran.
+            .map((line) => (line.length > 2000 ? line.slice(0, 2000) + "…" : line));
+        const changed = lines(record.changed);
+        if (changed.length > 0 || typeof record.removed === "number") {
+          return {
+            changed: changed.slice(0, 60),
+            removed: typeof record.removed === "number" ? record.removed : 0,
+          };
+        }
+        // First action after open: guest returns full elements/text.
+        const full = [...lines(record.elements), ...lines(record.text).slice(0, 20)];
+        return full.length > 0 ? { changed: full.slice(0, 60), removed: 0 } : {};
       };
       const requireOpen = () => {
         if (!agentTabRef.current.open) {
@@ -817,18 +851,21 @@ export function BrowserPane() {
             typeof field === "string" ? field : downloadProfilesRef.current[download.id];
           return owner !== undefined && owner === activeProfileRef.current;
         });
-      const openUrl = (raw: unknown) => {
+      const openUrl = async (raw: unknown) => {
         const input = typeof raw === "string" ? raw.trim() : "";
         if (!input || input === "about:blank") {
-          // A blank tab is still a tab: keep it open (and the guest and
-          // attach alive) so the returned tabID stays usable for a later
-          // navigate. Only tabs.close closes. The shell cannot load
-          // about:blank itself, so remember what it still shows and let
-          // the status mirror ignore stale events for that URL.
+          // Blank tab: destroy the agent guest so its previous page
+          // (media/timers/downloads) does not keep running hidden and
+          // "Show agent tab" cannot reveal a stale page. The tabID
+          // stays usable for a later navigate, which recreates it.
+          agentBlankIntentRef.current = true;
           agentBlankedFromRef.current =
             agentTabRef.current.url && agentTabRef.current.url !== "about:blank"
               ? agentTabRef.current.url
               : agentBlankedFromRef.current;
+          await invoke("browser_agent_close").catch(() => undefined);
+          setAgentPage(null);
+          setViewingAgent(false);
           agentTabRef.current = {
             ...agentTabRef.current,
             url: "about:blank",
@@ -849,6 +886,7 @@ export function BrowserPane() {
           throw agentFailure("invalid_input", errorText(error));
         }
         agentBlankedFromRef.current = null;
+        agentBlankIntentRef.current = false;
         agentNavPendingRef.current = true;
         agentTabRef.current = {
           ...agentTabRef.current,
@@ -858,44 +896,68 @@ export function BrowserPane() {
           generation: agentTabRef.current.generation + 1,
           open: true,
         };
-        agentActionsRef.current.navigate(next);
-        sync();
-        return { value: agentTab() };
+        try {
+          await invoke("browser_agent_open", {
+            url: next,
+            bounds: null,
+            profile: activeProfileRef.current,
+          });
+        } catch (error) {
+          agentTabRef.current = { ...agentTabRef.current, loading: false, open: false };
+          setAgentPage(null);
+          setViewingAgent(false);
+          throw agentFailure("error", errorText(error));
+        }
+        setAgentPage(next);
+        // Fast path: tabs.open/navigate wait for document load (bounded)
+        // and return the real title/URL, so "open X and tell me the
+        // title" is ONE browser call — no wait+snapshot follow-ups. A
+        // slow page returns honestly with loading:true at the budget.
+        return settle(10_000, 0);
       };
-      /** Page action through the shell, then report the settled tab. */
+      /**
+       * Page action through the shell, then report settled tab + page
+       * diff (changed lines/fresh refs) so no follow-up snapshot is
+       * needed. Grace only for actions that can navigate.
+       */
       const pageAction = async (
         shellAction: string,
         args: Record<string, unknown>,
         budgetMs = 1_200,
+        graceMs = 120,
       ) => {
         requireOpen();
         throwIfAborted();
+        let result: unknown;
         try {
-          await agentControl(shellAction, args);
+          result = await agentControl(shellAction, args);
         } catch (error) {
           if (isUnknownAction(error)) throw unsupportedFailure(op);
           throw agentFailure("error", errorText(error));
         }
-        return settle(budgetMs);
+        return settle(budgetMs, graceMs, actionDiff(result));
       };
 
       switch (op) {
         case "tabs.list":
           return { value: getAgentState() };
         case "tabs.open":
-          // Single guest: opening a tab navigates the one the user sees,
-          // so it is always the focused/visible tab; focus:false cannot
-          // be honoured and must not be silently ignored.
-          if (action.focus === false) throw unsupportedOption(op, "focus:false");
+          // Isolated agent tab: background by default. focus:true still
+          // never steals the user's focus/panel; reveal is user-only.
           return openUrl(action.url);
         case "tabs.focus":
+          // Reveal/focus is user-only; never steal the user's panel or
+          // keyboard focus for the agent. Report that honestly.
           requireOpen();
-          return { value: agentTab() };
+          return { value: { ...agentTab(), focused: false } };
         case "tabs.close": {
           requireOpen();
           agentBlankedFromRef.current = null;
+          agentBlankIntentRef.current = false;
           agentNavPendingRef.current = false;
-          agentActionsRef.current.goStartPage();
+          await invoke("browser_agent_close").catch(() => undefined);
+          setAgentPage(null);
+          setViewingAgent(false);
           agentTabRef.current = {
             ...agentTabRef.current,
             url: "about:blank",
@@ -944,23 +1006,15 @@ export function BrowserPane() {
             generation: agentTabRef.current.generation + 1,
           };
           try {
-            await agentControl(op, {});
+            await invoke("browser_agent_action", { action: op });
           } catch (error) {
-            if (!isUnknownAction(error)) throw agentFailure("error", errorText(error));
-            await invoke("browser_action", { action: op }).catch((cause: unknown) => {
-              throw agentFailure("error", errorText(cause));
-            });
+            throw agentFailure("error", errorText(error));
           }
           return settle(2_500);
         }
         case "stop": {
           requireOpen();
-          try {
-            await agentControl("stop", {});
-          } catch (error) {
-            if (!isUnknownAction(error)) throw agentFailure("error", errorText(error));
-            await invoke("browser_action", { action: "stop" }).catch(() => undefined);
-          }
+          await invoke("browser_agent_action", { action: "stop" }).catch(() => undefined);
           agentTabRef.current = { ...agentTabRef.current, loading: false };
           sync();
           return { value: agentTab() };
@@ -978,7 +1032,9 @@ export function BrowserPane() {
           const shellAction = op === "snapshot" ? "snapshot_content" : "find_content";
           const args: Record<string, unknown> =
             op === "snapshot"
-              ? {}
+              ? // Compact by default: refs + leading text, not 12k chars.
+                // find() is the cheap path for a specific target.
+                { maxChars: 6_000 }
               : { text: typeof action.text === "string" ? action.text : "" };
           let result: unknown;
           try {
@@ -1044,18 +1100,21 @@ export function BrowserPane() {
           return pageAction("click", { ref: action.ref });
         }
         case "hover":
-          return pageAction("hover", { ref: action.ref }, 400);
+          return pageAction("hover", { ref: action.ref }, 400, 0);
         case "drag":
           return pageAction("drag", { from: action.from, to: action.to });
         case "fill":
-          return pageAction("type", {
-            ref: action.ref,
-            text: typeof action.text === "string" ? action.text : "",
-          });
+          return pageAction(
+            "type",
+            { ref: action.ref, text: typeof action.text === "string" ? action.text : "" },
+            400,
+            0,
+          );
         case "fill_form": {
           // The shell's fill_form types text only; select/check fields
           // go through their own actions, in the order given.
           requireOpen();
+          let lastResult: unknown;
           for (const field of asArray(action.fields)) {
             throwIfAborted();
             const record = asRecord(field);
@@ -1072,14 +1131,14 @@ export function BrowserPane() {
             }
             try {
               if (record.type === "select") {
-                await agentControl("select", { ref: record.ref, values: record.values });
+                lastResult = await agentControl("select", { ref: record.ref, values: record.values });
               } else if (record.type === "check") {
-                await agentControl("check", {
+                lastResult = await agentControl("check", {
                   ref: record.ref,
                   checked: record.checked === true,
                 });
               } else {
-                await agentControl("fill_form", {
+                lastResult = await agentControl("fill_form", {
                   fields: [
                     {
                       ref: record.ref,
@@ -1098,12 +1157,12 @@ export function BrowserPane() {
               throw agentFailure("error", errorText(error));
             }
           }
-          return settle(800);
+          return settle(400, 0, actionDiff(lastResult));
         }
         case "select":
-          return pageAction("select", { ref: action.ref, values: action.values });
+          return pageAction("select", { ref: action.ref, values: action.values }, 400, 0);
         case "check":
-          return pageAction("check", { ref: action.ref, checked: action.checked === true });
+          return pageAction("check", { ref: action.ref, checked: action.checked === true }, 400, 0);
         case "press": {
           const parsed = parsePressKey(action.key);
           if (!parsed) {
@@ -1125,6 +1184,7 @@ export function BrowserPane() {
               deltaY: typeof action.deltaY === "number" ? action.deltaY : 0,
             },
             400,
+            0,
           );
         case "wait": {
           if (specified(action.frameID) && action.frameID !== "main") {
@@ -1163,7 +1223,7 @@ export function BrowserPane() {
                       );
                     })
                     .catch(() => false)
-                : !statusRef.current?.loading && !agentTabRef.current.loading;
+                : !agentNativeStatusRef.current?.loading && !agentTabRef.current.loading;
             if (done) return settle(200);
             if (Date.now() >= deadline) {
               throw agentFailure(
@@ -1414,7 +1474,7 @@ export function BrowserPane() {
             throw unsupportedOption(op, "quality (png only, quality does not apply)");
           }
           const maxWidth =
-            typeof action.maxWidth === "number" ? Math.trunc(action.maxWidth) : null;
+            typeof action.maxWidth === "number" ? Math.trunc(action.maxWidth) : 1280;
           if (specified(action.maxWidth) && (maxWidth === null || maxWidth < 100 || maxWidth > 4000)) {
             throw agentFailure("invalid_input", "screenshot maxWidth must be between 100 and 4000.");
           }
@@ -1445,7 +1505,7 @@ export function BrowserPane() {
           if (mime !== "image/png") {
             throw agentFailure("unsupported", `Screenshot returned ${mime}; only png is supported.`);
           }
-          if (maxWidth !== null) {
+          {
             data = await downscalePngBase64(data, maxWidth).catch((error: unknown) => {
               throw agentFailure("error", `Could not honour screenshot maxWidth: ${errorText(error)}`);
             });
@@ -1608,26 +1668,30 @@ export function BrowserPane() {
     const nextId = newAgentTabId();
     setAgentTabId(nextId);
     agentBlankedFromRef.current = null;
+    agentBlankIntentRef.current = false;
     agentNavPendingRef.current = false;
     agentTabRef.current = {
       ...agentTabRef.current,
       id: nextId,
+      open: false,
+      loading: false,
       generation: agentTabRef.current.generation + 1,
     };
+    setAgentPage(null);
+    setViewingAgent(false);
+    void invoke("browser_agent_close").catch(() => undefined);
     void attachRef.current?.syncState().catch(() => undefined);
   }, [activeProfileId]);
 
-  // Attach only while the native guest is actually open for the active
-  // session. Preview mode never attaches (no guest to drive).
-  const guestOpen = NATIVE && Boolean(url) && Boolean(status?.url);
-  // Incognito never attaches: agent access would defeat its point.
+  // Attach while consent is on for the active session; the agent opens
+  // its own isolated guest, so no user page needs to be open and the
+  // panel never has to pop open. Preview never attaches.
   const agentAttachWanted =
     NATIVE &&
     agentEnabled &&
     !incognito &&
     Boolean(sessionID) &&
-    Boolean(projectDirectory) &&
-    guestOpen;
+    Boolean(projectDirectory);
 
   // Control events ride the shared server event stream; the attach layer
   // subscribes through this forwarding set.
@@ -1703,9 +1767,12 @@ export function BrowserPane() {
     getAgentState,
   ]);
 
-  // The shell's browser-state events are the tab's truth: mirror them
-  // into the agent tab (generation bumps on navigation) and re-sync.
+  // The shell's browser-agent-state events are the agent tab's truth:
+  // mirror them (generation bumps on navigation) and re-sync. User
+  // guest navigations never touch the agent tab, and vice versa.
   useEffect(() => {
+    const status = agentNativeStatus;
+    agentNativeStatusRef.current = status;
     if (!status) return;
     const previous = agentTabRef.current;
     // Blank agent tab: stale events for the page the guest still shows
@@ -1720,6 +1787,7 @@ export function BrowserPane() {
     }
     if (status.url && status.url !== agentBlankedFromRef.current) {
       agentBlankedFromRef.current = null;
+      agentBlankIntentRef.current = false;
     }
     // Agent-initiated navigations already bumped the generation when the
     // command ran; the shell reporting the new URL is that same
@@ -1730,18 +1798,60 @@ export function BrowserPane() {
     }
     const navigated =
       Boolean(status.url) && status.url !== previous.url && !agentNav;
-    agentTabRef.current = {
-      ...previous,
-      url: status.url || previous.url,
-      title: status.title || previous.title,
-      loading: status.loading,
-      canGoBack: status.canGoBack,
-      canGoForward: status.canGoForward,
-      generation: previous.generation + (navigated ? 1 : 0),
-      open: Boolean(status.url),
-    };
+    if (!status.url) {
+      // Guest closed (revoke, profile/session switch, tabs.close):
+      // passive status must not claim a dead tab is still active.
+      // Exception: an intentional blank tab destroyed its guest on
+      // purpose and its tabID stays usable for a later navigate.
+      agentTabRef.current = {
+        ...previous,
+        url: "about:blank",
+        title: "",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        open: agentBlankIntentRef.current,
+      };
+      setAgentPage(null);
+      setViewingAgent(false);
+    } else {
+      agentTabRef.current = {
+        ...previous,
+        url: status.url,
+        title: status.title || previous.title,
+        loading: status.loading,
+        canGoBack: status.canGoBack,
+        canGoForward: status.canGoForward,
+        generation: previous.generation + (navigated ? 1 : 0),
+        open: true,
+      };
+      setAgentPage(status.url);
+    }
     void attachRef.current?.syncState().catch(() => undefined);
-  }, [status]);
+  }, [agentNativeStatus]);
+
+  const previousSessionRef = useRef(sessionID);
+  useEffect(() => {
+    if (previousSessionRef.current === sessionID) return;
+    previousSessionRef.current = sessionID;
+    // A new session does not inherit the previous session's agent tab.
+    agentBlankIntentRef.current = false;
+    agentTabRef.current = { ...agentTabRef.current, open: false, loading: false };
+    setAgentPage(null);
+    setViewingAgent(false);
+    void invoke("browser_agent_close").catch(() => undefined);
+  }, [sessionID]);
+
+  useEffect(() => {
+    window.dispatchEvent(
+      new CustomEvent("rally:agent-browser-active", { detail: Boolean(agentPage) }),
+    );
+    return () => {
+      window.dispatchEvent(
+        new CustomEvent("rally:agent-browser-active", { detail: false }),
+      );
+    };
+  }, [agentPage]);
 
   useEffect(() => {
     if (activeSession?.location?.directory) {
@@ -1862,6 +1972,7 @@ export function BrowserPane() {
       .then(async ({ listen }) => {
         const stops = await Promise.all([
           listen<BrowserStatus>("browser-state", (event) => setStatus(event.payload)),
+          listen<BrowserStatus>("browser-agent-state", (event) => setAgentNativeStatus(event.payload)),
           listen<BrowserDownloadEvent>("browser-download", (event) => {
             // Incognito downloads still save the file, but no record of
             // them is kept in the pane.
@@ -1906,12 +2017,30 @@ export function BrowserPane() {
     };
   }, []);
 
+  const userGuestCreatedRef = useRef(false);
   const syncBounds = useCallback(() => {
-    if (!NATIVE || !url) return;
-    const bounds = measure();
-    if (!bounds) return;
-    void invoke("browser_bounds", { bounds, visible: true }).catch(() => undefined);
-  }, [url, measure]);
+    if (!NATIVE) return;
+    const bounds = measure() ?? {
+      x: 0, y: 0, width: 1, height: 1,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+    };
+    // Hidden panel/tab: hide (never close) guests so pages/sessions
+    // survive toggles exactly as left. Exactly one guest is shown: the
+    // user's, or the agent's only after explicit reveal.
+    const shown = browserGuestVisibility({
+      panelVisible: visible,
+      viewingAgent,
+      agentOpen: Boolean(agentPage),
+    });
+    if (url && (visible || userGuestCreatedRef.current)) {
+      userGuestCreatedRef.current = true;
+      void invoke("browser_bounds", { bounds, visible: shown.userVisible }).catch(() => undefined);
+    }
+    // Always sync the agent guest, even with no agent page: a guest
+    // left visible by a failed open/revoke must be hidden, and Rust
+    // no-ops when no guest exists.
+    void invoke("browser_agent_bounds", { bounds, visible: shown.agentVisible }).catch(() => undefined);
+  }, [url, agentPage, viewingAgent, measure, visible]);
 
   useEffect(() => {
     if (!NATIVE) return;
@@ -1925,14 +2054,15 @@ export function BrowserPane() {
       observer.disconnect();
       window.removeEventListener("resize", syncBounds);
     };
-  }, [syncBounds]);
+  }, [syncBounds, agentNativeStatus]);
 
-  // Closing the pane (or switching tabs) destroys the guest; it must not
-  // outlive its rectangle. The page itself is restored from `savedPane`.
+  // Unmount (not panel hide/tab switch, which keep this mounted hidden)
+  // destroys both guests; the user page restores from `savedPane`.
   useEffect(() => {
     if (!NATIVE) return;
     return () => {
       void invoke("browser_close").catch(() => undefined);
+      void invoke("browser_agent_close").catch(() => undefined);
     };
   }, []);
 
@@ -1961,6 +2091,9 @@ export function BrowserPane() {
         return;
       }
       setLoading(true);
+      // Opening the user's page always ends agent-tab viewing, so the
+      // banner and bounds sync agree with the guest Rust shows.
+      setViewingAgent(false);
       // Enabled, site-scoped user scripts ride along on every open; the
       // shell applies them only when it creates the guest, so changes
       // take effect when the guest is recreated (panel reopen, profile
@@ -2076,6 +2209,7 @@ export function BrowserPane() {
   );
 
   const navigate = (input: string) => {
+    setViewingAgent(false);
     let next: string;
     try {
       next = normalizeBrowserUrl(input);
@@ -2475,7 +2609,7 @@ export function BrowserPane() {
     void loadListeners();
   };
 
-  agentActionsRef.current = { navigate, goStartPage };
+
 
   /** Recreate the guest on the current page so script changes apply. */
   const reopenGuest = async () => {
@@ -2636,10 +2770,10 @@ export function BrowserPane() {
               : incognito
                 ? "Agent control is off in Incognito: this profile is never attached, so the agent cannot see or drive it. Switch to a persistent profile to allow agent control."
                 : agentEnabled
-                ? guestOpen && sessionID
-                  ? `The active session's agent can control this browser (open, click, type, read) while this pane is open${agentDetail ? `: ${agentDetail}` : ""}. Click to revoke.`
-                  : "Agent control is on, but not attached: open a page in this pane (in a session) and the agent can then drive it. Click to turn off."
-                : "Agent control is off (default): the agent cannot see or drive this browser. Click to explicitly enable it while this pane is open; the choice is remembered."
+                ? sessionID && projectDirectory
+                  ? `The active session's agent can use its own isolated browser tab (open, click, type, read) without touching your tab or focus${agentDetail ? `: ${agentDetail}` : ""}. Click to revoke.`
+                  : "Agent control is on, but not attached: open a session/project and the agent can then use its own browser tab. Click to turn off."
+                : "Agent control is off (default): the agent cannot see or drive a browser tab. Click to explicitly enable it while consent is on; the choice is remembered."
           }
           disabled={!NATIVE}
           onClick={toggleAgentControl}
@@ -2672,7 +2806,7 @@ export function BrowserPane() {
                     ? "Agent: replaced"
                     : agentStatus === "error"
                       ? "Agent: error"
-                      : guestOpen && sessionID
+                      : sessionID && projectDirectory
                         ? "Agent: connecting"
                         : "Agent: detached"}
           </span>
@@ -2779,8 +2913,8 @@ export function BrowserPane() {
                 : incognito
                   ? "Off in Incognito — this profile is never attached"
                   : agentEnabled
-                  ? `On (${agentStatus}) — the active session's agent can drive this browser while the pane is open. Click to revoke.`
-                  : "Off (default) — the agent cannot see or drive this browser. Click to explicitly enable; the choice is remembered."
+                  ? `On (${agentStatus}) — the active session's agent can drive its own isolated background tab (shared profile cookies/logins) while consent is on, even with the pane closed. Click to revoke.`
+                  : "Off (default) — the agent cannot see or drive a browser tab. Click to explicitly enable; the choice is remembered."
             }
             disabled={!NATIVE}
             onClick={toggleAgentControl}
@@ -3329,6 +3463,28 @@ export function BrowserPane() {
           </button>
         </div>
       )}
+      {agentPage && (
+        <div data-testid="agent-browser-status" role="status" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/60 bg-raised px-3 py-2 text-11 text-muted">
+          <span className="min-w-0 flex-1">
+            {viewingAgent ? "Agent tab" : "Agent browser active in its own tab"}: {browserHostLabel(agentPage)}
+            {!viewingAgent && " — your page and focus are untouched."}
+          </span>
+          <button
+            type="button"
+            onClick={() => setViewingAgent((current) => !current)}
+            className="shrink-0 rounded-md border border-border bg-canvas px-2 py-1 font-medium text-foreground outline-none hover:bg-surface"
+          >
+            {viewingAgent ? "Back to my tab" : "Show agent tab"}
+          </button>
+          <button
+            type="button"
+            onClick={() => { if (agentEnabled) toggleAgentControl(); }}
+            className="shrink-0 rounded-md border border-border bg-canvas px-2 py-1 font-medium text-foreground outline-none hover:bg-surface"
+          >
+            Stop agent & revoke consent
+          </button>
+        </div>
+      )}
       <div ref={contentRef} className="relative min-h-0 flex-1 overflow-hidden">
         {url ? (
           NATIVE ? (
@@ -3336,7 +3492,9 @@ export function BrowserPane() {
             // shell; the box only measures where it goes. Anything rendered
             // inside it would be covered by the guest, so chrome and notices
             // live in flow above it.
-            <div aria-label={title || url} className="h-full w-full bg-white" />
+            <div aria-label={viewingAgent && agentPage ? `Agent tab: ${browserHostLabel(agentPage)}` : title || url} className="flex h-full w-full items-center justify-center bg-white text-sm text-neutral-500">
+              {viewingAgent && agentPage ? `Agent tab: ${browserHostLabel(agentPage)}` : null}
+            </div>
           ) : (
             <>
               <iframe

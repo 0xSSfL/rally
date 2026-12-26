@@ -515,7 +515,10 @@ fn a_busy_spawn_retries_once_the_writer_closes() {
     })
     .unwrap();
     assert!(out.status.success());
-    assert_eq!(busy, 1, "one busy attempt, then the retry ran");
+    // At least one busy attempt, then a retry ran. Not exactly one: under
+    // parallel load a forked child of another test can briefly inherit the
+    // write handle, so a further attempt may still see ETXTBSY.
+    assert!(busy >= 1, "busy attempts before the retry ran: {busy}");
     holder.join().unwrap();
 }
 

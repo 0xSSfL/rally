@@ -11,7 +11,7 @@ export interface ComposerLayout {
   /** Quota badge on the model trigger (still in the picker menu). */
   showQuotaBadge: boolean;
   /** "effort: medium" vs just "medium" (bolt icon carries the meaning). */
-  effortLabel: "full" | "short";
+  effortLabel: "full" | "short" | "icon";
   /** Model picker menu width, never wider than the composer itself. */
   pickerWidth: number;
   /** Provider column inside the picker. */
@@ -23,7 +23,7 @@ export function composerLayout(width: number): ComposerLayout {
   return {
     density,
     showQuotaBadge: density !== "tight",
-    effortLabel: density === "wide" ? "full" : "short",
+    effortLabel: density === "wide" ? "full" : density === "compact" ? "short" : "icon",
     pickerWidth: Math.max(280, Math.min(520, width)),
     providerColumnWidth: density === "tight" ? 112 : 180,
   };

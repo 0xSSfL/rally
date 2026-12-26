@@ -40,7 +40,16 @@ struct Hits {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rate_limited_model_is_remembered_and_skipped_next_turn() {
-    let root = std::env::temp_dir().join(format!("rally-failover-{}", std::process::id()));
+    scenario("slow down").await;
+    // Quota-worded 429s classify non-retryable (`provider.quota`); they must still record
+    // health and switch — regression for the step Defect path that bypassed the router.
+    // Sequential: both scenarios set process-global XDG env vars.
+    scenario("free usage limit reached").await;
+}
+
+async fn scenario(failure_message: &str) {
+    let slug = failure_message.replace(' ', "-");
+    let root = std::env::temp_dir().join(format!("rally-failover-{}-{slug}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
@@ -54,10 +63,12 @@ async fn a_rate_limited_model_is_remembered_and_skipped_next_turn() {
 
     let hits = Arc::new(Hits::default());
     let h = hits.clone();
+    let failure_message = failure_message.to_string();
     let mock = Router::new().route(
         "/v1/chat/completions",
         post(move |headers: axum::http::HeaderMap, body: Json<Value>| {
             let h = h.clone();
+            let failure_message = failure_message.clone();
             async move {
                 let model = body.0.get("model").and_then(Value::as_str).unwrap_or_default().to_string();
                 // The title generator asks a different question; answer it without counting.
@@ -74,7 +85,7 @@ async fn a_rate_limited_model_is_remembered_and_skipped_next_turn() {
                         .status(429)
                         .header("content-type", "application/json")
                         .header("retry-after", "120")
-                        .body(Body::from(r#"{"error":{"message":"slow down","type":"rate_limit"}}"#))
+                        .body(Body::from(format!(r#"{{"error":{{"message":"{failure_message}","type":"rate_limit"}}}}"#)))
                         .unwrap()
                 } else {
                     text("fallback answered")
@@ -153,6 +164,28 @@ async fn a_rate_limited_model_is_remembered_and_skipped_next_turn() {
     for r in registry.records() {
         assert!(r.state == health::State::Ok || r.model == "m1", "unexpected health after turn 1: {r:?}");
     }
+    // Phase 1a visibility: the switch is a structured registry event plus exactly one collapsed
+    // transcript notice (excluded from model context by `lower`).
+    let event = registry.last_failover().expect("last failover recorded");
+    assert_eq!(event.from_model, "m1");
+    assert_eq!(event.to_model, "m2");
+    assert_eq!(event.reason, "rate_limit");
+    assert!(event.retry_at > health::now_ms());
+    let notices: Vec<_> = app
+        .db
+        .session_messages(&session.id)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, m)| {
+            matches!(
+                m,
+                rally_schema::Message::Synthetic { metadata, .. }
+                    if metadata.as_ref().and_then(|meta| meta.get("notice")).is_some_and(|n| n == "provider-failover")
+            )
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "exactly one failover notice in the transcript");
+
     // Turn 2 in a *new* session: preflight must skip m1 without spending a request on it.
     let second = app
         .sessions

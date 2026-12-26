@@ -179,6 +179,10 @@ pub fn scrub_env(env: &HashMap<String, String>) -> BTreeMap<String, String> {
         out.insert("PATH".to_string(), "/usr/local/bin:/usr/bin:/bin".to_string());
     }
     out.insert("HOME".to_string(), SANDBOX_HOME.to_string());
+    // zsh reads $ZDOTDIR/.zshenv before $HOME; point it at the sandbox
+    // home so a host ZDOTDIR (hidden inside the jail) can never break
+    // shell startup or leak host config into the sandbox.
+    out.insert("ZDOTDIR".to_string(), SANDBOX_HOME.to_string());
     out.insert("TMPDIR".to_string(), "/tmp".to_string());
     out
 }
@@ -905,6 +909,7 @@ mod tests {
             ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
             ("DISPLAY", ":0"),
             ("HOME", "/home/user"),
+            ("ZDOTDIR", "/home/user/.config/zsh"),
             ("CARGO_HOME", "/home/user/.cargo"),
             ("RANDOM_THING", "1"),
         ]));
@@ -919,6 +924,7 @@ mod tests {
             assert!(!scrubbed.contains_key(dropped), "{dropped} must be scrubbed: {scrubbed:?}");
         }
         assert_eq!(scrubbed["HOME"], SANDBOX_HOME);
+        assert_eq!(scrubbed["ZDOTDIR"], SANDBOX_HOME);
         assert_eq!(scrubbed["TMPDIR"], "/tmp");
     }
 

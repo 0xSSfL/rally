@@ -223,6 +223,13 @@ export interface ModelInfo {
   limit?: { context?: number; input?: number; output?: number };
   /** Modalities the model takes/produces (e.g. input: ["text", "image", "pdf"]). */
   capabilities?: { input?: string[]; output?: string[]; tools?: boolean };
+  /**
+   * Reasoning-effort variants the catalog offers for this model, in catalog
+   * order (e.g. `[{id:"low"},{id:"high"},{id:"max"}]`). The chosen id rides
+   * on `ModelRef.variant`; absent/empty means Default only. See
+   * lib/modelVariants.ts — never invent efforts the catalog did not offer.
+   */
+  variants?: { id: string }[];
   [key: string]: unknown;
 }
 
@@ -1978,9 +1985,17 @@ export function setSessionAgent(id: string, agent: string): Promise<void> {
   });
 }
 
-/** `POST /api/session/{id}/model` */
-export function setSessionModel(id: string, model: ModelRef): Promise<void> {
-  return safe<void>(`/session/${encodeURIComponent(id)}/model`, undefined, {
+/**
+ * `POST /api/session/{id}/model` — switch the session's model (variant
+ * included) before prompting.
+ *
+ * Throws `ApiError` with the server's message instead of swallowing the
+ * failure: prompting anyway would silently run the previous model/effort.
+ * Callers must surface the error, keep the draft, and never retry at a
+ * downgraded variant on the user's behalf.
+ */
+export async function setSessionModel(id: string, model: ModelRef): Promise<void> {
+  await api<unknown>(`/session/${encodeURIComponent(id)}/model`, {
     method: "POST",
     body: { model },
   });

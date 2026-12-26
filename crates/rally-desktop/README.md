@@ -73,7 +73,12 @@ Unit tests live beside the code as `src-react/**/*.test.ts`; run them with `npm 
 
 `npm run desktop:build` produces a `fast-release` binary; the CI workflow
 `.github/workflows/desktop.yml` builds a Linux AppImage with the required
-WebKit/GTK dev packages installed.
+WebKit/GTK dev packages installed. The AppImage bundles the GStreamer
+media framework (`bundleMediaFramework`) so HTML5/MSE video (YouTube)
+plays without system codec packages; CI installs the GStreamer plugin
+packages on the build host and verifies the extracted AppImage with
+`scripts/verify-appimage-media.sh`. The .deb/.rpm declare the same
+plugin packages as dependencies instead.
 
 This crate is standalone (its own `Cargo.lock`/`target`), so the core workspace
 build never needs Tauri's system libraries.

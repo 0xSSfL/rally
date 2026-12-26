@@ -397,7 +397,11 @@ function RootLayout() {
         <div
           className="relative flex min-h-0 min-w-0 flex-1 transition-[padding] duration-150 ease-out motion-reduce:transition-none"
           style={{
-            paddingRight: "var(--rally-panel-reserve, 0px)",
+            // Always reserve the floating action dock's gutter (52px card
+            // at right:10px, plus breathing room) so the centered
+            // composer/transcript never slides under it at any width;
+            // the open right panel adds its own reserve on top.
+            paddingRight: standalone ? "0px" : "calc(var(--rally-panel-reserve, 0px) + 4.5rem)",
             // Terminal drawer reserves layout space: chat + composer stay
             // visible above it, never hidden behind the overlay.
             paddingBottom: "var(--rally-terminal-reserve, 0px)",
@@ -436,9 +440,7 @@ function RootLayout() {
               data-testid="thread-tiles"
               className="grid min-h-0 min-w-0 flex-1 gap-px bg-border"
               style={{
-                // Keep the right tile clear of the floating action dock,
-                // which a single centered thread never collides with.
-                marginRight: "3.5rem",
+                // The content wrapper already reserves the dock gutter.
                 gridTemplateColumns: `repeat(${tileGrid(1 + tilesVisible.visible.length).columns}, minmax(0, 1fr))`,
                 gridTemplateRows: `repeat(${tileGrid(1 + tilesVisible.visible.length).rows}, minmax(0, 1fr))`,
               }}

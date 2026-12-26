@@ -30,7 +30,34 @@ import {
   type ChildrenOpenOverride,
 } from "../lib/subagentPanel";
 import { requestOpenThreadTile } from "../lib/threadTiles";
-import { usePrefs } from "../lib/prefs";
+import {
+  clampSidebarWidth,
+  persistSidebarWidth,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  storedSidebarWidth,
+} from "../lib/sidebarWidth";
+import { setPref, usePrefs } from "../lib/prefs";
+import {
+  createSection,
+  deleteSection,
+  groupProjectsBySection,
+  isSectionVisible,
+  matchesSidebarFilter,
+  moveProjectToSection,
+  newSectionId,
+  renameSection,
+  sectionNameError,
+  setSectionVisible,
+  setShowProjects,
+  setShowRecents,
+  setSidebarFilter,
+  sortProjects,
+  useSidebarOrganize,
+  type SidebarFilter,
+  type SidebarSort,
+  type SidebarStatus,
+} from "../lib/sidebarOrganize";
 import {
   applyBulk,
   groupSessions,
@@ -125,7 +152,7 @@ interface ThreadRowProps {
   onToggleHide?: (session: SessionInfo) => void;
 }
 
-/** One thread row, shared by Pinned, Recent, Hidden and project chat lists. */
+/** One thread row, shared by Pinned, Recents, Hidden and project chat lists. */
 function ThreadRow({
   session,
   active,
@@ -277,17 +304,41 @@ function ThreadRow({
   );
 }
 
-function MenuItem({ icon, label, onClick }: { icon: IconName; label: string; onClick: () => void }) {
+function MenuItem({
+  icon,
+  label,
+  onClick,
+  checked,
+  checkRole,
+}: {
+  icon: IconName;
+  label: string;
+  onClick: () => void;
+  /** When set, renders a trailing check and menuitemradio/checkbox role. */
+  checked?: boolean;
+  checkRole?: "menuitemradio" | "menuitemcheckbox";
+}) {
   return (
     <button
       type="button"
-      role="menuitem"
+      role={checked === undefined ? "menuitem" : (checkRole ?? "menuitemradio")}
+      aria-checked={checked}
       onClick={onClick}
-      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground outline-none hover:bg-surface"
+      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground outline-none hover:bg-surface focus-visible:ring-2 focus-visible:ring-accent"
     >
       <Icon name={icon} className="size-3.5 shrink-0 opacity-70" />
-      {label}
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {checked && <Icon name="check" className="size-3.5 shrink-0 text-accent" />}
     </button>
+  );
+}
+
+/** Small caps heading inside the Organize sidebar menu. */
+function MenuLabel({ children }: { children: ReactNode }) {
+  return (
+    <p className="px-2 pb-0.5 pt-2 text-3xs font-medium uppercase tracking-wide text-sidebar-muted-foreground">
+      {children}
+    </p>
   );
 }
 
@@ -310,6 +361,22 @@ export function Sidebar({
   const navigate = useNavigate();
   /** Project whose "…" menu is open. */
   const [menuFor, setMenuFor] = useState<string | null>(null);
+  /** Project menu opens upward near the viewport bottom (no clipping). */
+  const [menuUp, setMenuUp] = useState(false);
+  /** "Move to section" submenu expanded inside the project menu. */
+  const [moveExpanded, setMoveExpanded] = useState(false);
+  /** Draft name for create-and-move inside the project menu; null = closed. */
+  const [moveNewSection, setMoveNewSection] = useState<string | null>(null);
+  /** Organize sidebar state: sections, visibility, filter (persisted). */
+  const [organize, updateOrganize] = useSidebarOrganize();
+  const [organizeOpen, setOrganizeOpen] = useState(false);
+  /** Draft name for New section in the organize menu; null = closed. */
+  const [newSectionDraft, setNewSectionDraft] = useState<string | null>(null);
+  /** Custom section being renamed inline, with its draft name. */
+  const [editingSection, setEditingSection] = useState<string | null>(null);
+  const [sectionDraft, setSectionDraft] = useState("");
+  /** Custom section awaiting delete confirmation in its header. */
+  const [pendingDeleteSection, setPendingDeleteSection] = useState<string | null>(null);
   const [worktreeProject, setWorktreeProject] = useState<ProjectInfo | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [showAllRecent, setShowAllRecent] = useState(false);
@@ -328,10 +395,18 @@ export function Sidebar({
     ReadonlyMap<string, ChildrenOpenOverride>
   >(() => new Map());
   const [showHidden, setShowHidden] = useState(false);
-  /** Bulk multi-select over the Pinned/Recent/Hidden thread lists. */
+  /** Bulk multi-select over the Pinned/Recents/Hidden thread lists. */
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   const lastSelectedIndex = useRef<number | null>(null);
+  /** Drag/keyboard-resizable sidebar width, persisted (lib/sidebarWidth). */
+  const [sidebarWidth, setSidebarWidth] = useState(() => storedSidebarWidth());
+  const sidebarDrag = useRef<{ startX: number; startWidth: number } | null>(null);
+  const applySidebarWidth = (value: number, persist = false) => {
+    const next = clampSidebarWidth(value);
+    setSidebarWidth(next);
+    if (persist) persistSidebarWidth(next);
+  };
   /** Pending permission requests: sessions blocked on the user. */
   const [permissions, setPermissions] = useState<PermissionInfo[]>([]);
   const toggleProject = (project: ProjectInfo) => {
@@ -346,14 +421,25 @@ export function Sidebar({
       return next;
     });
   };
+  /** New thread scoped to this project: make it active, then open the dialog. */
+  const newThreadInProject = (project: ProjectInfo) => {
+    setActiveProjectId(project.id, project.worktree ?? project.canonical);
+    setActiveId(project.id);
+    setExpanded((current) => new Set(current).add(project.id));
+    openNewTaskDialog();
+  };
   useEffect(() => {
-    if (!menuFor) return;
+    if (!menuFor && !organizeOpen) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenuFor(null);
+      if (event.key === "Escape") {
+        setMenuFor(null);
+        setOrganizeOpen(false);
+        setNewSectionDraft(null);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [menuFor]);
+  }, [menuFor, organizeOpen]);
   const { request, dismiss } = useProjectDialogRequest();
   const newTask = useNewTaskDialogRequest();
   const [localProjects, setLocalProjects] = useState<LocalProject[]>(() => listLocalProjects());
@@ -379,7 +465,7 @@ export function Sidebar({
       (a, b) => (b.time?.updated ?? 0) - (a.time?.updated ?? 0),
     );
     for (const session of sorted) {
-      // Subagent children belong to their parent thread (as in Recent),
+      // Subagent children belong to their parent thread (as in Recents),
       // not as standalone chats under the project. Hidden threads leave
       // this list too; Search and the Hidden section still find them.
       if (session.parentID || sessionPrefs.hidden.has(session.id)) continue;
@@ -409,10 +495,11 @@ export function Sidebar({
     return map;
   }, [sessions, allProjects, sessionPrefs.hidden]);
 
-  // Threads lead the sidebar: the primary object of the app should not hide
-  // behind expanding a project. Subagent children (session.parentID) group
-  // under their parent instead of flooding the list; pin/hide partition the
-  // roots into Pinned / Recent / Hidden (lib/sessionPrefs).
+  // Projects lead the sidebar; threads live inside their expanded project.
+  // The Pinned/Recents lists below are hidden until shown from Organize
+  // sidebar → Show sections. Subagent children (session.parentID) group
+  // under their parent instead of flooding the list; pin/hide partition
+  // the roots into Pinned / Recents / Hidden (lib/sessionPrefs).
   const { childrenByParent, sortedRoots } = useMemo(() => {
     const groups = groupSessions(sessions);
     for (const children of groups.childrenByParent.values()) {
@@ -445,9 +532,6 @@ export function Sidebar({
     () => new Map(allProjects.map((project) => [project.id, project.name ?? project.id])),
     [allProjects],
   );
-  const visibleRecent = showAllRecent
-    ? partition.recent.slice(0, 30)
-    : partition.recent.slice(0, 8);
 
   // Keep the open thread visible in its project's list too: expand the owning
   // project when navigation lands on a thread (the user can still collapse it).
@@ -463,17 +547,15 @@ export function Sidebar({
     }
   }, [openThread, chatsByProject]);
 
-  // Pinned projects lead; archived ones leave the list unless revealed.
-  const orderedProjects = useMemo(() => {
-    const visible = showArchived
-      ? allProjects
-      : allProjects.filter((project) => !archived.has(project.id));
-    return [...visible].sort((a, b) => {
-      const pinnedDelta = Number(pinned.has(b.id)) - Number(pinned.has(a.id));
-      if (pinnedDelta !== 0) return pinnedDelta;
-      return Number(archived.has(a.id)) - Number(archived.has(b.id));
-    });
-  }, [allProjects, pinned, archived, showArchived]);
+  // Archived projects leave the list unless revealed. Sort/filter/section
+  // grouping happens below, once needs-you status is known.
+  const baseProjects = useMemo(
+    () =>
+      showArchived
+        ? allProjects
+        : allProjects.filter((project) => !archived.has(project.id)),
+    [allProjects, archived, showArchived],
+  );
 
   // -- Needs-you badge -----------------------------------------------------
   // Pending permission requests are the sessions blocked on the user.
@@ -495,6 +577,83 @@ export function Sidebar({
     [needsYou],
   );
   const firstNeedsYou = needsYou.find((id): id is string => id !== null);
+
+  // -- Organize: sort, filter, sections ------------------------------------
+  // Sort shares lib/prefs threadSort with Settings (recent/name here;
+  // the Settings-only "status" order sorts projects by activity).
+  const sidebarSort: SidebarSort = threadSort === "name" ? "name" : "recent";
+  /** Real status of one root thread, including its subagent children. */
+  const threadStatus = useCallback(
+    (session: SessionInfo): SidebarStatus => {
+      const children = childrenByParent.get(session.id) ?? [];
+      return {
+        running:
+          isTurnRunning(session.time) ||
+          children.some((child) => isTurnRunning(child.time)),
+        needsAttention:
+          needsYouIds.has(session.id) ||
+          children.some((child) => needsYouIds.has(child.id)),
+      };
+    },
+    [childrenByParent, needsYouIds],
+  );
+  /** Per-project recent activity + status, from its (visible) threads. */
+  const { projectActivity, projectStatus } = useMemo(() => {
+    const activity = new Map<string, number>();
+    const status = new Map<string, SidebarStatus>();
+    for (const [projectId, chats] of chatsByProject) {
+      activity.set(
+        projectId,
+        chats.reduce((max, chat) => Math.max(max, chat.time?.updated ?? 0), 0),
+      );
+      status.set(projectId, {
+        running: chats.some((chat) => threadStatus(chat).running),
+        needsAttention: chats.some((chat) => threadStatus(chat).needsAttention),
+      });
+    }
+    return { projectActivity: activity, projectStatus: status };
+  }, [chatsByProject, threadStatus]);
+  const idleStatus: SidebarStatus = { running: false, needsAttention: false };
+  const visibleProjects = useMemo(
+    () =>
+      sortProjects(
+        baseProjects.filter((project) =>
+          matchesSidebarFilter(projectStatus.get(project.id) ?? idleStatus, organize.filter),
+        ),
+        sidebarSort,
+        projectActivity,
+        pinned,
+        archived,
+      ),
+    // idleStatus is a constant shape; projectStatus carries the real data.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [baseProjects, projectStatus, organize.filter, sidebarSort, projectActivity, pinned, archived],
+  );
+  const sectionGroups = useMemo(
+    () => groupProjectsBySection(visibleProjects, organize),
+    [visibleProjects, organize],
+  );
+  const visibleSections = organize.sections.filter((section) =>
+    isSectionVisible(organize, section.id),
+  );
+  /** Pinned/Recents/Hidden after the organize filter. */
+  const filteredPartition = useMemo(
+    () => ({
+      pinned: partition.pinned.filter((session) =>
+        matchesSidebarFilter(threadStatus(session), organize.filter),
+      ),
+      recent: partition.recent.filter((session) =>
+        matchesSidebarFilter(threadStatus(session), organize.filter),
+      ),
+      hidden: partition.hidden.filter((session) =>
+        matchesSidebarFilter(threadStatus(session), organize.filter),
+      ),
+    }),
+    [partition, threadStatus, organize.filter],
+  );
+  const visibleRecent = showAllRecent
+    ? filteredPartition.recent.slice(0, 30)
+    : filteredPartition.recent.slice(0, 8);
   const baseTitle = useRef<string | null>(null);
   useEffect(() => {
     if (baseTitle.current === null) {
@@ -526,12 +685,15 @@ export function Sidebar({
 
   // -- Bulk multi-select ----------------------------------------------------
   const selectableIds = useMemo(
-    () => [
-      ...partition.pinned.map((session) => session.id),
-      ...visibleRecent.map((session) => session.id),
-      ...(showHidden ? partition.hidden.map((session) => session.id) : []),
-    ],
-    [partition, visibleRecent, showHidden],
+    () =>
+      organize.showRecents
+        ? [
+            ...filteredPartition.pinned.map((session) => session.id),
+            ...visibleRecent.map((session) => session.id),
+            ...(showHidden ? filteredPartition.hidden.map((session) => session.id) : []),
+          ]
+        : [],
+    [organize.showRecents, filteredPartition, visibleRecent, showHidden],
   );
   const toggleSelect = (session: SessionInfo, shiftKey: boolean) => {
     const index = selectableIds.indexOf(session.id);
@@ -695,6 +857,12 @@ export function Sidebar({
     );
   };
 
+  const commitSectionRename = (sectionId: string) => {
+    if (sectionNameError(organize, sectionDraft, sectionId)) return;
+    updateOrganize((state) => renameSection(state, sectionId, sectionDraft));
+    setEditingSection(null);
+  };
+
   const addAction = (
     <button
       type="button"
@@ -707,21 +875,132 @@ export function Sidebar({
     </button>
   );
 
-  const group = (label: string, items: ProjectInfo[], action?: ReactNode) =>
-    items.length > 0 ? (
-      <div key={label} className="mb-3">
+  /**
+   * One project group: the built-in Projects list or a custom section.
+   * Custom sections render even when empty (with a hint) so they can be
+   * renamed/deleted; deleting one returns its projects to Projects.
+   */
+  const group = (
+    label: string,
+    items: ProjectInfo[],
+    options: { action?: ReactNode; sectionId?: string; emptyHint?: string } = {},
+  ) => {
+    const { action, sectionId, emptyHint } = options;
+    if (items.length === 0 && (collapsed || (!sectionId && !emptyHint))) return null;
+    return (
+      <div key={sectionId ?? label} className="mb-3">
         {!collapsed && (
-          <div className="flex items-center justify-between px-2 pb-1">
-            <h3 className="text-sm font-medium text-sidebar-muted-foreground">
-              {label} <span className="tabular-nums text-sidebar-muted-foreground/70">{items.length}</span>
-            </h3>
-            {action}
+          <div className="group/section flex min-h-6 items-center justify-between gap-1 px-2 pb-1">
+            {sectionId && editingSection === sectionId ? (
+              <input
+                autoFocus
+                value={sectionDraft}
+                aria-label={`Rename section ${label}`}
+                onChange={(event) => setSectionDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") commitSectionRename(sectionId);
+                  if (event.key === "Escape") {
+                    event.stopPropagation();
+                    setEditingSection(null);
+                  }
+                }}
+                onBlur={() => commitSectionRename(sectionId)}
+                className="min-w-0 flex-1 rounded border border-sidebar-border bg-canvas px-1.5 py-0.5 text-sm text-sidebar-foreground outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              />
+            ) : (
+              <h3 className="min-w-0 truncate text-sm font-medium text-sidebar-muted-foreground">
+                {label}{" "}
+                <span className="tabular-nums text-sidebar-muted-foreground/70">{items.length}</span>
+              </h3>
+            )}
+            <span className="flex shrink-0 items-center gap-0.5">
+              {action}
+              {sectionId && pendingDeleteSection === sectionId ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      updateOrganize((state) => deleteSection(state, sectionId));
+                      setPendingDeleteSection(null);
+                    }}
+                    title="Delete this section — its projects return to Projects"
+                    className="rounded px-1.5 py-0.5 text-3xs font-medium text-red-400 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    Delete section?
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingDeleteSection(null)}
+                    className="rounded px-1 py-0.5 text-3xs text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                sectionId &&
+                editingSection !== sectionId && (
+                  <>
+                    <button
+                      type="button"
+                      aria-label={`Rename section ${label}`}
+                      title="Rename section"
+                      onClick={() => {
+                        setSectionDraft(label);
+                        setEditingSection(sectionId);
+                      }}
+                      className="grid size-6 place-items-center rounded text-sidebar-muted-foreground opacity-0 outline-none transition-opacity hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:opacity-100 group-hover/section:opacity-100"
+                    >
+                      <Icon name="edit" className="size-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Delete section ${label}`}
+                      title="Delete section — its projects return to Projects"
+                      onClick={() => setPendingDeleteSection(sectionId)}
+                      className="grid size-6 place-items-center rounded text-sidebar-muted-foreground opacity-0 outline-none transition-opacity hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:opacity-100 group-hover/section:opacity-100"
+                    >
+                      <Icon name="trash" className="size-3.5" />
+                    </button>
+                  </>
+                )
+              )}
+            </span>
           </div>
+        )}
+        {items.length === 0 && !collapsed && (
+          <p className="px-2 py-1 text-xs text-sidebar-muted-foreground">
+            {emptyHint ?? "No projects here yet — move one from its … menu."}
+          </p>
         )}
         <div className="flex flex-col gap-0.5">
           {items.map((project) => {
-            const chats = chatsByProject.get(project.id) ?? [];
+            const allChats = chatsByProject.get(project.id) ?? [];
+            // The organize filter applies inside expanded projects too.
+            const chats =
+              organize.filter === "all"
+                ? allChats
+                : allChats.filter((chat) =>
+                    matchesSidebarFilter(threadStatus(chat), organize.filter),
+                  );
             const open = expanded.has(project.id);
+            const status = projectStatus.get(project.id);
+            const statusDot = status?.needsAttention ? (
+              <span
+                role="img"
+                aria-label="Needs attention"
+                title="A thread here needs you"
+                className="size-1.5 shrink-0 rounded-full bg-amber-400"
+              />
+            ) : status?.running ? (
+              <span
+                role="img"
+                aria-label="Running"
+                title="A thread here is running"
+                className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent"
+              />
+            ) : activeId === project.id ? (
+              <span className="size-1.5 shrink-0 rounded-full bg-accent" title="Active project" />
+            ) : null;
             return (
               <div key={project.id} className="group flex flex-col">
                 <div
@@ -741,8 +1020,11 @@ export function Sidebar({
                       collapsed ? "justify-center px-0" : ""
                     }`}
                   >
-                    <span className={`grid size-6 shrink-0 place-items-center rounded text-xs font-semibold ${colorFor(project.id)}`}>
+                    <span className={`relative grid size-6 shrink-0 place-items-center rounded text-xs font-semibold ${colorFor(project.id)}`}>
                       {initials(project.name ?? project.id)}
+                      {collapsed && statusDot && (
+                        <span className="absolute -right-0.5 -top-0.5">{statusDot}</span>
+                      )}
                     </span>
                     {!collapsed && (
                       <>
@@ -757,9 +1039,7 @@ export function Sidebar({
                             archived
                           </span>
                         )}
-                        {activeId === project.id && (
-                          <span className="size-1.5 shrink-0 rounded-full bg-accent" title="Active project" />
-                        )}
+                        {statusDot}
                         <Icon
                           name={open ? "chevronDown" : "chevronRight"}
                           className="size-3 shrink-0 text-sidebar-muted-foreground/70"
@@ -768,13 +1048,28 @@ export function Sidebar({
                     )}
                   </button>
                   {!collapsed && (
-                    <div className="relative pr-1">
+                    <div className="relative flex items-center gap-0.5 pr-1">
+                      <button
+                        type="button"
+                        aria-label={`New thread in ${project.name ?? project.id}`}
+                        title="New thread in this project"
+                        onClick={() => newThreadInProject(project)}
+                        className="grid size-6 shrink-0 place-items-center rounded text-sidebar-muted-foreground opacity-0 outline-none transition-opacity hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:opacity-100 group-hover:opacity-100"
+                      >
+                        <Icon name="plus" className="size-3.5" />
+                      </button>
                       <button
                         type="button"
                         aria-label="Project actions"
                         aria-haspopup="menu"
                         aria-expanded={menuFor === project.id}
-                        onClick={() => setMenuFor(menuFor === project.id ? null : project.id)}
+                        onClick={(event) => {
+                          const rect = event.currentTarget.getBoundingClientRect();
+                          setMenuUp(rect.bottom + 320 > window.innerHeight);
+                          setMoveExpanded(false);
+                          setMoveNewSection(null);
+                          setMenuFor(menuFor === project.id ? null : project.id);
+                        }}
                         className={`grid size-6 place-items-center rounded text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground ${
                           menuFor === project.id ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
                         }`}
@@ -786,7 +1081,7 @@ export function Sidebar({
                           <div className="fixed inset-0 z-10" onClick={() => setMenuFor(null)} />
                           <div
                             role="menu"
-                            className="absolute right-0 top-full z-20 mt-0.5 w-44 rounded-lg border border-border bg-raised p-1 shadow-xl"
+                            className={`absolute right-0 z-20 max-h-[calc(100dvh-1rem)] w-52 overflow-y-auto rounded-lg border border-border bg-raised p-1 shadow-xl ${menuUp ? "bottom-full mb-0.5" : "top-full mt-0.5"}`}
                           >
                             <MenuItem
                               icon="pin"
@@ -804,6 +1099,109 @@ export function Sidebar({
                                 setMenuFor(null);
                               }}
                             />
+                            <button
+                              type="button"
+                              role="menuitem"
+                              aria-expanded={moveExpanded}
+                              onClick={() => setMoveExpanded((value) => !value)}
+                              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground outline-none hover:bg-surface focus-visible:ring-2 focus-visible:ring-accent"
+                            >
+                              <Icon name="layers" className="size-3.5 shrink-0 opacity-70" />
+                              <span className="min-w-0 flex-1 truncate">Move to section</span>
+                              <Icon
+                                name={moveExpanded ? "chevronDown" : "chevronRight"}
+                                className="size-3 shrink-0 opacity-70"
+                              />
+                            </button>
+                            {moveExpanded && (
+                              <div className="ml-3 border-l border-border pl-1">
+                                <MenuItem
+                                  icon="folder"
+                                  label="Projects"
+                                  checked={!organize.assignments[project.id]}
+                                  onClick={() => {
+                                    updateOrganize((state) =>
+                                      moveProjectToSection(state, project.id, null),
+                                    );
+                                    setMenuFor(null);
+                                  }}
+                                />
+                                {organize.sections.map((section) => (
+                                  <MenuItem
+                                    key={section.id}
+                                    icon="layers"
+                                    label={section.name}
+                                    checked={organize.assignments[project.id] === section.id}
+                                    onClick={() => {
+                                      updateOrganize((state) =>
+                                        moveProjectToSection(state, project.id, section.id),
+                                      );
+                                      setMenuFor(null);
+                                    }}
+                                  />
+                                ))}
+                                {moveNewSection === null ? (
+                                  <MenuItem
+                                    icon="plus"
+                                    label="New section…"
+                                    onClick={() => setMoveNewSection("")}
+                                  />
+                                ) : (
+                                  <div className="flex items-center gap-1 px-1 py-1">
+                                    <input
+                                      autoFocus
+                                      value={moveNewSection}
+                                      placeholder="Section name"
+                                      aria-label="New section name"
+                                      onChange={(event) => setMoveNewSection(event.target.value)}
+                                      onKeyDown={(event) => {
+                                        if (event.key === "Enter" && !sectionNameError(organize, moveNewSection)) {
+                                          const id = newSectionId();
+                                          updateOrganize((state) =>
+                                            moveProjectToSection(
+                                              createSection(state, moveNewSection, id),
+                                              project.id,
+                                              id,
+                                            ),
+                                          );
+                                          setMenuFor(null);
+                                        }
+                                        if (event.key === "Escape") {
+                                          event.stopPropagation();
+                                          setMoveNewSection(null);
+                                        }
+                                      }}
+                                      className="min-w-0 flex-1 rounded border border-border bg-canvas px-1.5 py-1 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(sectionNameError(organize, moveNewSection))}
+                                      onClick={() => {
+                                        const id = newSectionId();
+                                        updateOrganize((state) =>
+                                          moveProjectToSection(
+                                            createSection(state, moveNewSection, id),
+                                            project.id,
+                                            id,
+                                          ),
+                                        );
+                                        setMenuFor(null);
+                                      }}
+                                      className="shrink-0 rounded bg-accent px-1.5 py-1 text-3xs font-medium text-onaccent outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-40"
+                                    >
+                                      Create
+                                    </button>
+                                  </div>
+                                )}
+                                {moveNewSection !== null &&
+                                  moveNewSection.trim() &&
+                                  sectionNameError(organize, moveNewSection) && (
+                                    <p className="px-2 pb-1 text-3xs text-amber-400">
+                                      {sectionNameError(organize, moveNewSection)}
+                                    </p>
+                                  )}
+                              </div>
+                            )}
                             <MenuItem
                               icon="settings"
                               label="Project settings"
@@ -839,13 +1237,21 @@ export function Sidebar({
                     id={`project-chats-${project.id}`}
                     className="ml-4 mt-0.5 flex flex-col gap-0.5 border-l border-sidebar-border/60 pl-2"
                   >
+                    <button
+                      type="button"
+                      onClick={() => newThreadInProject(project)}
+                      className="flex min-h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-sidebar-muted-foreground outline-none transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+                    >
+                      <Icon name="plus" className="size-3.5 shrink-0" />
+                      New thread
+                    </button>
                     {chats.length === 0 ? (
                       <span className="px-2 py-1 text-xs text-sidebar-muted-foreground">
-                        No chats yet
+                        {organize.filter === "all" ? "No chats yet" : "No matching chats"}
                       </span>
                     ) : (
                       // Subagent children live under the parent in
-                      // Recent/Pinned only — not duplicated here.
+                      // Recents/Pinned only — not duplicated here.
                       chats.map((chat) => renderSession(chat, { showChildren: false }))
                     )}
                   </div>
@@ -855,20 +1261,208 @@ export function Sidebar({
           })}
         </div>
       </div>
-    ) : null;
+    );
+  };
+
+  /**
+   * Organize sidebar menu: sort, filter, show sections, new section.
+   * Lives in the sidebar header (and the collapsed rail) so it stays
+   * reachable even when every section is hidden. Toggles keep the menu
+   * open; backdrop click or Escape closes it.
+   */
+  const organizeButton = (align: "left" | "right") => (
+    <div className="relative shrink-0">
+      <button
+        type="button"
+        aria-label="Organize sidebar"
+        aria-haspopup="menu"
+        aria-expanded={organizeOpen}
+        title="Organize sidebar"
+        onClick={() => {
+          setNewSectionDraft(null);
+          setOrganizeOpen((value) => !value);
+        }}
+        className={`grid size-7 place-items-center rounded-md outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent ${
+          organizeOpen || organize.filter !== "all"
+            ? "text-accent"
+            : "text-sidebar-muted-foreground"
+        }`}
+      >
+        <Icon name="sliders" className="size-4" />
+      </button>
+      {organizeOpen && (
+        <>
+          <div
+            className="fixed inset-0 z-20"
+            onClick={() => {
+              setOrganizeOpen(false);
+              setNewSectionDraft(null);
+            }}
+          />
+          <div
+            role="menu"
+            aria-label="Organize sidebar"
+            className={`absolute top-full z-30 mt-1 max-h-[calc(100dvh-4rem)] w-60 overflow-y-auto rounded-lg border border-border bg-raised p-1 shadow-xl ${
+              align === "right" ? "right-0" : "left-0"
+            }`}
+          >
+            <p className="px-2 pb-0.5 pt-1.5 text-xs font-medium text-foreground">
+              Organize sidebar
+            </p>
+            <MenuLabel>Sort by</MenuLabel>
+            <MenuItem
+              icon="clock"
+              label="Recent activity"
+              checked={sidebarSort === "recent"}
+              onClick={() => setPref("threadSort", "recent")}
+            />
+            <MenuItem
+              icon="edit"
+              label="Name"
+              checked={sidebarSort === "name"}
+              onClick={() => setPref("threadSort", "name")}
+            />
+            <MenuLabel>Filter by</MenuLabel>
+            {(
+              [
+                ["all", "All", "circle"],
+                ["running", "Running", "bolt"],
+                ["needs-attention", "Needs attention", "bell"],
+              ] as Array<[SidebarFilter, string, IconName]>
+            ).map(([value, label, icon]) => (
+              <MenuItem
+                key={value}
+                icon={icon}
+                label={label}
+                checked={organize.filter === value}
+                onClick={() => {
+                  updateOrganize((state) => setSidebarFilter(state, value));
+                  exitSelectMode();
+                }}
+              />
+            ))}
+            <MenuLabel>Show sections</MenuLabel>
+            <MenuItem
+              icon="folder"
+              label="Projects"
+              checked={organize.showProjects}
+              checkRole="menuitemcheckbox"
+              onClick={() =>
+                updateOrganize((state) => setShowProjects(state, !state.showProjects))
+              }
+            />
+            <MenuItem
+              icon="clock"
+              label="Recents"
+              checked={organize.showRecents}
+              checkRole="menuitemcheckbox"
+              onClick={() => {
+                if (organize.showRecents) exitSelectMode();
+                updateOrganize((state) => setShowRecents(state, !state.showRecents));
+              }}
+            />
+            {organize.sections.map((section) => (
+              <MenuItem
+                key={section.id}
+                icon="layers"
+                label={section.name}
+                checked={isSectionVisible(organize, section.id)}
+                checkRole="menuitemcheckbox"
+                onClick={() =>
+                  updateOrganize((state) =>
+                    setSectionVisible(state, section.id, !isSectionVisible(state, section.id)),
+                  )
+                }
+              />
+            ))}
+            <div className="my-1 border-t border-border" />
+            {newSectionDraft === null ? (
+              <MenuItem
+                icon="plus"
+                label="New section"
+                onClick={() => setNewSectionDraft("")}
+              />
+            ) : (
+              <div className="px-1 py-1">
+                <div className="flex items-center gap-1">
+                  <input
+                    autoFocus
+                    value={newSectionDraft}
+                    placeholder="Section name"
+                    aria-label="New section name"
+                    onChange={(event) => setNewSectionDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (
+                        event.key === "Enter" &&
+                        !sectionNameError(organize, newSectionDraft)
+                      ) {
+                        const id = newSectionId();
+                        updateOrganize((state) => createSection(state, newSectionDraft, id));
+                        setNewSectionDraft(null);
+                        setOrganizeOpen(false);
+                      }
+                      if (event.key === "Escape") {
+                        event.stopPropagation();
+                        setNewSectionDraft(null);
+                      }
+                    }}
+                    className="min-w-0 flex-1 rounded border border-border bg-canvas px-1.5 py-1 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  />
+                  <button
+                    type="button"
+                    disabled={Boolean(sectionNameError(organize, newSectionDraft))}
+                    onClick={() => {
+                      const id = newSectionId();
+                      updateOrganize((state) => createSection(state, newSectionDraft, id));
+                      setNewSectionDraft(null);
+                      setOrganizeOpen(false);
+                    }}
+                    className="shrink-0 rounded bg-accent px-1.5 py-1 text-3xs font-medium text-onaccent outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-40"
+                  >
+                    Create
+                  </button>
+                </div>
+                {newSectionDraft.trim() && sectionNameError(organize, newSectionDraft) && (
+                  <p className="px-1 pt-1 text-3xs text-amber-400">
+                    {sectionNameError(organize, newSectionDraft)}
+                  </p>
+                )}
+              </div>
+            )}
+            {!organize.showProjects && (
+              <MenuItem
+                icon="folder"
+                label="Add project"
+                onClick={() => {
+                  setOrganizeOpen(false);
+                  openProjectDialog("open");
+                }}
+              />
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
 
   return (
     <>
     <aside
-      className={`flex shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-[width] [transition-duration:var(--panel-animation-ms,150ms)] ${
-        collapsed ? "w-14" : "w-60"
+      style={collapsed ? undefined : { width: `min(${sidebarWidth}px, 70vw)` }}
+      className={`relative flex shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground ${
+        collapsed ? "w-14 transition-[width] [transition-duration:var(--panel-animation-ms,150ms)]" : ""
       }`}
     >
       <div className={`flex h-12 shrink-0 items-center border-b border-sidebar-border ${collapsed ? "justify-center" : "px-3"}`}>
         <Link to="/" aria-label="Rally" className="flex items-center gap-2 text-sidebar-foreground outline-none">
           <RallyLogo className="size-5 shrink-0" />
         </Link>
-        {!collapsed && <span className="ml-auto">{needsYouBadge}</span>}
+        {!collapsed && (
+          <span className="ml-auto flex items-center gap-1">
+            {needsYouBadge}
+            {organizeButton("right")}
+          </span>
+        )}
       </div>
 
       {/* No Search entry here: the sidebar box and the topbar button both
@@ -888,6 +1482,7 @@ export function Sidebar({
           >
             <Icon name="plus" className="size-4" />
           </button>
+          {organizeButton("left")}
         </div>
       )}
 
@@ -905,20 +1500,84 @@ export function Sidebar({
       )}
 
       <div className="mt-4 min-h-0 flex-1 overflow-y-auto px-2 pb-2">
-        {!collapsed && (
-          <div className="mb-4">
-            {partition.pinned.length > 0 && (
+        {!collapsed && organize.filter !== "all" && (
+          <div className="mb-2 flex items-center gap-2 px-2 text-xs text-sidebar-muted-foreground">
+            <span>
+              Showing {organize.filter === "running" ? "running" : "needs attention"} only
+            </span>
+            <button
+              type="button"
+              onClick={() => updateOrganize((state) => setSidebarFilter(state, "all"))}
+              className="rounded px-1 font-medium text-accent outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              Clear
+            </button>
+          </div>
+        )}
+        {loading && allProjects.length === 0 ? (
+          !collapsed && organize.showProjects && (
+            <p className="px-2 py-2 text-sm text-muted">Loading projects…</p>
+          )
+        ) : allProjects.length === 0 ? (
+          !collapsed &&
+          organize.showProjects && (
+            <div className="flex items-center justify-between px-2 py-2">
+              <span className="text-sm text-muted">{offline ? "Server unreachable." : "No projects yet."}</span>
+              {addAction}
+            </div>
+          )
+        ) : (
+          <>
+            {organize.showProjects &&
+              group("Projects", sectionGroups.unassigned, {
+                action: addAction,
+                emptyHint:
+                  organize.filter === "running"
+                    ? "No running projects."
+                    : organize.filter === "needs-attention"
+                      ? "No projects need your attention."
+                      : undefined,
+              })}
+          </>
+        )}
+        {visibleSections.map((section) =>
+          group(section.name, sectionGroups.bySection.get(section.id) ?? [], {
+            sectionId: section.id,
+            emptyHint:
+              organize.filter === "running"
+                ? "No running projects in this section."
+                : organize.filter === "needs-attention"
+                  ? "Nothing in this section needs your attention."
+                  : undefined,
+          }),
+        )}
+        {!collapsed && allProjects.length > 0 && archived.size > 0 && (organize.showProjects || visibleSections.length > 0) && (
+          <button
+            type="button"
+            onClick={() => setShowArchived((value) => !value)}
+            className="mx-2 mb-2 flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+          >
+            <Icon
+              name={showArchived ? "chevronDown" : "chevronRight"}
+              className="size-3 shrink-0"
+            />
+            {showArchived ? "Hide archived" : `Show archived (${archived.size})`}
+          </button>
+        )}
+        {!collapsed && organize.showRecents && (
+          <div className={`mb-4 ${organize.showProjects || visibleSections.length > 0 ? "border-t border-sidebar-border/60 pt-3" : ""}`}>
+            {filteredPartition.pinned.length > 0 && (
               <div className="mb-3">
                 <div className="flex items-center justify-between px-2 pb-1">
                   <h3 className="text-sm font-medium text-sidebar-muted-foreground">
                     Pinned{" "}
                     <span className="tabular-nums text-sidebar-muted-foreground/70">
-                      {partition.pinned.length}
+                      {filteredPartition.pinned.length}
                     </span>
                   </h3>
                 </div>
                 <div className="flex flex-col gap-0.5">
-                  {partition.pinned.map((session) =>
+                  {filteredPartition.pinned.map((session) =>
                     renderSession(session, { selectable: selectMode }),
                   )}
                 </div>
@@ -926,9 +1585,9 @@ export function Sidebar({
             )}
             <div className="flex items-center justify-between px-2 pb-1">
               <h3 className="text-sm font-medium text-sidebar-muted-foreground">
-                Recent{" "}
+                Recents{" "}
                 <span className="tabular-nums text-sidebar-muted-foreground/70">
-                  {partition.recent.length}
+                  {filteredPartition.recent.length}
                 </span>
               </h3>
               <span className="flex items-center gap-2">
@@ -996,12 +1655,16 @@ export function Sidebar({
                 {visibleRecent.map((session) =>
                   renderSession(session, { selectable: selectMode }),
                 )}
-                {partition.recent.length === 0 && (
+                {filteredPartition.recent.length === 0 && (
                   <p className="px-2 py-1 text-xs text-sidebar-muted-foreground">
-                    Nothing here — threads are pinned or hidden.
+                    {organize.filter === "running"
+                      ? "No running threads."
+                      : organize.filter === "needs-attention"
+                        ? "Nothing needs your attention."
+                        : "Nothing here — threads are pinned or hidden."}
                   </p>
                 )}
-                {partition.recent.length > 8 && (
+                {filteredPartition.recent.length > 8 && (
                   <button
                     type="button"
                     onClick={() => setShowAllRecent((value) => !value)}
@@ -1014,10 +1677,10 @@ export function Sidebar({
                     />
                     {showAllRecent
                       ? "Show fewer"
-                      : `Show more (${Math.min(partition.recent.length, 30) - 8} more)`}
+                      : `Show more (${Math.min(filteredPartition.recent.length, 30) - 8} more)`}
                   </button>
                 )}
-                {partition.hidden.length > 0 && (
+                {filteredPartition.hidden.length > 0 && (
                   <>
                     <button
                       type="button"
@@ -1029,10 +1692,10 @@ export function Sidebar({
                         name={showHidden ? "chevronDown" : "chevronRight"}
                         className="size-3 shrink-0"
                       />
-                      Hidden ({partition.hidden.length})
+                      Hidden ({filteredPartition.hidden.length})
                     </button>
                     {showHidden &&
-                      partition.hidden.map((session) =>
+                      filteredPartition.hidden.map((session) =>
                         renderSession(session, { selectable: selectMode }),
                       )}
                   </>
@@ -1042,33 +1705,22 @@ export function Sidebar({
           </div>
         )}
 
-        {loading && allProjects.length === 0 ? (
-          !collapsed && <p className="px-2 py-2 text-sm text-muted">Loading projects…</p>
-        ) : allProjects.length === 0 ? (
-          !collapsed && (
-            <div className="flex items-center justify-between px-2 py-2">
-              <span className="text-sm text-muted">{offline ? "Server unreachable." : "No projects yet."}</span>
-              {addAction}
-            </div>
-          )
-        ) : (
-          <>
-            {group("Projects", orderedProjects, addAction)}
-            {!collapsed && archived.size > 0 && (
+        {!collapsed &&
+          !organize.showProjects &&
+          visibleSections.length === 0 &&
+          !organize.showRecents && (
+            <div className="px-2 py-2 text-xs text-sidebar-muted-foreground">
+              <p>All sections are hidden.</p>
               <button
                 type="button"
-                onClick={() => setShowArchived((value) => !value)}
-                className="mx-2 mb-2 flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+                onClick={() => setOrganizeOpen(true)}
+                className="mt-1 rounded px-1 font-medium text-accent outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent"
               >
-                <Icon
-                  name={showArchived ? "chevronDown" : "chevronRight"}
-                  className="size-3 shrink-0"
-                />
-                {showArchived ? "Hide archived" : `Show archived (${archived.size})`}
+                Organize sidebar
               </button>
-            )}
-          </>
-        )}
+            </div>
+          )}
+
       </div>
 
       <div
@@ -1093,6 +1745,47 @@ export function Sidebar({
           </button>
         )}
       </div>
+      {!collapsed && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize sidebar"
+          aria-valuenow={Math.min(sidebarWidth, Math.round(window.innerWidth * 0.7))}
+          aria-valuemin={SIDEBAR_MIN_WIDTH}
+          aria-valuemax={SIDEBAR_MAX_WIDTH}
+          tabIndex={0}
+          onPointerDown={(event) => {
+            event.preventDefault();
+            event.currentTarget.setPointerCapture(event.pointerId);
+            sidebarDrag.current = { startX: event.clientX, startWidth: sidebarWidth };
+          }}
+          onPointerMove={(event) => {
+            const drag = sidebarDrag.current;
+            if (drag) applySidebarWidth(drag.startWidth + event.clientX - drag.startX);
+          }}
+          onPointerUp={(event) => {
+            const drag = sidebarDrag.current;
+            if (!drag) return;
+            sidebarDrag.current = null;
+            const finalWidth = clampSidebarWidth(drag.startWidth + event.clientX - drag.startX);
+            setSidebarWidth(finalWidth);
+            if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+              event.currentTarget.releasePointerCapture(event.pointerId);
+            }
+            persistSidebarWidth(finalWidth);
+          }}
+          onPointerCancel={(event) => { const drag = sidebarDrag.current; sidebarDrag.current = null; if (drag) applySidebarWidth(drag.startWidth + event.clientX - drag.startX, true); }}
+          onDoubleClick={() => applySidebarWidth(240, true)}
+          onKeyDown={(event) => {
+            const step = event.shiftKey ? 24 : 8;
+            if (event.key === "ArrowLeft") { event.preventDefault(); applySidebarWidth(sidebarWidth - step, true); }
+            else if (event.key === "ArrowRight") { event.preventDefault(); applySidebarWidth(sidebarWidth + step, true); }
+            else if (event.key === "Home") { event.preventDefault(); applySidebarWidth(SIDEBAR_MIN_WIDTH, true); }
+            else if (event.key === "End") { event.preventDefault(); applySidebarWidth(SIDEBAR_MAX_WIDTH, true); }
+          }}
+          className="absolute inset-y-0 right-0 z-10 w-1.5 cursor-col-resize touch-none outline-none transition-colors hover:bg-accent/40 focus-visible:bg-accent/60"
+        />
+      )}
     </aside>
     {/* Global, non-modal: sandbox network denials surface after the turn. */}
     <SandboxDenialCard />

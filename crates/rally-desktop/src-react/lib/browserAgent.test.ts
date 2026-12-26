@@ -5,6 +5,7 @@ import {
   BLANK_TAB_BLOCKED_OPS,
   BROWSER_OPS,
   BrowserAgentAttach,
+  browserGuestVisibility,
   browserRpcPath,
   isPathTokenSegment,
   isSensitiveBrowserKey,
@@ -665,7 +666,9 @@ describe("explicit consent", () => {
     expect(parseAgentConsent("")).toBe(false);
     expect(parseAgentConsent("off")).toBe(false);
     expect(parseAgentConsent("true")).toBe(false);
-    expect(parseAgentConsent("on")).toBe(true);
+    // Legacy pane-open-only consent must not silently expand to background attach.
+    expect(parseAgentConsent("on")).toBe(false);
+    expect(parseAgentConsent("on-background-v2")).toBe(true);
   });
 });
 
@@ -918,5 +921,27 @@ describe("BrowserAgentAttach in-flight cancellation", () => {
     gates[1]?.resolve({ value: 2 });
     await flush();
     expect(h.callsFor("result")).toHaveLength(0);
+  });
+});
+
+
+describe("browserGuestVisibility (agent isolation)", () => {
+  it("agent navigation in background never reveals the agent tab or hides the user's", () => {
+    expect(
+      browserGuestVisibility({ panelVisible: true, viewingAgent: false, agentOpen: true }),
+    ).toEqual({ userVisible: true, agentVisible: false });
+  });
+  it("hidden panel hides both guests without closing either", () => {
+    expect(
+      browserGuestVisibility({ panelVisible: false, viewingAgent: true, agentOpen: true }),
+    ).toEqual({ userVisible: false, agentVisible: false });
+  });
+  it("only explicit reveal shows the agent tab instead of the user's", () => {
+    expect(
+      browserGuestVisibility({ panelVisible: true, viewingAgent: true, agentOpen: true }),
+    ).toEqual({ userVisible: false, agentVisible: true });
+    expect(
+      browserGuestVisibility({ panelVisible: true, viewingAgent: true, agentOpen: false }),
+    ).toEqual({ userVisible: true, agentVisible: false });
   });
 });

@@ -231,13 +231,32 @@ export const UNSUPPORTED_OPS: Record<string, string> = {
 };
 
 /**
- * Explicit consent is opt-in and persisted: only a stored `"on"` (written
- * when the user clicks the pill/menu toggle to enable) counts. A missing
- * key — first run, or a profile from before consent existed — is OFF, as
- * is any other value. Opening the pane is not consent.
+ * Explicit consent is opt-in and persisted. The stored value is versioned
+ * by scope: `"on-background-v2"` (written when the user enables under the
+ * background-attach wording) is the only value that counts. The legacy
+ * `"on"` was granted for pane-open-only attach, so upgraders must
+ * re-enable under the new scope — it parses as OFF, never silently
+ * expands. A missing key is OFF. Opening the pane is not consent.
  */
+export const AGENT_CONSENT_VALUE = "on-background-v2";
 export function parseAgentConsent(stored: string | null | undefined): boolean {
-  return stored === "on";
+  return stored === AGENT_CONSENT_VALUE;
+}
+
+/**
+ * Which native guest is shown in the pane. The agent guest is isolated
+ * and background by default: it becomes visible only when the panel is
+ * visible AND the user explicitly revealed the agent tab. Agent
+ * navigation alone never changes panel visibility, the visible tab, or
+ * keyboard focus (both guests are created unfocused).
+ */
+export function browserGuestVisibility(input: {
+  panelVisible: boolean;
+  viewingAgent: boolean;
+  agentOpen: boolean;
+}): { userVisible: boolean; agentVisible: boolean } {
+  const agentVisible = input.panelVisible && input.viewingAgent && input.agentOpen;
+  return { userVisible: input.panelVisible && !agentVisible, agentVisible };
 }
 
 /**
