@@ -16,6 +16,12 @@ describe("parseProviderHealth", () => {
       generatedAt: NOW,
       failoverEnabled: true,
       chain: ["b/m2"],
+      exclusiveChain: true,
+      allowedProviders: ["opencode", "b"],
+      freeOnly: true,
+      maxCostPerMillion: 0,
+      waitForReset: true,
+      maxWaitMs: 7_200_000,
       records: [
         {
           providerID: "opencode",
@@ -45,6 +51,10 @@ describe("parseProviderHealth", () => {
     expect(health.records[0]?.quota).toBeUndefined();
     expect(health.records[0]?.nextFallback).toBe("b/m2");
     expect(health.lastFailover?.toModel).toBe("glm");
+    expect(health.exclusiveChain).toBe(true);
+    expect(health.allowedProviders).toEqual(["opencode", "b"]);
+    expect(health.freeOnly).toBe(true);
+    expect(health.waitForReset).toBe(true);
     expect(healthForModel(health, "opencode", "deepseek")?.state).toBe("quota_exhausted");
     expect(healthForModel(health, "opencode", "other")).toBeUndefined();
   });

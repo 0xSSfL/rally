@@ -697,8 +697,8 @@ pub fn normalize_cost(cost: &crate::schema::CostSetting) -> Vec<Cost> {
             input: c.input.clone(),
             output: c.output.clone(),
             cache: Some(CostCache {
-                read: Some(c.cache.as_ref().and_then(|x| x.read.clone()).unwrap_or(0.into())),
-                write: Some(c.cache.as_ref().and_then(|x| x.write.clone()).unwrap_or(0.into())),
+                read: Some(c.cache.as_ref().and_then(|x| x.read.clone()).unwrap_or((-1).into())),
+                write: Some(c.cache.as_ref().and_then(|x| x.write.clone()).unwrap_or((-1).into())),
             }),
         })
         .collect()

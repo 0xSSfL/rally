@@ -60,6 +60,12 @@ export interface ProviderHealth {
   lastFailover?: ProviderFailover;
   chain: string[];
   failoverEnabled: boolean;
+  exclusiveChain: boolean;
+  allowedProviders: string[];
+  freeOnly: boolean;
+  maxCostPerMillion?: number;
+  waitForReset: boolean;
+  maxWaitMs: number;
 }
 
 export type ProviderHealthAction = "clear_cooldown" | "retry_now" | "test_provider";
@@ -70,7 +76,7 @@ export interface ProviderHealthActionOutcome {
   health: ProviderHealth;
 }
 
-const EMPTY: ProviderHealth = { generatedAt: 0, records: [], chain: [], failoverEnabled: false };
+const EMPTY: ProviderHealth = { generatedAt: 0, records: [], chain: [], failoverEnabled: false, exclusiveChain: true, allowedProviders: [], freeOnly: false, waitForReset: true, maxWaitMs: 7_200_000 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -151,6 +157,12 @@ export function parseProviderHealth(value: unknown): ProviderHealth {
     lastFailover,
     chain: Array.isArray(value.chain) ? value.chain.filter((c): c is string => typeof c === "string") : [],
     failoverEnabled: value.failoverEnabled === true,
+    exclusiveChain: value.exclusiveChain !== false,
+    allowedProviders: Array.isArray(value.allowedProviders) ? value.allowedProviders.filter((c): c is string => typeof c === "string") : [],
+    freeOnly: value.freeOnly === true,
+    maxCostPerMillion: num(value.maxCostPerMillion),
+    waitForReset: value.waitForReset !== false,
+    maxWaitMs: num(value.maxWaitMs) ?? 7_200_000,
   };
 }
 

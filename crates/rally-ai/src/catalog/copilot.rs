@@ -342,15 +342,18 @@ pub fn build(id: &str, remote: &RemoteModel, base_url: &str, previous: Option<&M
     model.capabilities = Capabilities { tools: remote.tool_calls.unwrap_or(false), freeform: None, input, output: vec!["text".into()], temperature: None };
     model.variants = variants(remote, messages);
     model.time = ModelTime { released: if released.is_finite() { released } else { 0.0 } };
-    model.cost = vec![Cost {
-        tier: None,
-        input: prices.map(|p| p.input_price).unwrap_or(0.0) * usd_per_million,
-        output: prices.map(|p| p.output_price).unwrap_or(0.0) * usd_per_million,
-        cache: CostCache {
-            read: prices.and_then(|p| p.cache_read_price.or(p.cache_price)).unwrap_or(0.0) * usd_per_million,
-            write: 0.0,
-        },
-    }];
+    model.cost = match prices {
+        Some(p) if p.batch_size > 0.0 => vec![Cost {
+            tier: None,
+            input: p.input_price * usd_per_million,
+            output: p.output_price * usd_per_million,
+            cache: CostCache {
+                read: p.cache_read_price.or(p.cache_price).map(|v| v * usd_per_million).unwrap_or(-1.0),
+                write: -1.0,
+            },
+        }],
+        _ => Vec::new(),
+    };
     model.status = ModelStatus::Active;
     model.enabled = remote.model_picker_enabled;
     let prompt = remote.max_prompt_tokens.unwrap_or_default();

@@ -103,7 +103,7 @@ impl RallyApi for Fake {
             next_change_at: Some(1_700_003_600_000.0),
             last_failover: None,
             chain: vec!["nara/glm".into()],
-            failover_enabled: true,
+            failover_enabled: true, exclusive_chain: true, allowed_providers: vec![], free_only: false, max_cost_per_million: None, wait_for_reset: true, max_wait_ms: 7_200_000.0,
         })
     }
 
