@@ -912,7 +912,7 @@ export function ActionDock() {
                   />
                   <Icon
                     name={item.icon}
-                    className={`relative z-[1] size-4 ${
+                    className={`relative z-[1] size-5 ${
                       highlighted
                         ? "text-accent"
                         : target === item.id

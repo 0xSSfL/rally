@@ -357,6 +357,7 @@ export function Sidebar({
   /** Thread open in the main pane, highlighted in its project's list. */
   const openThread = pathname.startsWith("/thread/") ? pathname.slice("/thread/".length) : undefined;
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const [showAllChats, setShowAllChats] = useState<Set<string>>(() => new Set());
   const navigate = useNavigate();
   /** Project whose "…" menu is open. */
   const [menuFor, setMenuFor] = useState<string | null>(null);
@@ -1021,7 +1022,7 @@ export function Sidebar({
                       collapsed ? "justify-center px-0" : ""
                     }`}
                   >
-                    <span className={`relative grid size-6 shrink-0 place-items-center rounded text-xs font-semibold ${colorFor(project.id)}`}>
+                    <span className={`relative grid size-7 shrink-0 place-items-center rounded-md text-sm font-semibold ${colorFor(project.id)}`}>
                       {initials(project.name ?? project.id)}
                       {collapsed && statusDot && (
                         <span className="absolute -right-0.5 -top-0.5">{statusDot}</span>
@@ -1041,10 +1042,6 @@ export function Sidebar({
                           </span>
                         )}
                         {statusDot}
-                        <Icon
-                          name={open ? "chevronDown" : "chevronRight"}
-                          className="size-3 shrink-0 text-sidebar-muted-foreground/70 transition-opacity group-hover/project:opacity-0 group-focus-within/project:opacity-0"
-                        />
                       </>
                     )}
                   </button>
@@ -1055,9 +1052,9 @@ export function Sidebar({
                         aria-label={`New thread in ${project.name ?? project.id}`}
                         title="New thread in this project"
                         onClick={() => newThreadInProject(project)}
-                        className="grid size-6 shrink-0 place-items-center rounded text-sidebar-muted-foreground opacity-0 outline-none transition-opacity hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:opacity-100 group-hover/project:opacity-100 group-focus-within/project:opacity-100"
+                        className="grid size-7 shrink-0 place-items-center rounded text-sidebar-muted-foreground opacity-0 outline-none transition-opacity hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:opacity-100 group-hover/project:opacity-100 group-focus-within/project:opacity-100"
                       >
-                        <Icon name="plus" className="size-3.5" />
+                        <Icon name="plus" className="size-[18px]" />
                       </button>
                       <button
                         type="button"
@@ -1071,11 +1068,11 @@ export function Sidebar({
                           setMoveNewSection(null);
                           setMenuFor(menuFor === project.id ? null : project.id);
                         }}
-                        className={`grid size-6 place-items-center rounded text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground ${
+                        className={`grid size-7 place-items-center rounded text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground ${
                           menuFor === project.id ? "opacity-100" : "opacity-0 group-hover/project:opacity-100 group-focus-within/project:opacity-100 focus-visible:opacity-100"
                         }`}
                       >
-                        <Icon name="more" className="size-3.5" />
+                        <Icon name="more" className="size-[18px]" />
                       </button>
                       {menuFor === project.id && (
                         <>
@@ -1253,7 +1250,14 @@ export function Sidebar({
                     ) : (
                       // Subagent children live under the parent in
                       // Recents/Pinned only — not duplicated here.
-                      chats.map((chat) => renderSession(chat, { showChildren: false }))
+                      <>
+                        {(showAllChats.has(project.id) ? chats : chats.slice(0, 8)).map((chat) => renderSession(chat, { showChildren: false }))}
+                        {chats.length > 8 && (
+                          <button type="button" onClick={() => setShowAllChats((cur) => { const next = new Set(cur); if (next.has(project.id)) next.delete(project.id); else next.add(project.id); return next; })} className="flex h-[28px] items-center rounded-md px-2 text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground">
+                            {showAllChats.has(project.id) ? "Show less" : `Show all ${chats.length} threads`}
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                 )}
@@ -1289,7 +1293,7 @@ export function Sidebar({
             : "text-sidebar-muted-foreground"
         }`}
       >
-        <Icon name="sliders" className="size-4" />
+        <Icon name="sliders" className="size-[18px]" />
       </button>
       {organizeOpen && (
         <>
@@ -1466,7 +1470,7 @@ export function Sidebar({
             {organizeButton("right")}
             {onOpenPalette && (
               <button type="button" onClick={onOpenPalette} aria-label="Search commands, projects, or threads" title={`Search (${formatChord(chordFor("command-palette") ?? "unbound")})`} className="grid size-7 place-items-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent">
-                <Icon name="search" className="size-4" />
+                <Icon name="search" className="size-[18px]" />
               </button>
             )}
           </span>
@@ -1490,7 +1494,7 @@ export function Sidebar({
           {organizeButton("left")}
           {onOpenPalette && (
             <button type="button" onClick={onOpenPalette} aria-label="Search commands, projects, or threads" title={`Search (${formatChord(chordFor("command-palette") ?? "unbound")})`} className="grid size-8 shrink-0 place-items-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent">
-              <Icon name="search" className="size-4" />
+              <Icon name="search" className="size-[18px]" />
             </button>
           )}
         </div>

@@ -2503,7 +2503,7 @@ export function Composer({
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center gap-2 rounded-composer border-2 border-dashed border-primary bg-surface/90 text-sm font-medium text-foreground"
           >
-            <Icon name="paperclip" className="size-4" />
+            <Icon name="paperclip" className="size-[18px]" />
             Drop files to attach
           </div>
         )}
@@ -2651,9 +2651,9 @@ export function Composer({
                 aria-haspopup="menu"
                 aria-expanded={plusOpen}
                 title="Add to message"
-                className="grid size-8 shrink-0 place-items-center rounded-full text-muted outline-none transition-colors hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-40"
+                className="grid size-8 shrink-0 place-items-center rounded-lg border border-border bg-canvas text-muted outline-none transition-colors hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-40"
               >
-                <Icon name="plus" className="size-5" />
+                <Icon name="paperclip" className="size-[18px]" />
               </button>
               {plusOpen && (() => {
                 const insert = (prompt: string) => {
@@ -2708,7 +2708,7 @@ export function Composer({
               title="Stash this draft or recall a stashed prompt"
               className="relative grid size-8 shrink-0 place-items-center rounded-lg border border-border bg-canvas text-muted outline-none transition-colors hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-40"
             >
-              <Icon name="archive" className="size-4" />
+              <Icon name="archive" className="size-[18px]" />
               {stash.length > 0 && (
                 <span className="absolute -right-1 -top-1 grid min-w-4 place-items-center rounded-full bg-accent px-0.5 text-3xs font-medium text-onaccent">
                   {stash.length}
@@ -2916,7 +2916,7 @@ export function Composer({
                 {dictation.phase === "transcribing" || dictationStarting ? (
                   <Icon name="loader" className="size-4 animate-spin" />
                 ) : (
-                  <Icon name="mic" className="size-4" />
+                  <Icon name="mic" className="size-[18px]" />
                 )}
               </button>
             )}
@@ -3886,7 +3886,7 @@ function ToolCard({
             tool.status === "error" ? "text-danger" : "text-muted"
           }`}
         >
-          <Icon name={tool.icon} className="size-3 shrink-0" />
+          <Icon name={tool.icon} className="size-3.5 shrink-0" />
           <span
             className={`shrink-0 font-medium ${
               tool.status === "error" ? "font-semibold text-danger" : "text-foreground/80"

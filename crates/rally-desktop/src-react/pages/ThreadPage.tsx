@@ -288,7 +288,7 @@ export default function ThreadPage() {
           title={exporting ? "Exporting…" : "Share / export as Markdown"}
           className="grid size-8 shrink-0 place-items-center rounded-md text-muted outline-none hover:bg-surface hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-50"
         >
-          <Icon name="share" className="size-4" />
+          <Icon name="share" className="size-[18px]" />
         </button>
       </header>
       {parentID && childStatus && (
