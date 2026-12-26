@@ -349,7 +349,31 @@ impl Config {
     /// Decode the `router` sub-object of a decoded `cli.json`. An absent or unreadable block yields
     /// the always-on default; only an explicit `enabled: false` (or an empty `on`) disables it.
     pub fn from_value(value: Option<&Value>) -> Config {
-        let Some(object) = value.and_then(Value::as_object) else { return Config::default() };
+        let Some(object) = value.and_then(Value::as_object) else {
+            return if value.is_none() { Config::default() } else { Self::invalid("router must be an object") };
+        };
+        const KEYS: &[&str] = &["enabled","chain","on","policy","rotate_accounts","exclusive_chain","allowed_providers","free_only","max_cost_per_million","wait_for_reset","max_wait_ms","account_scheduler","account_limits","cooldown_ms","max_cooldown_ms"];
+        if let Some(key) = object.keys().find(|k| !KEYS.contains(&k.as_str())) {
+            return Self::invalid(&format!("unknown router key `{key}`"));
+        }
+        let bool_key = |name: &str| object.get(name).is_none_or(Value::is_boolean);
+        if !["enabled","rotate_accounts","exclusive_chain","free_only","wait_for_reset","account_scheduler"].iter().all(|k| bool_key(k)) {
+            return Self::invalid("router boolean keys must be true or false");
+        }
+        if object.get("chain").is_some_and(|v| v.as_array().is_none_or(|a| a.iter().any(|e| e.as_str().and_then(ChainEntry::parse).is_none()))) {
+            return Self::invalid("router chain entries must be provider/model or provider/account/model");
+        }
+        if object.get("on").is_some_and(|v| v.as_array().is_none_or(|a| a.iter().any(|e| e.as_str().is_none_or(|s| s.parse::<Reason>().is_err())))) {
+            return Self::invalid("router `on` contains an unknown reason");
+        }
+        if object.get("allowed_providers").is_some_and(|v| v.as_array().is_none_or(|a| a.iter().any(|e| e.as_str().is_none_or(|s| s.is_empty())))) {
+            return Self::invalid("router allowed_providers must be non-empty provider names");
+        }
+        for key in ["max_cost_per_million","max_wait_ms","cooldown_ms","max_cooldown_ms"] {
+            if object.get(key).is_some_and(|v| milliseconds(Some(v)).is_none()) {
+                return Self::invalid(&format!("router `{key}` must be a finite non-negative number"));
+            }
+        }
         let enabled = object.get("enabled").and_then(Value::as_bool).unwrap_or(DEFAULT_ENABLED);
         let chain = object
             .get("chain")
@@ -373,7 +397,16 @@ impl Config {
         let account_limits = object.get("account_limits").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         let cooldown_ms = milliseconds(object.get("cooldown_ms")).unwrap_or(DEFAULT_COOLDOWN_MS);
         let max_cooldown_ms = milliseconds(object.get("max_cooldown_ms")).unwrap_or(DEFAULT_MAX_COOLDOWN_MS);
-        Config { enabled, chain, on, policy, rotate_accounts, exclusive_chain, allowed_providers, free_only, max_cost_per_million, wait_for_reset, max_wait_ms, account_scheduler, account_limits, cooldown_ms, max_cooldown_ms, policy_error }
+        if let Some(error) = policy_error {
+            return Self::invalid(&error);
+        }
+        Config { enabled, chain, on, policy, rotate_accounts, exclusive_chain, allowed_providers, free_only, max_cost_per_million, wait_for_reset, max_wait_ms, account_scheduler, account_limits, cooldown_ms, max_cooldown_ms, policy_error: None }
+    }
+
+    /// Invalid boundary config fails closed: no failover, rotation, scheduler, or reset wait
+    /// can spend outside an intended boundary because of a typo.
+    fn invalid(message: &str) -> Config {
+        Config { enabled: false, on: Vec::new(), rotate_accounts: false, wait_for_reset: false, account_scheduler: false, policy_error: Some(message.to_string()), ..Config::default() }
     }
 
     /// Load `router` from the global `cli.json` (and `RALLY_CLI_CONFIG_CONTENT`).
@@ -391,8 +424,17 @@ impl Config {
                 None => extra,
             });
         }
+        if let Some(router) = raw.as_ref().and_then(|r| r.get("router")) {
+            let checked = Config::from_value(Some(router));
+            if checked.policy_error.is_some() {
+                return checked;
+            }
+        }
         let decoded = raw.as_ref().and_then(rally_config::cli::schema::decode);
-        Config::from_value(decoded.as_ref().and_then(|d| d.get("router")))
+        match (raw.as_ref().and_then(|r| r.get("router")), decoded.as_ref().and_then(|d| d.get("router"))) {
+            (Some(_), None) => Config::invalid("router config is invalid; failover disabled until fixed"),
+            (_, router) => Config::from_value(router),
+        }
     }
 
     /// Whether the router can do anything at all: enabled and triggered by at least one reason.
@@ -406,7 +448,7 @@ impl Config {
         self.enabled && !self.on.is_empty()
     }
 
-    fn triggers(&self, reason: Reason) -> bool {
+    pub fn triggers(&self, reason: Reason) -> bool {
         self.is_active() && reason.switchable() && self.on.contains(&reason)
     }
 }
@@ -471,11 +513,12 @@ pub struct Router {
     failed_here: HashSet<Reason>,
     /// The account label the current model is running as, when known.
     current_account: Option<String>,
+    waited_ms: f64,
 }
 
 impl Router {
     pub fn new(config: Config) -> Router {
-        Router { config, model: None, tried: HashSet::new(), failed_here: HashSet::new(), current_account: None }
+        Router { config, model: None, tried: HashSet::new(), failed_here: HashSet::new(), current_account: None, waited_ms: 0.0 }
     }
 
     pub fn is_active(&self) -> bool {
@@ -522,8 +565,23 @@ impl Router {
 
     /// After a reset wait, candidates may be tried again in the same turn. This is only called
     /// after the provider-declared reset/cooldown has elapsed, never to bypass a limit.
+    /// Reserve part of the total reset-wait budget for this turn.
+    pub fn reserve_wait(&mut self, delay_ms: f64) -> bool {
+        if !delay_ms.is_finite() || delay_ms <= 0.0 || self.waited_ms + delay_ms > self.config.max_wait_ms {
+            return false;
+        }
+        self.waited_ms += delay_ms;
+        true
+    }
+
     pub fn reset_after_wait(&mut self, current: &ModelRef) {
-        self.tried.clear();
+        self.reset_after_wait_with(current, |_| true);
+    }
+
+    /// After a reset wait, only candidates whose reset elapsed may be retried; auth-failed or
+    /// still-cooling candidates stay tried. `available` receives (provider, model, account).
+    pub fn reset_after_wait_with(&mut self, current: &ModelRef, available: impl Fn(&(String, String, Option<String>)) -> bool) {
+        self.tried.retain(|key| !available(key));
         self.failed_here.clear();
         self.model = Some(current.clone());
         self.tried.insert((current.provider_id.clone(), current.id.clone(), None));
@@ -536,9 +594,14 @@ impl Router {
         if !self.config.triggers(reason) || !self.failed_here.insert(reason) {
             return Switch::No;
         }
+        // Without a catalog, pricing cannot be verified: a pricing boundary fails closed.
+        if self.config.free_only || self.config.policy == Policy::FreeFirst || self.config.max_cost_per_million.is_some() {
+            return Switch::No;
+        }
         let mut walked = false;
         for entry in &self.config.chain {
             let Some(target) = entry.fixed() else { continue };
+            if !target_allowed(&self.config, &target.provider_id, None) { continue; }
             walked = true;
             if self.tried.insert(target.key()) {
                 self.model = Some(target.model_ref());
@@ -574,7 +637,7 @@ impl Router {
         }
         let current = self.effective_current();
         for target in arena.rank(&current, &self.config) {
-            if self.config.wait_for_reset && !arena.health.available(&key_of(&target), arena.now_ms) {
+            if reason == Reason::RateLimit && self.config.wait_for_reset && !arena.health.available(&key_of(&target), arena.now_ms) {
                 continue;
             }
             if !credential_scoped && arena.catalog.integration_id(&target.provider_id) == arena.catalog.integration_id(&current.provider_id) {
@@ -661,6 +724,19 @@ impl Router {
         if !self.config.account_scheduler {
             return None;
         }
+        // Scheduler key moves stay inside the same boundary as model failover.
+        let model = arena.catalog.model(&current.provider_id, &current.id);
+        let integration = arena.catalog.integration_id(&current.provider_id);
+        let allowed = self.config.allowed_providers.is_empty()
+            || self.config.allowed_providers.iter().any(|a| a == &current.provider_id || a == &integration);
+        if !allowed || !target_allowed(&self.config, &current.provider_id, model) {
+            return None;
+        }
+        if self.config.exclusive_chain && !self.config.chain.is_empty()
+            && !self.config.chain.iter().any(|e| e.provider_id == current.provider_id && (e.model_wildcard || e.model == current.id))
+        {
+            return None;
+        }
         let schedule = arena.schedule?;
         let choice = schedule.choose(arena.current_account)?;
         if choice.sticky {
@@ -721,8 +797,29 @@ fn is_free(model: &ModelInfo) -> bool { is_known_free(model) }
 /// `(input + output)` USD per million tokens. The base (untiered) entry is the comparable one;
 /// a model with only tiered pricing falls back to its first entry.
 fn total_cost(model: &ModelInfo) -> Option<f64> {
-    let base = model.cost.iter().find(|cost| cost.tier.is_none()).or_else(|| model.cost.first())?;
-    Some(base.input + base.output + base.cache.read + base.cache.write)
+    if model.cost.is_empty() { return None; }
+    let mut worst = 0.0_f64;
+    for cost in &model.cost {
+        let parts = [cost.input, cost.output, cost.cache.read, cost.cache.write];
+        if parts.iter().any(|v| !v.is_finite() || *v < 0.0) { return None; }
+        worst = worst.max(parts.iter().sum());
+    }
+    Some(worst)
+}
+
+/// Whether a target is inside the configured fallback boundary. Pricing checks need a catalog
+/// model; without one, any pricing boundary fails closed.
+pub fn target_allowed(config: &Config, provider_id: &str, model: Option<&ModelInfo>) -> bool {
+    if !config.allowed_providers.is_empty() && !config.allowed_providers.iter().any(|a| a == provider_id) {
+        return false;
+    }
+    if config.free_only || config.policy == Policy::FreeFirst {
+        return model.is_some_and(is_known_free);
+    }
+    if let Some(cap) = config.max_cost_per_million {
+        return model.and_then(total_cost).is_some_and(|cost| cost <= cap);
+    }
+    true
 }
 
 /// Accounts (credential labels) of one provider/integration, the selected one first. Labels are
@@ -852,7 +949,7 @@ impl<'a> Arena<'a> {
 
     fn expand(&self, entry: &ChainEntry, current: &ModelRef, config: &Config) -> Vec<Target> {
         let models: Vec<String> = if entry.model_wildcard {
-            self.provider_best(&entry.provider_id, &current.id, config.policy).into_iter().collect()
+            self.provider_ranked(&entry.provider_id, current, config)
         } else {
             vec![entry.model.clone()]
         };
@@ -880,17 +977,20 @@ impl<'a> Arena<'a> {
         out
     }
 
-    /// The provider's best model under the policy (for a `*` model position).
-    fn provider_best(&self, provider_id: &str, current_id: &str, policy: Policy) -> Option<String> {
+    /// Provider models under the policy (for a `*` model position), ranked and already
+    /// filtered by the full boundary so a wildcard can reach the next approved model.
+    fn provider_ranked(&self, provider_id: &str, current: &ModelRef, config: &Config) -> Vec<String> {
         let mut models: Vec<&ModelInfo> = self
             .catalog
             .provider_models(provider_id)
             .into_iter()
             .filter(|model| model.enabled && model.kind.as_deref().unwrap_or("chat") == "chat")
-            .filter(|model| policy != Policy::FreeFirst || is_known_free(model))
             .collect();
-        self.sort_policy(&mut models, current_id, policy);
-        models.first().map(|model| model.id.clone())
+        self.sort_policy(&mut models, &current.id, config.policy);
+        models.into_iter()
+            .filter(|model| self.candidate(provider_id, None, &model.id, current, config).is_some())
+            .map(|model| model.id.clone())
+            .collect()
     }
 
     /// Tier 2: the same model on the provider's other accounts.
@@ -1810,7 +1910,7 @@ mod tests {
     #[test]
     fn an_unknown_policy_is_reported_not_silently_defaulted() {
         let decoded = Config::from_value(Some(&serde_json::json!({"enabled": true, "policy": "cheapestt"})));
-        assert_eq!(decoded.policy, Policy::default());
+        assert!(!decoded.enabled && !decoded.wait_for_reset, "invalid boundary config fails closed");
         let error = decoded.policy_error.expect("the typo is reported");
         assert!(error.contains("cheapestt"), "{error}");
 
@@ -1840,6 +1940,43 @@ mod tests {
         }
         assert!(Policy::from_str("CHEAPEST").is_err());
         assert!(Policy::from_str("same-modelfirst").is_err());
+    }
+
+    #[test]
+    fn invalid_boundary_config_fails_closed() {
+        for value in [
+            serde_json::json!({"chain": ["not-a-target"]}),
+            serde_json::json!({"allowed_provider": ["a"]}),
+            serde_json::json!({"free_only": "yes"}),
+            serde_json::json!({"max_cost_per_million": -1}),
+            serde_json::json!({"on": ["rate-limit"]}),
+        ] {
+            let decoded = Config::from_value(Some(&value));
+            assert!(!decoded.is_active() && !decoded.wait_for_reset && decoded.policy_error.is_some(), "{value}");
+        }
+    }
+
+    #[test]
+    fn total_cost_uses_worst_tier_and_rejects_unknown_dimensions() {
+        let mut model = ModelInfo::default_for("a", "m1");
+        model.cost = vec![
+            Cost { input: 1.0, output: 1.0, ..Default::default() },
+            Cost { tier: Some(rally_ai::catalog::CostTier::context(100_000)), input: 9.0, output: 9.0, ..Default::default() },
+        ];
+        assert_eq!(total_cost(&model), Some(18.0));
+        model.cost[0].cache.read = -1.0;
+        assert_eq!(total_cost(&model), None);
+        assert!(!is_known_free(&model));
+    }
+
+    #[test]
+    fn reset_wait_budget_is_total_per_turn() {
+        let mut config = Config::default();
+        config.max_wait_ms = 1_000.0;
+        let mut router = Router::new(config);
+        assert!(router.reserve_wait(600.0));
+        assert!(!router.reserve_wait(600.0));
+        assert!(router.reserve_wait(400.0));
     }
 
     #[test]

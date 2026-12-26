@@ -644,9 +644,9 @@ pub fn released(date: &str) -> f64 {
     0.0
 }
 
-fn zero_cost() -> Cost {
-    Cost { tier: None, input: 0.0, output: 0.0, cache: CostCache { read: 0.0, write: 0.0 } }
-}
+/// Unknown price dimension sentinel. Negative prices are never valid charges; router/free
+/// checks reject them as unknown instead of treating missing cache pricing as free.
+const UNKNOWN_PRICE: f64 = -1.0;
 
 /// `{context: {gt | gte}}` as the only condition: a context tier of that size.
 fn context_size(when: &Object) -> Option<f64> {
@@ -671,18 +671,18 @@ fn context_size(when: &Object) -> Option<f64> {
 fn cost(input: Option<&SourceCost>) -> Vec<Cost> {
     let per_token = |unit: &Option<String>| unit.as_deref().is_none_or(|u| u == "token");
     let (Some(text_input), Some(text_output)) = (input.and_then(|c| c.input.as_ref()), input.and_then(|c| c.output.as_ref())) else {
-        return vec![zero_cost()];
+        return Vec::new();
     };
     if !per_token(&text_input.unit) || !per_token(&text_output.unit) {
-        return vec![zero_cost()];
+        return Vec::new();
     }
     let base = Cost {
         tier: None,
         input: text_input.price,
         output: text_output.price,
         cache: CostCache {
-            read: text_input.cache.as_ref().and_then(|c| c.read).unwrap_or(0.0),
-            write: cache_write(text_input.cache.as_ref()).unwrap_or(0.0),
+            read: text_input.cache.as_ref().and_then(|c| c.read).unwrap_or(UNKNOWN_PRICE),
+            write: cache_write(text_input.cache.as_ref()).unwrap_or(UNKNOWN_PRICE),
         },
     };
     // An override merges field by field, so a tier keeps every base price it doesn't set.

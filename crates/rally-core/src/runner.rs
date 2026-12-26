@@ -1452,6 +1452,7 @@ impl Engine {
         // the integration's active row (which is an interactive default, not a session assignment).
         let binding = self.models.account_binding(session_id, &integration);
         router.set_account(binding.as_deref());
+        let admission_deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64((router.config().max_wait_ms / 1000.0).clamp(0.0, 31_536_000.0));
         loop {
             let health = health::Health::load(&self.app.global);
             let now = health::now_ms();
@@ -1464,6 +1465,9 @@ impl Engine {
             // Queue instead of sending with a full/exhausted/default key. Rechecks observe external
             // health changes; cancellation never spends a request.
             if schedule.choose(current_account.as_deref()).is_none() {
+                if std::time::Instant::now() >= admission_deadline {
+                    return Err(DrainError::Failed(anyhow::anyhow!("account scheduler: no approved account became available within the reset-wait budget")));
+                }
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(DrainError::Interrupted),
@@ -1514,19 +1518,24 @@ impl Engine {
         ))
     }
 
-    fn reset_wait_plan(&self, router: &Router, reason: RouterReason, error: &SessionError, from: Option<&ModelRef>, from_account: Option<&str>) -> Option<router::SwitchPlan> {
-        let config = router.config();
-        if !config.wait_for_reset || reason != RouterReason::RateLimit { return None; }
+    fn reset_wait_plan(&self, router: &mut Router, reason: RouterReason, error: &SessionError, from: Option<&ModelRef>, from_account: Option<&str>, earliest_candidate_ms: Option<f64>) -> Option<router::SwitchPlan> {
+        let config = router.config().clone();
+        if !config.wait_for_reset || !config.triggers(reason) || reason != RouterReason::RateLimit { return None; }
         if !matches!(error.kind.as_str(), "provider.free-limit" | "provider.quota" | "provider.rate-limit" | "provider.budget-limit" | "provider.model-budget-limit" | "provider.chatgpt-limit" | "provider.go-limit") { return None; }
         let now = health::now_ms();
         let health_delay = from.and_then(|model| {
             let key = health::Key::new(model.provider_id.clone(), from_account.map(str::to_string), model.id.clone());
             health::Health::load(&self.app.global).get(&key).map(|record| record.retry_at - now)
-        });
-        let delay = error.retry_after_ms.map(|ms| ms as f64).filter(|ms| ms.is_finite() && *ms > 0.0)
-            .or_else(|| health_delay.filter(|ms| ms.is_finite() && *ms > 0.0))
-            .unwrap_or(config.cooldown_ms);
-        if delay <= 0.0 || delay > config.max_wait_ms { return None; }
+        }).filter(|ms| ms.is_finite() && *ms > 0.0);
+        let retry_delay = error.retry_after_ms.map(|ms| ms as f64).filter(|ms| ms.is_finite() && *ms > 0.0);
+        // Known reset only; never invent one from cooldown. Wake at the later of the
+        // provider-declared and recorded resets, or earlier if an approved fallback resets first.
+        let current_delay = match (retry_delay, health_delay) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }?;
+        let delay = earliest_candidate_ms.filter(|ms| ms.is_finite() && *ms > 0.0).map_or(current_delay, |c| c.min(current_delay));
+        if !router.reserve_wait(delay) { return None; }
         Some(router::SwitchPlan::Wait { delay_ms: delay.ceil() as u64, error: error.clone() })
     }
 
@@ -1614,7 +1623,19 @@ impl Engine {
                 let scheduled = self.schedule_after_failure(router, session_id, location_key, error, from, credential_scoped).await?;
                 if matches!(scheduled, router::SwitchPlan::Switched) {
                     Ok(scheduled)
-                } else if let Some(wait) = self.reset_wait_plan(router, reason, error, from, from_account.as_deref()) {
+                } else if let Some(wait) = {
+                    let earliest = arena_owned.as_ref().and_then(|(catalog, accounts)| {
+                        let health = health::Health::load(&self.app.global);
+                        let now = health::now_ms();
+                        let arena = router::Arena { catalog, accounts, health: &health, now_ms: now, current_account: from_account.as_deref(), schedule: None };
+                        let current = from.cloned().unwrap_or_else(|| ModelRef { provider_id: String::new(), id: String::new(), variant: None });
+                        arena.rank(&current, router.config()).iter()
+                            .filter_map(|target| health.remaining_ms(&router::key_of(target), now))
+                            .filter(|ms| *ms > 0.0)
+                            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                    });
+                    self.reset_wait_plan(router, reason, error, from, from_account.as_deref(), earliest)
+                } {
                     Ok(wait)
                 } else if matches!(switch, Switch::Exhausted) {
                     Ok(router::SwitchPlan::Exhausted(router.exhausted(error, reason)))
@@ -1730,6 +1751,8 @@ impl Engine {
         loaded: &Loaded,
         current: &ModelRef,
         from_previous_steps: bool,
+        assistant: &str,
+        cancel: &CancellationToken,
     ) -> anyhow::Result<bool> {
         let location_key = &loaded.sel.location.key;
         let Some((catalog, accounts)) = self.router_arena(location_key).await else { return Ok(false) };
@@ -1746,7 +1769,28 @@ impl Engine {
             current_account: current_account.as_deref(),
             schedule: None,
         };
-        let Some(target) = router.preflight(current, &arena) else { return Ok(false) };
+        let Some(target) = router.preflight(current, &arena) else {
+            // Known cooling + no approved fallback available: queue until the earliest
+            // legitimate reset instead of spending a request into a known limit.
+            let config = router.config().clone();
+            if config.wait_for_reset && config.triggers(RouterReason::RateLimit) {
+                let now = arena.now_ms;
+                let current_key = health::Key::new(current.provider_id.clone(), current_account.clone(), current.id.clone());
+                if let Some(current_delay) = health.remaining_ms(&current_key, now).filter(|ms| *ms > 0.0) {
+                    let earliest = arena.rank(current, &config).iter()
+                        .filter_map(|target| health.remaining_ms(&router::key_of(target), now))
+                        .filter(|ms| *ms > 0.0)
+                        .fold(current_delay, f64::min);
+                    if router.reserve_wait(earliest) {
+                        let error = SessionError::new("provider.quota", "queued until provider reset; no approved fallback is available yet");
+                        crate::retry::wait(&self.app.bus, session_id, assistant, crate::retry::Decision { attempt: 1, delay: earliest.ceil() as u64 }, error, cancel).await?;
+                        if cancel.is_cancelled() { return Err(anyhow::anyhow!("interrupted")); }
+                        return Ok(true);
+                    }
+                }
+            }
+            return Ok(false);
+        };
         // The switch this replaces already ran (`from_previous_steps`): log only a fresh one,
         // so a turn does not repeat the same line on every step.
         if !from_previous_steps {
@@ -1851,13 +1895,15 @@ impl Engine {
             if router.is_active() && !preflighted {
                 preflighted = true;
                 let current = router.model().cloned().unwrap_or_else(|| loaded.resolved.model_ref());
-                if self.router_preflight(router, &session_id, &loaded, &current, step > 1).await? {
+                if self.router_preflight(router, &session_id, &loaded, &current, step > 1, &assistant, &cancel).await? {
                     let mut sel = self.prepare_context(&session_id).await?;
                     if let Some(model) = router.model() {
                         sel.session.model = Some(model.clone());
                     }
                     initial = Some(self.load(sel).await?);
-                    // The new model may be on another integration, so its keys are chosen afresh.
+                    // Re-check after a switch/reset wait; tried-state and the total wait
+                    // budget bound this loop.
+                    preflighted = false;
                     scheduled = false;
                     continue;
                 }
@@ -2043,7 +2089,7 @@ impl Engine {
                         router::SwitchPlan::Wait { delay_ms, error: wait_error } => {
                             crate::retry::wait(&self.app.bus, &session_id, &assistant, crate::retry::Decision { attempt: provider_failures + 1, delay: delay_ms }, wait_error, &cancel).await?;
                             if cancel.is_cancelled() { return Err(DrainError::Interrupted); }
-                            router.reset_after_wait(&serving);
+                            { let registry = health::Health::load(&self.app.global); let now = health::now_ms(); router.reset_after_wait_with(&serving, |(provider, model, account)| registry.available(&health::Key::new(provider.clone(), account.clone(), model.clone()), now)); }
                             retry = Policy::default();
                             preflighted = false;
                             scheduled = false;
@@ -2118,7 +2164,7 @@ impl Engine {
                         router::SwitchPlan::Wait { delay_ms, error: wait_error } => {
                             crate::retry::wait(&self.app.bus, &session_id, &assistant, crate::retry::Decision { attempt: provider_failures + 1, delay: delay_ms }, wait_error, &cancel).await?;
                             if cancel.is_cancelled() { return Err(DrainError::Interrupted); }
-                            router.reset_after_wait(&serving);
+                            { let registry = health::Health::load(&self.app.global); let now = health::now_ms(); router.reset_after_wait_with(&serving, |(provider, model, account)| registry.available(&health::Key::new(provider.clone(), account.clone(), model.clone()), now)); }
                             retry = Policy::default();
                             preflighted = false;
                             scheduled = false;

@@ -219,7 +219,7 @@ impl CatalogPlugin for OpencodeZen {
             return;
         }
         for (pid, mid) in editor.list(Some(OPENCODE_PROVIDER)) {
-            let paid = editor.get(&pid, &mid).is_some_and(|m| m.cost.iter().any(|c| c.input > 0.0));
+            let paid = editor.get(&pid, &mid).is_none_or(|m| m.cost.is_empty() || m.cost.iter().any(|c| !(c.input == 0.0 && c.output == 0.0 && c.cache.read == 0.0 && c.cache.write == 0.0)));
             if paid {
                 editor.update(&pid, &mid, |model| model.enabled = false);
             }

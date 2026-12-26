@@ -176,8 +176,8 @@ To turn it off, write this in `~/.config/rally/cli.json`:
 ```
 
 You do not have to hand-edit JSON for it: `/settings` → **Router** has **Automatic failover** (`router.enabled`),
-**Switch order** (`router.policy`) and **Rotate accounts** (`router.rotate_accounts`) — the three choices most people
-change; `on`, `chain` and the cooldowns stay in `cli.json`. An empty `on` list also disables the router, since then
+**Switch order** (`router.policy`), **Rotate accounts** (`router.rotate_accounts`), exclusive-chain, known-free-only
+and reset-queue toggles; `on`, `chain`, allowed providers, cost cap and cooldowns stay in `cli.json`. An empty `on` list also disables the router, since then
 no failure triggers a switch.
 
 Everything else is optional tuning. The block below shows every key, and each one can be left out:
@@ -187,7 +187,7 @@ Everything else is optional tuning. The block below shows every key, and each on
 {
   "router": {
     "enabled": true,                                       // redundant: on is the default
-    "chain": ["100milionseek/personal", "opencode/glm-5.3-flash-free"],
+    "chain": ["opencode/glm-5.3-flash-free", "openrouter/some-free-model"],
     "on": ["rate_limit", "quota", "auth", "overloaded"],
     "policy": "free_first",
     "exclusive_chain": true,
@@ -196,7 +196,6 @@ Everything else is optional tuning. The block below shows every key, and each on
     "max_cost_per_million": 0,
     "wait_for_reset": true,
     "max_wait_ms": 7200000,
-    "rotate_accounts": true,
     "cooldown_ms": 60000,
     "max_cooldown_ms": 900000
   }
@@ -225,21 +224,28 @@ Everything else is optional tuning. The block below shows every key, and each on
 - **`policy`** is `same_model_first` by default: other providers' models with the same id come first (a like-for-like
   swap), then everything else in catalog order (newest release first). `free_first` selects only models with complete
   known zero pricing; paid and unknown-pricing models are excluded. `cheapest` orders known input + output + cache
-  price first and unknown pricing last. An unknown `policy` string is reported in the transcript and the default is
-  used — it does not invalidate the rest of `cli.json`.
+  price first and unknown pricing last. An invalid router block (unknown key/policy/reason, bad chain entry, or
+  invalid boundary value) fails closed: failover, rotation, scheduler and reset-wait stay off until it is fixed,
+  and the problem is reported in the transcript.
 - **Spending boundary.** `free_only: true` applies the known-zero rule under every policy. `max_cost_per_million`
   rejects candidates above the cap and every candidate whose pricing is unknown.
 - **Reset queue.** When no approved fallback is available after a quota/free-limit failure, `wait_for_reset`
-  (default on, `max_wait_ms` default two hours) queues the same step until the provider-declared reset/cooldown,
-  publishes the retry countdown, then auto-continues once. It never rotates IPs/accounts to bypass a limit; account
-  rotation remains a separate explicit opt-in for legitimately owned credentials.
+  (default on, `max_wait_ms` default two hours total per turn) queues the same step until a known
+  provider-declared/recorded reset (or an approved fallback's earlier reset), publishes the retry countdown,
+  then auto-continues. Unknown reset times are not invented. It never rotates IPs to bypass a limit; account
+  rotation/scheduling remain separate explicit opt-ins for legitimately owned credentials and stay inside the
+  configured boundary.
+- **Scope.** The boundary governs fallback/scheduler movement. The model you explicitly selected for the turn
+  is your choice and is not silently replaced or blocked by fallback pricing rules; configure an exclusive
+  chain/allowlist/free-only/cap to bound where failover may go. With no boundary configured, the open policy
+  tier can still fail over to any available provider.
 - **`rotate_accounts: true`** tries the same model on the *same provider's* other credential labels — the fix when
   one key on a provider is exhausted and the others are not. Without it a second key on that provider is only used
   when a `chain` entry names it (`provider/label/model`, or a `provider/*/model` wildcard), because the policy tier
   always sends the provider's selected credential. Providers that each hold a single key are handled by `policy`
   instead, by picking a different provider. Rotation runs before the policy tier.
 - **Your own model is tried first.** The chain and the ranking are a fallback, not an override, and each candidate
-  runs at most once per turn, so a broken chain cannot loop. The one exception is a model the health registry already
+  runs at most once per turn except a candidate whose known reset elapsed during a reset wait, so a broken chain cannot loop. The one exception is a model the health registry already
   knows is cooling down: the turn moves off it before sending (see below) instead of paying for the failure again.
 - **If everything fails** you get the original error with a note that the fallback list was tried, e.g.
   `… (provider router tried all 3 fallback entries for rate_limit)`: the number is the longer of your `chain` and the

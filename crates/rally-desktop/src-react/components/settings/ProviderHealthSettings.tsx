@@ -158,7 +158,7 @@ export function ProviderHealthSettings() {
       })}
       {health && (
         <p className="pt-3 text-xs text-muted">
-          Boundary: {health.chain.length && health.exclusiveChain ? "configured chain only" : health.allowedProviders.length ? `approved providers: ${health.allowedProviders.join(", ")}` : "policy tier"}
+          Boundary: {!health.failoverEnabled ? "failover disabled · " : ""}{health.chain.length && health.exclusiveChain ? "configured chain only" : "policy tier"}{health.allowedProviders.length ? ` · approved providers: ${health.allowedProviders.join(", ")}` : ""}
           {health.freeOnly ? " · known-free models only" : ""}
           {health.maxCostPerMillion !== undefined ? ` · max $${health.maxCostPerMillion}/M tokens` : ""}
           {health.waitForReset ? ` · queue until reset (max ${Math.round(health.maxWaitMs / 60000)}m)` : " · no reset wait"}
