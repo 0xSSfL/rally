@@ -1,15 +1,18 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { Composer, Hero, type SendPayload } from "../components/chat";
 import {
   activeProjectLocation,
   createSession,
   errorMessage,
+  getActiveProjectId,
   listModels,
+  listProjects,
   runSessionCommand,
   sendPrompt,
 } from "../lib/api";
+import { NEW_THREAD_EVENT, storedNewThreadNonce } from "../lib/newThread";
 import { useRemote } from "../lib/hooks";
 
 export const Route = createFileRoute("/")({
@@ -19,7 +22,21 @@ export const Route = createFileRoute("/")({
 function ConversationPage() {
   const navigate = useNavigate();
   const { data: models } = useRemote(listModels, [], []);
+  const { data: projects } = useRemote(listProjects, [], []);
   const [error, setError] = useState("");
+  const [nonce, setNonce] = useState(storedNewThreadNonce);
+  const [activeProjectId, setActiveProjectIdState] = useState(getActiveProjectId);
+  useEffect(() => {
+    const onNewThread = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail;
+      if (typeof detail === "string" && detail) setNonce(detail);
+      setActiveProjectIdState(getActiveProjectId());
+      setError("");
+    };
+    window.addEventListener(NEW_THREAD_EVENT, onNewThread);
+    return () => window.removeEventListener(NEW_THREAD_EVENT, onNewThread);
+  }, []);
+  const projectName = projects.find((project) => project.id === activeProjectId)?.name;
 
   const onSend = async ({ text, model, files, agents, skills, command }: SendPayload) => {
     setError("");
@@ -28,9 +45,9 @@ function ConversationPage() {
       // local entry first); never silently fall back to the server's cwd
       // when an active project exists but cannot be registered.
       const location = await activeProjectLocation();
-      const titleSource = text || files[0]?.name || "New thread";
+      // No title/agent form: the server generates the title from the
+      // first message, and the default agent answers unless @-mentioned.
       const session = await createSession({
-        title: titleSource.length > 48 ? `${titleSource.slice(0, 48)}…` : titleSource,
         // The picked model carries its reasoning-effort variant; a server
         // rejection throws into the catch below, keeping the draft and
         // never downgrading the variant to make creation pass.
@@ -79,8 +96,8 @@ function ConversationPage() {
     <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
       <div className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-3 py-6 sm:px-6">
         <div className="my-auto flex w-full flex-col items-center gap-8">
-          <Hero />
-          <Composer onSend={onSend} models={models} autoFocus voiceEnabled contextKey="home" />
+          <Hero projectName={projectName} />
+          <Composer key={nonce} onSend={onSend} models={models} autoFocus voiceEnabled contextKey={`home-${nonce}`} />
           {error && <p role="alert" className="text-sm text-danger">{error}</p>}
         </div>
       </div>

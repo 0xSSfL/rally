@@ -261,14 +261,14 @@ impl BrowserState {
         // "default" on a poisoned mutex, which must fail closed here.
         match self.active_profile.lock() {
             Ok(profile) if *profile == INCOGNITO_PROFILE => {
-                return Err("Agent control is off in incognito".into());
+                return Err("Agent browser never attaches in incognito".into());
             }
             Ok(_) => {}
             Err(_) => return Err("The browser is unavailable.".into()),
         }
         if !self.agent_enabled() {
             return Err(
-                "Browser agent control is disabled. Enable agent control in the rally browser pane to allow browser tools."
+                "Agent browser is not attached (stopped, incognito, or no session). It attaches by default in the desktop app; do not substitute the host browser."
                     .into(),
             );
         }
@@ -282,7 +282,7 @@ impl BrowserState {
     fn ensure_agent_epoch(&self, epoch: u64) -> Result<()> {
         self.ensure_agent_allowed()?;
         if self.agent_epoch() != epoch {
-            return Err("Browser agent control changed during the call.".into());
+            return Err("Agent browser attachment changed during the call.".into());
         }
         Ok(())
     }
@@ -1736,7 +1736,7 @@ fn ensure_agent_guest(
         None => parse_profile(Some(&state.profile()))?,
     };
     if profile.is_incognito() {
-        return Err("Agent control is off in incognito".into());
+        return Err("Agent browser never attaches in incognito".into());
     }
     let bounds = bounds.unwrap_or(BrowserBounds {
         x: 0.0,
@@ -3380,7 +3380,7 @@ mod tests {
         *state.active_profile.lock().unwrap() = INCOGNITO_PROFILE.into();
         assert_eq!(
             state.ensure_agent_allowed().unwrap_err(),
-            "Agent control is off in incognito"
+            "Agent browser never attaches in incognito"
         );
         *state.active_profile.lock().unwrap() = DEFAULT_PROFILE.into();
         state.agent_enabled.store(false, Ordering::Relaxed);

@@ -74,6 +74,11 @@ pub struct Registration {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Rally build stamp (`0.3.0+abc1234`); absent on registrations from
+    /// services that predate the handshake. Informational — identity
+    /// checks keep using id/version/url/pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
     pub url: String,
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,15 +86,22 @@ pub struct Registration {
 }
 
 impl Registration {
-    /// `{id: uuid, version, url, pid, password}` for this process.
+    /// `{id: uuid, version, build?, url, pid, password}` for this process.
     pub fn new(version: &str, url: &str, password: &str) -> Self {
         Self {
             id: Some(uuid::Uuid::new_v4().to_string()),
             version: Some(version.into()),
+            build: None,
             url: url.into(),
             pid: std::process::id(),
             password: Some(password.into()),
         }
+    }
+
+    /// Record the rally build stamp on this registration.
+    pub fn with_build(mut self, build: Option<&str>) -> Self {
+        self.build = build.filter(|b| !b.is_empty()).map(str::to_string);
+        self
     }
 
     /// Same instance: id, version, url, pid equal.

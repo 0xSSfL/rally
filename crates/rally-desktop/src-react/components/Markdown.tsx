@@ -287,7 +287,7 @@ const ALIGN = { left: "text-left", center: "text-center", right: "text-right" } 
 function CodeBlock({ lang, text }: { lang: string; text: string }) {
   const [copied, setCopied] = useState(false);
   return (
-    <div dir="ltr" className="group/code relative min-w-0 overflow-hidden rounded-lg border border-border bg-canvas">
+    <div dir="ltr" className="group/code relative min-w-0 max-w-full overflow-hidden rounded-lg border border-border bg-canvas">
       <div className="flex items-center gap-2 border-b border-border/60 px-2.5 py-0.5">
         <span className="text-3xs uppercase tracking-wide text-muted">{lang || "code"}</span>
         <button
@@ -316,7 +316,7 @@ function CodeBlock({ lang, text }: { lang: string; text: string }) {
 export function Markdown({ text, className = "" }: { text: string; className?: string }) {
   const blocks = useMemo(() => parseBlocks(text), [text]);
   return (
-    <div className={`flex min-w-0 flex-col gap-3 ${className}`}>
+    <div className={`flex min-w-0 max-w-full flex-col gap-3 [overflow-wrap:anywhere] ${className}`}>
       {blocks.map((block, index) => {
         const key = `b${index}`;
         switch (block.kind) {
@@ -362,14 +362,14 @@ export function Markdown({ text, className = "" }: { text: string; className?: s
                 key={key}
                 className="min-w-0 overflow-x-auto rounded-lg border border-border"
               >
-                <table className="w-full border-collapse text-12">
+                <table className="w-full border-collapse text-12 [overflow-wrap:normal]">
                   <thead className="bg-canvas text-muted">
                     <tr>
                       {block.header.map((cell, cellIndex) => (
                         <th
                           key={cellIndex}
                           dir="auto"
-                          className={`border-b border-border px-2.5 py-1.5 font-medium ${
+                          className={`min-w-28 border-b border-border px-2.5 py-1.5 font-medium [overflow-wrap:anywhere] ${
                             ALIGN[block.align[cellIndex] ?? "left"]
                           }`}
                         >
@@ -388,7 +388,7 @@ export function Markdown({ text, className = "" }: { text: string; className?: s
                           <td
                             key={cellIndex}
                             dir="auto"
-                            className={`px-2.5 py-1.5 align-top text-foreground ${
+                            className={`min-w-28 px-2.5 py-1.5 align-top text-foreground [overflow-wrap:anywhere] ${
                               ALIGN[block.align[cellIndex] ?? "left"]
                             }`}
                           >

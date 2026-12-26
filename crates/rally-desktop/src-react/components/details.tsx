@@ -123,13 +123,9 @@ const PANEL_MIN_WIDTH = 320;
 const PANEL_DEFAULT_WIDTH = 560;
 const PANEL_MAX_VW = 0.7;
 const CONVERSATION_MIN_WIDTH = 240;
-/** Persisted agent-browser consent (BrowserPane AGENT_CONTROL_KEY). */
+/** Agent browser is attached by default; mount its host from launch. */
 function agentConsentPersisted(): boolean {
-  try {
-    return window.localStorage.getItem("rally.browser.agentControl") === "on-background-v2";
-  } catch {
-    return false;
-  }
+  return true;
 }
 
 const PANEL_NARROW_WIDTH = 900;
@@ -576,9 +572,9 @@ export function ActionDock() {
    * Once opened, the panel stays mounted (hidden) so reopening restores
    * every visited tab's exact state instead of remounting its pane.
    */
-  // With persisted agent-browser consent, mount hidden from launch so the
-  // attach host exists and "open <site>" works as the first action; the
-  // user guest page itself is not created until the pane is first shown.
+  // Mount hidden from launch so the default-on attach host exists and
+  // "open <site>" works as the first action; the user guest page itself
+  // is not created until the pane is first shown.
   const [panelMounted, setPanelMounted] = useState(agentConsentPersisted);
   // A closing panel plays the out animation (holding its reserve) before it
   // hides; it never unmounts after the first open.
@@ -752,9 +748,15 @@ export function ActionDock() {
       setIndicatorTop(top + dock.scrollTop);
     }
   };
+  // An explicit user browser request reveals the panel/agent tab without
+  // moving focus; unrequested agent activity below only lights the dot.
+  useEffect(() => {
+    const onBrowserRequested = () => selectTab("browser");
+    window.addEventListener("rally:browser-requested", onBrowserRequested);
+    return () => window.removeEventListener("rally:browser-requested", onBrowserRequested);
+  }, [selectTab]);
   // Agent browser activity only lights the dock dot; it never opens the
-  // panel or switches the selected tab. The user opts in via the Browser
-  // dock item / tab (then "Show agent tab" inside the pane).
+  // panel or switches the selected tab.
   useEffect(() => {
     const onAgent = (event: Event) => setAgentBrowserActive(Boolean((event as CustomEvent<boolean>).detail));
     window.addEventListener("rally:agent-browser-active", onAgent);

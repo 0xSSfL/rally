@@ -2,6 +2,7 @@ import { createRootRoute, Outlet, useLocation, useNavigate } from "@tanstack/rea
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 
 import { Notifications, showLocalToast } from "../components/Notifications";
+import { ServiceVersionBanner } from "../components/ServiceVersionBanner";
 import { StartupGate, startupComplete } from "../components/StartupGate";
 import { CommandPalette, Sidebar, Topbar } from "../components/shell";
 import { SessionBridge } from "../lib/activeSession";
@@ -385,6 +386,7 @@ function RootLayout() {
       )}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <ConnectionBanner onRecovered={refresh} />
+        <ServiceVersionBanner />
         {!standalone && (
           <Topbar
             breadcrumb={breadcrumbFor(pathname)}

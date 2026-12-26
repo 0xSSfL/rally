@@ -6,7 +6,7 @@
  * carries the tile controls (promote to main, close); focus is owned by
  * the root layout, which rings the focused tile.
  */
-import { useCallback, useState } from "react";
+import { useCallback, useState, useMemo } from "react";
 
 import { useSessionQueue } from "../hooks/useSessionQueue";
 import {
@@ -67,7 +67,7 @@ export function ThreadTile({
   const busy = awaitingReply || queue.items.length > 0 || streaming;
 
   const onSend = useCallback(
-    async ({ text, model, files, agents, skills, command }: SendPayload) => {
+    async ({ text, promptId, model, files, agents, skills, command }: SendPayload) => {
       setError("");
       setAwaitingReply(true);
       // Apply a picked model/effort (variant-only changes included) to
@@ -103,7 +103,7 @@ export function ThreadTile({
         reload();
         return true;
       }
-      const sent = await sendPrompt(sessionId, text, { files, agents, skills });
+      const sent = await sendPrompt(sessionId, text, { id: promptId, files, agents, skills });
       if (!sent) {
         setError(
           model?.variant
@@ -127,6 +127,10 @@ export function ThreadTile({
   }, [sessionId, reload]);
 
   const queued = queue.items.map((item) => ({ id: item.id, text: inboxItemText(item) }));
+  const deliveredPromptIds = useMemo(
+    () => new Set(messages.map((m) => m.id)),
+    [messages],
+  );
   const label = session?.title ?? title ?? "Thread";
 
   return (
@@ -168,7 +172,7 @@ export function ThreadTile({
           <Icon name="x" className="size-3.5" />
         </button>
       </header>
-      <Transcript messages={messages} sessionID={sessionId} onChildSettled={reload} directory={session?.location?.directory} />
+      <Transcript messages={messages} sessionID={sessionId} onChildSettled={reload} directory={session?.location?.directory} busy={busy} />
       <div className="min-w-0 shrink-0 px-2 pb-3 pt-1">
         <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-1">
           <Composer
@@ -180,6 +184,7 @@ export function ThreadTile({
             busy={busy}
             onStop={onStop}
             queued={queued}
+            deliveredPromptIds={deliveredPromptIds}
             onCancelQueued={queue.cancel}
           />
           {error && <p className="text-xs text-muted">{error}</p>}

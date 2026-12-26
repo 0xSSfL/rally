@@ -29,6 +29,10 @@ pub struct Settlement {
 #[derive(Debug, Clone)]
 pub struct StepRecord {
     pub output_started: bool,
+    /// Non-whitespace assistant text (or media) the user can actually read. Reasoning and tool
+    /// calls set `output_started` but are not a visible answer: a step that ends with only those
+    /// and no tool to continue from has produced no final answer.
+    pub visible_text: bool,
     pub provider_failed: bool,
     pub failure: Option<SessionError>,
     pub finish: Option<Settlement>,
@@ -123,6 +127,7 @@ struct Inner {
     first_token: bool,
     provider_failed: bool,
     output_started: bool,
+    visible_text: bool,
     failure: Option<SessionError>,
     settlement: Option<Settlement>,
     text: Frags,
@@ -730,6 +735,7 @@ impl Publisher {
         let g = self.inner.lock();
         StepRecord {
             output_started: g.output_started,
+            visible_text: g.visible_text,
             provider_failed: g.provider_failed,
             failure: g.failure.clone(),
             finish: g.settlement.clone(),
@@ -780,9 +786,15 @@ impl Publisher {
                 })?;
             }
             LLMEvent::TextDelta { id, text, provider_metadata } => {
+                if text.chars().any(|c| !c.is_whitespace()) {
+                    self.inner.lock().visible_text = true;
+                }
                 self.frag_append(Kind::Text, id, text, self.native(provider_metadata))?
             }
             LLMEvent::TextEnd { id, text, provider_metadata } => {
+                if text.as_deref().is_some_and(|t| t.chars().any(|c| !c.is_whitespace())) {
+                    self.inner.lock().visible_text = true;
+                }
                 self.frag_end(Kind::Text, id, self.native(provider_metadata), text.clone())?
             }
             LLMEvent::ReasoningStart { id, provider_metadata } => {
@@ -974,10 +986,14 @@ impl Publisher {
                     .await?;
                 }
             }
-            LLMEvent::Finish { .. } | LLMEvent::Media { .. } | LLMEvent::Compaction(_) => {}
+            LLMEvent::Media { .. } => {
+                self.inner.lock().visible_text = true;
+            }
+            LLMEvent::Finish { .. } | LLMEvent::Compaction(_) => {}
             LLMEvent::ProviderError { message, .. } => {
                 self.inner.lock().provider_failed = true;
-                self.fail_assistant(SessionError::new("provider.unknown", message.clone())).await?;
+                let classified = rally_ai::error::classify_provider_failure(rally_ai::error::ProviderFailure::new(message.clone()));
+                self.fail_assistant(crate::errors::from_ai(&classified)).await?;
             }
         }
         Ok(())

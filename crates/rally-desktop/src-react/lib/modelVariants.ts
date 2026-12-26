@@ -247,3 +247,43 @@ export function modelRefsDiffer(
     normalizeVariant(a.variant) !== normalizeVariant(b.variant)
   );
 }
+
+export const LAST_MODEL_STORAGE_KEY = "rally.last-model";
+
+export interface LastModel {
+  providerID: string;
+  id: string;
+}
+
+/** Last model actually used/picked, for a blank new-thread composer. */
+export function readLastModel(
+  storage: ModelVariantStorage | null = defaultStorage(),
+): LastModel | null {
+  if (!storage) return null;
+  try {
+    const parsed: unknown = JSON.parse(storage.getItem(LAST_MODEL_STORAGE_KEY) ?? "null");
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    return typeof record.providerID === "string" &&
+      record.providerID.length > 0 &&
+      typeof record.id === "string" &&
+      record.id.length > 0
+      ? { providerID: record.providerID, id: record.id }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function persistLastModel(
+  providerID: string,
+  id: string,
+  storage: ModelVariantStorage | null = defaultStorage(),
+): void {
+  if (!providerID || !id || !storage) return;
+  try {
+    storage.setItem(LAST_MODEL_STORAGE_KEY, JSON.stringify({ providerID, id }));
+  } catch {
+    // Best-effort, like variant persistence.
+  }
+}

@@ -43,7 +43,6 @@ import {
   browserRpcPath,
   isStaleGeneration,
   mimeForDownloadName,
-  AGENT_CONSENT_VALUE,
   parseAgentConsent,
   parsePressKey,
   scrubBrowserAgentText,
@@ -289,23 +288,13 @@ function ToolButton({
 }
 
 /**
- * Agent attach (lib/browserAgent.ts): while consent is on in the
- * desktop app with a page loaded, the active session's agent may drive
- * this one guest through the `browser.*` tools — but only after explicit
- * consent: agent control defaults OFF, the first click on the toolbar
- * pill (or the menu row) enables and persists it, and clicking again
- * revokes the grant by stopping the attach and clearing the shell gate.
- * Opening the pane alone is not consent. The browser preview has no
- * native guest to drive, so it never attaches and the pill says so.
- *
- * The agent gets its own isolated native guest/tab: `tabs.open`
- * navigates that hidden, unfocused guest — never the user's page, tab,
- * scroll, form state or keyboard focus — and it is revealed only when
- * the user clicks "Show agent tab". `tabs.close`/Stop destroy only the
- * agent guest. Operations the WebKit guest cannot perform fail with
- * the typed `unsupported` outcome from UNSUPPORTED_OPS.
+ * Agent attach (lib/browserAgent.ts): attached by default in a normal
+ * profile, with no manual enable/consent control. The agent gets its own
+ * isolated native guest/tab; background use never touches the user's
+ * page/focus. An explicit user browser request reveals the panel and
+ * agent tab without stealing composer focus. Stop closes the agent tab
+ * and detaches for the current session only; incognito never attaches.
  */
-const AGENT_CONTROL_KEY = "rally.browser.agentControl";
 const AGENT_CONTENT_CAP = 60_000;
 
 interface AgentTab extends BrowserTabState {
@@ -492,6 +481,7 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   /** Isolated agent tab URL (separate guest; user page untouched). */
   const [agentPage, setAgentPage] = useState<string | null>(null);
   const [viewingAgent, setViewingAgent] = useState(false);
+  const explicitBrowserRevealRef = useRef(false);
   const [agentNativeStatus, setAgentNativeStatus] = useState<BrowserStatus | null>(null);
   const [listeners, setListeners] = useState<BrowserListener[]>([]);
   const [listenersLoading, setListenersLoading] = useState(false);
@@ -569,16 +559,9 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
 
   // --- Agent attach -------------------------------------------------------
   const sessionID = activeSession?.id;
-  // Explicit consent, default OFF: only a persisted "on" from a previous
-  // pill/menu enable counts (parseAgentConsent). First run — and profiles
-  // from before consent existed — start off until the user enables it.
-  const [agentEnabled, setAgentEnabled] = useState<boolean>(() => {
-    try {
-      return parseAgentConsent(window.localStorage.getItem(AGENT_CONTROL_KEY));
-    } catch {
-      return false;
-    }
-  });
+  // Attached by default (legacy stored toggle values migrate on).
+  const agentEnabled = parseAgentConsent(null);
+  const [stoppedSessionId, setStoppedSessionId] = useState<string | null>(null);
   const [agentStatus, setAgentStatus] = useState("detached");
   const [agentDetail, setAgentDetail] = useState("");
   const [agentTabId, setAgentTabId] = useState(newAgentTabId);
@@ -630,8 +613,8 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     };
   }, []);
 
-  // Keep the shell's agent gate in step with consent + attachment. The
-  // shell holds two facts: `enabled` (explicit consent, pane mounted, not
+  // Keep the shell's agent gate in step with default attach + Stop. The
+  // shell holds two facts: `enabled` (default-on, not stopped, not
   // incognito — this gates the GUI executor and the console hook) and
   // `attachedSessionId` (the session this pane is currently attached to,
   // only while a guest page is open in it — the loopback MCP tools
@@ -643,6 +626,7 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   // rejection is ignored (the GUI executor still honours the toggle).
   const agentGateAttachedSessionId =
     agentEnabled &&
+    stoppedSessionId !== sessionID &&
     !incognito &&
     agentStatus === "attached" &&
     sessionID &&
@@ -653,10 +637,10 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   useEffect(() => {
     if (!NATIVE) return;
     void invoke("browser_agent_set_enabled", {
-      enabled: agentEnabled && !incognito,
+      enabled: agentEnabled && stoppedSessionId !== sessionID && !incognito,
       attachedSessionId: agentGateAttachedSessionId,
     }).catch(() => undefined);
-  }, [agentEnabled, incognito, agentGateAttachedSessionId]);
+  }, [agentEnabled, stoppedSessionId, sessionID, incognito, agentGateAttachedSessionId]);
   useEffect(() => {
     if (!NATIVE) return;
     return () => {
@@ -667,22 +651,23 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     };
   }, []);
 
-  const toggleAgentControl = useCallback(() => {
-    if (agentEnabledRef.current) {
-      agentBlankIntentRef.current = false;
-      setAgentPage(null);
-      setViewingAgent(false);
-      agentTabRef.current = { ...agentTabRef.current, open: false, loading: false };
-    }
-    setAgentEnabled((current) => {
-      const next = !current;
-      try {
-        window.localStorage.setItem(AGENT_CONTROL_KEY, next ? AGENT_CONSENT_VALUE : "off");
-      } catch {
-        // The toggle still applies for this mount.
-      }
-      return next;
-    });
+  const stopAgent = useCallback(() => {
+    explicitBrowserRevealRef.current = false;
+    agentBlankIntentRef.current = false;
+    setAgentPage(null);
+    setViewingAgent(false);
+    agentTabRef.current = { ...agentTabRef.current, open: false, loading: false };
+    setStoppedSessionId(sessionRef.current ?? null);
+    void invoke("browser_agent_close").catch(() => undefined);
+  }, []);
+  useEffect(() => {
+    const onBrowserRequested = () => {
+      explicitBrowserRevealRef.current = true;
+      setStoppedSessionId(null);
+      setViewingAgent(true);
+    };
+    window.addEventListener("rally:browser-requested", onBrowserRequested);
+    return () => window.removeEventListener("rally:browser-requested", onBrowserRequested);
   }, []);
 
   const agentTab = useCallback((): BrowserTabState => {
@@ -740,7 +725,7 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
       const op = typeof action.type === "string" ? action.type : "";
       const files = asArray(envelope.files);
       const tab = agentTabRef.current;
-      // Session switch / consent off / pane close / server cancel aborts
+      // Session switch / Stop / pane close / server cancel aborts
       // this signal: stop between steps instead of finishing the old
       // session's command against the new state. A guest action already
       // dispatched to the shell cannot be recalled (documented residual);
@@ -1683,12 +1668,13 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     void attachRef.current?.syncState().catch(() => undefined);
   }, [activeProfileId]);
 
-  // Attach while consent is on for the active session; the agent opens
+  // Attach by default for the active session; the agent opens
   // its own isolated guest, so no user page needs to be open and the
   // panel never has to pop open. Preview never attaches.
   const agentAttachWanted =
     NATIVE &&
     agentEnabled &&
+    stoppedSessionId !== sessionID &&
     !incognito &&
     Boolean(sessionID) &&
     Boolean(projectDirectory);
@@ -1838,7 +1824,11 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     agentBlankIntentRef.current = false;
     agentTabRef.current = { ...agentTabRef.current, open: false, loading: false };
     setAgentPage(null);
-    setViewingAgent(false);
+    // Explicit reveal survives only the home->new-session handoff: consume
+    // it on the first session switch so it never leaks into later sessions.
+    setViewingAgent(explicitBrowserRevealRef.current);
+    explicitBrowserRevealRef.current = false;
+    setStoppedSessionId(null);
     void invoke("browser_agent_close").catch(() => undefined);
   }, [sessionID]);
 
@@ -2754,33 +2744,19 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
             <Icon name="arrowRight" className="size-3.5" />
           </button>
         </form>
-        <button
-          type="button"
-          aria-pressed={NATIVE && agentEnabled && !incognito}
-          aria-label={
-            !NATIVE
-              ? "Agent control needs the desktop app"
-              : agentEnabled
-                ? "Disable agent control of this browser"
-                : "Enable agent control of this browser"
-          }
+        <span
+          role="status"
           title={
             !NATIVE
-              ? "Agent control drives the native browser guest, so it only works in the rally desktop app. This preview is not attached."
+              ? "Agent browser drives the native guest in the desktop app; this preview is not attached."
               : incognito
-                ? "Agent control is off in Incognito: this profile is never attached, so the agent cannot see or drive it. Switch to a persistent profile to allow agent control."
-                : agentEnabled
-                ? sessionID && projectDirectory
-                  ? `The active session's agent can use its own isolated browser tab (open, click, type, read) without touching your tab or focus${agentDetail ? `: ${agentDetail}` : ""}. Click to revoke.`
-                  : "Agent control is on, but not attached: open a session/project and the agent can then use its own browser tab. Click to turn off."
-                : "Agent control is off (default): the agent cannot see or drive a browser tab. Click to explicitly enable it while consent is on; the choice is remembered."
+                ? "Agent browser never attaches in Incognito."
+                : `Agent browser attached by default in its own isolated tab (shared profile cookies/logins), without touching your tab or focus${agentDetail ? `: ${agentDetail}` : ""}.`
           }
-          disabled={!NATIVE}
-          onClick={toggleAgentControl}
-          className={`browser-agent-pill flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-1 text-11 outline-none hover:bg-canvas disabled:cursor-default disabled:hover:bg-transparent ${
-            NATIVE && agentEnabled && !incognito && agentStatus === "attached"
+          className={`browser-agent-pill flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-1 text-11 ${
+            NATIVE && !incognito && agentStatus === "attached"
               ? "border-success/50 text-foreground"
-              : NATIVE && agentEnabled && !incognito && agentStatus === "error"
+              : NATIVE && !incognito && agentStatus === "error"
                 ? "border-accent/60 text-accent"
                 : "border-border text-muted"
           }`}
@@ -2788,29 +2764,31 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
           <span
             aria-hidden="true"
             className={`size-1.5 shrink-0 rounded-full ${
-              NATIVE && agentEnabled && !incognito && agentStatus === "attached"
+              NATIVE && !incognito && agentStatus === "attached"
                 ? "bg-success"
-                : NATIVE && agentEnabled && !incognito && agentStatus === "error"
+                : NATIVE && !incognito && agentStatus === "error"
                   ? "bg-accent"
                   : "bg-muted/50"
             }`}
           />
           <span className="browser-agent-pill-label whitespace-nowrap">
             {!NATIVE
-              ? "Agent: native app only"
-              : incognito || !agentEnabled
-                ? "Agent: off"
-                : agentStatus === "attached"
-                  ? "Agent: attached"
-                  : agentStatus === "replaced"
-                    ? "Agent: replaced"
-                    : agentStatus === "error"
-                      ? "Agent: error"
-                      : sessionID && projectDirectory
-                        ? "Agent: connecting"
-                        : "Agent: detached"}
+              ? "Agent browser: desktop only"
+              : incognito
+                ? "Agent browser: incognito"
+                : stoppedSessionId === sessionID
+                  ? "Agent browser: stopped"
+                  : agentStatus === "attached"
+                    ? "Agent browser: attached"
+                    : agentStatus === "replaced"
+                      ? "Agent browser: replaced"
+                      : agentStatus === "error"
+                        ? "Agent browser: error"
+                        : sessionID && projectDirectory
+                          ? "Agent browser: connecting"
+                          : "Agent browser: ready"}
           </span>
-        </button>
+        </span>
         <ToolButton
           label={bookmarked ? "Remove bookmark" : "Bookmark this page"}
           disabled={!url}
@@ -2906,18 +2884,15 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
           <MenuRow icon="search" label="Find in page" disabled={!url} onClick={() => openPanel("find")} />
           <MenuRow
             icon="plug"
-            label="Agent control"
+            label="Agent browser"
             hint={
               !NATIVE
                 ? "Desktop app only — this preview is never attached"
                 : incognito
-                  ? "Off in Incognito — this profile is never attached"
-                  : agentEnabled
-                  ? `On (${agentStatus}) — the active session's agent can drive its own isolated background tab (shared profile cookies/logins) while consent is on, even with the pane closed. Click to revoke.`
-                  : "Off (default) — the agent cannot see or drive a browser tab. Click to explicitly enable; the choice is remembered."
+                  ? "Never attached in Incognito"
+                  : `Attached by default (${agentStatus}) — isolated agent tab, shared profile cookies/logins; Stop in the agent banner detaches this session`
             }
-            disabled={!NATIVE}
-            onClick={toggleAgentControl}
+            disabled
           />
           <div className="flex items-center gap-2 px-3 py-2">
             <Icon name="expand" className="size-3.5 shrink-0 text-muted" />
@@ -3471,17 +3446,17 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
           </span>
           <button
             type="button"
-            onClick={() => setViewingAgent((current) => !current)}
+            onClick={() => { explicitBrowserRevealRef.current = false; setViewingAgent((current) => !current); }}
             className="shrink-0 rounded-md border border-border bg-canvas px-2 py-1 font-medium text-foreground outline-none hover:bg-surface"
           >
             {viewingAgent ? "Back to my tab" : "Show agent tab"}
           </button>
           <button
             type="button"
-            onClick={() => { if (agentEnabled) toggleAgentControl(); }}
+            onClick={stopAgent}
             className="shrink-0 rounded-md border border-border bg-canvas px-2 py-1 font-medium text-foreground outline-none hover:bg-surface"
           >
-            Stop agent & revoke consent
+            Stop agent
           </button>
         </div>
       )}

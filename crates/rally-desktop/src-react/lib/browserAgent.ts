@@ -65,7 +65,7 @@ export interface BrowserOutcomeFailure {
 
 /**
  * Runs one command against the real browser pane. `signal` aborts when the
- * attachment stops/restarts (session switch, pane close, consent off) or the
+ * attachment stops/restarts (session switch, pane close, Stop) or the
  * server cancels this request, so the executor can stop between steps. Work
  * already handed to the native guest cannot be recalled; its result is
  * suppressed by the attach layer either way.
@@ -231,16 +231,15 @@ export const UNSUPPORTED_OPS: Record<string, string> = {
 };
 
 /**
- * Explicit consent is opt-in and persisted. The stored value is versioned
- * by scope: `"on-background-v2"` (written when the user enables under the
- * background-attach wording) is the only value that counts. The legacy
- * `"on"` was granted for pane-open-only attach, so upgraders must
- * re-enable under the new scope — it parses as OFF, never silently
- * expands. A missing key is OFF. Opening the pane is not consent.
+ * Agent browser attaches by default in a normal profile. There is no
+ * manual enable/consent step: legacy stored values (including "off" from
+ * the old toggle and pane-open-only "on") migrate to attached. Safety is
+ * the isolated agent tab, passive status/Stop for the current session,
+ * and incognito never attaching — not a hidden opt-in.
  */
 export const AGENT_CONSENT_VALUE = "on-background-v2";
-export function parseAgentConsent(stored: string | null | undefined): boolean {
-  return stored === AGENT_CONSENT_VALUE;
+export function parseAgentConsent(_stored?: string | null): boolean {
+  return true;
 }
 
 /**
@@ -748,7 +747,7 @@ export class BrowserAgentAttach {
   /**
    * Abort + unsubscribe the current attachment without touching status.
    * Also cancels any pending retry/attach-timeout and aborts the in-flight
-   * command's executor signal (session switch / consent off / pane close:
+   * command's executor signal (session switch / Stop / pane close:
    * the executor stops between steps; a guest action already dispatched
    * cannot be recalled, but its result is suppressed).
    */
@@ -787,7 +786,7 @@ export class BrowserAgentAttach {
     this.setStatus("error", errorMessage(error));
     if (sessionID === null) return;
     // Retry with backoff while this attachment is still wanted (the pane
-    // stops us on consent-off/session-switch/close, which cancels the
+    // stops us on Stop/session-switch/close, which cancels the
     // timer). The session is kept so the retry reattaches to it; status
     // stays `error` with the reason until the next attempt starts.
     const delays = this.deps.retryDelaysMs ?? [1_000, 2_000, 5_000, 10_000, 30_000];

@@ -73,7 +73,7 @@ import {
 import AddProjectDialog, { useProjectDialogRequest, useProjectsChanged } from "./AddProjectDialog";
 import { SandboxDenialCard } from "./SandboxDenialCard";
 import { Icon, RallyLogo, type IconName } from "./icons";
-import NewTaskDialog, { openNewTaskDialog, useNewTaskDialogRequest } from "./NewTaskDialog";
+import { requestNewThread } from "../lib/newThread";
 import { SubagentStatusChip } from "./SubagentStatus";
 import WorktreeDialog from "./WorktreeDialog";
 import { Kbd } from "./ui";
@@ -173,12 +173,12 @@ function ThreadRow({
   const when = formatRelativeTime(session.time?.updated ?? 0);
   const agentName =
     typeof session.metadata?.agentName === "string" ? session.metadata.agentName : session.agent;
-  const rowClass = `flex min-h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 text-xs outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent ${
+  const rowClass = `flex ${isChild ? "min-h-[42px]" : "h-[30px]"} min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 pr-10 text-xs leading-none outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent ${
     active ? "bg-accent/15 text-foreground" : "text-sidebar-foreground/90"
   } ${hidden ? "opacity-55" : ""}`;
   const whenLabel = when && (
     <span
-      className="shrink-0 text-3xs tabular-nums text-sidebar-muted-foreground/80"
+      className="shrink-0 text-3xs tabular-nums text-sidebar-muted-foreground/80 transition-opacity group-hover/row:opacity-0 group-focus-within/row:opacity-0"
       title={formatAbsoluteTime(session.time?.updated ?? 0)}
     >
       {when}
@@ -233,7 +233,7 @@ function ThreadRow({
     </>
   );
   return (
-    <div className={`group/row flex items-center ${isChild ? "ml-3" : ""}`}>
+    <div className={`group/row relative flex items-center ${isChild ? "ml-3" : ""}`}>
       {selectable && (
         <input
           type="checkbox"
@@ -266,7 +266,7 @@ function ThreadRow({
         </Link>
       )}
       {!selectable && (
-        <span className="flex shrink-0 items-center opacity-0 transition-opacity focus-within:opacity-100 group-hover/row:opacity-100">
+        <span className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center opacity-0 transition-opacity focus-within:opacity-100 group-hover/row:opacity-100">
           <button
             type="button"
             title={`Open ${title} in a tile beside the main thread`}
@@ -421,12 +421,17 @@ export function Sidebar({
       return next;
     });
   };
-  /** New thread scoped to this project: make it active, then open the dialog. */
+  /** New thread scoped to this project: blank composer, no form. */
   const newThreadInProject = (project: ProjectInfo) => {
     setActiveProjectId(project.id, project.worktree ?? project.canonical);
     setActiveId(project.id);
     setExpanded((current) => new Set(current).add(project.id));
-    openNewTaskDialog();
+    requestNewThread();
+    void navigate({ to: "/" });
+  };
+  const newThread = () => {
+    requestNewThread();
+    void navigate({ to: "/" });
   };
   useEffect(() => {
     if (!menuFor && !organizeOpen) return;
@@ -441,7 +446,6 @@ export function Sidebar({
     return () => window.removeEventListener("keydown", onKey);
   }, [menuFor, organizeOpen]);
   const { request, dismiss } = useProjectDialogRequest();
-  const newTask = useNewTaskDialogRequest();
   const [localProjects, setLocalProjects] = useState<LocalProject[]>(() => listLocalProjects());
   const [activeId, setActiveId] = useState<string | null>(() => getActiveProjectId());
   useProjectsChanged(() => {
@@ -888,9 +892,9 @@ export function Sidebar({
     const { action, sectionId, emptyHint } = options;
     if (items.length === 0 && (collapsed || (!sectionId && !emptyHint))) return null;
     return (
-      <div key={sectionId ?? label} className="mb-3">
+      <div key={sectionId ?? label} className="mb-2">
         {!collapsed && (
-          <div className="group/section flex min-h-6 items-center justify-between gap-1 px-2 pb-1">
+          <div className="group/section flex h-[24px] items-center justify-between gap-1 px-2">
             {sectionId && editingSection === sectionId ? (
               <input
                 autoFocus
@@ -972,7 +976,7 @@ export function Sidebar({
             {emptyHint ?? "No projects here yet — move one from its … menu."}
           </p>
         )}
-        <div className="flex flex-col gap-0.5">
+        <div className="flex flex-col gap-[2px]">
           {items.map((project) => {
             const allChats = chatsByProject.get(project.id) ?? [];
             // The organize filter applies inside expanded projects too.
@@ -1004,7 +1008,7 @@ export function Sidebar({
             return (
               <div key={project.id} className="group flex flex-col">
                 <div
-                  className={`flex items-center rounded-md ${
+                  className={`group/project relative flex h-[32px] items-center rounded-md ${
                     activeId === project.id
                       ? "bg-accent/15"
                       : "hover:bg-sidebar-row-hover"
@@ -1016,7 +1020,7 @@ export function Sidebar({
                     title={project.worktree ?? project.id}
                     aria-expanded={open}
                     aria-controls={`project-chats-${project.id}`}
-                    className={`flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-sm outline-none ${
+                    className={`flex h-[32px] min-w-0 flex-1 items-center gap-2 rounded-md px-2 pr-16 text-sm leading-none outline-none ${
                       collapsed ? "justify-center px-0" : ""
                     }`}
                   >
@@ -1042,19 +1046,19 @@ export function Sidebar({
                         {statusDot}
                         <Icon
                           name={open ? "chevronDown" : "chevronRight"}
-                          className="size-3 shrink-0 text-sidebar-muted-foreground/70"
+                          className="size-3 shrink-0 text-sidebar-muted-foreground/70 transition-opacity group-hover/project:opacity-0 group-focus-within/project:opacity-0"
                         />
                       </>
                     )}
                   </button>
                   {!collapsed && (
-                    <div className="relative flex items-center gap-0.5 pr-1">
+                    <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5">
                       <button
                         type="button"
                         aria-label={`New thread in ${project.name ?? project.id}`}
                         title="New thread in this project"
                         onClick={() => newThreadInProject(project)}
-                        className="grid size-6 shrink-0 place-items-center rounded text-sidebar-muted-foreground opacity-0 outline-none transition-opacity hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:opacity-100 group-hover:opacity-100"
+                        className="grid size-6 shrink-0 place-items-center rounded text-sidebar-muted-foreground opacity-0 outline-none transition-opacity hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:opacity-100 group-hover/project:opacity-100 group-focus-within/project:opacity-100"
                       >
                         <Icon name="plus" className="size-3.5" />
                       </button>
@@ -1071,7 +1075,7 @@ export function Sidebar({
                           setMenuFor(menuFor === project.id ? null : project.id);
                         }}
                         className={`grid size-6 place-items-center rounded text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground ${
-                          menuFor === project.id ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                          menuFor === project.id ? "opacity-100" : "opacity-0 group-hover/project:opacity-100 group-focus-within/project:opacity-100 focus-visible:opacity-100"
                         }`}
                       >
                         <Icon name="more" className="size-3.5" />
@@ -1235,12 +1239,12 @@ export function Sidebar({
                 {!collapsed && open && (
                   <div
                     id={`project-chats-${project.id}`}
-                    className="ml-4 mt-0.5 flex flex-col gap-0.5 border-l border-sidebar-border/60 pl-2"
+                    className="ml-4 mt-[2px] flex flex-col gap-[2px] border-l border-sidebar-border/60 pl-2"
                   >
                     <button
                       type="button"
                       onClick={() => newThreadInProject(project)}
-                      className="flex min-h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-sidebar-muted-foreground outline-none transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+                      className="flex h-[30px] items-center gap-1.5 rounded-md px-2 text-xs font-medium leading-none text-sidebar-muted-foreground outline-none transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
                     >
                       <Icon name="plus" className="size-3.5 shrink-0" />
                       New thread
@@ -1487,11 +1491,11 @@ export function Sidebar({
       )}
 
       {!collapsed && (
-        <div className="mx-2 mt-3 flex shrink-0 flex-col gap-1.5">
+        <div className="mx-2 mt-2 flex shrink-0 flex-col gap-1.5">
           <button
             type="button"
-            onClick={() => openNewTaskDialog()}
-            className="inline-flex h-8 w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg bg-accent px-2.5 text-sm font-medium text-onaccent outline-none hover:opacity-90"
+            onClick={newThread}
+            className="inline-flex h-[32px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg bg-accent px-2.5 text-sm font-medium leading-none text-onaccent outline-none hover:opacity-90"
           >
             <Icon name="plus" className="size-3.5" />
             New thread
@@ -1499,7 +1503,7 @@ export function Sidebar({
         </div>
       )}
 
-      <div className="mt-4 min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+      <div className="mt-2 min-h-0 flex-1 overflow-y-auto px-2 pb-2">
         {!collapsed && organize.filter !== "all" && (
           <div className="mb-2 flex items-center gap-2 px-2 text-xs text-sidebar-muted-foreground">
             <span>
@@ -1565,10 +1569,10 @@ export function Sidebar({
           </button>
         )}
         {!collapsed && organize.showRecents && (
-          <div className={`mb-4 ${organize.showProjects || visibleSections.length > 0 ? "border-t border-sidebar-border/60 pt-3" : ""}`}>
+          <div className={`mb-2 ${organize.showProjects || visibleSections.length > 0 ? "border-t border-sidebar-border/60 pt-2" : ""}`}>
             {filteredPartition.pinned.length > 0 && (
-              <div className="mb-3">
-                <div className="flex items-center justify-between px-2 pb-1">
+              <div className="mb-2">
+                <div className="flex h-[24px] items-center justify-between px-2">
                   <h3 className="text-sm font-medium text-sidebar-muted-foreground">
                     Pinned{" "}
                     <span className="tabular-nums text-sidebar-muted-foreground/70">
@@ -1576,14 +1580,14 @@ export function Sidebar({
                     </span>
                   </h3>
                 </div>
-                <div className="flex flex-col gap-0.5">
+                <div className="flex flex-col gap-[2px]">
                   {filteredPartition.pinned.map((session) =>
                     renderSession(session, { selectable: selectMode }),
                   )}
                 </div>
               </div>
             )}
-            <div className="flex items-center justify-between px-2 pb-1">
+            <div className="flex h-[24px] items-center justify-between px-2">
               <h3 className="text-sm font-medium text-sidebar-muted-foreground">
                 Recents{" "}
                 <span className="tabular-nums text-sidebar-muted-foreground/70">
@@ -1651,7 +1655,7 @@ export function Sidebar({
                   : "No threads yet. Start a new thread above."}
               </p>
             ) : (
-              <div className="flex flex-col gap-0.5">
+              <div className="flex flex-col gap-[2px]">
                 {visibleRecent.map((session) =>
                   renderSession(session, { selectable: selectMode }),
                 )}
@@ -1732,11 +1736,11 @@ export function Sidebar({
         {!collapsed && <SidebarRailLink to="/pull-requests" icon="pull" label="Pull requests" />}
         {!collapsed && <SidebarRailLink to="/usage" icon="chart" label="Usage" />}
         {/* Collapsed only: expanded, the labelled "New thread" button at the
-            top of the sidebar is the single entry for the same dialog. */}
+            top of the sidebar is the single entry for a new thread. */}
         {collapsed && (
           <button
             type="button"
-            onClick={() => openNewTaskDialog()}
+            onClick={newThread}
             title="New thread"
             aria-label="New thread"
             className="grid size-8 place-items-center rounded-full bg-accent text-onaccent outline-none hover:opacity-90"
@@ -1790,7 +1794,6 @@ export function Sidebar({
     {/* Global, non-modal: sandbox network denials surface after the turn. */}
     <SandboxDenialCard />
     <AddProjectDialog request={request} onClose={dismiss} />
-    {newTask.open && <NewTaskDialog onClose={newTask.dismiss} />}
     {worktreeProject && (
       <WorktreeDialog project={worktreeProject} onClose={() => setWorktreeProject(null)} />
     )}

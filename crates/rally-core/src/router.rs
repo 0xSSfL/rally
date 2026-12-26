@@ -13,9 +13,12 @@
 //!   wildcards for the account and/or the model). A chain is an instruction, not a hint: its entries
 //!   are considered first, in declared order.
 //! * **Ranking** ([`Arena::rank`]) — when the router is given an [`Arena`] (the catalog, every stored
-//!   credential and the [`crate::health`] registry) it also knows every other candidate: the same
-//!   model on another provider, the same model on another account, free models, the cheapest model.
-//!   It sorts them by the configured [`Policy`] and puts the accounts that are available right now
+//!   credential and the [`crate::health`] registry) it also knows the other *configured*
+//!   candidates: the same model on another configured provider, the same model on another account,
+//!   the cheapest configured model. A catalog entry the user never configured (no credential, not
+//!   enabled in config, never seen working) is never a failover target: sweeping unconfigured
+//!   free catalog models after a quota failure hangs the turn on models nobody chose. It sorts
+//!   candidates by the configured [`Policy`] and puts the accounts that are available right now
 //!   ahead of ones that are cooling down.
 //!
 //! [`Router::preflight`] uses the same knowledge *before* a request is sent, so a turn that would
@@ -315,6 +318,10 @@ pub const DEFAULT_ENABLED: bool = true;
 pub const DEFAULT_COOLDOWN_MS: f64 = 60_000.0;
 /// Cap of the exponential cooldown, in milliseconds.
 pub const DEFAULT_MAX_COOLDOWN_MS: f64 = 900_000.0;
+
+/// Most policy-tier candidates one turn will walk. A generic quota/rate failure must not sweep
+/// the whole catalog model by model; the explicit chain is the user's instruction and is not capped.
+pub const MAX_POLICY_CANDIDATES: usize = 4;
 
 /// Every reason the router switches on when `on` is not written: the provider-availability signals.
 /// `Other` is deliberately absent — a malformed request must never hop providers.
@@ -713,8 +720,11 @@ impl<'a> Arena<'a> {
         }
         let mut tiers =
             [self.chain_tier(current, config), self.rotate_tier(current, config), self.policy_tier(current, config)];
-        for tier in &mut tiers {
+        for (index, tier) in tiers.iter_mut().enumerate() {
             self.order_by_availability(tier);
+            if index == 2 {
+                tier.truncate(MAX_POLICY_CANDIDATES);
+            }
             for target in tier.drain(..) {
                 if seen.insert(self.dedupe_key(&target)) {
                     out.push(target);
@@ -853,7 +863,28 @@ impl<'a> Arena<'a> {
             .collect()
     }
 
-    /// Tier 3: everything else the catalog offers, ordered by the policy.
+    /// Whether the user actually configured this provider/model, as opposed to it merely
+    /// existing in the catalog: a stored credential for its integration, explicit enablement in
+    /// config (configured/local/env-key providers), the provider already serving this turn, or a
+    /// health record showing this exact model worked before (last working).
+    fn configured(&self, provider_id: &str, model_id: &str, current: &ModelRef) -> bool {
+        if provider_id == current.provider_id {
+            return true;
+        }
+        let integration = self.catalog.integration_id(provider_id);
+        if self.accounts.iter().any(|c| c.integration_id == integration) {
+            return true;
+        }
+        if self.catalog.provider(provider_id).is_some_and(|p| p.activation == rally_ai::catalog::Activation::Enabled) {
+            return true;
+        }
+        self.health
+            .records()
+            .any(|r| r.provider == provider_id && r.model == model_id && r.state == health::State::Ok && r.last_ok > 0.0)
+    }
+
+    /// Tier 3: the other configured models, ordered by the policy. Never an unconfigured
+    /// catalog sweep (see the module docs).
     fn policy_tier(&self, current: &ModelRef, config: &Config) -> Vec<Target> {
         let mut models: Vec<&ModelInfo> = self
             .catalog
@@ -861,6 +892,7 @@ impl<'a> Arena<'a> {
             .into_iter()
             .filter(|model| model.enabled && model.kind.as_deref().unwrap_or("chat") == "chat")
             .filter(|model| !(model.provider_id == current.provider_id && model.id == current.id))
+            .filter(|model| self.configured(&model.provider_id, &model.id, current))
             .collect();
         self.sort_policy(&mut models, &current.id, config.policy);
         models
@@ -933,7 +965,7 @@ pub fn credential_scoped(error: &SessionError) -> bool {
     if classify_session(error) == Reason::Auth { return true; }
     if classify_session(error) != Reason::RateLimit { return false; }
     let message = error.message.to_lowercase();
-    error.kind.contains("quota") || ["quota", "session_limit_reached", "per-key", "per key", "per credential", "rpm"]
+    error.kind.contains("quota") || ["quota", "credit", "session_limit_reached", "per-key", "per key", "per credential", "rpm"]
         .iter().any(|needle| message.contains(needle))
 }
 
@@ -1345,7 +1377,17 @@ mod tests {
     }
 
     /// Every provider is added in declaration order, so the policy tier's stable order is predictable.
+    /// Providers are explicitly enabled: they stand for configured providers, which is what the
+    /// policy tier may fail over to. `catalog_unconfigured` is the catalog-only variant.
     fn catalog(providers: &[(&str, Vec<(&str, f64, f64)>)]) -> Catalog {
+        build_catalog(providers, true)
+    }
+
+    fn catalog_unconfigured(providers: &[(&str, Vec<(&str, f64, f64)>)]) -> Catalog {
+        build_catalog(providers, false)
+    }
+
+    fn build_catalog(providers: &[(&str, Vec<(&str, f64, f64)>)], enabled: bool) -> Catalog {
         let spec: Vec<(String, Vec<(String, f64, f64)>)> = providers
             .iter()
             .map(|(provider, models)| {
@@ -1354,7 +1396,10 @@ mod tests {
             .collect();
         let plugin = ProviderFold(Box::new(move |editor: &mut ProviderEditor| {
             for (provider, models) in &spec {
-                let info = ProviderInfo::empty(provider);
+                let mut info = ProviderInfo::empty(provider);
+                if enabled {
+                    info.activation = rally_ai::catalog::Activation::Enabled;
+                }
                 let models = models
                     .iter()
                     .map(|(id, input, output)| {
@@ -1470,6 +1515,50 @@ mod tests {
         let ranked = arena.rank(&ref_of("user", "m0"), &config);
         assert_eq!(ranked.first(), Some(&Target::parse("a/m1").unwrap()));
         assert!(ranked.iter().any(|target| target.model_id == "m2"), "the policy tier still follows the chain");
+    }
+
+    // Regression: a quota failure on the configured default swept the unconfigured catalog and
+    // hung on a free model nobody chose (`opencode/flint-40b-free`). The policy tier may only
+    // offer configured providers (credential, explicit enablement, current provider, or a model
+    // health shows working before), and only a bounded number of them.
+    #[test]
+    fn policy_tier_never_sweeps_unconfigured_catalog_models() {
+        // `free` is catalog-only (Auto, no credential); `paid` has a credential; `worked` was
+        // seen working before. Current provider `a` is configured by being in use.
+        let cat = catalog_unconfigured(&[
+            ("a", vec![("m1", 5.0, 5.0), ("m2", 5.0, 5.0)]),
+            ("free", vec![("flint-40b-free", 0.0, 0.0)]),
+            ("paid", vec![("m3", 5.0, 5.0)]),
+            ("worked", vec![("m4", 5.0, 5.0)]),
+        ]);
+        let accounts = [credential("paid", "personal", true)];
+        let mut health = health::Health::default();
+        health.record_success(health::Key::new("worked", None, "m4"), NOW);
+        let arena = Arena { catalog: &cat, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
+        let mut config = config(true, &[], &["rate_limit"]);
+        config.policy = Policy::FreeFirst;
+        let ranked = arena.rank(&ref_of("a", "m1"), &config);
+        assert!(ranked.iter().all(|t| t.provider_id != "free"), "unconfigured free catalog model swept: {:?}", ids(&ranked));
+        assert_eq!(ids(&ranked).len(), 3, "same-provider, credentialed and last-working only: {:?}", ids(&ranked));
+
+        // With no configured alternative at all there is no switch: the original quota error
+        // surfaces instead of a catalog sweep.
+        let cat = catalog_unconfigured(&[("a", vec![("m1", 5.0, 5.0)]), ("free", vec![("flint-40b-free", 0.0, 0.0)])]);
+        let accounts: [Credential; 0] = [];
+        let health = health::Health::default();
+        let arena = Arena { catalog: &cat, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
+        let mut router = Router::new(Config::from_value(None));
+        router.set_model(ref_of("a", "m1"));
+        assert_eq!(router.on_failure_with(Reason::RateLimit, &arena), Switch::No);
+
+        // The sweep is bounded even among configured providers.
+        let many = catalog(&[
+            ("a", vec![("m1", 5.0, 5.0)]),
+            ("b", vec![("m2", 5.0, 5.0), ("m3", 5.0, 5.0), ("m4", 5.0, 5.0), ("m5", 5.0, 5.0), ("m6", 5.0, 5.0), ("m7", 5.0, 5.0)]),
+        ]);
+        let arena = Arena { catalog: &many, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
+        let ranked = arena.rank(&ref_of("a", "m1"), &config);
+        assert_eq!(ranked.len(), MAX_POLICY_CANDIDATES);
     }
 
     #[test]

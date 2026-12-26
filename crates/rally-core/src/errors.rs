@@ -72,6 +72,14 @@ pub fn from_ai(e: &AIError) -> SessionError {
     if !matches!(e.kind, ErrorKind::QuotaExceeded { .. }) {
         return error;
     }
+    // Credit exhaustion with no safe fallback must say what to do, not just repeat the refusal.
+    let lower = format!("{} {}", error.message, body).to_lowercase();
+    if (lower.contains("credit") || lower.contains("payment required")) && !lower.contains("switch") {
+        return SessionError {
+            message: format!("{}. Add credits to this provider account, or switch to a configured model/provider.", error.message.trim_end_matches(['.', ' '])),
+            ..error
+        };
+    }
     // The OpenCode free tier's quota error asks the user to connect a provider or subscribe.
     // The gateway's own wording is kept: it distinguishes an exhausted allowance from a client
     // that is not eligible for the free tier, and rally must not assert the former.
@@ -252,6 +260,17 @@ mod tests {
             Some(json!({"type": "error", "error": {"type": "CreditLimitExceeded", "message": "Credit limit exceeded."}}).to_string()),
         );
         assert_eq!(from_ai(&credit).kind, "provider.quota");
+        assert!(from_ai(&credit).message.contains("Add credits"), "{}", from_ai(&credit).message);
+        // The same exhaustion as a 400 with `code: 402`, and as a statusless stream error:
+        // both are quota (health + failover), not invalid-request/unknown retries.
+        for (status, body) in [
+            (Some(400), json!({"error": {"code": 402, "message": "Insufficient credits"}})),
+            (None, json!({"error": {"code": "insufficient_credits", "message": "Insufficient credits"}})),
+        ] {
+            let e = rally_ai::error::http_failure("Insufficient credits".into(), Some("https://example.test/v1"), status, &IndexMap::new(), Some(body.to_string()));
+            assert_eq!(from_ai(&e).kind, "provider.quota", "status {status:?}");
+            assert_eq!(crate::health::State::from_kind(&from_ai(&e).kind), Some(crate::health::State::QuotaExhausted));
+        }
         let other = fail(
             "https://api.openai.com/v1/chat/completions",
             json!({"error": {"type": "rate_limit_error", "message": "Too many requests"}}),

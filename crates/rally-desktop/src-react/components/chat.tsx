@@ -68,12 +68,28 @@ import {
 } from "../lib/messageActions";
 import { sendPromptWithDelivery } from "../lib/steer";
 import { forkSession } from "../lib/turns";
+import {
+  deriveTurnMetrics,
+  formatTurnDuration,
+  turnMetricsDetails,
+  turnMetricsSummary,
+  type TurnMetrics,
+} from "../lib/turnMetrics";
+import { BROWSER_REQUESTED_EVENT, isExplicitBrowserRequest } from "../lib/browserIntent";
+import {
+  mergeQueueRows,
+  promptAttemptId,
+  unconfirmedPending,
+  type PromptAttempt,
+} from "../lib/promptQueue";
 import { pushPromptHistory, readPromptHistory } from "../lib/composer";
 import { composerLayout } from "../lib/composerLayout";
 import {
   cycleVariant,
   normalizeVariant,
+  persistLastModel,
   persistVariant,
+  readLastModel,
   readPersistedVariant,
   resolveVariant,
   variantForModelChange,
@@ -216,12 +232,12 @@ import {
 } from "./selectionToolbar";
 import { showLocalToast } from "./Notifications";
 
-export function Hero() {
+export function Hero({ projectName }: { projectName?: string } = {}) {
   return (
     <div className="group/draft-hero relative mx-auto w-full max-w-[var(--chat-content-max-width)] px-6 text-center">
       <h1 className="flex w-full flex-col items-center justify-center gap-2 text-center font-normal text-xl text-foreground tracking-tight sm:text-2xl">
         <span className="max-w-full">
-          What should we build in <span className="font-medium">rally</span>?
+          What should we build in <span className="font-medium">{projectName || "rally"}</span>?
         </span>
       </h1>
       <p className="mt-2 text-base text-muted-foreground">
@@ -233,6 +249,15 @@ export function Hero() {
 
 export interface SendPayload {
   text: string;
+  /**
+   * Client-generated prompt id (lib/promptQueue.ts): receivers that send
+   * to an existing session must pass it as the prompt `id` so a retry of
+   * the same draft reconciles on the server instead of queueing a
+   * duplicate. Receivers creating a fresh session per attempt must NOT
+   * reuse it across sessions (the server conflicts an id admitted to a
+   * different session).
+   */
+  promptId: string;
   /**
    * The picked model, with `variant` set when a non-Default reasoning
    * effort is chosen (lib/modelVariants.ts). Receivers must apply it
@@ -530,6 +555,13 @@ export interface ComposerProps {
   /** Prompts waiting in the server inbox, shown above the draft. */
   queued?: QueuedPrompt[];
   onCancelQueued?: (id: string) => void;
+  /**
+   * Ids of prompts already delivered into the transcript. A pending
+   * follow-up delivered before the inbox ever listed it (steered into
+   * the running turn, drained after it failed) is confirmed by this,
+   * so it never lingers as a duplicate queued row.
+   */
+  deliveredPromptIds?: ReadonlySet<string>;
 }
 
 export function Composer({
@@ -544,6 +576,7 @@ export function Composer({
   onStop,
   queued = [],
   onCancelQueued,
+  deliveredPromptIds,
 }: ComposerProps) {
   const navigate = useNavigate();
   // State stays local so typing never re-renders the transcript or sidebar.
@@ -578,11 +611,16 @@ export function Composer({
     if (modelTouchedRef.current) return;
     // No session model (home composer): fall back to the Settings default
     // model preference, resolving its provider from the catalog when known.
-    const fallbackId = sessionModelId || getPrefs().defaultModel;
+    const lastModel = sessionModelId ? null : readLastModel();
+    const fallbackId = sessionModelId || getPrefs().defaultModel || lastModel?.id || "";
     const fallbackProviderId =
       sessionModelProviderId ||
       models.find((model) => model.id === fallbackId)?.providerID ||
+      (fallbackId === lastModel?.id ? lastModel.providerID : "") ||
       "";
+    if (sessionModelId && sessionModelProviderId) {
+      persistLastModel(sessionModelProviderId, sessionModelId);
+    }
     setModelId(fallbackId);
     setModelProviderId(fallbackProviderId);
     if (sessionModelId) {
@@ -683,13 +721,18 @@ export function Composer({
   /** Inline composer error: rejected attachments, failed sends. */
   const [composerError, setComposerError] = useState<string | null>(null);
   // Follow-ups sent while a turn runs: shown immediately as pending rows
-  // until the server inbox confirms them, so a short queued message never
-  // visually vanishes between send and inbox refresh. `baseline` counts
-  // identical texts already queued, so confirmation means a *new* row.
-  const [pendingQueued, setPendingQueued] = useState<
-    Array<QueuedPrompt & { baseline: number }>
-  >([]);
-  const pendingSeqRef = useRef(0);
+  // until the server inbox (or the transcript, once delivered) confirms
+  // them by prompt id, so a short queued message never visually vanishes
+  // between send and inbox refresh — and never shows twice. Matching by
+  // text count duplicated/hid rows when identical texts drained.
+  const [pendingQueued, setPendingQueued] = useState<QueuedPrompt[]>([]);
+  // Synchronous send guard: the `sending` state only blocks a second
+  // submit after a re-render, so Enter+click (or key repeat) in the same
+  // tick could send the same draft twice as two queued rows.
+  const sendingRef = useRef(false);
+  // Idempotency id of the last unconfirmed attempt: retrying the kept
+  // draft after a failed/lost send reuses it and reconciles server-side.
+  const promptAttemptRef = useRef<PromptAttempt | null>(null);
   const [queueNotice, setQueueNotice] = useState<string | null>(null);
   // Attachment names per queued id, enriched from the inbox payload (the
   // route only passes id+text down; payload.files carries the names).
@@ -860,18 +903,17 @@ export function Composer({
     };
   }, [modelOpen]);
 
-  // Confirm pending rows once the inbox lists a new matching prompt; a
-  // pending row the server never confirms expires instead of lingering.
+  // Confirm pending rows by prompt id once the inbox lists them or the
+  // transcript shows them delivered; a pending row neither confirms
+  // expires instead of lingering as a duplicate.
   useEffect(() => {
     if (pendingQueued.length === 0) return;
-    setPendingQueued((current) =>
-      current.filter((pending) => {
-        const confirmed =
-          queued.filter((item) => (item.text ?? "") === (pending.text ?? "")).length >
-          pending.baseline;
-        return !confirmed;
-      }),
-    );
+    setPendingQueued((current) => {
+      const next = unconfirmedPending(current, queued, deliveredPromptIds);
+      // Identity-stable when nothing confirmed: `queued` is rebuilt by
+      // the route every render, and a fresh array here would loop.
+      return next.length === current.length ? current : next;
+    });
     const timers = pendingQueued.map((pending) =>
       window.setTimeout(
         () =>
@@ -881,7 +923,7 @@ export function Composer({
     );
     return () => timers.forEach((timer) => window.clearTimeout(timer));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queued]);
+  }, [queued, deliveredPromptIds]);
 
   // Enrich queued rows with attachment names from the inbox payload.
   //
@@ -965,13 +1007,14 @@ export function Composer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [contextKey, queuedUnknownIdsKey, queuedFilesRetryNonce]);
 
-  const queueItems: QueuedPrompt[] = [
-    ...queued.map((item) => ({
+  const queueItems: QueuedPrompt[] = mergeQueueRows(
+    queued.map((item) => ({
       ...item,
       files: item.files ?? queuedFiles[item.id],
     })),
-    ...pendingQueued,
-  ];
+    pendingQueued,
+    deliveredPromptIds,
+  );
 
   // No server API edits a queued prompt in place: load its text back into
   // the composer (below any existing draft, so nothing typed is lost) and
@@ -1311,6 +1354,7 @@ export function Composer({
     modelTouchedRef.current = true;
     setModelId(option.id);
     setModelProviderId(option.providerID);
+    if (option.id) persistLastModel(option.providerID, option.id);
     // Effort follows the model, never a silent mapping: the new model's
     // remembered choice wins, else the current variant is kept only when
     // offered, else Default (the Default model offers none). Re-picking
@@ -1921,6 +1965,7 @@ export function Composer({
     if (
       (value.length === 0 && attachments.length === 0 && chipsText === "") ||
       sending ||
+      sendingRef.current ||
       disabled
     )
       return;
@@ -1956,11 +2001,33 @@ export function Composer({
           text: [invocation.text, chipsText].filter(Boolean).join("\n\n"),
         }
       : undefined;
+    if (isExplicitBrowserRequest(sentText)) {
+      // Reveal panel + agent tab; dispatching never moves composer focus.
+      window.dispatchEvent(new CustomEvent(BROWSER_REQUESTED_EVENT));
+    }
+    // One id per draft attempt, reused on retry of the kept draft so the
+    // server reconciles instead of queueing the same prompt twice.
+    const attempt = promptAttemptId(
+      promptAttemptRef.current,
+      JSON.stringify([
+        contextKey ?? "",
+        sentText,
+        attachments.map((a) => [a.id, a.name, a.size]),
+        agents.map((a) => a.name),
+        skills.map((sk) => sk.id),
+        command ? [command.name, command.text] : null,
+      ]),
+    );
+    promptAttemptRef.current = attempt;
+    // Claim the send synchronously, before any await: a second Enter or
+    // click sees the ref, not the possibly stale `sending` state.
+    sendingRef.current = true;
     setSending(true);
     setComposerError(null);
     try {
       const result = await onSend({
         text: sentText,
+        promptId: attempt.id,
         model: modelRef(),
         files,
         agents,
@@ -1972,20 +2039,25 @@ export function Composer({
         setComposerError("Could not send the message — your draft and attachments are kept.");
         return;
       }
-      if (busy) {
+      // Confirmed: the next send of even identical text is a new prompt.
+      promptAttemptRef.current = null;
+      if (busy && !command) {
         // The turn is running, so this lands in the server inbox; show it
-        // now and let the inbox confirmation replace the pending row.
-        pendingSeqRef.current += 1;
-        setPendingQueued((current) => [
-          ...current,
-          {
-            id: `pending:${pendingSeqRef.current}`,
-            text: sentText.length > 0 ? sentText : undefined,
-            files: attachments.map((attachment) => attachment.name),
-            pending: true,
-            baseline: queued.filter((item) => (item.text ?? "") === sentText).length,
-          },
-        ]);
+        // now under its prompt id and let the inbox/transcript
+        // confirmation replace the pending row (never a second copy).
+        setPendingQueued((current) =>
+          current.some((item) => item.id === attempt.id)
+            ? current
+            : [
+                ...current,
+                {
+                  id: attempt.id,
+                  text: sentText.length > 0 ? sentText : undefined,
+                  files: attachments.map((attachment) => attachment.name),
+                  pending: true,
+                },
+              ],
+        );
       }
       if (value.length > 0) setHistory(pushPromptHistory(value));
       setHistoryIndex(null);
@@ -2004,7 +2076,11 @@ export function Composer({
     } catch {
       setComposerError("Could not send the message — your draft and attachments are kept.");
     } finally {
+      sendingRef.current = false;
       setSending(false);
+      // Disabling the textarea while sending drops focus to <body>; restore
+      // it so explicit browser reveal (and normal sends) never steal caret.
+      requestAnimationFrame(() => { if (document.activeElement === document.body) areaRef.current?.focus(); });
     }
   };
 
@@ -3121,8 +3197,18 @@ function plainText(markdown: string): string {
  * stored locally (the server has no rating endpoint), and the menu offers the
  * two things that are genuinely useful: quoting the reply and a plain-text copy.
  */
-function MessageActions({ message, text }: { message: MessageInfo; text: string }) {
+function MessageActions({
+  message,
+  text,
+  metrics,
+}: {
+  message: MessageInfo;
+  text: string;
+  /** Whole-turn metrics (elapsed, tok/s, tokens, cost); see lib/turnMetrics. */
+  metrics?: TurnMetrics;
+}) {
   const [copied, setCopied] = useState(false);
+  const [metricsOpen, setMetricsOpen] = useState(false);
   const [feedback, setFeedback] = useState<Feedback | null>(
     () => readFeedback()[message.id] ?? null,
   );
@@ -3161,9 +3247,11 @@ function MessageActions({ message, text }: { message: MessageInfo; text: string 
   const quote = () => {
     window.dispatchEvent(new CustomEvent<string>("rally:quote", { detail: text }));
   };
+  const metricsSummary = metrics ? turnMetricsSummary(metrics) : "";
+  const metricsDetailLines = metrics ? turnMetricsDetails(metrics) : [];
 
   return (
-    <div className="relative flex items-center gap-0.5">
+    <div className="relative flex flex-wrap items-center gap-0.5">
       <ActionButton icon={copied ? "check" : "copy"} label={copied ? "Copied" : "Copy"} onClick={() => copy(text)} />
       <ActionButton icon="thumbsUp" label="Good response" active={feedback === "up"} onClick={() => rate("up")} />
       <ActionButton icon="thumbsDown" label="Bad response" active={feedback === "down"} onClick={() => rate("down")} />
@@ -3176,6 +3264,27 @@ function MessageActions({ message, text }: { message: MessageInfo; text: string 
         />
       )}
       <ActionButton icon="more" label="More actions" onClick={() => setMenuOpen((open) => !open)} />
+      {metricsSummary && (
+        <button
+          type="button"
+          aria-expanded={metricsOpen}
+          aria-label={`Turn metrics: ${metricsSummary}. ${metricsDetailLines.join(" ")}`}
+          title={metricsDetailLines.join("\n")}
+          onClick={() => setMetricsOpen((open) => !open)}
+          className="ms-1.5 rounded px-1 py-0.5 text-2xs tabular-nums text-muted outline-none transition-colors hover:bg-surface hover:text-foreground focus-visible:ring-1 focus-visible:ring-accent"
+        >
+          {metricsSummary}
+        </button>
+      )}
+      {metricsOpen && metricsDetailLines.length > 0 && (
+        <div className="w-full rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted">
+          {metricsDetailLines.map((line) => (
+            <p key={line} className="tabular-nums [overflow-wrap:anywhere]">
+              {line}
+            </p>
+          ))}
+        </div>
+      )}
       {menuOpen && (
         <>
           <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />
@@ -4107,7 +4216,7 @@ function FailoverNoticeCard({ event }: { event: ProviderFailover }) {
   const [open, setOpen] = useState(false);
   const now = Date.now();
   return (
-    <div className="rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted">
+    <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted [overflow-wrap:anywhere]">
       <button
         type="button"
         aria-expanded={open}
@@ -4119,7 +4228,7 @@ function FailoverNoticeCard({ event }: { event: ProviderFailover }) {
         <span aria-hidden="true">{open ? "▾" : "▸"}</span>
       </button>
       {open && (
-        <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+        <dl className="mt-2 grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
           <dt>From</dt>
           <dd>
             {event.fromProvider}/{event.fromModel}
@@ -4677,7 +4786,7 @@ const MessageRow = memo(function MessageRow({
       <div dir="ltr" className="group flex flex-col items-end">
         <div
           dir="auto"
-          className={`min-w-0 rounded-bubble border border-border bg-message px-3.5 py-2.5 text-sm text-foreground ${
+          className={`min-w-0 rounded-bubble border border-border bg-message px-3.5 py-2.5 text-sm text-foreground [overflow-wrap:anywhere] ${
             editing ? "w-full" : "max-w-[80%]"
           }`}
         >
@@ -4965,7 +5074,7 @@ const MessageRow = memo(function MessageRow({
     const text = message.text ?? "";
     if (!text) return null;
     return (
-      <div className="rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted">
+      <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted [overflow-wrap:anywhere]">
         <p className="mb-1 text-3xs font-medium uppercase tracking-wide">{message.type}</p>
         <div dir="auto">
           <Markdown text={text} />
@@ -4982,7 +5091,7 @@ const MessageRow = memo(function MessageRow({
   return (
     <article className="group flex min-w-0 flex-col">
       {blocks.map((block) => (
-        <div key={block.key} className={`min-w-0 first:mt-0 ${turnBlockSpacing(block)}`}>
+        <div key={block.key} className={`min-w-0 max-w-full first:mt-0 ${turnBlockSpacing(block)}`}>
           {block.kind === "tool-group" ? (
             <ToolGroup entries={block.entries} stores={stores} onOpenImage={onOpenImage} />
           ) : block.kind === "assistant-part" ? (
@@ -4997,7 +5106,7 @@ const MessageRow = memo(function MessageRow({
           ) : block.kind === "assistant-error" ? (
             <div
               role="alert"
-              className="rounded-lg border border-danger/50 bg-danger/10 px-3 py-2 text-sm text-danger"
+              className="min-w-0 max-w-full rounded-lg border border-danger/50 bg-danger/10 px-3 py-2 text-sm text-danger [overflow-wrap:anywhere]"
             >
               <span className="font-medium">Turn failed.</span> {block.errorText}
             </div>
@@ -5201,6 +5310,7 @@ export function Transcript({
   sessionID,
   onChildSettled,
   directory,
+  busy = false,
 }: {
   messages: MessageInfo[];
   /** Owning session, for seeding/patching subagent child state. */
@@ -5209,6 +5319,8 @@ export function Transcript({
   directory?: string;
   /** A child reached a terminal state; its synthetic result may have landed. */
   onChildSettled?: () => void;
+  /** A turn is running: shows its live elapsed time (no exact tok/s yet). */
+  busy?: boolean;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -5285,6 +5397,15 @@ export function Transcript({
     () => ({ childStore, progressStore, syntheticByChild }),
     [childStore, progressStore, syntheticByChild],
   );
+
+  // Per-turn metrics (elapsed · tok/s · tokens · cost) for the actions
+  // rows, plus the running turn's live elapsed anchor.
+  const turnMetrics = useMemo(
+    () => deriveTurnMetrics(mergedMessages, { busy }),
+    [mergedMessages, busy],
+  );
+  const liveStartedAt = turnMetrics.live?.startedAt;
+  const liveNow = useNow(busy && liveStartedAt !== undefined);
 
   // Latest id sets for the SSE handler, which must not resubscribe per render.
   const childIDsRef = useRef(childIDs);
@@ -5664,7 +5785,7 @@ export function Transcript({
       ref={scroller}
       onScroll={onScroll}
       tabIndex={-1}
-      className="relative min-h-0 flex-1 overflow-y-auto outline-none"
+      className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto outline-none"
     >
       {findOpen && (
         <>
@@ -5742,10 +5863,10 @@ export function Transcript({
       )}
       <div
         ref={contentRef}
-        className="mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col px-4 py-6 sm:px-6 sm:py-8"
+        className="mx-auto flex w-full min-w-0 max-w-[var(--chat-content-max-width)] flex-col px-4 py-6 sm:px-6 sm:py-8"
       >
         {blocks.map((block) => (
-          <div key={block.key} className={`min-w-0 first:mt-0 ${turnBlockSpacing(block)}`}>
+          <div key={block.key} className={`min-w-0 max-w-full first:mt-0 ${turnBlockSpacing(block)}`}>
             {block.kind === "synthetic-group" ? (
               <SyntheticResultCard
                 childID={block.childID}
@@ -5774,11 +5895,15 @@ export function Transcript({
                 showReasoning={showReasoning}
               />
             ) : block.kind === "assistant-actions" ? (
-              <MessageActions message={block.message} text={assistantText(block.message)} />
+              <MessageActions
+                message={block.message}
+                text={assistantText(block.message)}
+                metrics={turnMetrics.byMessageId.get(block.message.id)}
+              />
             ) : block.kind === "assistant-error" ? (
               <div
                 role="alert"
-                className="rounded-lg border border-danger/50 bg-danger/10 px-3 py-2 text-sm text-danger"
+                className="min-w-0 max-w-full rounded-lg border border-danger/50 bg-danger/10 px-3 py-2 text-sm text-danger [overflow-wrap:anywhere]"
               >
                 <span className="font-medium">Turn failed.</span> {block.errorText}
               </div>
@@ -5793,6 +5918,12 @@ export function Transcript({
             )}
           </div>
         ))}
+        {busy && liveStartedAt !== undefined && (
+          <p className="mt-3 flex items-center gap-2 text-xs tabular-nums text-muted" role="status">
+            <span aria-hidden="true" className="size-1.5 animate-pulse rounded-full bg-accent" />
+            {formatTurnDuration(Math.max(0, liveNow - liveStartedAt))} elapsed
+          </p>
+        )}
       </div>
       {(permissions.length > 0 || permissionError) && (
         <div className="sticky bottom-4 z-20 flex flex-col gap-2 px-4 pb-2 sm:px-6">

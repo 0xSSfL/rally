@@ -48,6 +48,9 @@ pub struct ServerOptions {
     pub cors: Vec<String>,
     /// App version reported by `/api/info` (`"unknown"` if empty).
     pub version: String,
+    /// Rally build stamp (`0.3.0+abc1234`) reported in the `rally` block
+    /// of `/api/info`; `None` for unstamped builds.
+    pub rally_build: Option<String>,
     /// Global tmp directory (`paths.tmp`).
     pub tmp_dir: String,
     /// Default location when a request names none (default: process cwd).
@@ -70,6 +73,7 @@ impl Default for ServerOptions {
             password: None,
             cors: Vec::new(),
             version: "unknown".into(),
+            rally_build: None,
             tmp_dir: std::env::temp_dir().to_string_lossy().into_owned(),
             cwd: None,
             web_ui: None,
@@ -357,7 +361,7 @@ impl RouterHandle {
 
 fn make_app(backend: Arc<dyn Backend>, opts: &ServerOptions) -> anyhow::Result<App> {
     let version = if opts.version.is_empty() { "unknown".to_string() } else { opts.version.clone() };
-    let mut meta = ServerMeta::new(version, opts.tmp_dir.clone());
+    let mut meta = ServerMeta::new(version, opts.tmp_dir.clone()).with_rally_build(opts.rally_build.clone());
     if let Some(cwd) = &opts.cwd {
         meta = meta.with_cwd(cwd.clone());
     }
