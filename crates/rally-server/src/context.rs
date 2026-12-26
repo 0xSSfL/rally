@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::http::HeaderMap;
 use parking_lot::RwLock;
 
-use crate::generated::{Scope, ServerInfo, ServerInfoCapabilities, ServerInfoPaths};
+use crate::generated::{Scope, ServerInfo, ServerInfoCapabilities, ServerInfoPaths, ServerInfoRally};
 
 /// A requested location (`Location.Ref`): the directory string exactly as the client sent it
 /// (no normalisation, spec 06 §3 / Q11).
@@ -125,16 +125,13 @@ impl ServerMeta {
     /// a v0.3.0 service and a current one both report the same upstream
     /// version). Absence of this block is how clients detect a service
     /// that predates the handshake.
-    pub fn rally_info(&self) -> serde_json::Value {
-        let mut block = serde_json::json!({
-            "version": self.version,
-            "handshake": RALLY_HANDSHAKE,
-            "capabilities": RALLY_CAPABILITIES,
-        });
-        if let Some(build) = &self.rally_build {
-            block["build"] = serde_json::Value::String(build.clone());
+    pub fn rally_info(&self) -> ServerInfoRally {
+        ServerInfoRally {
+            version: self.version.clone(),
+            build: self.rally_build.clone(),
+            handshake: i64::from(RALLY_HANDSHAKE),
+            capabilities: RALLY_CAPABILITIES.iter().map(|c| c.to_string()).collect(),
         }
-        block
     }
 
     /// Connection URLs: bound URLs followed by any extra (e.g. remote tunnel) URLs.
@@ -168,6 +165,7 @@ impl ServerMeta {
             urls: self.urls(),
             paths: ServerInfoPaths { tmp: self.tmp.clone() },
             capabilities: persistent_pty.map(|p| ServerInfoCapabilities { persistent_pty: Some(p) }),
+            rally: Some(self.rally_info()),
         }
     }
 }
@@ -209,14 +207,13 @@ mod tests {
     fn rally_info_reports_build_handshake_and_capabilities() {
         let meta = ServerMeta::new("2.3.1", "/tmp").with_rally_build(Some("0.3.0+abc1234".into()));
         let block = meta.rally_info();
-        assert_eq!(block["build"], "0.3.0+abc1234");
-        assert_eq!(block["version"], "2.3.1");
-        assert_eq!(block["handshake"], RALLY_HANDSHAKE);
-        let caps: Vec<&str> = block["capabilities"].as_array().unwrap().iter().filter_map(|c| c.as_str()).collect();
-        assert_eq!(caps, RALLY_CAPABILITIES);
+        assert_eq!(block.build.as_deref(), Some("0.3.0+abc1234"));
+        assert_eq!(block.version, "2.3.1");
+        assert_eq!(block.handshake, i64::from(RALLY_HANDSHAKE));
+        assert_eq!(block.capabilities, RALLY_CAPABILITIES);
 
         // Unstamped dev build: no build key, handshake/capabilities still prove newness.
         let meta = ServerMeta::new("2.3.1", "/tmp").with_rally_build(Some(String::new()));
-        assert!(meta.rally_info().get("build").is_none());
+        assert!(meta.rally_info().build.is_none());
     }
 }

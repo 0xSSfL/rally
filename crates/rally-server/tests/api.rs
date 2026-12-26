@@ -974,7 +974,7 @@ async fn server_info_reports_the_hostname_once_ready() {
     match rally_server::context::machine_hostname() {
         Some(name) => {
             assert_eq!(v["hostname"], json!(name));
-            assert_eq!(keys, vec!["version", "pid", "hostname", "urls", "paths", "capabilities"]);
+            assert_eq!(keys, vec!["version", "pid", "hostname", "urls", "paths", "capabilities", "rally"]);
         }
         None => assert!(v.get("hostname").is_none()),
     }

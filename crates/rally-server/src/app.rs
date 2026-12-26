@@ -139,39 +139,13 @@ fn info_response(app: &App, status: Status) -> Response {
         Status::Failed => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
-    let mut body = serde_json::to_value(&info).unwrap_or_default();
-    if let Some(object) = body.as_object_mut() {
-        object.insert("rally".into(), app.meta.rally_info());
-    }
-    let mut res = json_response(code, &body);
+    let mut res = json_response(code, &serde_json::to_value(&info).unwrap_or_default());
     if matches!(status, Status::Starting | Status::Stopping) {
         res.headers_mut().insert("retry-after", HeaderValue::from_static("1"));
     }
     res
 }
 
-/// Merge the `rally` identity block into a ready `GET /api/info` response.
-/// The generated `ServerInfo` type is the upstream shape and cannot carry
-/// it, so the gate (inside the compression layer, body still plain JSON)
-/// adds it here. Any failure leaves the original response untouched.
-async fn with_rally_info(app: &App, res: Response) -> Response {
-    if !res.status().is_success() {
-        return res;
-    }
-    let (mut parts, body) = res.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
-        return Response::from_parts(parts, axum::body::Body::empty());
-    };
-    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return Response::from_parts(parts, axum::body::Body::from(bytes));
-    };
-    let Some(object) = value.as_object_mut() else {
-        return Response::from_parts(parts, axum::body::Body::from(bytes));
-    };
-    object.insert("rally".into(), app.meta.rally_info());
-    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-    Response::from_parts(parts, axum::body::Body::from(serde_json::to_vec(&value).unwrap_or_default()))
-}
 
 /// `dispatch` (upstream process.ts): `/api/info` before ready, process-level auth (also for
 /// unknown routes and `/openapi.json`), readiness 503s.
@@ -193,9 +167,7 @@ pub(crate) async fn gate(State(app): State<Arc<App>>, req: Request, next: Next) 
         return unauthorized_response(req.headers());
     }
     if ready {
-        let is_info = req.method() == Method::GET && path == "/api/info";
-        let res = next.run(req).await;
-        return if is_info { with_rally_info(&app, res).await } else { res };
+        return next.run(req).await;
     }
     unavailable(status).into_response()
 }
