@@ -273,15 +273,81 @@ function inline(text: string, keyPrefix: string, rtl = hasRtlScript(text)): Reac
 
 /** Heading sizes stay inside the compact chrome scale. */
 const HEADING_CLASS = [
-  "text-base font-semibold text-foreground",
-  "text-base font-semibold text-foreground",
-  "text-sm font-semibold text-foreground",
-  "text-sm font-medium text-foreground",
+  "pt-2 text-[22px] font-semibold leading-tight text-foreground",
+  "pt-2 text-[19px] font-semibold leading-tight text-foreground",
+  "pt-1 text-base font-semibold text-foreground",
+  "text-[15px] font-semibold text-foreground",
   "text-sm font-medium text-foreground",
   "text-sm font-medium text-muted",
 ] as const;
 
 const ALIGN = { left: "text-left", center: "text-center", right: "text-right" } as const;
+
+type DiagramNode = { id: string; label: string };
+type DiagramEdge = { from: string; to: string; label?: string };
+
+/**
+ * Safe, tiny flowchart subset for ```mermaid / ```diagram fences:
+ * `A[Label] --> B[Other]` and `A -->|text| B`. Parsed into React cards;
+ * anything outside the subset falls back to the plain code block, so model
+ * output can never inject markup, scripts, or arbitrary diagram features.
+ */
+function parseDiagram(text: string): { nodes: DiagramNode[]; edges: DiagramEdge[] } | null {
+  const nodes = new Map<string, DiagramNode>();
+  const edges: DiagramEdge[] = [];
+  const node = (raw: string): string | null => {
+    const match = /^([A-Za-z0-9_-]+)(?:\[([^\]]+)\]|\(([^)]+)\)|\{([^}]+)\})?$/.exec(raw.trim());
+    if (!match) return null;
+    const id = match[1]!;
+    const label = (match[2] ?? match[3] ?? match[4] ?? id).trim();
+    if (!nodes.has(id) || label !== id) nodes.set(id, { id, label });
+    return id;
+  };
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim().replace(/;$/, "");
+    if (!line || /^(flowchart|graph)\s+(TD|TB|LR|RL|BT)$/i.test(line)) continue;
+    const parts = line.split(/\s*-->(?:\|([^|]+)\|)?\s*/);
+    if (parts.length < 2) {
+      if (!node(line)) return null;
+      continue;
+    }
+    let previous: string | null = null;
+    for (let i = 0; i < parts.length; i += 2) {
+      const id = node(parts[i] ?? "");
+      if (!id) return null;
+      if (previous) edges.push({ from: previous, to: id, label: parts[i - 1]?.trim() || undefined });
+      previous = id;
+    }
+  }
+  return nodes.size >= 2 && edges.length >= 1 ? { nodes: [...nodes.values()], edges } : null;
+}
+
+function DiagramBlock({ text }: { text: string }) {
+  const diagram = parseDiagram(text);
+  if (!diagram) return <CodeBlock lang="diagram" text={text} />;
+  const labelOf = (id: string) => diagram.nodes.find((n) => n.id === id)?.label ?? id;
+  return (
+    <figure dir="auto" aria-label="Diagram" className="min-w-0 rounded-2xl border border-border/70 bg-canvas/50 p-3">
+      <div className="flex flex-wrap items-stretch gap-2">
+        {diagram.nodes.map((node) => (
+          <div key={node.id} className="min-w-28 flex-1 rounded-xl border border-border bg-surface px-3 py-2.5 text-center shadow-sm">
+            <span className="text-sm font-medium leading-snug text-foreground">{inline(node.label, `diagram-${node.id}`)}</span>
+          </div>
+        ))}
+      </div>
+      <figcaption className="mt-3 flex flex-col gap-1 text-xs text-muted">
+        {diagram.edges.map((edge, index) => (
+          <span key={index} className="flex flex-wrap items-center gap-1.5">
+            <span className="font-medium text-foreground/80">{labelOf(edge.from)}</span>
+            <span aria-hidden="true">→</span>
+            <span className="font-medium text-foreground/80">{labelOf(edge.to)}</span>
+            {edge.label ? <span>· {edge.label}</span> : null}
+          </span>
+        ))}
+      </figcaption>
+    </figure>
+  );
+}
 
 /** A fenced block with its language and a copy control. */
 function CodeBlock({ lang, text }: { lang: string; text: string }) {
@@ -321,7 +387,11 @@ export function Markdown({ text, className = "" }: { text: string; className?: s
         const key = `b${index}`;
         switch (block.kind) {
           case "code":
-            return <CodeBlock key={key} lang={block.lang} text={block.text} />;
+            return block.lang === "mermaid" || block.lang === "diagram" ? (
+              <DiagramBlock key={key} text={block.text} />
+            ) : (
+              <CodeBlock key={key} lang={block.lang} text={block.text} />
+            );
           case "heading":
             return (
               <p key={key} dir="auto" className={HEADING_CLASS[block.level - 1] ?? HEADING_CLASS[5]!}>
@@ -334,13 +404,24 @@ export function Markdown({ text, className = "" }: { text: string; className?: s
               <Tag
                 key={key}
                 dir="auto"
-                className={`flex flex-col gap-1.5 ps-5 ${
-                  block.ordered ? "list-decimal" : "list-disc"
-                } marker:text-muted`}
+                className={`flex flex-col gap-2 ${
+                  block.ordered
+                    ? "list-none rounded-2xl border border-border/70 bg-canvas/50 p-3 [counter-reset:workflow]"
+                    : "list-disc ps-5 marker:text-muted"
+                }`}
               >
                 {block.items.map((item, itemIndex) => (
-                  <li key={`${key}-${itemIndex}`} dir="auto" className="min-w-0">
-                    {inline(item, `${key}-${itemIndex}`)}
+                  <li
+                    key={`${key}-${itemIndex}`}
+                    dir="auto"
+                    className={`min-w-0 ${block.ordered ? "flex items-start gap-2.5" : ""}`}
+                  >
+                    {block.ordered && (
+                      <span aria-hidden="true" className="mt-0.5 grid size-5 shrink-0 place-items-center rounded-full bg-raised text-[11px] font-semibold text-muted">
+                        {itemIndex + 1}
+                      </span>
+                    )}
+                    <span className="min-w-0 flex-1">{inline(item, `${key}-${itemIndex}`)}</span>
                   </li>
                 ))}
               </Tag>
@@ -351,7 +432,7 @@ export function Markdown({ text, className = "" }: { text: string; className?: s
               <blockquote
                 key={key}
                 dir="auto"
-                className="border-s-2 border-border ps-3 text-muted"
+                className="rounded-2xl border border-border/70 bg-canvas/50 px-4 py-3 text-foreground/90"
               >
                 {inline(block.lines.join("\n"), key)}
               </blockquote>
@@ -360,9 +441,9 @@ export function Markdown({ text, className = "" }: { text: string; className?: s
             return (
               <div
                 key={key}
-                className="min-w-0 overflow-x-auto rounded-lg border border-border"
+                className="min-w-0 overflow-x-auto rounded-2xl border border-border/70"
               >
-                <table className="w-full border-collapse text-12 [overflow-wrap:normal]">
+                <table className="w-full border-collapse text-sm [overflow-wrap:normal]">
                   <thead className="bg-canvas text-muted">
                     <tr>
                       {block.header.map((cell, cellIndex) => (

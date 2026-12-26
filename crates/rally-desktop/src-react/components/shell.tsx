@@ -76,7 +76,6 @@ import { Icon, RallyLogo, type IconName } from "./icons";
 import { requestNewThread } from "../lib/newThread";
 import { SubagentStatusChip } from "./SubagentStatus";
 import WorktreeDialog from "./WorktreeDialog";
-import { Kbd } from "./ui";
 
 // ---------------------------------------------------------------------------
 // Sidebar
@@ -345,12 +344,14 @@ export function Sidebar({
   sessions = [],
   loading,
   collapsed = false,
+  onOpenPalette,
 }: {
   projects: ProjectInfo[];
   /** Chat threads, grouped under the project that owns them. */
   sessions?: SessionInfo[];
   loading: boolean;
   collapsed?: boolean;
+  onOpenPalette?: () => void;
 }) {
   const pathname = useLocation({ select: (location) => location.pathname });
   /** Thread open in the main pane, highlighted in its project's list. */
@@ -1454,22 +1455,26 @@ export function Sidebar({
       }`}
     >
       <div className={`flex h-12 shrink-0 items-center border-b border-sidebar-border ${collapsed ? "justify-center" : "px-3"}`}>
-        <Link to="/" aria-label="Rally" className="flex items-center gap-2 text-sidebar-foreground outline-none">
+        <Link to="/" aria-label="Rally home" className="flex min-w-0 items-center gap-2 rounded-md px-1 py-1 text-sidebar-foreground outline-none hover:bg-sidebar-row-hover">
           <RallyLogo className="size-5 shrink-0" />
+          {!collapsed && <span className="truncate text-[15px] font-semibold">Rally</span>}
+          {!collapsed && <Icon name="chevronDown" className="size-3.5 shrink-0 text-sidebar-muted-foreground" />}
         </Link>
         {!collapsed && (
-          <span className="ml-auto flex items-center gap-1">
+          <span className="ml-auto flex items-center gap-0.5">
             {needsYouBadge}
             {organizeButton("right")}
+            {onOpenPalette && (
+              <button type="button" onClick={onOpenPalette} aria-label="Search commands, projects, or threads" title={`Search (${formatChord(chordFor("command-palette") ?? "unbound")})`} className="grid size-7 place-items-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent">
+                <Icon name="search" className="size-4" />
+              </button>
+            )}
           </span>
         )}
       </div>
 
-      {/* No Search entry here: the sidebar box and the topbar button both
-          opened the same unified Search dialog (Ctrl/Cmd+K) — neither
-          filtered this list — so the topbar keeps the single entry point,
-          visible whether the sidebar is expanded or collapsed. A fake
-          input above the thread list only implied a local filter. */}
+      {/* Search is the magnifier in the sidebar header (Ctrl/Cmd+K too);
+          no fake filter input above the thread list. */}
       {collapsed && (
         <div className="mt-3 flex shrink-0 flex-col items-center gap-1 px-1">
           {needsYouBadge}
@@ -1483,6 +1488,11 @@ export function Sidebar({
             <Icon name="plus" className="size-4" />
           </button>
           {organizeButton("left")}
+          {onOpenPalette && (
+            <button type="button" onClick={onOpenPalette} aria-label="Search commands, projects, or threads" title={`Search (${formatChord(chordFor("command-palette") ?? "unbound")})`} className="grid size-8 shrink-0 place-items-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent">
+              <Icon name="search" className="size-4" />
+            </button>
+          )}
         </div>
       )}
 
@@ -1832,11 +1842,10 @@ const SELF_TITLED_ROUTES = new Set([
 
 export function Topbar({
   breadcrumb,
-  onOpenPalette,
   onToggleSidebar,
 }: {
   breadcrumb: string;
-  onOpenPalette: () => void;
+  onOpenPalette?: () => void;
   onToggleSidebar: () => void;
 }) {
   const pathname = useLocation({ select: (location) => location.pathname });
@@ -1856,18 +1865,6 @@ export function Topbar({
           {breadcrumb}
         </nav>
       )}
-      {/* The one visible Search entry point (Ctrl/Cmd+K also opens it). */}
-      <button
-        type="button"
-        onClick={onOpenPalette}
-        aria-label="Search commands, projects, or threads"
-        title={`Search (${formatChord(chordFor("command-palette") ?? "unbound")})`}
-        className="ml-auto flex h-7 shrink-0 items-center gap-2 rounded-md px-2 text-sm text-muted outline-none hover:bg-surface hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
-      >
-        <Icon name="search" className="size-3.5" />
-        <span className="hidden sm:inline">Search</span>
-        {chordFor("command-palette") && <Kbd>{formatChord(chordFor("command-palette")!)}</Kbd>}
-      </button>
     </header>
   );
 }

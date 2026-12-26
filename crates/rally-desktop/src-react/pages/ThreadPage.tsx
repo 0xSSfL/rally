@@ -269,26 +269,26 @@ export default function ThreadPage() {
         )}
         <SandboxBadge />
         <span
-          className="hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-border px-1.5 py-0.5 text-11 text-muted min-[700px]:flex"
+          className="hidden size-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-md text-muted hover:bg-surface min-[700px]:flex"
           title={
             selectedEnvironment().id === "local"
               ? "Workspace on this PC (control) · providers configured here"
               : `Workspace in ${selectedEnvironment().name} · providers stay on this PC (control)`
           }
         >
-          <Icon name={selectedEnvironment().id === "local" ? "monitor" : "globe"} className="size-3" />
-          {selectedEnvironment().id === "local" ? "Local" : selectedEnvironment().name}
+          <Icon name={selectedEnvironment().id === "local" ? "monitor" : "globe"} className="size-3.5" />
+          {selectedEnvironment().id === "local" ? <span className="sr-only">Local</span> : selectedEnvironment().name}
         </span>
         {session?.agent && <span className="hidden shrink-0 whitespace-nowrap text-xs text-muted min-[900px]:block">{session.agent}</span>}
         <button
           type="button"
           onClick={() => void onExport()}
           disabled={exporting}
-          title="Export this session as Markdown (Obsidian-ready)"
-          className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-border px-2 text-xs font-medium text-muted outline-none hover:bg-surface hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-50"
+          aria-label={exporting ? "Exporting session as Markdown" : "Share / export session as Markdown"}
+          title={exporting ? "Exporting…" : "Share / export as Markdown"}
+          className="grid size-8 shrink-0 place-items-center rounded-md text-muted outline-none hover:bg-surface hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-50"
         >
-          <Icon name="download" className="size-3.5" />
-          {exporting ? "Exporting…" : "Export .md"}
+          <Icon name="share" className="size-4" />
         </button>
       </header>
       {parentID && childStatus && (

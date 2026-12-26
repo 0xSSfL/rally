@@ -98,7 +98,19 @@ function ConversationPage() {
         <div className="my-auto flex w-full flex-col items-center gap-8">
           <Hero projectName={projectName} />
           <Composer key={nonce} onSend={onSend} models={models} autoFocus voiceEnabled contextKey={`home-${nonce}`} />
+          <div className="flex w-full max-w-[720px] flex-col">
+            {[
+              `Review the current changes in ${projectName || "this project"} and tell me what needs attention`,
+              `Explain how ${projectName || "this project"} is structured, in simple terms`,
+              `Plan the next useful task in ${projectName || "this project"} with a short proof first`,
+            ].map((suggestion) => (
+              <button key={suggestion} type="button" onClick={() => void onSend({ text: suggestion, promptId: crypto.randomUUID(), model: null, files: [], agents: [], skills: [] })} className="border-b border-border/50 px-2 py-3 text-left text-sm text-muted outline-none transition-colors last:border-0 hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent">
+                {suggestion}
+              </button>
+            ))}
+          </div>
           {error && <p role="alert" className="text-sm text-danger">{error}</p>}
+          <p className="text-center text-xs text-muted">Agents can make mistakes — verify important results before merging or publishing.</p>
         </div>
       </div>
     </main>

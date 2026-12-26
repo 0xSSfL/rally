@@ -24,4 +24,23 @@ describe("Markdown overflow guards", () => {
     expect(html).toContain("min-w-28");
     expect(html).toContain("[overflow-wrap:anywhere]");
   });
+  it("renders Darija RTL, headings, table, workflow card and safe diagram", () => {
+    const html = renderToString(
+      <Markdown text={"# شرح بسيط\n\nهادا **مثال** مع `Rally` و English.\n\n```mermaid\nflowchart LR\n  A[المستخدم] --> B[الوكيل]\n  B -->|جواب| C[النتيجة]\n```\n\n| الجزء | الدور |\n| --- | --- |\n| الوكيل | يخدم |\n\n1. كتب السؤال\n2. راجع الجواب\n\n> ملاحظة مهمة"} />,
+    );
+    expect(html).toContain('dir="auto"');
+    expect(html).toContain("المستخدم");
+    expect(html).toContain("→");
+    expect(html).toContain("rounded-2xl");
+    expect(html).not.toContain("flowchart LR");
+  });
+
+  it("falls back to code for unsupported diagram syntax, never raw HTML", () => {
+    const html = renderToString(
+      <Markdown text={"```mermaid\nA --> B\nclick A call evil()\n```\n\n<script>alert(1)</script>"} />,
+    );
+    expect(html).toContain("click A call evil()");
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&lt;script&gt;");
+  });
 });

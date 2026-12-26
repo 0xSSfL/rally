@@ -236,13 +236,9 @@ export function Hero({ projectName }: { projectName?: string } = {}) {
   return (
     <div className="group/draft-hero relative mx-auto w-full max-w-[var(--chat-content-max-width)] px-6 text-center">
       <h1 className="flex w-full flex-col items-center justify-center gap-2 text-center font-normal text-xl text-foreground tracking-tight sm:text-2xl">
-        <span className="max-w-full">
-          What should we build in <span className="font-medium">{projectName || "rally"}</span>?
-        </span>
+        <span className="max-w-full">Where should we begin{projectName ? <> in <span className="font-medium">{projectName}</span></> : ""}?</span>
       </h1>
-      <p className="mt-2 text-base text-muted-foreground">
-        Start a task and rally&apos;s agents will take it from here.
-      </p>
+
     </div>
   );
 }
@@ -716,6 +712,8 @@ export function Composer({
   // Prompt stash (park/recall), persisted alongside per-thread drafts.
   const [stash, setStash] = useState<StashEntry[]>(readStash);
   const [stashOpen, setStashOpen] = useState(false);
+  const [plusOpen, setPlusOpen] = useState(false);
+  const [plusIndex, setPlusIndex] = useState(0);
   const [pickedAgents, setPickedAgents] = useState<Array<{ name: string; token: string }>>([]);
   const [pickedSkills, setPickedSkills] = useState<Array<{ id: string; token: string }>>([]);
   /** Inline composer error: rejected attachments, failed sends. */
@@ -2644,16 +2642,49 @@ export function Composer({
             </p>
           )}
           <div className="mt-2 flex min-w-0 flex-nowrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={disabled || sending}
-              aria-label="Attach files"
-              title="Attach files"
-              className="grid size-8 shrink-0 place-items-center rounded-lg border border-border bg-canvas text-muted outline-none transition-colors hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-40"
-            >
-              <Icon name="paperclip" className="size-4" />
-            </button>
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => { setPlusIndex(0); setPlusOpen((open) => !open); }}
+                disabled={disabled || sending}
+                aria-label="Add to message"
+                aria-haspopup="menu"
+                aria-expanded={plusOpen}
+                title="Add to message"
+                className="grid size-8 shrink-0 place-items-center rounded-full text-muted outline-none transition-colors hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-40"
+              >
+                <Icon name="plus" className="size-5" />
+              </button>
+              {plusOpen && (() => {
+                const insert = (prompt: string) => {
+                  setPlusOpen(false);
+                  setText((current) => current.trim() ? `${current.trimEnd()} ${prompt}` : prompt);
+                  window.setTimeout(() => areaRef.current?.focus(), 0);
+                };
+                const actions = [
+                  { icon: "paperclip" as const, title: "Add photos or files", hint: "Attach from this computer", run: () => { setPlusOpen(false); fileInputRef.current?.click(); } },
+                  { icon: "folder" as const, title: "Project files", hint: "Mention a file with @", run: () => insert("@") },
+                  { icon: "image" as const, title: "Create image", hint: "Ask the agent to generate one", run: () => insert("Create an image of ") },
+                  { icon: "globe" as const, title: "Web search", hint: "Search the web with sources", run: () => insert("Search the web for ") },
+                  { icon: "search" as const, title: "Research report", hint: "Deeper research, cited summary", run: () => insert("Research this deeply and write a cited report: ") },
+                  { icon: "file" as const, title: "Document", hint: "Draft a document in the project", run: () => insert("Draft a document about ") },
+                ];
+                return (
+                  <div role="menu" aria-label="Add to message" onKeyDown={(event) => {
+                    if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setPlusIndex((i) => (i + (event.key === "ArrowDown" ? 1 : -1) + actions.length) % actions.length); }
+                    else if (event.key === "Enter") { event.preventDefault(); actions[plusIndex]?.run(); }
+                    else if (event.key === "Escape") { setPlusOpen(false); areaRef.current?.focus(); }
+                  }} className="absolute bottom-full left-0 z-40 mb-2 w-72 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-border bg-surface p-1.5 shadow-xl">
+                    {actions.map((action, index) => (
+                      <button key={action.title} type="button" role="menuitem" autoFocus={index === plusIndex} onMouseEnter={() => setPlusIndex(index)} onClick={action.run} className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left outline-none ${index === plusIndex ? "bg-raised" : ""}`}>
+                        <Icon name={action.icon} className="size-4 shrink-0 text-muted" />
+                        <span className="min-w-0"><span className="block text-sm text-foreground">{action.title}</span><span className="block truncate text-xs text-muted">{action.hint}</span></span>
+                      </button>
+                    ))}
+                  </div>
+                );
+              })()}
+            </div>
             <input
               ref={fileInputRef}
               type="file"
@@ -3845,10 +3876,8 @@ function ToolCard({
 
   return (
     <div
-      className={`min-w-0 overflow-hidden rounded-lg border ${
-        tool.status === "error"
-          ? "border-danger/60 bg-danger/10"
-          : "border-border/60 bg-canvas/60"
+      className={`min-w-0 overflow-hidden rounded-lg ${
+        tool.status === "error" ? "border border-danger/60 bg-danger/10" : ""
       }`}
     >
       <details className="group/tool">
@@ -3888,9 +3917,7 @@ function ToolCard({
             className={`flex shrink-0 items-center gap-1 ${
               tool.status === "error"
                 ? "text-danger"
-                : tool.status === "completed" && !ack
-                  ? "text-success"
-                  : "text-muted"
+                : "text-muted"
             }`}
           >
             <StatusIndicator status={ack ? "running" : tool.status} />
@@ -3973,9 +4000,7 @@ function ToolGroup({
             className={`flex shrink-0 items-center gap-1 ${
               summary.failed > 0
                 ? "text-danger"
-                : summary.status === "completed"
-                  ? "text-success"
-                  : "text-muted"
+                : "text-muted"
             }`}
           >
             <StatusIndicator status={summary.status} />
@@ -3988,13 +4013,13 @@ function ToolGroup({
         />
       </button>
       {expanded && (
-        <div id={regionID} className="flex flex-col gap-1.5 border-t border-border/50 p-1.5">
+        <div id={regionID} className="flex flex-col gap-0.5 p-1">
           {entries.map((entry) => {
             if (entry.kind === "thought") {
               return (
                 <details
                   key={`thought:${"messageId" in entry ? entry.messageId : ""}:${entry.index}`}
-                  className="rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted"
+                  className="rounded-lg px-3 py-2 text-xs text-muted"
                 >
                   <summary className="block min-h-6 cursor-pointer select-none py-0.5 outline-none focus-visible:ring-2 focus-visible:ring-primary">
                     Thinking
@@ -4474,7 +4499,7 @@ function AssistantPartBlock({
   if (part.type === "reasoning") {
     if (!showReasoning || !part.text) return null;
     return (
-      <details className="rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted">
+      <details className="rounded-lg px-3 py-2 text-xs text-muted">
         <summary className="block min-h-6 cursor-pointer select-none py-0.5">Thinking</summary>
         <div className="mt-1.5 border-t border-border/50 pt-1.5">
           <Markdown text={part.text} />
@@ -5065,7 +5090,7 @@ const MessageRow = memo(function MessageRow({
     const text = message.text ?? "";
     if (!text) return null;
     return (
-      <div dir="auto" className="rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted">
+      <div dir="auto" className="rounded-lg px-3 py-2 text-xs text-muted">
         <Markdown text={text} />
       </div>
     );
