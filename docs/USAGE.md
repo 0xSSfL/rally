@@ -507,8 +507,7 @@ below the new key.
 
 Not on by default, deliberately: `video_generate` and `full_codemode`
 (unfinished, no shipped consumer), `subagent_claim_enforce` (safety: a hard
-write failure mid-rewrite is worse than the warning), `tool_schedule`
-(planner not wired yet), peer secret acceptance (explicit grant only —
+write failure mid-rewrite is worse than the warning), peer secret acceptance (explicit grant only —
 silence is not consent), provider warming (spends quota; explicit or
 budget-capped), and text-to-speech/live voice (not built yet; dictation
 below is the shipped voice feature).
@@ -636,6 +635,7 @@ Every upstream `OPENCODE_*` variable works as it does upstream. These are specif
 | `RALLY_PLUGIN_HOST_JS` | Use this plugin helper bundle instead of the embedded one |
 | `RALLY_WEB_UI` | Serve the web UI from this archive or `dist` folder |
 | `GITHUB_TOKEN` (or `GH_TOKEN`) | Sent to the GitHub API by `rally upgrade` and the update check, for a higher rate limit |
+| `RALLY_TOOL_SCHEDULE` | Tool-call scheduling: dependency-aware ordering is on by default (conflicting calls in one step keep call order, independent calls stay parallel); `legacy` restores all-parallel execution |
 | `RALLY_FLAGS` | Advanced-config function opt-outs, e.g. `RALLY_FLAGS=-automations,-sandbox`; functions are always on by default (see [Functions](#functions-always-on)) |
 
 ## Certificates and proxies

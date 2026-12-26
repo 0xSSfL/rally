@@ -162,7 +162,6 @@ otherwise:
 |---|---|
 | `video_generate`, `full_codemode` | Unfinished: no shipped consumer yet, so there is nothing to turn on |
 | `subagent_claim_enforce` | Safety: hard-failing a parallel agent's edit mid-rewrite is worse than the default warning |
-| `tool_schedule` | The planner is not wired into the runner yet |
 | Peer secret acceptance | Silence is not consent: another machine's secrets are accepted only by explicit grant |
 | Provider warming (keep-alive) | Spends provider quota/tokens, so it stays explicit or budget-capped |
 | Live voice conversation | Not built yet. Dictation (speech-to-text) and system-voice read-aloud ship today; live conversation will be on by default when it lands |
