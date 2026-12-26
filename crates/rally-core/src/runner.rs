@@ -1398,7 +1398,10 @@ impl Engine {
             return None;
         }
         let integration = catalog.integration_id(&model.provider_id);
-        let labels = router::accounts_of(accounts, &integration);
+        let mut labels = router::accounts_of(accounts, &integration);
+        if let Some(approved) = router.approved_account_labels(model) {
+            labels.retain(|label| approved.contains(label));
+        }
         // A keyless provider (a local runtime) has nothing to choose between.
         if labels.is_empty() {
             return None;
@@ -1457,6 +1460,13 @@ impl Engine {
             let arena = router::Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: health::now_ms(), current_account: router.current_account(), schedule: None };
             if !router.scheduler_allowed(current, &arena) {
                 return Ok(false);
+            }
+        }
+        if let Some(approved) = router.approved_account_labels(current) {
+            let integration = catalog.integration_id(&current.provider_id);
+            let stored = router::accounts_of(&accounts, &integration);
+            if !approved.iter().any(|label| stored.contains(label)) {
+                return Err(DrainError::Failed(anyhow::anyhow!("account scheduler: no approved account label is stored for this model")));
             }
         }
         let admission_started = std::time::Instant::now();
@@ -1788,9 +1798,11 @@ impl Engine {
             // Known cooling + no approved fallback available: queue until the earliest
             // legitimate reset instead of spending a request into a known limit.
             let config = router.config().clone();
-            if config.wait_for_reset && config.triggers(RouterReason::RateLimit) {
+            let deferred_to_admission = config.account_scheduler && current_account.is_none() && arena.selected_label(&current.provider_id).is_some();
+            if !deferred_to_admission && config.wait_for_reset && config.triggers(RouterReason::RateLimit) {
                 let now = arena.now_ms;
-                let current_key = health::Key::new(current.provider_id.clone(), current_account.clone(), current.id.clone());
+                let effective_account = router.current_account().map(str::to_string).or_else(|| current_account.clone());
+                let current_key = health::Key::new(current.provider_id.clone(), effective_account, current.id.clone());
                 let quota_kind = health.get(&current_key).is_some_and(|r| matches!(r.kind.as_str(), "provider.free-limit" | "provider.quota" | "provider.rate-limit" | "provider.budget-limit" | "provider.model-budget-limit" | "provider.chatgpt-limit" | "provider.go-limit"));
                 if quota_kind {
                 if let Some(current_delay) = health.remaining_ms(&current_key, now).filter(|ms| *ms > 0.0) {

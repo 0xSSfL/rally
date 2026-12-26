@@ -728,6 +728,21 @@ impl Router {
     /// The model is never changed here: only the credential label, and only within the integration
     /// the current model already belongs to. That keeps prompt caching warm on a move (the same
     /// model, the same provider) and keeps this mechanism orthogonal to model failover.
+    /// Approved account labels for `current` under an exclusive chain, or `None` when the
+    /// chain does not restrict labels (wildcard/unnamed entry, or no exclusive chain).
+    pub fn approved_account_labels(&self, current: &ModelRef) -> Option<Vec<String>> {
+        if !self.config.exclusive_chain || self.config.chain.is_empty() {
+            return None;
+        }
+        let entries: Vec<&ChainEntry> = self.config.chain.iter()
+            .filter(|e| e.provider_id == current.provider_id && (e.model_wildcard || e.model == current.id))
+            .collect();
+        if entries.iter().any(|e| e.account_wildcard || e.account.is_none()) {
+            return None;
+        }
+        Some(entries.iter().filter_map(|e| e.account.clone()).collect())
+    }
+
     /// Whether scheduler key movement for `current` stays inside the fallback boundary.
     pub fn scheduler_allowed(&self, current: &ModelRef, arena: &Arena<'_>) -> bool {
         let model = arena.catalog.model(&current.provider_id, &current.id);
