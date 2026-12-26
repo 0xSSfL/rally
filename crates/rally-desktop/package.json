@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
     "tauri": "tauri",
-    "desktop:build": "tauri build --profile fast-release",
+    "desktop:build": "tauri build -- --profile=fast-release",
     "test": "vitest run"
   },
   "dependencies": {
