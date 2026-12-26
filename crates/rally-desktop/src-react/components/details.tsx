@@ -821,7 +821,7 @@ export function ActionDock() {
         aria-label="Workspace actions"
         aria-orientation="vertical"
         onKeyDown={onDockKeyDown}
-        className="relative flex max-h-[calc(100dvh-1rem)] flex-col items-center overflow-y-auto rounded-2xl border border-border bg-surface/90 p-1.5 shadow-xl backdrop-blur-md backdrop-saturate-150"
+        className="relative flex max-h-[calc(100dvh-1rem)] flex-col items-center overflow-y-auto rounded-xl border border-border/70 bg-surface/80 p-1 shadow-none backdrop-blur-md"
       >
         {/* One shared hover pill glides to the current item (muted over an active one). */}
         <span

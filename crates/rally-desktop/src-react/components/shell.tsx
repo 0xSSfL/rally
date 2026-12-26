@@ -174,7 +174,7 @@ function ThreadRow({
   const agentName =
     typeof session.metadata?.agentName === "string" ? session.metadata.agentName : session.agent;
   const rowClass = `flex ${isChild ? "min-h-[42px]" : "h-[30px]"} min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 pr-10 text-xs leading-none outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent ${
-    active ? "bg-accent/15 text-foreground" : "text-sidebar-foreground/90"
+    active ? "bg-sidebar-row-hover text-foreground" : "text-sidebar-foreground/90"
   } ${hidden ? "opacity-55" : ""}`;
   const whenLabel = when && (
     <span
@@ -206,7 +206,6 @@ function ThreadRow({
     </span>
   ) : (
     <>
-      <Icon name="chat" className="size-3 shrink-0 opacity-70" />
       <span className="min-w-0 flex-1 truncate text-left">{title}</span>
       {needsYou && (
         <span
@@ -229,7 +228,6 @@ function ThreadRow({
           className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent"
         />
       )}
-      {whenLabel}
     </>
   );
   return (
@@ -1002,15 +1000,13 @@ export function Sidebar({
                 title="A thread here is running"
                 className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent"
               />
-            ) : activeId === project.id ? (
-              <span className="size-1.5 shrink-0 rounded-full bg-accent" title="Active project" />
             ) : null;
             return (
               <div key={project.id} className="group flex flex-col">
                 <div
                   className={`group/project relative flex h-[32px] items-center rounded-md ${
                     activeId === project.id
-                      ? "bg-accent/15"
+                      ? "bg-sidebar-row-hover"
                       : "hover:bg-sidebar-row-hover"
                   }`}
                 >
@@ -1495,7 +1491,7 @@ export function Sidebar({
           <button
             type="button"
             onClick={newThread}
-            className="inline-flex h-[32px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg bg-accent px-2.5 text-sm font-medium leading-none text-onaccent outline-none hover:opacity-90"
+            className="inline-flex h-[32px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg px-2.5 text-sm font-medium leading-none text-sidebar-foreground outline-none hover:bg-sidebar-row-hover"
           >
             <Icon name="plus" className="size-3.5" />
             New thread
@@ -1743,7 +1739,7 @@ export function Sidebar({
             onClick={newThread}
             title="New thread"
             aria-label="New thread"
-            className="grid size-8 place-items-center rounded-full bg-accent text-onaccent outline-none hover:opacity-90"
+            className="grid size-8 place-items-center rounded-full text-sidebar-foreground outline-none hover:bg-sidebar-row-hover"
           >
             <Icon name="plus" className="size-4" />
           </button>
