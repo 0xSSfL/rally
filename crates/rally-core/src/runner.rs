@@ -1452,7 +1452,15 @@ impl Engine {
         // the integration's active row (which is an interactive default, not a session assignment).
         let binding = self.models.account_binding(session_id, &integration);
         router.set_account(binding.as_deref());
-        let admission_deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64((router.config().max_wait_ms / 1000.0).clamp(0.0, 31_536_000.0));
+        {
+            let health = health::Health::load(&self.app.global);
+            let arena = router::Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: health::now_ms(), current_account: router.current_account(), schedule: None };
+            if !router.scheduler_allowed(current, &arena) {
+                return Ok(false);
+            }
+        }
+        let admission_started = std::time::Instant::now();
+        let admission_deadline = admission_started + std::time::Duration::from_secs_f64((router.wait_budget_remaining_ms() / 1000.0).clamp(0.0, 31_536_000.0));
         loop {
             let health = health::Health::load(&self.app.global);
             let now = health::now_ms();
@@ -1465,6 +1473,9 @@ impl Engine {
             // Queue instead of sending with a full/exhausted/default key. Rechecks observe external
             // health changes; cancellation never spends a request.
             if schedule.choose(current_account.as_deref()).is_none() {
+                if !router.config().wait_for_reset {
+                    return Err(DrainError::Failed(anyhow::anyhow!("account scheduler: no approved account is available and reset waiting is disabled")));
+                }
                 if std::time::Instant::now() >= admission_deadline {
                     return Err(DrainError::Failed(anyhow::anyhow!("account scheduler: no approved account became available within the reset-wait budget")));
                 }
@@ -1482,6 +1493,10 @@ impl Engine {
                 current_account: current_account.as_deref(),
                 schedule: Some(&schedule),
             };
+            let waited = admission_started.elapsed().as_secs_f64() * 1000.0;
+            if waited > 1.0 && !router.reserve_wait(waited) {
+                return Err(DrainError::Failed(anyhow::anyhow!("account scheduler: reset-wait budget exhausted")));
+            }
             let Some(target) = router.schedule_account(current, &arena) else { return Ok(false) };
             let Some(label) = target.credential_label.clone() else { return Ok(false) };
             if !from_previous_steps {
@@ -1522,19 +1537,10 @@ impl Engine {
         let config = router.config().clone();
         if !config.wait_for_reset || !config.triggers(reason) || reason != RouterReason::RateLimit { return None; }
         if !matches!(error.kind.as_str(), "provider.free-limit" | "provider.quota" | "provider.rate-limit" | "provider.budget-limit" | "provider.model-budget-limit" | "provider.chatgpt-limit" | "provider.go-limit") { return None; }
-        let now = health::now_ms();
-        let health_delay = from.and_then(|model| {
-            let key = health::Key::new(model.provider_id.clone(), from_account.map(str::to_string), model.id.clone());
-            health::Health::load(&self.app.global).get(&key).map(|record| record.retry_at - now)
-        }).filter(|ms| ms.is_finite() && *ms > 0.0);
-        let retry_delay = error.retry_after_ms.map(|ms| ms as f64).filter(|ms| ms.is_finite() && *ms > 0.0);
-        // Known reset only; never invent one from cooldown. Wake at the later of the
-        // provider-declared and recorded resets, or earlier if an approved fallback resets first.
-        let current_delay = match (retry_delay, health_delay) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        }?;
-        let delay = earliest_candidate_ms.filter(|ms| ms.is_finite() && *ms > 0.0).map_or(current_delay, |c| c.min(current_delay));
+        let _ = (from, from_account, earliest_candidate_ms);
+        // Known reset only: the provider-declared Retry-After. Health cooldowns are our own
+        // backoff, not a reset time, and are never presented as one.
+        let delay = error.retry_after_ms.map(|ms| ms as f64).filter(|ms| ms.is_finite() && *ms > 0.0)?;
         if !router.reserve_wait(delay) { return None; }
         Some(router::SwitchPlan::Wait { delay_ms: delay.ceil() as u64, error: error.clone() })
     }
@@ -1613,7 +1619,7 @@ impl Engine {
                 }
             }
             // No catalog yet: the chain still works, wildcards and the policy tier cannot.
-            None => router.on_failure(reason),
+            None => router.on_failure_with_health(reason, &health::Health::load(&self.app.global), health::now_ms()),
         };
         match switch {
             // The reactive router had nothing to offer. The account scheduler may still have another
@@ -1712,7 +1718,16 @@ impl Engine {
         let prefer = self.app.scheduler.prefer_session(session_id, &integration, &schedule, router.current_account());
         let schedule = schedule.with_prefer(prefer);
         let current_account = router.current_account().map(str::to_string);
+        {
+            let arena = router::Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: now, current_account: current_account.as_deref(), schedule: None };
+            if !router.scheduler_allowed(&model, &arena) {
+                return Ok(router::SwitchPlan::NotHandled);
+            }
+        }
         if schedule.choose(current_account.as_deref()).is_none() {
+            if !router.config().wait_for_reset {
+                return Ok(router::SwitchPlan::NotHandled);
+            }
             // Re-enter admission, which waits cancellably for any key to recover. No HTTP request
             // is spent and a non-retryable quota error on the last key does not strand the turn.
             return Ok(router::SwitchPlan::Switched);
@@ -1776,17 +1791,20 @@ impl Engine {
             if config.wait_for_reset && config.triggers(RouterReason::RateLimit) {
                 let now = arena.now_ms;
                 let current_key = health::Key::new(current.provider_id.clone(), current_account.clone(), current.id.clone());
+                let quota_kind = health.get(&current_key).is_some_and(|r| matches!(r.kind.as_str(), "provider.free-limit" | "provider.quota" | "provider.rate-limit" | "provider.budget-limit" | "provider.model-budget-limit" | "provider.chatgpt-limit" | "provider.go-limit"));
+                if quota_kind {
                 if let Some(current_delay) = health.remaining_ms(&current_key, now).filter(|ms| *ms > 0.0) {
                     let earliest = arena.rank(current, &config).iter()
                         .filter_map(|target| health.remaining_ms(&router::key_of(target), now))
                         .filter(|ms| *ms > 0.0)
                         .fold(current_delay, f64::min);
                     if router.reserve_wait(earliest) {
-                        let error = SessionError::new("provider.quota", "queued until provider reset; no approved fallback is available yet");
+                        let error = SessionError::new("provider.quota", "queued until cooldown ends; no approved fallback is available yet");
                         crate::retry::wait(&self.app.bus, session_id, assistant, crate::retry::Decision { attempt: 1, delay: earliest.ceil() as u64 }, error, cancel).await?;
                         if cancel.is_cancelled() { return Err(anyhow::anyhow!("interrupted")); }
                         return Ok(true);
                     }
+                }
                 }
             }
             return Ok(false);

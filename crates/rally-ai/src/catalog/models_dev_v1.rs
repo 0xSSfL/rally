@@ -414,17 +414,12 @@ fn cost(input: &Cost) -> Value {
             Value::Object(o)
         })
         .collect();
-    json!({
-        "text": {
-            "input": {
-                "price": crate::json::num(input.input.unwrap_or(0.0)),
-                "cache": cache(input.cache_read, input.cache_write),
-                "overrides": input_overrides,
-            },
-            "output": {
-                "price": crate::json::num(input.output.unwrap_or(0.0)),
-                "overrides": output_overrides,
-            },
-        }
-    })
+    let mut input_obj = Object::new();
+    insert(&mut input_obj, "price", input.input.map(crate::json::num));
+    input_obj.insert("cache".into(), cache(input.cache_read, input.cache_write));
+    input_obj.insert("overrides".into(), Value::Array(input_overrides));
+    let mut output_obj = Object::new();
+    insert(&mut output_obj, "price", input.output.map(crate::json::num));
+    output_obj.insert("overrides".into(), Value::Array(output_overrides));
+    json!({ "text": { "input": input_obj, "output": output_obj } })
 }

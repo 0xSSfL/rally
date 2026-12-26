@@ -758,7 +758,9 @@ fn tier_factor(model: &SourceModel, tier: &str) -> f64 {
 fn mode_cost(model: &SourceModel, base: &[Cost], name: &str, mode: &SourceMode) -> Vec<Cost> {
     let tiers = base.iter().skip(1).cloned();
     if let Some(cost_) = &mode.cost {
-        return std::iter::once(cost(Some(cost_)).remove(0)).chain(tiers).collect();
+        let mut costs = cost(Some(cost_));
+        if costs.is_empty() { return Vec::new(); }
+        return std::iter::once(costs.remove(0)).chain(tiers).collect();
     }
     let tier = mode.service_tier.as_deref().unwrap_or(name);
     let factor = model.cost.as_ref().and_then(|c| {
@@ -771,7 +773,7 @@ fn mode_cost(model: &SourceModel, base: &[Cost], name: &str, mode: &SourceMode) 
         })
     });
     let (Some((_, factor)), Some(default)) = (factor, base.first()) else { return base.to_vec() };
-    let scale = |price: f64, path: &[&str]| js_round(price * factor_at(factor, path) * 1e10) / 1e10;
+    let scale = |price: f64, path: &[&str]| if price < 0.0 { UNKNOWN_PRICE } else { js_round(price * factor_at(factor, path) * 1e10) / 1e10 };
     let scaled = Cost {
         tier: None,
         input: scale(default.input, &["text", "input", "price"]),

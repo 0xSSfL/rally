@@ -574,6 +574,10 @@ impl Router {
         true
     }
 
+    pub fn wait_budget_remaining_ms(&self) -> f64 {
+        (self.config.max_wait_ms - self.waited_ms).max(0.0)
+    }
+
     pub fn reset_after_wait(&mut self, current: &ModelRef) {
         self.reset_after_wait_with(current, |_| true);
     }
@@ -591,6 +595,10 @@ impl Router {
     /// declared order. Wildcard entries cannot be expanded without the catalog, so they are skipped
     /// here — the runner should call [`Router::on_failure_with`].
     pub fn on_failure(&mut self, reason: Reason) -> Switch {
+        self.on_failure_with_health(reason, &health::Health::default(), 0.0)
+    }
+
+    pub fn on_failure_with_health(&mut self, reason: Reason, health: &health::Health, now_ms: f64) -> Switch {
         if !self.config.triggers(reason) || !self.failed_here.insert(reason) {
             return Switch::No;
         }
@@ -602,6 +610,7 @@ impl Router {
         for entry in &self.config.chain {
             let Some(target) = entry.fixed() else { continue };
             if !target_allowed(&self.config, &target.provider_id, None) { continue; }
+            if reason == Reason::RateLimit && self.config.wait_for_reset && !health.available(&key_of(&target), now_ms) { continue; }
             walked = true;
             if self.tried.insert(target.key()) {
                 self.model = Some(target.model_ref());
@@ -719,26 +728,40 @@ impl Router {
     /// The model is never changed here: only the credential label, and only within the integration
     /// the current model already belongs to. That keeps prompt caching warm on a move (the same
     /// model, the same provider) and keeps this mechanism orthogonal to model failover.
-    #[must_use]
-    pub fn schedule_account(&mut self, current: &ModelRef, arena: &Arena<'_>) -> Option<Target> {
-        if !self.config.account_scheduler {
-            return None;
-        }
-        // Scheduler key moves stay inside the same boundary as model failover.
+    /// Whether scheduler key movement for `current` stays inside the fallback boundary.
+    pub fn scheduler_allowed(&self, current: &ModelRef, arena: &Arena<'_>) -> bool {
         let model = arena.catalog.model(&current.provider_id, &current.id);
         let integration = arena.catalog.integration_id(&current.provider_id);
         let allowed = self.config.allowed_providers.is_empty()
             || self.config.allowed_providers.iter().any(|a| a == &current.provider_id || a == &integration);
         if !allowed || !target_allowed(&self.config, &current.provider_id, model) {
+            return false;
+        }
+        !(self.config.exclusive_chain && !self.config.chain.is_empty()
+            && !self.config.chain.iter().any(|e| e.provider_id == current.provider_id && (e.model_wildcard || e.model == current.id)))
+    }
+
+    #[must_use]
+    pub fn schedule_account(&mut self, current: &ModelRef, arena: &Arena<'_>) -> Option<Target> {
+        if !self.config.account_scheduler {
             return None;
         }
-        if self.config.exclusive_chain && !self.config.chain.is_empty()
-            && !self.config.chain.iter().any(|e| e.provider_id == current.provider_id && (e.model_wildcard || e.model == current.id))
-        {
+        if !self.scheduler_allowed(current, arena) {
             return None;
         }
         let schedule = arena.schedule?;
         let choice = schedule.choose(arena.current_account)?;
+        if self.config.exclusive_chain && !self.config.chain.is_empty() {
+            let approved: Vec<&str> = self.config.chain.iter()
+                .filter(|e| e.provider_id == current.provider_id && (e.model_wildcard || e.model == current.id))
+                .filter_map(|e| if e.account_wildcard { None } else { e.account.as_deref() })
+                .collect();
+            let wildcard = self.config.chain.iter().any(|e| e.provider_id == current.provider_id && (e.model_wildcard || e.model == current.id) && e.account_wildcard);
+            let unnamed = self.config.chain.iter().any(|e| e.provider_id == current.provider_id && (e.model_wildcard || e.model == current.id) && !e.account_wildcard && e.account.is_none());
+            if !wildcard && !unnamed && !approved.contains(&choice.entry.label.as_str()) {
+                return None;
+            }
+        }
         if choice.sticky {
             // Remember which key is serving, so a failure is charged to the same registry entry.
             self.current_account = Some(choice.entry.label.clone());
