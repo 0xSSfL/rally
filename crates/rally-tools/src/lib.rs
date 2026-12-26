@@ -19,6 +19,7 @@ pub mod research;
 pub mod ripgrep;
 pub mod shell;
 pub mod tool;
+pub mod tool_schedule;
 pub mod tool_compression;
 pub mod tool_output;
 pub mod tools;

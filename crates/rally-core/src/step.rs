@@ -147,6 +147,46 @@ pub fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Settles when a call's execution finishes (or panics), releasing later
+/// calls that depend on it (`tool_schedule`).
+#[derive(Default)]
+struct DoneSignal {
+    done: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl DoneSignal {
+    fn settle(&self) {
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait(&self) {
+        loop {
+            if self.done.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register before re-checking so a settle between the check and
+            // the await is not missed.
+            notified.as_mut().enable();
+            if self.done.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Releases dependents on drop, including when the tool panics.
+struct DoneGuard(Arc<DoneSignal>);
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.settle();
+    }
+}
+
 struct Run {
     /// The execution, until it is started (`start_tools`).
     task: Option<futures::future::BoxFuture<'static, ToolRun>>,
@@ -156,6 +196,8 @@ struct Run {
     cancel: CancellationToken,
     /// The call's cooperative stop (`makeCancel`).
     stop: rally_tools::Stop,
+    /// Settled when this call finishes; later dependent calls wait on it.
+    done: Arc<DoneSignal>,
 }
 
 /// How long a user's stop waits for the tools it asked to stop before interrupting them (`COOPERATIVE_STOP`).
@@ -230,6 +272,10 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         },
     );
     let mut runs: Vec<Run> = Vec::new();
+    // Scheduling view of `runs`, same order: a new call waits only for the
+    // earlier calls it conflicts with (dependency-aware tool scheduling).
+    let mut scheduled: Vec<rally_tools::tool_schedule::Call> = Vec::new();
+    let schedule_mode = rally_tools::tool_schedule::Mode::from_env();
     let mut overflow: Option<LLMEvent> = None;
     let stream_cancel = input.cancel.child_token();
 
@@ -317,8 +363,57 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                 let st = stop.clone();
                 let none = input.tool_choice_none;
                 let p = publisher.clone();
+                // Dependency gate: wait for earlier conflicting calls to
+                // settle before starting (permissions included, so prompts
+                // keep call order). Independent calls have no gate and keep
+                // today's streaming parallelism. Waiting holds no lock and
+                // dependencies only point backwards, so it cannot deadlock;
+                // cancel/cooperative stop ends the wait at once.
+                let sched_call = rally_tools::tool_schedule::Call::from_args(name.clone(), args);
+                let prerequisites: Vec<Arc<DoneSignal>> = if schedule_mode == rally_tools::tool_schedule::Mode::Barriers {
+                    scheduled
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, earlier)| sched_call.depends_on(earlier))
+                        .map(|(j, _)| runs[j].done.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !prerequisites.is_empty() {
+                    tracing::debug!(
+                        sessionID = %input.session_id,
+                        callID = %id,
+                        tool = %name,
+                        waitsFor = prerequisites.len(),
+                        "tool call waits for earlier conflicting calls"
+                    );
+                }
+                scheduled.push(sched_call);
+                let done = Arc::new(DoneSignal::default());
+                let done_guard = DoneGuard(done.clone());
                 // Each tool publishes its terminal event as soon as it settles, concurrently with the stream.
                 let task = async move {
+                    let _done_guard = done_guard;
+                    if !prerequisites.is_empty() {
+                        let listener = st.listen();
+                        let gate = async {
+                            for prerequisite in &prerequisites {
+                                prerequisite.wait().await;
+                            }
+                        };
+                        let stopped = async {
+                            match &listener {
+                                Some(listener) => listener.stopped().await,
+                                None => std::future::pending().await,
+                            }
+                        };
+                        tokio::select! {
+                            _ = gate => {}
+                            _ = c.cancelled() => return ToolRun::Interrupted,
+                            _ = stopped => return ToolRun::Interrupted,
+                        }
+                    }
                     let run = if none {
                         ToolRun::Failed {
                             error: SessionError::new("tool.execution", "Tools are disabled after the maximum agent steps"),
@@ -340,7 +435,7 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                     }
                 }
                 .boxed();
-                runs.push(Run { task: Some(task), handle: None, id: id.clone(), cancel, stop });
+                runs.push(Run { task: Some(task), handle: None, id: id.clone(), cancel, stop, done });
             }
         }
         Ok(())
