@@ -11,5 +11,7 @@ describe("isExplicitBrowserRequest", () => {
     expect(isExplicitBrowserRequest("fix the browser pane spacing")).toBe(false);
     expect(isExplicitBrowserRequest("search the codebase for Chrome")).toBe(false);
     expect(isExplicitBrowserRequest("what is the weather in Kenitra?")).toBe(false);
+    expect(isExplicitBrowserRequest("don't open Chrome, just explain it")).toBe(false);
+    expect(isExplicitBrowserRequest("open the file about browser security")).toBe(false);
   });
 });

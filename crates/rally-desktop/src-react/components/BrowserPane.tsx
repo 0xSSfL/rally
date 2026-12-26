@@ -1828,7 +1828,8 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     // it on the first session switch so it never leaks into later sessions.
     setViewingAgent(explicitBrowserRevealRef.current);
     explicitBrowserRevealRef.current = false;
-    setStoppedSessionId(null);
+    // Stop is per-session and sticky: switching away and back must not
+    // silently re-attach a session the user stopped.
     void invoke("browser_agent_close").catch(() => undefined);
   }, [sessionID]);
 

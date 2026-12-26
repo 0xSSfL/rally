@@ -14,6 +14,7 @@ import {
 } from "../lib/api";
 import { NEW_THREAD_EVENT, storedNewThreadNonce } from "../lib/newThread";
 import { useRemote } from "../lib/hooks";
+import { writeDraft } from "../lib/draftStash";
 
 export const Route = createFileRoute("/")({
   component: ConversationPage,
@@ -104,7 +105,7 @@ function ConversationPage() {
               `Explain how ${projectName || "this project"} is structured, in simple terms`,
               `Plan the next useful task in ${projectName || "this project"} with a short proof first`,
             ].map((suggestion) => (
-              <button key={suggestion} type="button" onClick={() => void onSend({ text: suggestion, promptId: crypto.randomUUID(), model: null, files: [], agents: [], skills: [] })} className="border-b border-border/50 px-2 py-3 text-left text-sm text-muted outline-none transition-colors last:border-0 hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent">
+              <button key={suggestion} type="button" onClick={() => { const next = crypto.randomUUID(); writeDraft(`home-${next}`, suggestion); setNonce(next); }} className="border-b border-border/50 px-2 py-3 text-left text-sm text-muted outline-none transition-colors last:border-0 hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent">
                 {suggestion}
               </button>
             ))}

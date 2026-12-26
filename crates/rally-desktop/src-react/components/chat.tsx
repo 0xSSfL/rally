@@ -3952,10 +3952,13 @@ function ToolGroup({
   entries,
   stores,
   onOpenImage,
+  needsStatus = false,
 }: {
   entries: Array<AssistantGroupEntry<MessagePartInfo>>;
   stores: TranscriptStores;
   onOpenImage: OpenImage;
+  /** No visible narration precedes this run in the turn. */
+  needsStatus?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
   const regionID = useId();
@@ -3963,7 +3966,15 @@ function ToolGroup({
     entries.flatMap((entry) => (entry.kind === "tool" ? [entry.tool] : [])),
     entries.filter((entry) => entry.kind === "thought").length,
   );
+  const active = summary.status === "running" || summary.status === "streaming";
   return (
+    <>
+    {needsStatus && active && (
+      <p role="status" className="mb-1.5 flex items-center gap-2 text-[15px] leading-[1.65] text-foreground">
+        <span aria-hidden="true" className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent motion-reduce:animate-none" />
+        Working — {summary.labels || summary.title}…
+      </p>
+    )}
     <div
       className={`min-w-0 overflow-hidden rounded-lg ${
         summary.failed > 0
@@ -4054,6 +4065,7 @@ function ToolGroup({
         </div>
       )}
     </div>
+    </>
   );
 }
 
@@ -5890,7 +5902,7 @@ export function Transcript({
         ref={contentRef}
         className="mx-auto flex w-full min-w-0 max-w-[var(--chat-content-max-width)] flex-col px-4 py-6 sm:px-6 sm:py-8"
       >
-        {blocks.map((block) => (
+        {blocks.map((block, blockIndex) => (
           <div key={block.key} className={`min-w-0 max-w-full first:mt-0 ${turnBlockSpacing(block)}`}>
             {block.kind === "synthetic-group" ? (
               <SyntheticResultCard
@@ -5911,7 +5923,7 @@ export function Transcript({
                 sessionID={sessionID}
               />
             ) : block.kind === "tool-group" ? (
-              <ToolGroup entries={block.entries} stores={stores} onOpenImage={openImage} />
+              <ToolGroup entries={block.entries} stores={stores} onOpenImage={openImage} needsStatus={(() => { const prev = blocks[blockIndex - 1]; return !(prev?.kind === "assistant-part" && prev.part.type === "text"); })()} />
             ) : block.kind === "assistant-part" ? (
               <AssistantPartBlock
                 block={block}
@@ -5946,7 +5958,7 @@ export function Transcript({
         {busy && liveStartedAt !== undefined && (
           <p className="mt-3 flex items-center gap-2 text-xs tabular-nums text-muted" role="status">
             <span aria-hidden="true" className="size-1.5 animate-pulse rounded-full bg-accent" />
-            {formatTurnDuration(Math.max(0, liveNow - liveStartedAt))} elapsed
+            Working… {formatTurnDuration(Math.max(0, liveNow - liveStartedAt))} elapsed
           </p>
         )}
       </div>

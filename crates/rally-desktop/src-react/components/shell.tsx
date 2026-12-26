@@ -1049,7 +1049,7 @@ export function Sidebar({
                     )}
                   </button>
                   {!collapsed && (
-                    <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5">
+                    <div className={`absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 ${menuFor === project.id ? "z-30" : ""}`}>
                       <button
                         type="button"
                         aria-label={`New thread in ${project.name ?? project.id}`}
