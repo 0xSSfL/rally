@@ -206,8 +206,8 @@ function DetailsTab({
         <input
           value={launcherQuery}
           onChange={(event) => setLauncherQuery(event.currentTarget.value)}
-          placeholder="Search panels, files, or URL"
-          aria-label="Search panels, files, or URL"
+          placeholder="Search panels"
+          aria-label="Search panels"
           className="h-10 w-full rounded-xl border border-border bg-canvas px-3 text-sm text-foreground outline-none placeholder:text-muted focus:border-accent/60"
         />
         <div className="grid grid-cols-2 gap-2">
