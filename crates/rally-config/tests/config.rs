@@ -1010,7 +1010,7 @@ fn provider_fold_merges_settings_and_headers() {
         "models": { "m": {
             "name": "M",
             "variants": [{ "id": "high", "settings": { "e": 1, "f": 2 } }, { "id": "low" }],
-            "cost": [{ "input": 1, "output": 2, "cache": { "read": 0, "write": 0 } }],
+            "cost": [{ "input": 1, "output": 2, "cache": { "read": -1, "write": -1 } }],
             "limit": { "context": 10, "output": 5 },
         }},
     }));
