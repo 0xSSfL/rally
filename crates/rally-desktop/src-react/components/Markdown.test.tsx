@@ -30,6 +30,8 @@ describe("Markdown overflow guards", () => {
     );
     expect(html).toContain('dir="auto"');
     expect(html).toContain("المستخدم");
+    expect(html).toContain('<table dir="rtl"');
+    expect(html).toContain("text-start");
     expect(html).toContain("→");
     expect(html).toContain("rounded-2xl");
     expect(html).not.toContain("flowchart LR");

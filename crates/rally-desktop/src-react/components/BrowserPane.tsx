@@ -561,7 +561,8 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   const sessionID = activeSession?.id;
   // Attached by default (legacy stored toggle values migrate on).
   const agentEnabled = parseAgentConsent(null);
-  const [stoppedSessionId, setStoppedSessionId] = useState<string | null>(null);
+  const [stoppedSessionIds, setStoppedSessionIds] = useState<ReadonlySet<string>>(() => new Set());
+  const stoppedSessionId = sessionID && stoppedSessionIds.has(sessionID) ? sessionID : null;
   const [agentStatus, setAgentStatus] = useState("detached");
   const [agentDetail, setAgentDetail] = useState("");
   const [agentTabId, setAgentTabId] = useState(newAgentTabId);
@@ -657,13 +658,13 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     setAgentPage(null);
     setViewingAgent(false);
     agentTabRef.current = { ...agentTabRef.current, open: false, loading: false };
-    setStoppedSessionId(sessionRef.current ?? null);
+    setStoppedSessionIds((current) => { const id = sessionRef.current; return id ? new Set(current).add(id) : current; });
     void invoke("browser_agent_close").catch(() => undefined);
   }, []);
   useEffect(() => {
     const onBrowserRequested = () => {
       explicitBrowserRevealRef.current = true;
-      setStoppedSessionId(null);
+      setStoppedSessionIds((current) => { const id = sessionRef.current; if (!id || !current.has(id)) return current; const next = new Set(current); next.delete(id); return next; });
       setViewingAgent(true);
     };
     window.addEventListener("rally:browser-requested", onBrowserRequested);

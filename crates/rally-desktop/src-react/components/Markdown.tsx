@@ -281,7 +281,7 @@ const HEADING_CLASS = [
   "text-sm font-medium text-muted",
 ] as const;
 
-const ALIGN = { left: "text-left", center: "text-center", right: "text-right" } as const;
+const ALIGN = { left: "text-start", center: "text-center", right: "text-right" } as const;
 
 type DiagramNode = { id: string; label: string };
 type DiagramEdge = { from: string; to: string; label?: string };
@@ -441,9 +441,10 @@ export function Markdown({ text, className = "" }: { text: string; className?: s
             return (
               <div
                 key={key}
+                dir={hasRtlScript(block.header.join(" ")) ? "rtl" : "ltr"}
                 className="min-w-0 overflow-x-auto rounded-2xl border border-border/70"
               >
-                <table className="w-full border-collapse text-sm [overflow-wrap:normal]">
+                <table dir={hasRtlScript(block.header.join(" ")) ? "rtl" : "ltr"} className="w-full border-collapse text-sm [overflow-wrap:normal]">
                   <thead className="bg-canvas text-muted">
                     <tr>
                       {block.header.map((cell, cellIndex) => (
