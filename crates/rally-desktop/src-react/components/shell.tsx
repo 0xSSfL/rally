@@ -172,7 +172,7 @@ function ThreadRow({
   const when = formatRelativeTime(session.time?.updated ?? 0);
   const agentName =
     typeof session.metadata?.agentName === "string" ? session.metadata.agentName : session.agent;
-  const rowClass = `flex ${isChild ? "min-h-[42px]" : "h-[30px]"} min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 pr-10 text-xs leading-none outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent ${
+  const rowClass = `flex ${isChild ? "min-h-[40px]" : "h-[28px]"} min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 pr-10 text-xs leading-none outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent ${
     active ? "bg-sidebar-row-hover text-foreground" : "text-sidebar-foreground/90"
   } ${hidden ? "opacity-55" : ""}`;
   const whenLabel = when && (
@@ -903,9 +903,9 @@ export function Sidebar({
     const { action, sectionId, emptyHint } = options;
     if (items.length === 0 && (collapsed || (!sectionId && !emptyHint))) return null;
     return (
-      <div key={sectionId ?? label} className="mb-2">
+      <div key={sectionId ?? label} className="mb-1">
         {!collapsed && (
-          <div className="group/section flex h-[24px] items-center justify-between gap-1 px-2">
+          <div className="group/section flex h-[22px] items-center justify-between gap-1 px-2">
             {sectionId && editingSection === sectionId ? (
               <input
                 autoFocus
@@ -987,7 +987,7 @@ export function Sidebar({
             {emptyHint ?? "No projects here yet — move one from its … menu."}
           </p>
         )}
-        <div className="flex flex-col gap-[2px]">
+        <div className="flex flex-col gap-px">
           {items.map((project) => {
             const allChats = chatsByProject.get(project.id) ?? [];
             // The organize filter applies inside expanded projects too.
@@ -1017,7 +1017,7 @@ export function Sidebar({
             return (
               <div key={project.id} className="group flex flex-col">
                 <div
-                  className={`group/project relative flex h-[32px] items-center rounded-md ${
+                  className={`group/project relative flex h-[30px] items-center rounded-md ${
                     activeId === project.id
                       ? "bg-sidebar-row-hover"
                       : "hover:bg-sidebar-row-hover"
@@ -1029,11 +1029,11 @@ export function Sidebar({
                     title={project.worktree ?? project.id}
                     aria-expanded={open}
                     aria-controls={`project-chats-${project.id}`}
-                    className={`flex h-[32px] min-w-0 flex-1 items-center gap-2 rounded-md px-2 pr-16 text-sm leading-none outline-none ${
+                    className={`flex h-[30px] min-w-0 flex-1 items-center gap-2 rounded-md px-2 pr-16 text-sm leading-none outline-none ${
                       collapsed ? "justify-center px-0" : ""
                     }`}
                   >
-                    <span className={`relative grid size-7 shrink-0 place-items-center rounded-md text-sm font-semibold ${colorFor(project.id)}`}>
+                    <span className={`relative grid size-6 shrink-0 place-items-center rounded-md text-[13px] font-semibold ${colorFor(project.id)}`}>
                       {initials(project.name ?? project.id)}
                       {collapsed && statusDot && (
                         <span className="absolute -right-0.5 -top-0.5">{statusDot}</span>
@@ -1255,12 +1255,12 @@ export function Sidebar({
                 {!collapsed && open && (
                   <div
                     id={`project-chats-${project.id}`}
-                    className="ml-4 mt-[2px] flex flex-col gap-[2px] border-l border-sidebar-border/60 pl-2"
+                    className="ml-4 mt-px flex flex-col gap-px border-l border-sidebar-border/60 pl-2"
                   >
                     <button
                       type="button"
                       onClick={() => newThreadInProject(project)}
-                      className="flex h-[30px] items-center gap-1.5 rounded-md px-2 text-xs font-medium leading-none text-sidebar-muted-foreground outline-none transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+                      className="flex h-[28px] items-center gap-1.5 rounded-md px-2 text-xs font-medium leading-none text-sidebar-muted-foreground outline-none transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
                     >
                       <Icon name="plus" className="size-3.5 shrink-0" />
                       New thread
@@ -1531,11 +1531,11 @@ export function Sidebar({
       )}
 
       {!collapsed && (
-        <div className="mx-2 mt-2 flex shrink-0 flex-col gap-1.5">
+        <div className="mx-2 mt-1.5 flex shrink-0 flex-col gap-px">
           <button
             type="button"
             onClick={newThread}
-            className="inline-flex h-[32px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg px-2.5 text-sm font-medium leading-none text-sidebar-foreground outline-none hover:bg-sidebar-row-hover"
+            className="inline-flex h-[30px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg px-2.5 text-sm font-medium leading-none text-sidebar-foreground outline-none hover:bg-sidebar-row-hover"
           >
             <Icon name="plus" className="size-[18px]" />
             New thread
@@ -1550,7 +1550,7 @@ export function Sidebar({
               key={section}
               type="button"
               onClick={() => void navigate({ to: "/settings/$section", params: { section } })}
-              className="inline-flex h-[32px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg px-2.5 text-sm leading-none text-sidebar-foreground/90 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent"
+              className="inline-flex h-[30px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg px-2.5 text-sm leading-none text-sidebar-foreground/90 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent"
             >
               <Icon name={icon} className="size-[18px]" />
               {label}
@@ -1560,7 +1560,7 @@ export function Sidebar({
             type="button"
             aria-expanded={moreNavOpen}
             onClick={() => setMoreNavOpen((value) => !value)}
-            className="inline-flex h-[32px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg px-2.5 text-sm leading-none text-sidebar-foreground/90 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent"
+            className="inline-flex h-[30px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg px-2.5 text-sm leading-none text-sidebar-foreground/90 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent"
           >
             <Icon name="more" className="size-[18px]" />
             More
@@ -1578,7 +1578,7 @@ export function Sidebar({
                 key={section}
                 type="button"
                 onClick={() => void navigate({ to: "/settings/$section", params: { section } })}
-                className="inline-flex h-[30px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg py-0 pl-9 pr-2.5 text-sm leading-none text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+                className="inline-flex h-[28px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg py-0 pl-9 pr-2.5 text-sm leading-none text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
               >
                 <Icon name={icon} className="size-4" />
                 {label}
@@ -1587,7 +1587,7 @@ export function Sidebar({
         </div>
       )}
 
-      <div className="mt-2 min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+      <div className="mt-1 min-h-0 flex-1 overflow-y-auto px-2 pb-2">
         {!collapsed && organize.filter !== "all" && (
           <div className="mb-2 flex items-center gap-2 px-2 text-xs text-sidebar-muted-foreground">
             <span>
@@ -1656,10 +1656,10 @@ export function Sidebar({
           </button>
         )}
         {!collapsed && organize.showRecents && (
-          <div className={`mb-2 ${organize.showProjects || visibleSections.length > 0 ? "border-t border-sidebar-border/60 pt-2" : ""}`}>
+          <div className={`mb-1 ${organize.showProjects || visibleSections.length > 0 ? "border-t border-sidebar-border/60 pt-1" : ""}`}>
             {filteredPartition.pinned.length > 0 && (
               <div className="mb-2">
-                <div className="flex h-[24px] items-center justify-between px-2">
+                <div className="flex h-[22px] items-center justify-between px-2">
                   <h3 className="text-sm font-medium text-sidebar-muted-foreground">
                     Pinned threads{" "}
                     <span className="tabular-nums text-sidebar-muted-foreground/70">
@@ -1667,14 +1667,14 @@ export function Sidebar({
                     </span>
                   </h3>
                 </div>
-                <div className="flex flex-col gap-[2px]">
+                <div className="flex flex-col gap-px">
                   {filteredPartition.pinned.map((session) =>
                     renderSession(session, { selectable: selectMode }),
                   )}
                 </div>
               </div>
             )}
-            <div className="flex h-[24px] items-center justify-between px-2">
+            <div className="flex h-[22px] items-center justify-between px-2">
               <h3 className="text-sm font-medium text-sidebar-muted-foreground">
                 Recents{" "}
                 <span className="tabular-nums text-sidebar-muted-foreground/70">
@@ -1742,7 +1742,7 @@ export function Sidebar({
                   : "No threads yet. Start a new thread above."}
               </p>
             ) : (
-              <div className="flex flex-col gap-[2px]">
+              <div className="flex flex-col gap-px">
                 {visibleRecent.map((session) =>
                   renderSession(session, { selectable: selectMode }),
                 )}
