@@ -14,8 +14,26 @@ use tauri::Manager;
 mod browser;
 mod browser_listeners;
 mod browser_mcp;
+#[cfg(target_os = "linux")]
+mod fontconfig;
 mod logging;
 mod voice;
+
+/// Hide COLRv1 emoji fonts from the bundled WebKitGTK/Skia, which aborts
+/// rendering them (see `fontconfig`). Linux-only; a no-op elsewhere and
+/// when the user already set `FONTCONFIG_FILE`/`FONTCONFIG_PATH`, and
+/// outside the AppImage (native builds use system WebKitGTK). Call
+/// from `main` before [`run`], i.e. before GTK/WebKit initialization.
+/// Failure only logs: the app still starts, just without the guard.
+pub fn install_fontconfig_colrv1_guard() {
+    #[cfg(target_os = "linux")]
+    {
+        let cache = rally_util::Global::resolve().cache;
+        if let Err(error) = fontconfig::install(&cache) {
+            eprintln!("rally desktop: COLRv1 fontconfig guard not installed: {error}");
+        }
+    }
+}
 
 /// The user's live pywal palette + font, read from `~/.cache/wal/colors.json`.
 #[derive(serde::Serialize)]
