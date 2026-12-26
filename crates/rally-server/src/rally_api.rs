@@ -1453,8 +1453,6 @@ pub struct ProviderHealth {
     #[serde(default)]
     pub max_wait_ms: f64,
 }
-fn default_true() -> bool { true }
-
 /// The body of `POST /api/rally/provider-health/action`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
