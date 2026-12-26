@@ -108,7 +108,7 @@ export function DetailsPanel({ session }: { session?: SessionInfo }) {
 type PanelTab = RightPanelTab;
 
 const PANEL_TABS: ReadonlyArray<{ id: PanelTab; label: string; icon: IconName }> = [
-  { id: "details", label: "Details", icon: "info" },
+  { id: "details", label: "Summary", icon: "info" },
   { id: "browser", label: "Browser", icon: "globe" },
   { id: "team", label: "Team", icon: "users" },
   { id: "files", label: "Files", icon: "folder" },
@@ -202,7 +202,11 @@ function DetailsTab({
 
   return (
     <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
-      <section aria-label="Open a panel" className="space-y-3">
+      <section aria-label="New tab" className="space-y-3">
+        <div className="flex items-baseline justify-between gap-2">
+          <h2 className="text-sm font-semibold text-foreground">New tab</h2>
+          <span className="text-3xs text-muted">{formatChord(chordFor("toggle-right-panel") ?? "unbound")} hides panel</span>
+        </div>
         <input
           value={launcherQuery}
           onChange={(event) => setLauncherQuery(event.currentTarget.value)}
@@ -229,7 +233,8 @@ function DetailsTab({
         </div>
       </section>
 
-      <section className="rounded-lg border border-border bg-surface p-3">
+      <section aria-label="Summary" className="rounded-lg border border-border bg-surface p-3">
+        <h2 className="mb-2 text-sm font-semibold text-foreground">Summary</h2>
         <div className="flex items-center gap-2">
           <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-accent/20 text-accent">
             <Icon name="folder" className="size-4" />
@@ -490,11 +495,21 @@ function RightPanel({
         <div className="ml-auto flex items-center gap-0.5">
           <button
             type="button"
+            aria-label="New tab"
+            title="New tab — open a panel"
+            onClick={() => onSelect("details")}
+            className="grid size-7 place-items-center rounded-md text-muted outline-none hover:bg-canvas hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            <Icon name="plus" className="size-[18px]" />
+          </button>
+          <button
+            type="button"
             aria-label="Hide panel"
+            title={`Hide panel (${formatChord(chordFor("toggle-right-panel") ?? "unbound")})`}
             onClick={onClose}
             className="grid size-6 place-items-center rounded-md text-muted outline-none hover:bg-canvas hover:text-foreground"
           >
-            <Icon name="panelRight" className="size-3.5" />
+            <Icon name="panelRight" className="size-[18px]" />
           </button>
         </div>
       </div>
@@ -694,6 +709,19 @@ export function ActionDock() {
     }
     openPanel();
   };
+
+  // Ctrl/Cmd+Shift+B shows/hides the right panel (Summary/New tab),
+  // preserving the selected tab for reopening.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!matchesCommand(event, "toggle-right-panel")) return;
+      event.preventDefault();
+      if (panelOpen && !panelLeaving) closePanel();
+      else openPanel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [panelOpen, panelLeaving, closePanel, openPanel]);
 
   // Ctrl/Cmd+J is the chat <-> terminal focus switch (multiplexer style):
   // closed drawer opens and focuses the terminal; focus in the chat moves

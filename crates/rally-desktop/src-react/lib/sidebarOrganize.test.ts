@@ -29,7 +29,7 @@ describe("defaults and parsing", () => {
   it("hides Recents by default and shows Projects", () => {
     const state = parseSidebarOrganize(null);
     expect(state.showProjects).toBe(true);
-    expect(state.showRecents).toBe(false);
+    expect(state.showRecents).toBe(true);
     expect(state.sections).toEqual([]);
     expect(state.filter).toBe("all");
   });

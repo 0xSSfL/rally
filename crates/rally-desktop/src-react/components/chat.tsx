@@ -884,12 +884,12 @@ export function Composer({
     [modelOpen],
   );
   // Provider-reported usage limits (Go meters / workspace budgets), fetched
-  // when the picker opens and kept afterwards for the trigger badge. The
+  // on mount for the usage banner and refreshed when the picker opens. The
   // server answers null when no provider reports limits; free models then
   // say "Free · limit unknown" in the tooltip only (see lib/usage.ts).
   const [usageLimits, setUsageLimits] = useState<UsageLimits | null>(null);
+  const [dismissedUsageBanner, setDismissedUsageBanner] = useState<string | null>(null);
   useEffect(() => {
-    if (!modelOpen) return;
     let cancelled = false;
     void getUsageLimits()
       .then((raw) => {
@@ -1044,9 +1044,14 @@ export function Composer({
         option.id === modelId &&
         (modelProviderId === "" || option.providerID === modelProviderId),
     );
-  const selectedQuotaBadge = selectedModelOption
-    ? modelQuotaBadge(selectedModelOption, usageLimits)
-    : null;
+  const selectedQuotaBadge = modelQuotaBadge(
+    selectedModelOption ?? {
+      id: modelId,
+      name: modelId,
+      providerID: modelProviderId,
+    },
+    usageLimits,
+  );
   const selectedModelName =
     selectedModelOption?.name ??
     // A session model missing from the catalog still shows its real id;
@@ -2487,6 +2492,49 @@ export function Composer({
                 )}
               </>
             ) : null}
+          </div>
+        )}
+      {selectedQuotaBadge &&
+        quotaBadgeVisible(selectedQuotaBadge) &&
+        dismissedUsageBanner !== selectedQuotaBadge.label && (
+          <div
+            role="status"
+            aria-label="Usage limit"
+            className={`flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border px-3 py-2 text-xs ${
+              selectedQuotaBadge.tone === "danger"
+                ? "border-danger/40 bg-danger/10 text-foreground"
+                : "border-warning/40 bg-warning/10 text-foreground"
+            }`}
+          >
+            <Icon name="alertTriangle" className="size-[18px] shrink-0" />
+            <span className="min-w-0 flex-1">
+              <span className="font-medium">{selectedQuotaBadge.label}</span>
+              <span className="block truncate text-muted" title={selectedQuotaBadge.title}>
+                {selectedQuotaBadge.title}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={openModelPicker}
+              className="shrink-0 rounded-md border border-border bg-canvas px-2 py-1 font-medium outline-none hover:bg-raised focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              Choose fallback model
+            </button>
+            <button
+              type="button"
+              onClick={() => void navigate({ to: "/usage" })}
+              className="shrink-0 rounded-md px-2 py-1 font-medium text-muted outline-none hover:bg-raised hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              Usage
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss usage limit banner"
+              onClick={() => setDismissedUsageBanner(selectedQuotaBadge.label)}
+              className="grid size-7 shrink-0 place-items-center rounded-md text-muted outline-none hover:bg-raised hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              <Icon name="x" className="size-4" />
+            </button>
           </div>
         )}
       <form

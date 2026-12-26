@@ -799,6 +799,14 @@ export default function AddProjectDialog({ request, onClose }: AddProjectDialogP
                       gitUrl.trim().length > 0,
                     )}
 
+                    <div className="rounded-lg border border-border bg-surface/60 px-3 py-2.5">
+                      <p className="text-sm font-medium text-foreground">Memory</p>
+                      <p className="mt-0.5 text-xs leading-relaxed text-muted">
+                        Default — your Rally memory settings apply to this project.
+                        Project-only memory is not available yet, so there is no
+                        separate memory scope to choose here.
+                      </p>
+                    </div>
                     {createError && (
                       <p role="alert" className="text-xs text-danger">
                         {createError}

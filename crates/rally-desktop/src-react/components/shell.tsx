@@ -307,10 +307,12 @@ function MenuItem({
   onClick,
   checked,
   checkRole,
+  danger = false,
 }: {
   icon: IconName;
   label: string;
   onClick: () => void;
+  danger?: boolean;
   /** When set, renders a trailing check and menuitemradio/checkbox role. */
   checked?: boolean;
   checkRole?: "menuitemradio" | "menuitemcheckbox";
@@ -321,7 +323,7 @@ function MenuItem({
       role={checked === undefined ? "menuitem" : (checkRole ?? "menuitemradio")}
       aria-checked={checked}
       onClick={onClick}
-      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground outline-none hover:bg-surface focus-visible:ring-2 focus-visible:ring-accent"
+      className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs outline-none hover:bg-surface focus-visible:ring-2 focus-visible:ring-accent ${danger ? "text-red-400" : "text-foreground"}`}
     >
       <Icon name={icon} className="size-3.5 shrink-0 opacity-70" />
       <span className="min-w-0 flex-1 truncate">{label}</span>
@@ -379,6 +381,7 @@ export function Sidebar({
   const [pendingDeleteSection, setPendingDeleteSection] = useState<string | null>(null);
   const [worktreeProject, setWorktreeProject] = useState<ProjectInfo | null>(null);
   const [showArchived, setShowArchived] = useState(false);
+  const [moreNavOpen, setMoreNavOpen] = useState(false);
   const [showAllRecent, setShowAllRecent] = useState(false);
   const threadSort = usePrefs().threadSort;
   const offline = useConnection().status === "offline";
@@ -633,9 +636,17 @@ export function Sidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseProjects, projectStatus, organize.filter, sidebarSort, projectActivity, pinned, archived],
   );
+  const pinnedProjects = useMemo(
+    () => visibleProjects.filter((project) => pinned.has(project.id)),
+    [visibleProjects, pinned],
+  );
   const sectionGroups = useMemo(
-    () => groupProjectsBySection(visibleProjects, organize),
-    [visibleProjects, organize],
+    () =>
+      groupProjectsBySection(
+        visibleProjects.filter((project) => !pinned.has(project.id)),
+        organize,
+      ),
+    [visibleProjects, organize, pinned],
   );
   const visibleSections = organize.sections.filter((section) =>
     isSectionVisible(organize, section.id),
@@ -870,9 +881,9 @@ export function Sidebar({
   const addAction = (
     <button
       type="button"
-      onClick={() => openProjectDialog("open")}
-      title="Add project"
-      aria-label="Add project"
+      onClick={() => openProjectDialog("create")}
+      title="Create project"
+      aria-label="Create project"
       className="grid size-6 shrink-0 place-items-center rounded text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
     >
       <Icon name="plus" className="size-3.5" />
@@ -1082,6 +1093,14 @@ export function Sidebar({
                             className={`absolute right-0 z-20 max-h-[calc(100dvh-1rem)] w-52 overflow-y-auto rounded-lg border border-border bg-raised p-1 shadow-xl ${menuUp ? "bottom-full mb-0.5" : "top-full mt-0.5"}`}
                           >
                             <MenuItem
+                              icon="plus"
+                              label="New thread"
+                              onClick={() => {
+                                setMenuFor(null);
+                                newThreadInProject(project);
+                              }}
+                            />
+                            <MenuItem
                               icon="pin"
                               label={pinned.has(project.id) ? "Unpin project" : "Pin project"}
                               onClick={() => {
@@ -1091,6 +1110,7 @@ export function Sidebar({
                             />
                             <MenuItem
                               icon="archive"
+                              danger={!archived.has(project.id)}
                               label={archived.has(project.id) ? "Unarchive project" : "Archive project"}
                               onClick={() => {
                                 setArchived((current) => flipId(ARCHIVED_KEY, current, project.id));
@@ -1434,6 +1454,14 @@ export function Sidebar({
                 )}
               </div>
             )}
+            <MenuItem
+              icon="plus"
+              label="Create project"
+              onClick={() => {
+                setOrganizeOpen(false);
+                openProjectDialog("create");
+              }}
+            />
             {!organize.showProjects && (
               <MenuItem
                 icon="folder"
@@ -1507,9 +1535,53 @@ export function Sidebar({
             onClick={newThread}
             className="inline-flex h-[32px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg px-2.5 text-sm font-medium leading-none text-sidebar-foreground outline-none hover:bg-sidebar-row-hover"
           >
-            <Icon name="plus" className="size-3.5" />
+            <Icon name="plus" className="size-[18px]" />
             New thread
           </button>
+          {(
+            [
+              ["Scheduled", "calendar", "scheduler"],
+              ["Plugins", "plug", "plugins"],
+            ] as Array<[string, IconName, string]>
+          ).map(([label, icon, section]) => (
+            <button
+              key={section}
+              type="button"
+              onClick={() => void navigate({ to: "/settings/$section", params: { section } })}
+              className="inline-flex h-[32px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg px-2.5 text-sm leading-none text-sidebar-foreground/90 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              <Icon name={icon} className="size-[18px]" />
+              {label}
+            </button>
+          ))}
+          <button
+            type="button"
+            aria-expanded={moreNavOpen}
+            onClick={() => setMoreNavOpen((value) => !value)}
+            className="inline-flex h-[32px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg px-2.5 text-sm leading-none text-sidebar-foreground/90 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            <Icon name="more" className="size-[18px]" />
+            More
+            <Icon name={moreNavOpen ? "chevronDown" : "chevronRight"} className="ml-auto size-4 text-sidebar-muted-foreground" />
+          </button>
+          {moreNavOpen &&
+            (
+              [
+                ["Skills", "spark", "skills"],
+                ["Environments", "globe", "environments"],
+                ["Memory", "book", "memory"],
+              ] as Array<[string, IconName, string]>
+            ).map(([label, icon, section]) => (
+              <button
+                key={section}
+                type="button"
+                onClick={() => void navigate({ to: "/settings/$section", params: { section } })}
+                className="inline-flex h-[30px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg py-0 pl-9 pr-2.5 text-sm leading-none text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                <Icon name={icon} className="size-4" />
+                {label}
+              </button>
+            ))}
         </div>
       )}
 
@@ -1542,6 +1614,9 @@ export function Sidebar({
           )
         ) : (
           <>
+            {organize.showProjects &&
+              pinnedProjects.length > 0 &&
+              group("Pinned", pinnedProjects)}
             {organize.showProjects &&
               group("Projects", sectionGroups.unassigned, {
                 action: addAction,
@@ -1584,7 +1659,7 @@ export function Sidebar({
               <div className="mb-2">
                 <div className="flex h-[24px] items-center justify-between px-2">
                   <h3 className="text-sm font-medium text-sidebar-muted-foreground">
-                    Pinned{" "}
+                    Pinned threads{" "}
                     <span className="tabular-nums text-sidebar-muted-foreground/70">
                       {filteredPartition.pinned.length}
                     </span>
