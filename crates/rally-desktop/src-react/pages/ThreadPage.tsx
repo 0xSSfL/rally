@@ -318,8 +318,8 @@ export default function ThreadPage() {
           its reserve cleared. On roomy windows widen this column to 672px,
           overriding the cap locally; when the panel reserves its column the
           available width still shrinks the composer into compact/tight. */}
-      <div className="min-w-0 shrink-0 px-3 pb-5 pt-2 min-[900px]:px-6 min-[900px]:[--chat-content-max-width:672px]">
-        <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-2 min-[900px]:max-w-[672px]">
+      <div className="min-w-0 shrink-0 px-3 pb-5 pt-2 min-[900px]:px-6 min-[900px]:[--chat-content-max-width:720px]">
+        <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-2 min-[900px]:max-w-[720px]">
           <Composer
             voiceEnabled
             contextKey={id}

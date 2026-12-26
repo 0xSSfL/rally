@@ -143,7 +143,7 @@ describe("normalizeToolPart", () => {
 
 describe("labels and icons", () => {
   it("humanizes known, team and MCP-namespaced names", () => {
-    expect(humanizeToolName("websearch")).toBe("Web search");
+    expect(humanizeToolName("websearch")).toBe("Searched web");
     expect(humanizeToolName("todowrite")).toBe("Todo list");
     expect(humanizeToolName("team_claim_task")).toBe("Team claim task");
     expect(humanizeToolName("mcp__github__create_issue")).toBe("Github · Create issue");
@@ -248,7 +248,7 @@ describe("execute nested calls", () => {
     });
     const calls = nestedToolCalls(execute);
     expect(calls.map((c) => c.status)).toEqual(["completed", "error", "unknown"]);
-    expect(calls[0]?.label).toBe("Read");
+    expect(calls[0]?.label).toBe("Read file");
     expect(toolSummary(execute)).toContain("3 calls");
   });
 });
@@ -508,7 +508,7 @@ describe("deriveChildStatus", () => {
 describe("childEventUpdate", () => {
   it("maps tool, text, execution and permission events", () => {
     expect(childEventUpdate("session.tool.called", { name: "grep" })?.activity).toBe(
-      "Running Grep",
+      "Running Searched files",
     );
     expect(childEventUpdate("session.text.delta", { delta: "hello" })?.snippet).toBe("hello");
     // Real wire names are `session.execution.*`; bare spellings are legacy.
@@ -768,7 +768,7 @@ describe("collapsed tool groups", () => {
       failed: 1,
       status: "error",
       title: "1 command · 2 searches",
-      labels: "Grep · Shell",
+      labels: "Searched files · Ran command",
       statusText: "1 running · 1 failed · 1 completed",
     });
   });
@@ -781,7 +781,7 @@ describe("collapsed tool groups", () => {
     expect(summarizeToolGroup([done])).toMatchObject({
       status: "completed",
       title: "1 read",
-      labels: "Read",
+      labels: "Read file",
       statusText: "1 completed",
     });
   });

@@ -316,7 +316,7 @@ function CodeBlock({ lang, text }: { lang: string; text: string }) {
 export function Markdown({ text, className = "" }: { text: string; className?: string }) {
   const blocks = useMemo(() => parseBlocks(text), [text]);
   return (
-    <div className={`flex min-w-0 max-w-full flex-col gap-3 [overflow-wrap:anywhere] ${className}`}>
+    <div className={`flex min-w-0 max-w-full flex-col gap-4 text-[15px] leading-[1.65] [overflow-wrap:anywhere] ${className}`}>
       {blocks.map((block, index) => {
         const key = `b${index}`;
         switch (block.kind) {

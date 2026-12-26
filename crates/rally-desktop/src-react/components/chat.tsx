@@ -3938,12 +3938,12 @@ function ToolGroup({
   );
   return (
     <div
-      className={`min-w-0 overflow-hidden rounded-lg border ${
+      className={`min-w-0 overflow-hidden rounded-lg ${
         summary.failed > 0
           ? // Tint only while collapsed: expanded, it would stack under the
             // inner cards' own tints and wash the non-failed ones pink.
             `border-danger/60 ${expanded ? "bg-canvas/60" : "bg-danger/10"}`
-          : "border-border/60 bg-canvas/60"
+          : "border border-transparent"
       }`}
     >
       <button
@@ -3952,7 +3952,7 @@ function ToolGroup({
         aria-controls={expanded ? regionID : undefined}
         aria-label={`${expanded ? "Collapse" : "Expand"} ${summary.title}${summary.labels ? `: ${summary.labels}` : ""}${summary.statusText ? `. ${summary.statusText}` : ""}`}
         onClick={() => setExpanded((value) => !value)}
-        className={`flex min-h-7 w-full cursor-pointer select-none items-center gap-2 px-2 py-1 text-left text-3xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary ${
+        className={`flex min-h-8 w-full cursor-pointer select-none items-center gap-2 px-1 py-1 text-left text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary ${
           summary.failed > 0
             ? "text-danger hover:bg-danger/5"
             : "text-muted hover:bg-raised/60"

@@ -166,10 +166,13 @@ function persistPanelWidth(width: number): void {
 function DetailsTab({
   session,
   onOpenFiles,
+  onSelect,
 }: {
   session?: SessionInfo;
   onOpenFiles: () => void;
+  onSelect: (tab: PanelTab) => void;
 }) {
+  const [launcherQuery, setLauncherQuery] = useState("");
   const [status, setStatus] = useState("");
   const [confirmingGit, setConfirmingGit] = useState(false);
   const [initializingGit, setInitializingGit] = useState(false);
@@ -198,7 +201,34 @@ function DetailsTab({
   };
 
   return (
-    <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
+    <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+      <section aria-label="Open a panel" className="space-y-3">
+        <input
+          value={launcherQuery}
+          onChange={(event) => setLauncherQuery(event.currentTarget.value)}
+          placeholder="Search panels, files, or URL"
+          aria-label="Search panels, files, or URL"
+          className="h-10 w-full rounded-xl border border-border bg-canvas px-3 text-sm text-foreground outline-none placeholder:text-muted focus:border-accent/60"
+        />
+        <div className="grid grid-cols-2 gap-2">
+          {([
+            { label: "Browser", hint: "Open a page", icon: "globe", action: () => onSelect("browser") },
+            { label: "Files", hint: "Browse project", icon: "folder", action: onOpenFiles },
+            { label: "Terminal", hint: "Run commands", icon: "terminal", action: () => window.dispatchEvent(new CustomEvent("rally:toggle-terminal")) },
+            { label: "Changes", hint: "Review diff", icon: "branch", action: () => onSelect("changes") },
+            { label: "Team", hint: "Agents & work", icon: "users", action: () => onSelect("team") },
+            { label: "GitHub", hint: "PRs & issues", icon: "pull", action: () => onSelect("github") },
+          ] as const)
+            .filter((card) => `${card.label} ${card.hint}`.toLowerCase().includes(launcherQuery.trim().toLowerCase()))
+            .map((card) => (
+              <button key={card.label} type="button" onClick={card.action} className="flex min-h-20 flex-col items-start justify-between rounded-xl border border-border/70 bg-canvas/60 p-3 text-left outline-none transition-colors hover:bg-raised focus-visible:ring-2 focus-visible:ring-accent">
+                <Icon name={card.icon} className="size-5 text-muted" />
+                <span><span className="block text-sm font-medium text-foreground">{card.label}</span><span className="block text-xs text-muted">{card.hint}</span></span>
+              </button>
+            ))}
+        </div>
+      </section>
+
       <section className="rounded-lg border border-border bg-surface p-3">
         <div className="flex items-center gap-2">
           <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-accent/20 text-accent">
@@ -475,7 +505,7 @@ function RightPanel({
             positions all survive. Only the active pane is displayed. */}
         {paneMounted("details") && (
           <div className={active === "details" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
-            <DetailsTab session={session} onOpenFiles={() => onSelect("files")} />
+            <DetailsTab session={session} onOpenFiles={() => onSelect("files")} onSelect={onSelect} />
           </div>
         )}
         {paneMounted("browser") && (
