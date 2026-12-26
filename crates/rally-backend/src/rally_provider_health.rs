@@ -120,6 +120,12 @@ impl Engine {
             }),
             chain: config.chain.iter().map(chain_entry_text).collect(),
             failover_enabled: config.enabled && !config.on.is_empty(),
+            exclusive_chain: config.exclusive_chain,
+            allowed_providers: config.allowed_providers.clone(),
+            free_only: config.free_only || config.policy == router::Policy::FreeFirst,
+            max_cost_per_million: config.max_cost_per_million,
+            wait_for_reset: config.wait_for_reset,
+            max_wait_ms: config.max_wait_ms,
         }
     }
 

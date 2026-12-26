@@ -190,6 +190,12 @@ Everything else is optional tuning. The block below shows every key, and each on
     "chain": ["100milionseek/personal", "opencode/glm-5.3-flash-free"],
     "on": ["rate_limit", "quota", "auth", "overloaded"],
     "policy": "free_first",
+    "exclusive_chain": true,
+    "allowed_providers": ["opencode", "openrouter"],
+    "free_only": true,
+    "max_cost_per_million": 0,
+    "wait_for_reset": true,
+    "max_wait_ms": 7200000,
     "rotate_accounts": true,
     "cooldown_ms": 60000,
     "max_cooldown_ms": 900000
@@ -209,20 +215,24 @@ Everything else is optional tuning. The block below shows every key, and each on
 - **"Available" includes rally's own free models.** The tier ranks every model rally can reach, and that includes the
   free Zen models rally ships: they are enabled even while you are signed out and even when the project declares
   no `opencode` provider, so a switch can land on a model you never configured. That is usually free capacity, but it
-  is outside your own provider list, and neither `same_model_first` nor `free_first` excludes them — the built-in free
-  models rank well under `free_first`. To keep failover inside your own providers, name them in a `chain`.
+  is outside your own provider list under the open policy tier. A non-empty `chain` is an exclusive approved
+  boundary by default (`exclusive_chain: true`); set it false only to explicitly allow rotation/policy candidates
+  after the chain. `allowed_providers` additionally restricts every tier to named providers/integrations.
 - **`on`** lists what triggers a switch: `rate_limit` (429s and quota/credit exhaustion; `quota` is an alias),
   `auth`, `overloaded`, `unreachable`, `timeout` (spelling aliases such as `network` for `unreachable` are accepted).
   If omitted, all of them apply. `other` can never be configured — a malformed request or a tool error must not hop
   providers, because that hides the bug.
 - **`policy`** is `same_model_first` by default: other providers' models with the same id come first (a like-for-like
-  swap), then everything else in catalog order (newest release first). `free_first` puts models with no input cost
-  ahead of paid ones, and puts the same model id first inside each of those two groups; `cheapest` orders by input +
-  output price, ties going to the newest release. An unknown `policy` string is reported in the transcript and the
-  default is used — it does not invalidate the rest of `cli.json`.
-- **Pricing is whatever the catalog knows.** A model with no cost entry counts as free in `free_first` and as costing
-  `0` in `cheapest`, so one whose pricing rally cannot see can jump ahead rather than fall behind. If that matters for
-  your setup, pin the order with a `chain` instead.
+  swap), then everything else in catalog order (newest release first). `free_first` selects only models with complete
+  known zero pricing; paid and unknown-pricing models are excluded. `cheapest` orders known input + output + cache
+  price first and unknown pricing last. An unknown `policy` string is reported in the transcript and the default is
+  used — it does not invalidate the rest of `cli.json`.
+- **Spending boundary.** `free_only: true` applies the known-zero rule under every policy. `max_cost_per_million`
+  rejects candidates above the cap and every candidate whose pricing is unknown.
+- **Reset queue.** When no approved fallback is available after a quota/free-limit failure, `wait_for_reset`
+  (default on, `max_wait_ms` default two hours) queues the same step until the provider-declared reset/cooldown,
+  publishes the retry countdown, then auto-continues once. It never rotates IPs/accounts to bypass a limit; account
+  rotation remains a separate explicit opt-in for legitimately owned credentials.
 - **`rotate_accounts: true`** tries the same model on the *same provider's* other credential labels — the fix when
   one key on a provider is exhausted and the others are not. Without it a second key on that provider is only used
   when a `chain` entry names it (`provider/label/model`, or a `provider/*/model` wildcard), because the policy tier
@@ -261,7 +271,7 @@ key spelled out, this is the whole config that shape needs:
 }
 ```
 
-`"free_first"` uses free capacity before paid capacity and `"cheapest"` goes for the lowest input + output price;
+`"free_first"` uses only known-free capacity and `"cheapest"` goes for the lowest known input + output + cache price;
 both reorder candidates *across* providers, which is exactly what this tier is for. No `chain` is needed for any of
 them — a chain pins specific `provider/model` pairs in a specific order, it is not what makes failover work.
 

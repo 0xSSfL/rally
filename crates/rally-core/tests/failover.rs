@@ -45,6 +45,77 @@ async fn a_rate_limited_model_is_remembered_and_skipped_next_turn() {
     // health and switch — regression for the step Defect path that bypassed the router.
     // Sequential: both scenarios set process-global XDG env vars.
     scenario("free usage limit reached").await;
+    wait_for_reset_scenario().await;
+}
+
+async fn wait_for_reset_scenario() {
+    let root = std::env::temp_dir().join(format!("rally-free-limit-wait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    for (k, v) in [("XDG_DATA_HOME", "data"), ("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache")] {
+        unsafe { std::env::set_var(k, root.join(v)) };
+    }
+    unsafe {
+        std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1");
+        std::env::set_var("RALLY_TEST_HOME", root.join("home"));
+    }
+    let hits = Arc::new(Hits::default());
+    let h = hits.clone();
+    let mock = Router::new().route("/v1/chat/completions", post(move |body: Json<Value>| {
+        let h = h.clone();
+        async move {
+            if body.0.to_string().contains("You name conversations") { return text("Title"); }
+            let model = body.0.get("model").and_then(Value::as_str).unwrap_or_default().to_string();
+            let count = { let mut by = h.by_model.lock(); let entry = by.entry(model.clone()).or_default(); *entry += 1; *entry };
+            h.total.fetch_add(1, Ordering::SeqCst);
+            if model == "m1" && count == 1 {
+                Response::builder().status(429).header("content-type", "application/json").header("retry-after", "1")
+                    .body(Body::from(r#"{"error":{"message":"free usage limit reached","type":"rate_limit"}}"#)).unwrap()
+            } else { text("continued after reset") }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    std::fs::write(project.join("rally.json"), json!({
+        "model": "mock/m1",
+        "providers": {"mock": {"name": "Mock", "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {"baseURL": format!("http://127.0.0.1:{port}/v1"), "apiKey": "test"},
+            "models": {"m1": {"name": "Mock One", "limit": {"context": 100000, "output": 4096}},
+                       "m2": {"name": "Unknown Price", "limit": {"context": 100000, "output": 4096}}}}}
+    }).to_string()).unwrap();
+    std::fs::create_dir_all(root.join("config/rally")).unwrap();
+    std::fs::write(root.join("config/rally/cli.json"), json!({"router": {
+        "enabled": true, "policy": "free_first", "allowed_providers": ["mock"],
+        "free_only": true, "wait_for_reset": true, "max_wait_ms": 5000, "on": ["rate_limit"]
+    }}).to_string()).unwrap();
+    let global = Global::acquire().unwrap();
+    let db = rally_storage::Database::open(&global.database("latest"), &global.data).unwrap();
+    let app = App::new(global, db, "2.0.26");
+    let services = rally_tools::tools::Services {
+        formatter: Arc::new(rally_tools::formatter::Formatter::new()),
+        ripgrep: Arc::new(rally_tools::ripgrep::Ripgrep::new(app.global.bin.clone(), reqwest::Client::new())),
+        shell: rally_tools::shell::service::ShellService::new(app.global.data.clone(), None),
+        websearch: Arc::new(rally_tools::websearch::WebSearch::new(Arc::new(NoStore), reqwest::Client::new())),
+        http: reqwest::Client::new(),
+    };
+    let engine = Engine::new(app.clone(), &services);
+    engine.install();
+    let location = LocationRef { directory: project.display().to_string(), workspace_id: None };
+    let session = app.sessions.create(CreateInput { location: Some(location), title: Some("wait".into()), ..Default::default() }).await.unwrap();
+    let started = tokio::time::Instant::now();
+    app.sessions.prompt(&session.id, PromptInput { text: "hello once".into(), ..Default::default() }).await.unwrap();
+    app.coordinator().wake(&session.id, Scope::Input);
+    await_settled(&app, &session.id).await;
+    assert!(started.elapsed() >= std::time::Duration::from_millis(900), "queued until reset: {:?}", started.elapsed());
+    let seen = hits.by_model.lock().clone();
+    assert_eq!(seen.get("m1"), Some(&2), "same approved model continued after reset: {seen:?}");
+    assert_eq!(seen.get("m2"), None, "unknown-pricing fallback must not be used: {seen:?}");
+    let users = app.db.session_messages(&session.id).unwrap().into_iter()
+        .filter(|(_, m)| matches!(m, rally_schema::Message::User { .. })).count();
+    assert_eq!(users, 1, "auto-continue must not duplicate the user prompt");
+    std::fs::remove_dir_all(&root).ok();
 }
 
 async fn scenario(failure_message: &str) {

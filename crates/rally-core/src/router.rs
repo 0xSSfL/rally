@@ -170,7 +170,7 @@ pub enum Policy {
     /// catalog order (newest release first).
     #[default]
     SameModelFirst,
-    /// Free models first, then paid ones; each group ordered like `SameModelFirst`.
+    /// Known-zero-cost models only; unknown pricing is not free and paid models are excluded.
     FreeFirst,
     /// Ascending by `(input + output)` USD per million tokens, ties broken by newest release.
     Cheapest,
@@ -266,6 +266,22 @@ pub struct Config {
     pub policy: Policy,
     /// Emit the current model on the provider's other credential labels even with no chain.
     pub rotate_accounts: bool,
+    /// A non-empty chain is the complete approved fallback boundary by default. Set false only to
+    /// explicitly allow rotation/policy candidates after the chain.
+    pub exclusive_chain: bool,
+    /// Optional provider/integration allowlist. Empty means no additional provider restriction;
+    /// a non-empty chain is still exclusive unless `exclusive_chain` is false.
+    pub allowed_providers: Vec<String>,
+    /// Only models with complete, known zero pricing may be selected as fallbacks.
+    pub free_only: bool,
+    /// Optional hard cap on known input+output USD per million tokens. Unknown pricing is rejected
+    /// whenever a cap is set.
+    pub max_cost_per_million: Option<f64>,
+    /// Queue and auto-continue after a legitimate quota/free-limit reset when no approved
+    /// fallback is currently available.
+    pub wait_for_reset: bool,
+    /// Maximum reset wait. Longer provider resets fail honestly instead of parking forever.
+    pub max_wait_ms: f64,
     /// Spread a chat across an integration's credentials by quota and free slots, and keep each key
     /// inside its concurrent-request allowance. Independent of `enabled`: it is its own switch, and
     /// it works whether or not the reactive failover router is armed.
@@ -295,6 +311,12 @@ impl Default for Config {
             on: DEFAULT_ON.to_vec(),
             policy: Policy::default(),
             rotate_accounts: false,
+            exclusive_chain: true,
+            allowed_providers: Vec::new(),
+            free_only: false,
+            max_cost_per_million: None,
+            wait_for_reset: true,
+            max_wait_ms: DEFAULT_MAX_WAIT_MS,
             account_scheduler: false,
             account_limits: Default::default(),
             cooldown_ms: DEFAULT_COOLDOWN_MS,
@@ -315,6 +337,8 @@ pub const DEFAULT_ENABLED: bool = true;
 pub const DEFAULT_COOLDOWN_MS: f64 = 60_000.0;
 /// Cap of the exponential cooldown, in milliseconds.
 pub const DEFAULT_MAX_COOLDOWN_MS: f64 = 900_000.0;
+/// Default maximum legitimate reset wait (two hours).
+pub const DEFAULT_MAX_WAIT_MS: f64 = 7_200_000.0;
 
 /// Every reason the router switches on when `on` is not written: the provider-availability signals.
 /// `Other` is deliberately absent — a malformed request must never hop providers.
@@ -338,11 +362,18 @@ impl Config {
         };
         let (policy, policy_error) = decode_policy(object.get("policy"));
         let rotate_accounts = object.get("rotate_accounts").and_then(Value::as_bool).unwrap_or(false);
+        let exclusive_chain = object.get("exclusive_chain").and_then(Value::as_bool).unwrap_or(true);
+        let allowed_providers = object.get("allowed_providers").and_then(Value::as_array)
+            .map(|values| values.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let free_only = object.get("free_only").and_then(Value::as_bool).unwrap_or(false);
+        let max_cost_per_million = milliseconds(object.get("max_cost_per_million"));
+        let wait_for_reset = object.get("wait_for_reset").and_then(Value::as_bool).unwrap_or(true);
+        let max_wait_ms = milliseconds(object.get("max_wait_ms")).unwrap_or(DEFAULT_MAX_WAIT_MS);
         let account_scheduler = object.get("account_scheduler").and_then(Value::as_bool).unwrap_or(false);
         let account_limits = object.get("account_limits").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         let cooldown_ms = milliseconds(object.get("cooldown_ms")).unwrap_or(DEFAULT_COOLDOWN_MS);
         let max_cooldown_ms = milliseconds(object.get("max_cooldown_ms")).unwrap_or(DEFAULT_MAX_COOLDOWN_MS);
-        Config { enabled, chain, on, policy, rotate_accounts, account_scheduler, account_limits, cooldown_ms, max_cooldown_ms, policy_error }
+        Config { enabled, chain, on, policy, rotate_accounts, exclusive_chain, allowed_providers, free_only, max_cost_per_million, wait_for_reset, max_wait_ms, account_scheduler, account_limits, cooldown_ms, max_cooldown_ms, policy_error }
     }
 
     /// Load `router` from the global `cli.json` (and `RALLY_CLI_CONFIG_CONTENT`).
@@ -411,6 +442,9 @@ pub enum SwitchPlan {
     Switched,
     /// Fail with the original error, annotated with the exhausted chain.
     Exhausted(SessionError),
+    /// No approved candidate is available now; queue until the legitimate reset, then continue
+    /// the same step once. The runner owns cancellation and the visible retry event.
+    Wait { delay_ms: u64, error: SessionError },
 }
 
 /// What a failure means for the router.
@@ -486,6 +520,15 @@ impl Router {
         self.current_account = account.map(str::to_string);
     }
 
+    /// After a reset wait, candidates may be tried again in the same turn. This is only called
+    /// after the provider-declared reset/cooldown has elapsed, never to bypass a limit.
+    pub fn reset_after_wait(&mut self, current: &ModelRef) {
+        self.tried.clear();
+        self.failed_here.clear();
+        self.model = Some(current.clone());
+        self.tried.insert((current.provider_id.clone(), current.id.clone(), None));
+    }
+
     /// Decide what a failure of `reason` means, without an [`Arena`]: walk the hand-written chain, in
     /// declared order. Wildcard entries cannot be expanded without the catalog, so they are skipped
     /// here — the runner should call [`Router::on_failure_with`].
@@ -531,6 +574,9 @@ impl Router {
         }
         let current = self.effective_current();
         for target in arena.rank(&current, &self.config) {
+            if self.config.wait_for_reset && !arena.health.available(&key_of(&target), arena.now_ms) {
+                continue;
+            }
             if !credential_scoped && arena.catalog.integration_id(&target.provider_id) == arena.catalog.integration_id(&current.provider_id) {
                 continue;
             }
@@ -578,6 +624,9 @@ impl Router {
             return None;
         }
         for target in arena.rank(&current, &self.config) {
+            if self.config.wait_for_reset && !arena.health.available(&key_of(&target), arena.now_ms) {
+                continue;
+            }
             if self.tried.insert(target.key()) {
                 // Keep the account in step with the model, exactly as `on_failure_with` does: the
                 // registry key of the failure this switch is racing towards must be the key of the
@@ -660,16 +709,20 @@ pub struct Arena<'a> {
     pub schedule: Option<&'a crate::scheduler::Schedule>,
 }
 
-/// True when every cost entry's input price is zero — exactly `registry.rs`' `is_free`.
-fn is_free(model: &ModelInfo) -> bool {
-    !model.cost.iter().any(|cost| cost.input > 0.0)
+/// True only when pricing is known and every charge dimension is zero. Absent pricing is
+/// unknown, never free.
+pub fn is_known_free(model: &ModelInfo) -> bool {
+    !model.cost.is_empty() && model.cost.iter().all(|cost| {
+        cost.input == 0.0 && cost.output == 0.0 && cost.cache.read == 0.0 && cost.cache.write == 0.0
+    })
 }
+fn is_free(model: &ModelInfo) -> bool { is_known_free(model) }
 
 /// `(input + output)` USD per million tokens. The base (untiered) entry is the comparable one;
 /// a model with only tiered pricing falls back to its first entry.
-fn total_cost(model: &ModelInfo) -> f64 {
-    let base = model.cost.iter().find(|cost| cost.tier.is_none()).or_else(|| model.cost.first());
-    base.map(|cost| cost.input + cost.output).unwrap_or(0.0)
+fn total_cost(model: &ModelInfo) -> Option<f64> {
+    let base = model.cost.iter().find(|cost| cost.tier.is_none()).or_else(|| model.cost.first())?;
+    Some(base.input + base.output + base.cache.read + base.cache.write)
 }
 
 /// Accounts (credential labels) of one provider/integration, the selected one first. Labels are
@@ -711,8 +764,11 @@ impl<'a> Arena<'a> {
         if let Some(target) = self.current_target(current) {
             seen.insert(self.dedupe_key(&target));
         }
-        let mut tiers =
-            [self.chain_tier(current, config), self.rotate_tier(current, config), self.policy_tier(current, config)];
+        let mut tiers = if config.exclusive_chain && !config.chain.is_empty() {
+            [self.chain_tier(current, config), Vec::new(), Vec::new()]
+        } else {
+            [self.chain_tier(current, config), self.rotate_tier(current, config), self.policy_tier(current, config)]
+        };
         for tier in &mut tiers {
             self.order_by_availability(tier);
             for target in tier.drain(..) {
@@ -752,13 +808,23 @@ impl<'a> Arena<'a> {
 
     /// A concrete candidate, or `None` when the model is unknown, disabled, not chat, or its provider
     /// is not available.
-    fn candidate(&self, provider_id: &str, account: Option<String>, model_id: &str, current: &ModelRef) -> Option<Target> {
+    fn candidate(&self, provider_id: &str, account: Option<String>, model_id: &str, current: &ModelRef, config: &Config) -> Option<Target> {
         let model = self.catalog.model(provider_id, model_id)?;
         if !model.enabled || model.kind.as_deref().unwrap_or("chat") != "chat" {
             return None;
         }
         if !self.catalog.is_available(provider_id) {
             return None;
+        }
+        if !config.allowed_providers.is_empty()
+            && !config.allowed_providers.iter().any(|allowed| allowed == provider_id || allowed == &self.catalog.integration_id(provider_id)) {
+            return None;
+        }
+        if (config.free_only || config.policy == Policy::FreeFirst) && !is_known_free(model) {
+            return None;
+        }
+        if let Some(cap) = config.max_cost_per_million {
+            if total_cost(model).is_none_or(|cost| cost > cap) { return None; }
         }
         let credential_label = account.or_else(|| self.default_account(provider_id, model_id, current));
         Some(Target { provider_id: provider_id.to_string(), credential_label, model_id: model_id.to_string() })
@@ -806,7 +872,7 @@ impl<'a> Arena<'a> {
         let mut out = Vec::new();
         for model in &models {
             for label in &labels {
-                if let Some(target) = self.candidate(&entry.provider_id, label.clone(), model, current) {
+                if let Some(target) = self.candidate(&entry.provider_id, label.clone(), model, current, config) {
                     out.push(target);
                 }
             }
@@ -821,6 +887,7 @@ impl<'a> Arena<'a> {
             .provider_models(provider_id)
             .into_iter()
             .filter(|model| model.enabled && model.kind.as_deref().unwrap_or("chat") == "chat")
+            .filter(|model| policy != Policy::FreeFirst || is_known_free(model))
             .collect();
         self.sort_policy(&mut models, current_id, policy);
         models.first().map(|model| model.id.clone())
@@ -833,8 +900,15 @@ impl<'a> Arena<'a> {
         }
         // The current model is already in use, so it is a legitimate candidate: only its provider's
         // availability has to hold, not its own `enabled`/kind flags (it may be a pinned model).
-        if self.catalog.model(&current.provider_id, &current.id).is_none() || !self.catalog.is_available(&current.provider_id) {
+        let Some(model) = self.catalog.model(&current.provider_id, &current.id) else { return Vec::new() };
+        if !self.catalog.is_available(&current.provider_id) { return Vec::new(); }
+        if !config.allowed_providers.is_empty()
+            && !config.allowed_providers.iter().any(|allowed| allowed == &current.provider_id || allowed == &self.catalog.integration_id(&current.provider_id)) {
             return Vec::new();
+        }
+        if (config.free_only || config.policy == Policy::FreeFirst) && !is_known_free(model) { return Vec::new(); }
+        if let Some(cap) = config.max_cost_per_million {
+            if total_cost(model).is_none_or(|cost| cost > cap) { return Vec::new(); }
         }
         let integration = self.catalog.integration_id(&current.provider_id);
         // Without a known current account the run is on the selected one.
@@ -865,7 +939,7 @@ impl<'a> Arena<'a> {
         self.sort_policy(&mut models, &current.id, config.policy);
         models
             .into_iter()
-            .filter_map(|model| self.candidate(&model.provider_id, None, &model.id, current))
+            .filter_map(|model| self.candidate(&model.provider_id, None, &model.id, current, config))
             .collect()
     }
 
@@ -878,10 +952,12 @@ impl<'a> Arena<'a> {
                 models.sort_by_key(|model| (u8::from(!is_free(model)), u8::from(model.id != current_id)));
             }
             Policy::Cheapest => models.sort_by(|a, b| {
-                total_cost(a)
-                    .partial_cmp(&total_cost(b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(b.time.released.partial_cmp(&a.time.released).unwrap_or(std::cmp::Ordering::Equal))
+                match (total_cost(a), total_cost(b)) {
+                    (Some(a_cost), Some(b_cost)) => a_cost.partial_cmp(&b_cost).unwrap_or(std::cmp::Ordering::Equal),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                }.then(b.time.released.partial_cmp(&a.time.released).unwrap_or(std::cmp::Ordering::Equal))
             }),
         }
     }
@@ -1469,7 +1545,7 @@ mod tests {
         config.policy = Policy::Cheapest;
         let ranked = arena.rank(&ref_of("user", "m0"), &config);
         assert_eq!(ranked.first(), Some(&Target::parse("a/m1").unwrap()));
-        assert!(ranked.iter().any(|target| target.model_id == "m2"), "the policy tier still follows the chain");
+        assert_eq!(ids(&ranked), ["a/m1"], "a chain is an exclusive approved boundary by default");
     }
 
     #[test]
@@ -1496,7 +1572,21 @@ mod tests {
         config.policy = Policy::FreeFirst;
         let ranked = arena.rank(&ref_of("a", "m1"), &config);
         assert_eq!(ranked.first().map(|t| t.model_id.as_str()), Some("m2"), "the free model leads");
-        assert_eq!(ids(&ranked), ["b/m2", "c/m3"], "then the paid ones; the current model is never a candidate");
+        assert_eq!(ids(&ranked), ["b/m2"], "paid and unknown-pricing models are excluded");
+    }
+
+    #[test]
+    fn allowed_providers_and_cost_cap_are_hard_boundaries() {
+        let catalog = catalog(&[("a", vec![("m1", 5.0, 5.0)]), ("b", vec![("m2", 0.0, 0.0)]), ("c", vec![("m3", 0.0, 0.0)])]);
+        let accounts: [Credential; 0] = [];
+        let health = health::Health::default();
+        let arena = Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: NOW, current_account: None, schedule: None };
+        let mut config = config(true, &[], &["rate_limit"]);
+        config.allowed_providers = vec!["c".into()];
+        assert_eq!(ids(&arena.rank(&ref_of("a", "m1"), &config)), ["c/m3"]);
+        config.allowed_providers.clear();
+        config.max_cost_per_million = Some(0.0);
+        assert_eq!(ids(&arena.rank(&ref_of("a", "m1"), &config)), ["b/m2", "c/m3"]);
     }
 
     #[test]

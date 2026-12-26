@@ -1514,6 +1514,22 @@ impl Engine {
         ))
     }
 
+    fn reset_wait_plan(&self, router: &Router, reason: RouterReason, error: &SessionError, from: Option<&ModelRef>, from_account: Option<&str>) -> Option<router::SwitchPlan> {
+        let config = router.config();
+        if !config.wait_for_reset || reason != RouterReason::RateLimit { return None; }
+        if !matches!(error.kind.as_str(), "provider.free-limit" | "provider.quota" | "provider.rate-limit" | "provider.budget-limit" | "provider.model-budget-limit" | "provider.chatgpt-limit" | "provider.go-limit") { return None; }
+        let now = health::now_ms();
+        let health_delay = from.and_then(|model| {
+            let key = health::Key::new(model.provider_id.clone(), from_account.map(str::to_string), model.id.clone());
+            health::Health::load(&self.app.global).get(&key).map(|record| record.retry_at - now)
+        });
+        let delay = error.retry_after_ms.map(|ms| ms as f64).filter(|ms| ms.is_finite() && *ms > 0.0)
+            .or_else(|| health_delay.filter(|ms| ms.is_finite() && *ms > 0.0))
+            .unwrap_or(config.cooldown_ms);
+        if delay <= 0.0 || delay > config.max_wait_ms { return None; }
+        Some(router::SwitchPlan::Wait { delay_ms: delay.ceil() as u64, error: error.clone() })
+    }
+
     /// Hand a failed step to the provider router. Records the failure in the health registry, then
     /// picks the next candidate (chain → account rotation → policy). A switch selects the credential
     /// by label and records the move in the log; the caller owns the model reload and retry-policy
@@ -1594,11 +1610,18 @@ impl Engine {
             // The reactive router had nothing to offer. The account scheduler may still have another
             // key of the same integration: with failover off (`router.enabled: false`) that is the
             // whole point — a 429 on one key moves the turn to another key, not to another model.
-            Switch::No => self.schedule_after_failure(router, session_id, location_key, error, from, credential_scoped).await,
-            Switch::Exhausted if router.account_scheduler() => {
-                self.schedule_after_failure(router, session_id, location_key, error, from, credential_scoped).await
+            Switch::No | Switch::Exhausted => {
+                let scheduled = self.schedule_after_failure(router, session_id, location_key, error, from, credential_scoped).await?;
+                if matches!(scheduled, router::SwitchPlan::Switched) {
+                    Ok(scheduled)
+                } else if let Some(wait) = self.reset_wait_plan(router, reason, error, from, from_account.as_deref()) {
+                    Ok(wait)
+                } else if matches!(switch, Switch::Exhausted) {
+                    Ok(router::SwitchPlan::Exhausted(router.exhausted(error, reason)))
+                } else {
+                    Ok(scheduled)
+                }
             }
-            Switch::Exhausted => Ok(router::SwitchPlan::Exhausted(router.exhausted(error, reason))),
             Switch::To(target) => {
                 if let Some(label) = &target.credential_label
                     && let Some((catalog, accounts)) = &arena_owned
@@ -2017,6 +2040,16 @@ impl Engine {
                         router::SwitchPlan::Exhausted(failed) => {
                             return Err(DrainError::Failed(crate::errors::StepFailed(failed).into()));
                         }
+                        router::SwitchPlan::Wait { delay_ms, error: wait_error } => {
+                            crate::retry::wait(&self.app.bus, &session_id, &assistant, crate::retry::Decision { attempt: provider_failures + 1, delay: delay_ms }, wait_error, &cancel).await?;
+                            if cancel.is_cancelled() { return Err(DrainError::Interrupted); }
+                            router.reset_after_wait(&serving);
+                            retry = Policy::default();
+                            preflighted = false;
+                            scheduled = false;
+                            if fresh_assistant { assistant = rally_schema::id::message(); }
+                            continue;
+                        }
                         router::SwitchPlan::NotHandled => {}
                     }
                     crate::retry::wait(&self.app.bus, &session_id, &assistant, decision, error, &cancel).await?;
@@ -2081,6 +2114,16 @@ impl Engine {
                         }
                         router::SwitchPlan::Exhausted(failed) => {
                             return Err(DrainError::Failed(crate::errors::StepFailed(failed).into()));
+                        }
+                        router::SwitchPlan::Wait { delay_ms, error: wait_error } => {
+                            crate::retry::wait(&self.app.bus, &session_id, &assistant, crate::retry::Decision { attempt: provider_failures + 1, delay: delay_ms }, wait_error, &cancel).await?;
+                            if cancel.is_cancelled() { return Err(DrainError::Interrupted); }
+                            router.reset_after_wait(&serving);
+                            retry = Policy::default();
+                            preflighted = false;
+                            scheduled = false;
+                            assistant = rally_schema::id::message();
+                            continue;
                         }
                         router::SwitchPlan::NotHandled => return Err(DrainError::Failed(f.into())),
                     }

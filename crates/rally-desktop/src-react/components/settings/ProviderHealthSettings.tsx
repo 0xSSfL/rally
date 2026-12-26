@@ -156,6 +156,14 @@ export function ProviderHealthSettings() {
           </div>
         );
       })}
+      {health && (
+        <p className="pt-3 text-xs text-muted">
+          Boundary: {health.chain.length && health.exclusiveChain ? "configured chain only" : health.allowedProviders.length ? `approved providers: ${health.allowedProviders.join(", ")}` : "policy tier"}
+          {health.freeOnly ? " · known-free models only" : ""}
+          {health.maxCostPerMillion !== undefined ? ` · max $${health.maxCostPerMillion}/M tokens` : ""}
+          {health.waitForReset ? ` · queue until reset (max ${Math.round(health.maxWaitMs / 60000)}m)` : " · no reset wait"}
+        </p>
+      )}
       {health?.lastFailover && (
         <p className="pt-3 text-xs text-muted">
           Last failover: {health.lastFailover.fromProvider}/{health.lastFailover.fromModel} →{" "}

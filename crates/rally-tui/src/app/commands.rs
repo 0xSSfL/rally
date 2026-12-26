@@ -76,6 +76,12 @@ pub fn settings() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>, 
     v.push(("Router", "Switch order", "router.policy", vec![json!("same_model_first"), json!("free_first"), json!("cheapest")], vec!["same model first", "free models first", "cheapest"], json!("same_model_first")));
     let (a, b) = onoff();
     v.push(("Router", "Rotate accounts", "router.rotate_accounts", a, b, json!(false)));
+    let (a, b) = onoff();
+    v.push(("Router", "Chain is exclusive boundary", "router.exclusive_chain", a, b, json!(true)));
+    let (a, b) = onoff();
+    v.push(("Router", "Known-free fallbacks only", "router.free_only", a, b, json!(false)));
+    let (a, b) = onoff();
+    v.push(("Router", "Queue until quota reset", "router.wait_for_reset", a, b, json!(true)));
     v.push(("Tabs", "Mode", "tabs.mode", vec![json!("off"), json!("on"), json!("auto")], vec![], json!("auto")));
     v.push(("Tabs", "Scope", "tabs.scope", vec![json!("cwd"), json!("global")], vec!["current directory", "global"], json!("cwd")));
     v.push(("Tabs", "Layout", "tabs.layout", vec![json!("horizontal"), json!("vertical")], vec![], json!("horizontal")));

@@ -241,6 +241,12 @@ pub static INFO: LazyLock<Spec> = LazyLock::new(|| {
                 // validates it and reports the typo as a transcript warning instead.
                 ("policy", Spec::Str),
                 ("rotate_accounts", Spec::Bool),
+                ("exclusive_chain", Spec::Bool),
+                ("allowed_providers", Spec::Array(Box::new(Spec::Str))),
+                ("free_only", Spec::Bool),
+                ("max_cost_per_million", Spec::Finite(Some(0.0), None)),
+                ("wait_for_reset", Spec::Bool),
+                ("max_wait_ms", Spec::Finite(Some(0.0), None)),
                 // Spread a chat across an integration's credentials by remaining quota and free
                 // slots, and keep each key inside its concurrent-request allowance. Its own switch,
                 // independent of `enabled`: it is a pre-emptive mechanism, not a failover.

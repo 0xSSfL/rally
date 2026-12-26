@@ -1440,7 +1440,20 @@ pub struct ProviderHealth {
     #[serde(default)]
     pub chain: Vec<String>,
     pub failover_enabled: bool,
+    #[serde(default = "default_true")]
+    pub exclusive_chain: bool,
+    #[serde(default)]
+    pub allowed_providers: Vec<String>,
+    #[serde(default)]
+    pub free_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_per_million: Option<f64>,
+    #[serde(default = "default_true")]
+    pub wait_for_reset: bool,
+    #[serde(default)]
+    pub max_wait_ms: f64,
 }
+fn default_true() -> bool { true }
 
 /// The body of `POST /api/rally/provider-health/action`.
 #[derive(Clone, Debug, Deserialize)]
