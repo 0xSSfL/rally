@@ -1901,7 +1901,7 @@ fn ensure_agent_guest(
         // then hide: hidden until the user explicitly reveals the tab,
         // but with a real viewport for JS/screenshots. Any failure
         // destroys the guest instead of leaving a visible overlay.
-        if let Err(error) = position(&view, bounds).and_then(|()| view.hide()) {
+        if let Err(error) = position(&view, bounds).and_then(|()| view.hide().map_err(|e| e.to_string())) {
             close_agent_guest_locked(app);
             return Err(error.to_string());
         }
@@ -2905,7 +2905,7 @@ pub fn browser_agent_set_enabled(
                 if !state.agent_enabled() {
                     close_agent_guest_locked(&app);
                 }
-            }
+            };
         });
     }
     Ok(())
