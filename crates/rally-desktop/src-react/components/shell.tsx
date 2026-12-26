@@ -142,6 +142,8 @@ interface ThreadRowProps {
   needsYou?: boolean;
   /** Indented subagent child row. */
   isChild?: boolean;
+  /** Recents rows sit muted until hovered/active; Pinned/project rows don't. */
+  muted?: boolean;
   /** Honest child status (lib/subagentPanel); child rows only. */
   childStatus?: ChildStatus;
   selectable?: boolean;
@@ -160,6 +162,7 @@ function ThreadRow({
   hidden = false,
   needsYou = false,
   isChild = false,
+  muted = false,
   childStatus,
   selectable = false,
   selected = false,
@@ -172,8 +175,14 @@ function ThreadRow({
   const when = formatRelativeTime(session.time?.updated ?? 0);
   const agentName =
     typeof session.metadata?.agentName === "string" ? session.metadata.agentName : session.agent;
+  // flex-1 inside the full-width row wrapper: the active pill always spans
+  // the whole sidebar column (minus the child indent / select checkbox).
   const rowClass = `flex ${isChild ? "min-h-[40px]" : "h-[28px]"} min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 pr-10 text-xs leading-none outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent ${
-    active ? "bg-sidebar-row-hover text-foreground" : "text-sidebar-foreground/90"
+    active
+      ? "bg-sidebar-row-hover text-foreground"
+      : muted
+        ? "text-sidebar-muted-foreground hover:text-sidebar-foreground"
+        : "text-sidebar-foreground/90"
   } ${hidden ? "opacity-55" : ""}`;
   const whenLabel = when && (
     <span
@@ -220,12 +229,9 @@ function ThreadRow({
         <Icon name="pin" className="size-3 shrink-0 text-sidebar-muted-foreground" />
       )}
       {running && (
-        <span
-          role="img"
-          aria-label="Running"
-          title="Running"
-          className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent"
-        />
+        <span role="img" aria-label="Running" title="Running" className="shrink-0 text-accent">
+          <Icon name="loader" className="size-3.5 animate-spin" />
+        </span>
       )}
     </>
   );
@@ -381,7 +387,18 @@ export function Sidebar({
   const [pendingDeleteSection, setPendingDeleteSection] = useState<string | null>(null);
   const [worktreeProject, setWorktreeProject] = useState<ProjectInfo | null>(null);
   const [showArchived, setShowArchived] = useState(false);
+  /** "More" nav flyout (to the right of the sidebar, not inline expansion). */
   const [moreNavOpen, setMoreNavOpen] = useState(false);
+  const moreButtonRef = useRef<HTMLButtonElement>(null);
+  /** Pinned/Projects/custom-section groups collapsed via their header chevron. */
+  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleGroup = (key: string) =>
+    setCollapsedGroups((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
   const [showAllRecent, setShowAllRecent] = useState(false);
   const threadSort = usePrefs().threadSort;
   const offline = useConnection().status === "offline";
@@ -448,6 +465,23 @@ export function Sidebar({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [menuFor, organizeOpen]);
+  // More flyout: Escape closes and returns focus to the More button;
+  // navigating away or collapsing the sidebar closes it too. Outside
+  // clicks close via the backdrop rendered with the flyout.
+  useEffect(() => {
+    if (!moreNavOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMoreNavOpen(false);
+        moreButtonRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [moreNavOpen]);
+  useEffect(() => {
+    setMoreNavOpen(false);
+  }, [pathname, collapsed]);
   const { request, dismiss } = useProjectDialogRequest();
   const [localProjects, setLocalProjects] = useState<LocalProject[]>(() => listLocalProjects());
   const [activeId, setActiveId] = useState<string | null>(() => getActiveProjectId());
@@ -761,7 +795,7 @@ export function Sidebar({
    */
   const renderSession = (
     session: SessionInfo,
-    options: { selectable?: boolean; showChildren?: boolean } = {},
+    options: { selectable?: boolean; showChildren?: boolean; muted?: boolean } = {},
   ) => {
     const children = childrenByParent.get(session.id) ?? [];
     const childStatuses = children.map((child) =>
@@ -805,6 +839,7 @@ export function Sidebar({
           pinned={sessionPrefs.pinned.has(session.id)}
           hidden={sessionPrefs.hidden.has(session.id)}
           needsYou={needsYouIds.has(session.id) || (!childrenOpen && childNeedsYou)}
+          muted={options.muted}
           selectable={options.selectable}
           selected={selected.has(session.id)}
           onToggleSelect={toggleSelect}
@@ -858,6 +893,7 @@ export function Sidebar({
                   session={child}
                   active={openThread === child.id}
                   isChild
+                  muted={options.muted}
                   childStatus={childStatuses[index]}
                   hidden={sessionPrefs.hidden.has(child.id)}
                   needsYou={needsYouIds.has(child.id)}
@@ -902,8 +938,14 @@ export function Sidebar({
   ) => {
     const { action, sectionId, emptyHint } = options;
     if (items.length === 0 && (collapsed || (!sectionId && !emptyHint))) return null;
+    const groupKey = sectionId ?? label;
+    const groupCollapsed = collapsedGroups.has(groupKey);
+    // The collapsed rail has no headers, so it always shows the items;
+    // header collapse only applies to the expanded sidebar.
+    const bodyVisible = collapsed || !groupCollapsed;
+    const bodyId = `sidebar-group-${groupKey}`;
     return (
-      <div key={sectionId ?? label} className="mb-1">
+      <div key={groupKey} className="mb-1">
         {!collapsed && (
           <div className="group/section flex h-[22px] items-center justify-between gap-1 px-2">
             {sectionId && editingSection === sectionId ? (
@@ -923,9 +965,24 @@ export function Sidebar({
                 className="min-w-0 flex-1 rounded border border-sidebar-border bg-canvas px-1.5 py-0.5 text-sm text-sidebar-foreground outline-none focus-visible:ring-2 focus-visible:ring-accent"
               />
             ) : (
-              <h3 className="min-w-0 truncate text-sm font-medium text-sidebar-muted-foreground">
-                {label}{" "}
-                <span className="tabular-nums text-sidebar-muted-foreground/70">{items.length}</span>
+              <h3 className="min-w-0 flex-1 text-sm font-medium text-sidebar-muted-foreground">
+                <button
+                  type="button"
+                  aria-expanded={!groupCollapsed}
+                  aria-controls={bodyId}
+                  aria-label={`${groupCollapsed ? "Expand" : "Collapse"} ${label}`}
+                  onClick={() => toggleGroup(groupKey)}
+                  className="flex h-[22px] w-full min-w-0 items-center gap-1 rounded-md text-left outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+                >
+                  <Icon
+                    name={groupCollapsed ? "chevronRight" : "chevronDown"}
+                    className="size-3.5 shrink-0"
+                  />
+                  <span className="min-w-0 truncate">{label}</span>
+                  <span className="shrink-0 tabular-nums text-sidebar-muted-foreground/70">
+                    {items.length}
+                  </span>
+                </button>
               </h3>
             )}
             <span className="flex shrink-0 items-center gap-0.5">
@@ -982,12 +1039,12 @@ export function Sidebar({
             </span>
           </div>
         )}
-        {items.length === 0 && !collapsed && (
+        {items.length === 0 && !collapsed && bodyVisible && (
           <p className="px-2 py-1 text-xs text-sidebar-muted-foreground">
             {emptyHint ?? "No projects here yet — move one from its … menu."}
           </p>
         )}
-        <div className="flex flex-col gap-px">
+        <div id={bodyId} className={`${bodyVisible ? "flex" : "hidden"} flex-col gap-px`}>
           {items.map((project) => {
             const allChats = chatsByProject.get(project.id) ?? [];
             // The organize filter applies inside expanded projects too.
@@ -1556,34 +1613,89 @@ export function Sidebar({
               {label}
             </button>
           ))}
-          <button
-            type="button"
-            aria-expanded={moreNavOpen}
-            onClick={() => setMoreNavOpen((value) => !value)}
-            className="inline-flex h-[30px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg px-2.5 text-sm leading-none text-sidebar-foreground/90 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent"
-          >
-            <Icon name="more" className="size-[18px]" />
-            More
-            <Icon name={moreNavOpen ? "chevronDown" : "chevronRight"} className="ml-auto size-4 text-sidebar-muted-foreground" />
-          </button>
-          {moreNavOpen &&
-            (
-              [
-                ["Skills", "spark", "skills"],
-                ["Environments", "globe", "environments"],
-                ["Memory", "book", "memory"],
-              ] as Array<[string, IconName, string]>
-            ).map(([label, icon, section]) => (
-              <button
-                key={section}
-                type="button"
-                onClick={() => void navigate({ to: "/settings/$section", params: { section } })}
-                className="inline-flex h-[28px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg py-0 pl-9 pr-2.5 text-sm leading-none text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
-              >
-                <Icon name={icon} className="size-4" />
-                {label}
-              </button>
-            ))}
+          {/* More opens a flyout to the right of the sidebar instead of
+              expanding inline and pushing Pinned/Projects/Recents down.
+              Only real routes: the three settings sections, then Settings. */}
+          <div className="relative">
+            <button
+              ref={moreButtonRef}
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={moreNavOpen}
+              aria-controls="sidebar-more-menu"
+              onClick={() => setMoreNavOpen((value) => !value)}
+              className={`inline-flex h-[30px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg px-2.5 text-sm leading-none text-sidebar-foreground/90 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent ${
+                moreNavOpen ? "bg-sidebar-row-hover text-sidebar-foreground" : ""
+              }`}
+            >
+              <Icon name="more" className="size-[18px]" />
+              More
+              <Icon name="chevronRight" className="ml-auto size-4 text-sidebar-muted-foreground" />
+            </button>
+            {moreNavOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-30"
+                  onClick={() => setMoreNavOpen(false)}
+                />
+                <div
+                  id="sidebar-more-menu"
+                  role="menu"
+                  aria-label="More"
+                  onKeyDown={(event) => {
+                    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+                    event.preventDefault();
+                    const items = [
+                      ...event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+                    ];
+                    if (items.length === 0) return;
+                    const index = items.indexOf(document.activeElement as HTMLElement);
+                    const next =
+                      event.key === "Home"
+                        ? items[0]
+                        : event.key === "End"
+                          ? items[items.length - 1]
+                          : items[
+                              (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) %
+                                items.length
+                            ];
+                    next?.focus();
+                  }}
+                  style={{
+                    maxWidth: `calc(100dvw - min(${sidebarWidth}px, 70vw) - 1rem)`,
+                  }}
+                  className="absolute left-[calc(100%+1rem)] top-0 z-40 w-52 rounded-lg border border-border bg-raised p-1 shadow-xl"
+                >
+                  {(
+                    [
+                      ["Skills", "spark", "skills"],
+                      ["Environments", "globe", "environments"],
+                      ["Memory", "book", "memory"],
+                    ] as Array<[string, IconName, string]>
+                  ).map(([label, icon, section]) => (
+                    <MenuItem
+                      key={section}
+                      icon={icon}
+                      label={label}
+                      onClick={() => {
+                        setMoreNavOpen(false);
+                        void navigate({ to: "/settings/$section", params: { section } });
+                      }}
+                    />
+                  ))}
+                  <div className="my-1 border-t border-border" />
+                  <MenuItem
+                    icon="settings"
+                    label="Settings"
+                    onClick={() => {
+                      setMoreNavOpen(false);
+                      void navigate({ to: "/settings" });
+                    }}
+                  />
+                </div>
+              </>
+            )}
+          </div>
         </div>
       )}
 
@@ -1660,14 +1772,30 @@ export function Sidebar({
             {filteredPartition.pinned.length > 0 && (
               <div className="mb-2">
                 <div className="flex h-[22px] items-center justify-between px-2">
-                  <h3 className="text-sm font-medium text-sidebar-muted-foreground">
-                    Pinned threads{" "}
-                    <span className="tabular-nums text-sidebar-muted-foreground/70">
-                      {filteredPartition.pinned.length}
-                    </span>
+                  <h3 className="min-w-0 flex-1 text-sm font-medium text-sidebar-muted-foreground">
+                    <button
+                      type="button"
+                      aria-expanded={!collapsedGroups.has("pinned-threads")}
+                      aria-controls="sidebar-group-pinned-threads"
+                      aria-label={`${collapsedGroups.has("pinned-threads") ? "Expand" : "Collapse"} Pinned threads`}
+                      onClick={() => toggleGroup("pinned-threads")}
+                      className="flex h-[22px] w-full min-w-0 items-center gap-1 rounded-md text-left outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+                    >
+                      <Icon
+                        name={collapsedGroups.has("pinned-threads") ? "chevronRight" : "chevronDown"}
+                        className="size-3.5 shrink-0"
+                      />
+                      <span className="min-w-0 truncate">Pinned threads</span>
+                      <span className="shrink-0 tabular-nums text-sidebar-muted-foreground/70">
+                        {filteredPartition.pinned.length}
+                      </span>
+                    </button>
                   </h3>
                 </div>
-                <div className="flex flex-col gap-px">
+                <div
+                  id="sidebar-group-pinned-threads"
+                  className={`${collapsedGroups.has("pinned-threads") ? "hidden" : "flex"} flex-col gap-px`}
+                >
                   {filteredPartition.pinned.map((session) =>
                     renderSession(session, { selectable: selectMode }),
                   )}
@@ -1744,7 +1872,7 @@ export function Sidebar({
             ) : (
               <div className="flex flex-col gap-px">
                 {visibleRecent.map((session) =>
-                  renderSession(session, { selectable: selectMode }),
+                  renderSession(session, { selectable: selectMode, muted: true }),
                 )}
                 {filteredPartition.recent.length === 0 && (
                   <p className="px-2 py-1 text-xs text-sidebar-muted-foreground">

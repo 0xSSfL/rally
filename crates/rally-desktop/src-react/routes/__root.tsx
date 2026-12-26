@@ -378,7 +378,7 @@ function RootLayout() {
   if (loading && !standalone) {
     return (
       <div role="status" aria-label="Loading Rally" className="grid h-dvh w-full place-items-center bg-black text-foreground">
-        <RallyLogo className="size-10 animate-pulse motion-reduce:animate-none" />
+        <RallyLogo className="size-14 animate-pulse motion-reduce:animate-none" />
       </div>
     );
   }
