@@ -1818,6 +1818,15 @@ impl rally_server::RallyApi for CustomModelsApi {
     ) -> Result<Vec<rally_server::UsageRecordRow>, String> {
         rally_server::RallyApi::usage_records(&*self.engine, from, to).await
     }
+    async fn provider_health(&self) -> Result<rally_server::ProviderHealth, ApiError> {
+        rally_server::RallyApi::provider_health(&*self.engine).await
+    }
+    async fn provider_health_action(
+        &self,
+        request: rally_server::ProviderHealthActionRequest,
+    ) -> Result<rally_server::ProviderHealthActionOutcome, ApiError> {
+        rally_server::RallyApi::provider_health_action(&*self.engine, request).await
+    }
     async fn factory_snapshot(&self) -> Result<rally_server::rally_api::FactorySnapshot, String> {
         rally_server::RallyApi::factory_snapshot(&*self.engine).await
     }

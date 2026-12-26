@@ -70,6 +70,14 @@ pub fn message_to_text(message: &Message) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n"),
+        Message::Synthetic { metadata, .. }
+            if metadata
+                .as_ref()
+                .and_then(|m| m.get("notice"))
+                .is_some_and(|notice| notice == "provider-failover") =>
+        {
+            String::new()
+        }
         Message::Synthetic { text, .. } => format!("[Synthetic context]: {text}"),
         Message::Skill { name, text, .. } => format!("[Skill activated: {name}]\n{text}"),
         Message::Shell { metadata, command, output, .. } => {

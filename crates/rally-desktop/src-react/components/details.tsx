@@ -16,6 +16,12 @@ import { useNavigate } from "@tanstack/react-router";
 
 import { api, type SessionInfo } from "../lib/api";
 import { chordFor, formatChord, matchesCommand } from "../lib/keymap";
+import {
+  persistRightPanelTab,
+  storedRightPanelTab,
+  storedRightPanelTabForSession,
+  type RightPanelTab,
+} from "../lib/rightPanel";
 import { BrowserPane } from "./BrowserPane";
 import { ChangesPane } from "./ChangesPane";
 import { FilesPane } from "./FilesPane";
@@ -98,7 +104,8 @@ export function DetailsPanel({ session }: { session?: SessionInfo }) {
 // Right panel
 // ---------------------------------------------------------------------------
 
-type PanelTab = "details" | "browser" | "team" | "files" | "changes" | "github";
+/** Persisted per session with a global fallback; see lib/rightPanel.ts. */
+type PanelTab = RightPanelTab;
 
 const PANEL_TABS: ReadonlyArray<{ id: PanelTab; label: string; icon: IconName }> = [
   { id: "details", label: "Details", icon: "info" },
@@ -116,6 +123,15 @@ const PANEL_MIN_WIDTH = 320;
 const PANEL_DEFAULT_WIDTH = 560;
 const PANEL_MAX_VW = 0.7;
 const CONVERSATION_MIN_WIDTH = 240;
+/** Persisted agent-browser consent (BrowserPane AGENT_CONTROL_KEY). */
+function agentConsentPersisted(): boolean {
+  try {
+    return window.localStorage.getItem("rally.browser.agentControl") === "on-background-v2";
+  } catch {
+    return false;
+  }
+}
+
 const PANEL_NARROW_WIDTH = 900;
 
 function maxPanelWidth(viewport: number): number {
@@ -270,12 +286,19 @@ function RightPanel({
   active,
   session,
   leaving = false,
+  hidden = false,
   onSelect,
   onClose,
 }: {
   active: PanelTab;
   session?: SessionInfo;
-  /** Playing the close animation; the panel takes no input and unmounts after. */
+  /**
+   * Panel closed but kept mounted (display:none) so every visited tab's
+   * state survives reopening: the browser guest/page, Changes selection/
+   * expanded/comments, Files selection, scroll positions.
+   */
+  hidden?: boolean;
+  /** Playing the close animation; the panel takes no input, then hides. */
   leaving?: boolean;
   onSelect: (tab: PanelTab) => void;
   onClose: () => void;
@@ -286,8 +309,24 @@ function RightPanel({
   const widthRef = useRef(width);
   widthRef.current = width;
   const drag = useRef<{ startX: number; startWidth: number } | null>(null);
-  const panelRef = useRef<HTMLElement>(null);
   const narrow = viewport < PANEL_NARROW_WIDTH;
+  /**
+   * Every tab mounts on first activation, then stays mounted (hidden) across
+   * tab switches and panel close/reopen, so no pane's state is destroyed by
+   * looking at another tab or closing the panel. Panes never visited cost
+   * nothing.
+   */
+  const [visited, setVisited] = useState<ReadonlySet<PanelTab>>(
+    () => new Set(agentConsentPersisted() ? [active, "browser" as PanelTab] : [active]),
+  );
+  useEffect(() => {
+    // Only tabs actually shown count as visited: adopting a thread's
+    // remembered tab while the panel is closed must not mount (and start
+    // polling) its pane until the user opens the panel.
+    if (hidden) return;
+    setVisited((current) => (current.has(active) ? current : new Set(current).add(active)));
+  }, [active, hidden]);
+  const paneMounted = (tab: PanelTab) => visited.has(tab) || (!hidden && active === tab);
   // Below 650 px there is no room beside the panel: it becomes a sheet. Above
   // that it overlays the conversation at its own width, like the reference.
   const sheet = viewport < 650;
@@ -308,38 +347,24 @@ function RightPanel({
   // overlays the panel, which reserves nothing.
   useEffect(() => {
     const root = document.documentElement;
-    root.style.setProperty("--rally-panel-reserve", narrow ? "0px" : `${width + 16}px`);
+    root.style.setProperty("--rally-panel-reserve", narrow || hidden ? "0px" : `${width + 16}px`);
     return () => root.style.setProperty("--rally-panel-reserve", "0px");
-  }, [narrow, width]);
+  }, [narrow, width, hidden]);
 
-  // Escape and an outside pointer-down dismiss the panel. Clicks on the dock's
-  // own toggle buttons are exempt so those buttons can close it themselves.
+  // Escape dismisses the panel (outside text fields). Clicking the chat or
+  // composer never closes it or changes its tab, on any tab: the panel
+  // closes only via Escape, Hide, or a dock toggle, and reopening returns
+  // to the same tab with its state intact.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || hidden) return;
       const target = event.target as HTMLElement | null;
       if (target?.closest("input, textarea, [contenteditable='true']")) return;
       onClose();
     };
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (!target || panelRef.current?.contains(target)) return;
-      if (
-        target.closest(
-          "[data-details-toggle], [data-team-toggle], [data-browser-toggle], [data-files-toggle], [data-changes-toggle], [data-github-toggle]",
-        )
-      ) {
-        return;
-      }
-      onClose();
-    };
     window.addEventListener("keydown", onKey);
-    window.addEventListener("pointerdown", onPointerDown);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("pointerdown", onPointerDown);
-    };
-  }, [onClose]);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, hidden]);
 
   const startResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (narrow) return;
@@ -383,10 +408,9 @@ function RightPanel({
 
   return (
     <aside
-      ref={panelRef}
       aria-label="Right panel"
-      aria-hidden={leaving || undefined}
-      className={`fixed z-40 flex flex-col overflow-hidden border border-border bg-surface shadow-2xl ${
+      aria-hidden={hidden || leaving || undefined}
+      className={`fixed z-40 ${hidden ? "hidden" : "flex"} flex-col overflow-hidden border border-border bg-surface shadow-2xl ${
         sheet ? "inset-2 rounded-2xl" : "right-2 top-2 bottom-2 rounded-2xl"
       } ${
         leaving
@@ -449,18 +473,39 @@ function RightPanel({
         </div>
       </div>
       <div role="tabpanel" className="flex min-h-0 flex-1 flex-col">
-        {active === "details" ? (
-          <DetailsTab session={session} onOpenFiles={() => onSelect("files")} />
-        ) : active === "browser" ? (
-          <BrowserPane />
-        ) : active === "team" ? (
-          <TeamBoard session={session} />
-        ) : active === "files" ? (
-          <FilesPane directory={session?.location?.directory} />
-        ) : active === "github" ? (
-          <GitHubPane directory={session?.location?.directory} />
-        ) : (
-          <ChangesPane directory={session?.location?.directory} />
+        {/* Visited panes stay mounted (hidden) across tab switches and
+            panel close/reopen: the browser guest/agent attach, Changes
+            selection/expanded/comments, Files selection and scroll
+            positions all survive. Only the active pane is displayed. */}
+        {paneMounted("details") && (
+          <div className={active === "details" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+            <DetailsTab session={session} onOpenFiles={() => onSelect("files")} />
+          </div>
+        )}
+        {paneMounted("browser") && (
+          <div className={active === "browser" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+            <BrowserPane visible={!hidden && active === "browser"} />
+          </div>
+        )}
+        {paneMounted("team") && (
+          <div className={active === "team" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+            <TeamBoard session={session} />
+          </div>
+        )}
+        {paneMounted("files") && (
+          <div className={active === "files" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+            <FilesPane directory={session?.location?.directory} />
+          </div>
+        )}
+        {paneMounted("changes") && (
+          <div className={active === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+            <ChangesPane directory={session?.location?.directory} />
+          </div>
+        )}
+        {paneMounted("github") && (
+          <div className={active === "github" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+            <GitHubPane directory={session?.location?.directory} />
+          </div>
         )}
       </div>
     </aside>
@@ -500,9 +545,12 @@ const DOCK_GROUPS: ReadonlyArray<ReadonlyArray<DockItem>> = [
 
 const DOCK_IDS = DOCK_GROUPS.flat().map((item) => item.id);
 
-/** Dock items that switch the unified right panel to their tab. */
+/**
+ * Dock items that switch the unified right panel to their tab. The
+ * inspector item is deliberately absent: it toggles the panel itself and
+ * reopens whichever tab was last selected, never a forced Details.
+ */
 const DOCK_TABS: Readonly<Record<string, PanelTab>> = {
-  inspector: "details",
   team: "team",
   browser: "browser",
   files: "files",
@@ -516,15 +564,37 @@ const TOGGLE_TERMINAL_EVENT = "rally:toggle-terminal";
 export function ActionDock() {
   const navigate = useNavigate();
   const [terminalOpen, setTerminalOpen] = useState(false);
-  const [panel, setPanel] = useState<PanelTab | null>(null);
-  // A closing panel keeps its card mounted for the out animation (and for the
-  // reserve it holds) before it unmounts.
+  /**
+   * Selected tab and open/closed are separate state: closing never clears
+   * the tab, so reopening returns to it. The initial tab is the global
+   * fallback; the session effect below swaps in the thread's own tab once
+   * the route reports which session is active.
+   */
+  const [panelTab, setPanelTab] = useState<PanelTab>(() => storedRightPanelTab());
+  const [panelOpen, setPanelOpen] = useState(false);
+  /**
+   * Once opened, the panel stays mounted (hidden) so reopening restores
+   * every visited tab's exact state instead of remounting its pane.
+   */
+  // With persisted agent-browser consent, mount hidden from launch so the
+  // attach host exists and "open <site>" works as the first action; the
+  // user guest page itself is not created until the pane is first shown.
+  const [panelMounted, setPanelMounted] = useState(agentConsentPersisted);
+  // A closing panel plays the out animation (holding its reserve) before it
+  // hides; it never unmounts after the first open.
   const [panelLeaving, setPanelLeaving] = useState(false);
   const panelLeaveTimer = useRef<number | undefined>(undefined);
   const session = useSession();
+  const sessionId = session?.id;
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const panelTabRef = useRef(panelTab);
+  panelTabRef.current = panelTab;
   const [target, setTarget] = useState<string | null>(null);
   const [tip, setTip] = useState<string | null>(null);
   const [indicatorTop, setIndicatorTop] = useState(0);
+  const [tipTop, setTipTop] = useState(0);
+  const [agentBrowserActive, setAgentBrowserActive] = useState(false);
   const dockRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef(new Map<string, HTMLButtonElement>());
   const tipTimer = useRef<number | undefined>(undefined);
@@ -533,21 +603,70 @@ export function ActionDock() {
     setPanelLeaving(true);
     window.clearTimeout(panelLeaveTimer.current);
     panelLeaveTimer.current = window.setTimeout(() => {
-      setPanel(null);
+      setPanelOpen(false);
       setPanelLeaving(false);
     }, 140);
   }, []);
   useEffect(() => () => window.clearTimeout(panelLeaveTimer.current), []);
 
-  // A dock item opens its tab, and clicking the active tab's item closes it.
-  const toggleTab = (tab: PanelTab) => {
+  /**
+   * Explicitly select a tab and open the panel on it. This is the only
+   * path that persists: the tab becomes this thread's tab and the global
+   * fallback for new threads.
+   */
+  const selectTab = useCallback((tab: PanelTab) => {
     window.clearTimeout(panelLeaveTimer.current);
-    if (panel === tab) {
+    setPanelLeaving(false);
+    setPanelTab(tab);
+    setPanelMounted(true);
+    setPanelOpen(true);
+    persistRightPanelTab(tab, sessionIdRef.current);
+  }, []);
+
+  // Reopen on the tab that was selected when the panel closed (or the
+  // thread's remembered tab); never reset to Details/default.
+  const openPanel = useCallback(() => {
+    selectTab(panelTabRef.current);
+  }, [selectTab]);
+
+  /**
+   * Per-thread tab: when the active session changes, adopt that thread's
+   * remembered tab, or the global fallback for a thread with none yet.
+   * The fallback is not frozen as the thread's choice until the user
+   * actually opens/selects in it. A transient undefined session (route
+   * handoff between threads) changes nothing. This runs on user
+   * navigation only — agent activity never switches the selected tab.
+   */
+  const previousSessionId = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!sessionId) {
+      previousSessionId.current = undefined;
+      return;
+    }
+    if (sessionId === previousSessionId.current) return;
+    previousSessionId.current = sessionId;
+    setPanelTab(
+      storedRightPanelTabForSession(sessionId) ?? storedRightPanelTab(),
+    );
+  }, [sessionId]);
+
+  // A dock tab item opens its tab, and clicking the active tab's item
+  // closes the panel (the tab stays selected for reopening).
+  const toggleTab = (tab: PanelTab) => {
+    if (panelOpen && !panelLeaving && panelTab === tab) {
       closePanel();
       return;
     }
-    setPanelLeaving(false);
-    setPanel(tab);
+    selectTab(tab);
+  };
+
+  // The inspector item toggles the panel itself, preserving its tab.
+  const togglePanel = () => {
+    if (panelOpen && !panelLeaving) {
+      closePanel();
+      return;
+    }
+    openPanel();
   };
 
   // Ctrl/Cmd+J is the chat <-> terminal focus switch (multiplexer style):
@@ -626,8 +745,21 @@ export function ActionDock() {
   const pointAt = (id: string | null) => {
     setTarget(id);
     const element = id ? itemRefs.current.get(id) : undefined;
-    if (element) setIndicatorTop(element.offsetTop);
+    const dock = dockRef.current;
+    if (element && dock) {
+      const top = element.getBoundingClientRect().top - dock.getBoundingClientRect().top;
+      setTipTop(top);
+      setIndicatorTop(top + dock.scrollTop);
+    }
   };
+  // Agent browser activity only lights the dock dot; it never opens the
+  // panel or switches the selected tab. The user opts in via the Browser
+  // dock item / tab (then "Show agent tab" inside the pane).
+  useEffect(() => {
+    const onAgent = (event: Event) => setAgentBrowserActive(Boolean((event as CustomEvent<boolean>).detail));
+    window.addEventListener("rally:agent-browser-active", onAgent);
+    return () => window.removeEventListener("rally:agent-browser-active", onAgent);
+  }, []);
 
   const leave = () => {
     pointAt(null);
@@ -636,8 +768,10 @@ export function ActionDock() {
 
   const isActive = (id: string) => {
     if (id === "terminal") return terminalOpen;
+    // Inspector reflects the panel being open, whichever tab it shows.
+    if (id === "inspector") return panelOpen && !panelLeaving;
     const tab = DOCK_TABS[id];
-    if (tab) return panel === tab;
+    if (tab) return panelOpen && !panelLeaving && panelTab === tab;
     return false;
   };
 
@@ -663,17 +797,29 @@ export function ActionDock() {
   return (
     <>
       <div
-        ref={dockRef}
-        role="toolbar"
-        aria-label="Workspace actions"
-        aria-orientation="vertical"
+        className="fixed top-1/2 z-30 -translate-y-1/2 transition-[right] duration-150 ease-out motion-reduce:transition-none"
+        style={{ right: panelOpen ? "var(--rally-panel-reserve, 10px)" : 10 }}
         onPointerLeave={leave}
         onBlur={(event) => {
           if (!dockRef.current?.contains(event.relatedTarget as Node | null)) leave();
         }}
+      >
+        {tipItem && (
+          <div
+            role="tooltip"
+            className="pointer-events-none absolute right-full z-[2] mr-2.5 -translate-y-1/2 whitespace-nowrap rounded-lg border border-border bg-surface/90 px-2.5 py-1 text-xs text-foreground shadow-xl backdrop-blur-md"
+            style={{ top: `${tipTop + 19}px` }}
+          >
+            {labelOf(tipItem)}
+          </div>
+        )}
+      <div
+        ref={dockRef}
+        role="toolbar"
+        aria-label="Workspace actions"
+        aria-orientation="vertical"
         onKeyDown={onDockKeyDown}
-        style={{ right: panel ? "var(--rally-panel-reserve, 10px)" : 10 }}
-        className="fixed top-1/2 z-30 flex -translate-y-1/2 flex-col items-center rounded-2xl border border-border bg-surface/90 p-1.5 shadow-xl backdrop-blur-md backdrop-saturate-150 transition-[right] duration-150 ease-out motion-reduce:transition-none"
+        className="relative flex max-h-[calc(100dvh-1rem)] flex-col items-center overflow-y-auto rounded-2xl border border-border bg-surface/90 p-1.5 shadow-xl backdrop-blur-md backdrop-saturate-150"
       >
         {/* One shared hover pill glides to the current item (muted over an active one). */}
         <span
@@ -683,15 +829,6 @@ export function ActionDock() {
           }`}
           style={{ translate: `0px ${indicatorTop}px` }}
         />
-        {tipItem && (
-          <div
-            role="tooltip"
-            className="pointer-events-none absolute right-full z-[2] mr-2.5 -translate-y-1/2 whitespace-nowrap rounded-lg border border-border bg-surface/90 px-2.5 py-1 text-xs text-foreground shadow-xl backdrop-blur-md"
-            style={{ top: `${indicatorTop + 19}px` }}
-          >
-            {labelOf(tipItem)}
-          </div>
-        )}
         {DOCK_GROUPS.map((group, groupIndex) => (
           <div key={groupIndex} className="flex flex-col items-center gap-0.5">
             {groupIndex > 0 && <div className="my-[5px] h-px w-[22px] bg-foreground/15" />}
@@ -708,7 +845,9 @@ export function ActionDock() {
                   type="button"
                   aria-label={labelOf(item)}
                   aria-pressed={
-                    item.id === "terminal" || tab ? highlighted : undefined
+                    item.id === "terminal" || item.id === "inspector" || tab
+                      ? highlighted
+                      : undefined
                   }
                   data-details-toggle={item.id === "inspector" ? "" : undefined}
                   data-team-toggle={item.id === "team" ? "" : undefined}
@@ -727,6 +866,7 @@ export function ActionDock() {
                   }}
                   onClick={() => {
                     if (item.id === "terminal") setTerminalOpen((value) => !value);
+                    else if (item.id === "inspector") togglePanel();
                     else if (tab) toggleTab(tab);
                     else if (item.id === "agents") void navigate({ to: "/agents" });
                   }}
@@ -748,22 +888,23 @@ export function ActionDock() {
                           : "text-muted"
                     }`}
                   />
+                  {item.id === "browser" && agentBrowserActive && (
+                    <span aria-label="Agent browser active" title="Agent browser active in its own tab" className="absolute right-1 top-1 z-[2] size-2 rounded-full bg-accent" />
+                  )}
                 </button>
               );
             })}
           </div>
         ))}
       </div>
-      {panel && (
+      </div>
+      {panelMounted && (
         <RightPanel
-          active={panel}
+          active={panelTab}
+          hidden={!panelOpen}
           session={session}
           leaving={panelLeaving}
-          onSelect={(tab) => {
-            window.clearTimeout(panelLeaveTimer.current);
-            setPanelLeaving(false);
-            setPanel(tab);
-          }}
+          onSelect={selectTab}
           onClose={closePanel}
         />
       )}

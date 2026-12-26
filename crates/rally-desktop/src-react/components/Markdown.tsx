@@ -288,7 +288,7 @@ function CodeBlock({ lang, text }: { lang: string; text: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <div dir="ltr" className="group/code relative min-w-0 overflow-hidden rounded-lg border border-border bg-canvas">
-      <div className="flex items-center gap-2 border-b border-border/60 px-3 py-1">
+      <div className="flex items-center gap-2 border-b border-border/60 px-2.5 py-0.5">
         <span className="text-3xs uppercase tracking-wide text-muted">{lang || "code"}</span>
         <button
           type="button"
@@ -306,7 +306,7 @@ function CodeBlock({ lang, text }: { lang: string; text: string }) {
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
-      <pre className="min-w-0 overflow-x-auto p-3 text-left text-12 leading-relaxed text-foreground">
+      <pre className="max-h-80 min-w-0 overflow-auto px-3 py-2.5 text-left text-12 leading-[1.55] text-foreground">
         <code dir="ltr" className="bidi-isolate font-mono">{text}</code>
       </pre>
     </div>
@@ -316,7 +316,7 @@ function CodeBlock({ lang, text }: { lang: string; text: string }) {
 export function Markdown({ text, className = "" }: { text: string; className?: string }) {
   const blocks = useMemo(() => parseBlocks(text), [text]);
   return (
-    <div className={`flex min-w-0 flex-col gap-2 ${className}`}>
+    <div className={`flex min-w-0 flex-col gap-3 ${className}`}>
       {blocks.map((block, index) => {
         const key = `b${index}`;
         switch (block.kind) {
@@ -334,7 +334,7 @@ export function Markdown({ text, className = "" }: { text: string; className?: s
               <Tag
                 key={key}
                 dir="auto"
-                className={`flex flex-col gap-1 ps-5 ${
+                className={`flex flex-col gap-1.5 ps-5 ${
                   block.ordered ? "list-decimal" : "list-disc"
                 } marker:text-muted`}
               >

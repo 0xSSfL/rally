@@ -293,7 +293,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "browser_read",
-            "description": "Compact snapshot of the visible page: URL, title, interactive elements as short refs (e1 button \"Submit\") and deduped text (capped). diff=true returns only lines changed since the last snapshot. Call before clicking/typing; prefer find/diff over full reads.",
+            "description": "Compact snapshot of the agent browser tab page: URL, title, interactive elements as short refs (e1 button \"Submit\") and deduped text (capped). diff=true returns only lines changed since the last snapshot. Call before clicking/typing; prefer find/diff over full reads.",
             "inputSchema": { "type": "object", "properties": {
                 "diff": { "type": "boolean" },
                 "maxText": { "type": "integer", "minimum": 200, "maximum": 24000 }
@@ -301,7 +301,7 @@ fn tools() -> Value {
         },
         {
             "name": "browser_open",
-            "description": "Open a URL in the visible browser (http/https or localhost dev server). Then browser_wait for expected text instead of sleeping.",
+            "description": "Open a URL in the isolated agent browser tab (hidden until the user reveals it; never hijacks the user tab) (http/https or localhost dev server). Then browser_wait for expected text instead of sleeping.",
             "inputSchema": { "type": "object", "properties": { "url": { "type": "string", "maxLength": 2048 } }, "required": ["url"] }
         },
         {
@@ -436,7 +436,7 @@ fn tools() -> Value {
         },
         {
             "name": "browser_action",
-            "description": "Navigate the visible browser: go back, go forward, reload the page, or stop loading.",
+            "description": "Navigate the isolated agent browser tab: go back, go forward, reload the page, or stop loading.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "action": { "type": "string", "enum": ["back", "forward", "reload", "stop"] } },
@@ -497,7 +497,7 @@ fn call(app: &tauri::AppHandle, params: &Value) -> Result<Value, (i64, String)> 
     let state = app.state::<crate::browser::BrowserState>();
     if !state.agent_enabled() || state.agent_attached_session().is_none() {
         return Ok(json!({
-            "content": [{ "type": "text", "text": "Browser agent control is disabled. Enable agent control in the rally browser pane and open a page in the attached session to allow browser tools." }],
+            "content": [{ "type": "text", "text": "Browser agent control is disabled. Enable agent control in the rally browser pane and keep the attached session open to allow browser tools." }],
             "isError": true
         }));
     }

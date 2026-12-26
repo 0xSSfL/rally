@@ -25,6 +25,7 @@ import {
   type TerminalPaneState,
 } from "../hooks/useTerminalSession";
 import { useActiveSession } from "../lib/activeSession";
+import { getActiveProjectDirectorySnapshot } from "../lib/api";
 import { buildTerminalChip, dispatchContextChip } from "../lib/contextChips";
 import { Icon } from "./icons";
 
@@ -87,6 +88,7 @@ function TerminalPane({
   registerMount,
   onActivate,
   onRestart,
+  onClosePane,
 }: {
   pane: TerminalPaneState;
   active: boolean;
@@ -98,6 +100,7 @@ function TerminalPane({
   registerMount: (id: string, element: HTMLElement | null) => void;
   onActivate: (id: string) => void;
   onRestart: (id: string) => void;
+  onClosePane: (id: string) => void;
 }) {
   const mount = useCallback(
     (node: HTMLDivElement | null) => registerMount(pane.id, node),
@@ -156,11 +159,32 @@ function TerminalPane({
           >
             Restart
           </button>
+          <button
+            type="button"
+            onClick={() => onClosePane(pane.id)}
+            className="rounded-md border border-border px-2 py-0.5 text-xs text-foreground hover:bg-raised"
+          >
+            Close
+          </button>
         </div>
       )}
-      {pane.status === "error" && pane.errorMessage && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-danger/15 px-2 py-1 text-11 text-danger">
-          {pane.errorMessage}
+      {pane.status === "error" && (
+        <div className="absolute inset-x-0 bottom-0 flex items-center gap-2 bg-danger/15 px-2 py-1.5 text-11 text-danger">
+          <span className="min-w-0 truncate">{pane.errorMessage ?? "Terminal unavailable."}</span>
+          <button
+            type="button"
+            onClick={() => onRestart(pane.id)}
+            className="shrink-0 rounded-md border border-border px-2 py-0.5 text-xs text-foreground hover:bg-raised"
+          >
+            Reconnect
+          </button>
+          <button
+            type="button"
+            onClick={() => onClosePane(pane.id)}
+            className="shrink-0 rounded-md border border-border px-2 py-0.5 text-xs text-foreground hover:bg-raised"
+          >
+            Close
+          </button>
         </div>
       )}
     </div>
@@ -172,7 +196,11 @@ export function TerminalDrawer({ open, onClose, directory }: TerminalDrawerProps
   const terminal = useTerminalSession(
     open,
     activeSession?.id,
-    activeSession?.location?.directory ?? directory,
+    // Selected project's folder when there is no session location yet, so
+    // opening the terminal on a new thread lands in that project.
+    activeSession?.location?.directory ??
+      directory ??
+      (activeSession ? undefined : getActiveProjectDirectorySnapshot()),
   );
   const { panes, groups, activeGroup, activePane, splitDirection } = terminal;
   const status = activePane?.status ?? "idle";
@@ -382,20 +410,45 @@ export function TerminalDrawer({ open, onClose, directory }: TerminalDrawerProps
     return () => window.removeEventListener("pointerdown", onDown);
   }, [menuOpen]);
 
+  const focusComposer = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLTextAreaElement>("[data-chat-composer-body] textarea")
+        ?.focus();
+    });
+  }, []);
+  /** Header Close / last-tab close: drawer goes away, keyboard back to chat. */
+  const closeDrawerAndFocus = useCallback(() => {
+    onClose();
+    focusComposer();
+  }, [onClose, focusComposer]);
+  // Closing the last tab/pane closes the drawer cleanly — never an empty
+  // dead panel left behind.
+  const closeGroupAndMaybeDrawer = (groupId: string) => {
+    const wasLast = groups.length <= 1;
+    terminal.closeGroup(groupId);
+    if (wasLast) closeDrawerAndFocus();
+  };
+  const closePaneAndMaybeDrawer = (paneId: string) => {
+    const wasLast = groups.length <= 1 && (activeGroup?.paneIds.length ?? 0) <= 1;
+    terminal.closeTerminal(paneId);
+    if (wasLast) closeDrawerAndFocus();
+  };
+
   const requestCloseGroup = (group: TerminalGroupState) => {
     const running = group.paneIds.some((id) => {
       const pane = panes.find((entry) => entry.id === id);
       return pane && (pane.status === "connected" || pane.status === "connecting");
     });
     if (running) setConfirmClose({ kind: "group", id: group.id, label: group.label });
-    else terminal.closeGroup(group.id);
+    else closeGroupAndMaybeDrawer(group.id);
   };
   const requestClosePane = () => {
     if (!activePane || !activeGroup) return;
     if (activePane.status === "connected" || activePane.status === "connecting") {
       setConfirmClose({ kind: "pane", id: activePane.id, label: activeGroup.label });
     } else {
-      terminal.closeTerminal(activePane.id);
+      closePaneAndMaybeDrawer(activePane.id);
     }
   };
   const cancelConfirmClose = () => {
@@ -404,9 +457,16 @@ export function TerminalDrawer({ open, onClose, directory }: TerminalDrawerProps
   };
   const doConfirmClose = () => {
     if (!confirmClose) return;
+    const wasLast =
+      groups.length <= 1 &&
+      (confirmClose.kind === "group" || (activeGroup?.paneIds.length ?? 0) <= 1);
     if (confirmClose.kind === "group") terminal.closeGroup(confirmClose.id);
     else terminal.closeTerminal(confirmClose.id);
     setConfirmClose(null);
+    if (wasLast) {
+      closeDrawerAndFocus();
+      return;
+    }
     window.requestAnimationFrame(() => {
       const drawer = document.querySelector("[data-thread-terminal-drawer]");
       const next = drawer?.querySelector<HTMLElement>(".xterm-helper-textarea");
@@ -696,7 +756,7 @@ Split side by side <span className="ml-auto text-muted">Ctrl+Shift+D</span>
           )}
           <button
             type="button"
-            onClick={onClose}
+            onClick={closeDrawerAndFocus}
             title="Close panel (terminals keep running)"
             className="rounded-md px-2 py-1 text-xs text-muted outline-none hover:bg-canvas hover:text-foreground"
           >
@@ -770,6 +830,7 @@ Split side by side <span className="ml-auto text-muted">Ctrl+Shift+D</span>
                   panes.find((entry) => entry.id === id)?.session?.focus();
                 }}
                 onRestart={(id) => terminal.reconnect(id)}
+                onClosePane={closePaneAndMaybeDrawer}
               />
             ))}
           </div>

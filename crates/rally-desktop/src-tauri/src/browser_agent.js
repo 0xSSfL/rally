@@ -31,7 +31,12 @@
   // values only the page can see; keep the patterns in sync with that
   // file and CONSOLE_HOOK in browser.rs.
   const SENSITIVE_KEY = /pass(?:word|wd)?|pwd|token|secret|credential|session|signature|cookie|csrf|xsrf|authorization|authentication|api[-_]?key|private[-_]?key|otp|2fa|mfa|cvv|cvc|cc[-_]?|pincode|credit[-_ ]?card|one[-_ ]?time|verification|(?:^|[-_\s:])(?:auth|sid|sig|jwt|key|code|pin)(?:[-_\s:]|$)/i;
+  // Computed once per script invocation (the script is re-evaluated per
+  // action); scrub() runs per line, so rescanning inputs each time was
+  // O(lines x inputs).
+  let sensitiveCache = null;
   const sensitiveValues = () => {
+    if (sensitiveCache) return sensitiveCache;
     const values = [];
     for (const el of document.querySelectorAll('input,textarea,[contenteditable]:not([contenteditable=false])')) {
       const labelledBy = el.getAttribute('aria-labelledby');
@@ -43,6 +48,7 @@
       const value = el.isContentEditable ? el.textContent : el.value;
       if (value && value.length >= 2) values.push(value);
     }
+    sensitiveCache = values;
     return values;
   };
   const isPathToken = segment => {
@@ -412,7 +418,7 @@
     if (a.action === 'snapshot_content') {
       const snap = snapshot();
       state.prev = new Set([...snap.elements, ...snap.text]); state.prevUrl = snap.url;
-      const maxChars = clampInt(a.maxChars, 12000, 200, 24000);
+      const maxChars = clampInt(a.maxChars, 6000, 200, 24000);
       const full = [...snap.elements, '', ...snap.text].join('\n');
       const truncated = full.length > maxChars;
       return JSON.stringify({

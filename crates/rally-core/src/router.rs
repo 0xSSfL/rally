@@ -980,10 +980,8 @@ pub async fn activate_credential(store: &dyn CredentialStore, provider_id: &str,
     Ok(true)
 }
 
-/// Record a failover switch in the log. **Not** in the transcript: a pool of rotating credentials
-/// makes the router switch constantly, and a synthetic message per switch buried the conversation.
-/// The switch itself is unchanged; only its narration went away. A configuration problem is still
-/// user-facing — that is [`warn`].
+/// Record a failover switch in the log. The owner-facing narration is [`notice`] (one collapsed
+/// transcript line, excluded from model context); this stays the debug detail.
 pub fn log_switch(session_id: &str, from: Option<&ModelRef>, to: &Target, reason: Reason, error: &SessionError) {
     let from = from.map(|m| format!("{}/{}", m.provider_id, m.id)).unwrap_or_else(|| "the current model".into());
     tracing::debug!(
@@ -994,6 +992,83 @@ pub fn log_switch(session_id: &str, from: Option<&ModelRef>, to: &Target, reason
         error = %error.kind,
         "router: switched model"
     );
+}
+
+/// Human label for a switch reason, shared by transcript/TUI copy.
+pub fn reason_label(reason: Reason) -> &'static str {
+    match reason {
+        Reason::RateLimit => "rate limit",
+        Reason::Auth => "auth failed",
+        Reason::Overloaded => "overloaded",
+        Reason::Unreachable => "unreachable",
+        Reason::Timeout => "timeout",
+        Reason::Other => "provider error",
+    }
+}
+
+/// The structured failover event for one switch (sanitized: labels + kinds only).
+pub fn failover_event(
+    session_id: &str,
+    from: Option<&ModelRef>,
+    from_account: Option<&str>,
+    to: &Target,
+    reason: Reason,
+    error: &SessionError,
+    retry_at: f64,
+) -> health::FailoverEvent {
+    health::FailoverEvent {
+        at: health::now_ms(),
+        session_id: Some(session_id.to_string()),
+        from_provider: from.map(|m| m.provider_id.clone()).unwrap_or_default(),
+        from_account: from_account.map(str::to_string),
+        from_model: from.map(|m| m.id.clone()).unwrap_or_default(),
+        to_provider: to.provider_id.clone(),
+        to_account: to.credential_label.clone(),
+        to_model: to.model_id.clone(),
+        reason: reason.as_str().to_string(),
+        error_kind: error.kind.clone(),
+        retry_at,
+    }
+}
+
+/// Persist one collapsed failover line in the transcript and record it as the registry's last
+/// failover. The synthetic carries `metadata.notice = "provider-failover"`; `lower` excludes it
+/// from model context, so it is visible to the owner and invisible to the model. Model/provider
+/// switches only — scheduler key moves stay log-only (they are far more frequent).
+pub fn notice(
+    bus: &Bus,
+    global: &rally_util::Global,
+    session_id: &str,
+    from: Option<&ModelRef>,
+    from_account: Option<&str>,
+    to: &Target,
+    reason: Reason,
+    error: &SessionError,
+    retry_at: f64,
+) {
+    let event = failover_event(session_id, from, from_account, to, reason, error, retry_at);
+    let stored = event.clone();
+    if let Err(e) = health::Health::update(global, health::now_ms(), |health| health.record_failover(stored)) {
+        tracing::warn!(sessionID = %session_id, error = %e, "router: could not persist the failover event");
+    }
+    let mut metadata = Metadata::new();
+    metadata.insert("notice".into(), Value::String("provider-failover".into()));
+    metadata.insert(
+        "failover".into(),
+        serde_json::to_value(&event).unwrap_or(Value::Null),
+    );
+    let from_label = from
+        .map(|m| format!("{}/{}", m.provider_id, m.id))
+        .unwrap_or_else(|| "the current model".into());
+    let text = format!("Switched {from_label} → {}/{} · {}", to.provider_id, to.model_id, reason_label(reason));
+    if let Err(e) = bus.commit_one(SessionEvent::Synthetic {
+        session_id: session_id.into(),
+        text,
+        description: Some("Provider failover".into()),
+        metadata: Some(metadata),
+    }) {
+        tracing::warn!(sessionID = %session_id, error = %e, "router: could not record the failover notice");
+    }
 }
 
 /// Warn once that the router configuration could not be understood, so a typo in `cli.json` is

@@ -1527,6 +1527,9 @@ impl Engine {
         error: &SessionError,
         from: Option<&ModelRef>,
     ) -> anyhow::Result<router::SwitchPlan> {
+        // Captured before any switch: `on_failure_scoped` overwrites `current_account` with the
+        // target's label, so reading it afterwards misattributes the failure (and loses retry_at).
+        let from_account = router.current_account().map(str::to_string);
         let mut credential_scoped = router::credential_scoped(error);
         if !credential_scoped && reason == RouterReason::RateLimit && router.account_scheduler() {
             if let (Some(model), Some(label), Some(catalog)) = (from, router.current_account(), self.app.plugins.catalog(location_key)) {
@@ -1603,6 +1606,27 @@ impl Engine {
                     self.bind_account_from(accounts, session_id, &catalog.integration_id(&target.provider_id), label)?;
                 }
                 router::log_switch(session_id, from, &target, reason, error);
+                let retry_at = from
+                    .and_then(|model| {
+                        let key = health::Key::new(
+                            model.provider_id.clone(),
+                            from_account.clone(),
+                            model.id.clone(),
+                        );
+                        health::Health::load(&self.app.global).get(&key).map(|record| record.retry_at)
+                    })
+                    .unwrap_or(0.0);
+                router::notice(
+                    &self.app.bus,
+                    &self.app.global,
+                    session_id,
+                    from,
+                    from_account.as_deref(),
+                    &target,
+                    reason,
+                    error,
+                    retry_at,
+                );
                 Ok(router::SwitchPlan::Switched)
             }
         }
@@ -1705,6 +1729,21 @@ impl Engine {
         if !from_previous_steps {
             let skip = SessionError::new("provider.rate-limit", "model is cooling down after a recent failure");
             router::log_switch(session_id, Some(current), &target, RouterReason::RateLimit, &skip);
+            let retry_at = health
+                .get(&health::Key::new(current.provider_id.clone(), current_account.clone(), current.id.clone()))
+                .map(|record| record.retry_at)
+                .unwrap_or(0.0);
+            router::notice(
+                &self.app.bus,
+                &self.app.global,
+                session_id,
+                Some(current),
+                current_account.as_deref(),
+                &target,
+                RouterReason::RateLimit,
+                &skip,
+                retry_at,
+            );
         }
         if let Some(label) = &target.credential_label {
             self.bind_account_from(&accounts, session_id, &catalog.integration_id(&target.provider_id), label)?;

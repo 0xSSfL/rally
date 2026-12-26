@@ -758,8 +758,9 @@ interface MessageLike {
   id?: string;
   type?: string;
   text?: string;
-  content?: Array<{ type?: string; text?: string }>;
+  content?: Array<{ type?: string; text?: string; id?: string }>;
   metadata?: Record<string, unknown>;
+  error?: { type?: string; message?: string };
   time?: { created?: number; completed?: number };
   [key: string]: unknown;
 }
@@ -1012,6 +1013,197 @@ export function planAssistantParts<T extends { type?: string; id?: string; text?
     );
   }
   return plan;
+}
+
+export type TurnBlock<M extends MessageLike> =
+  | { kind: "message"; key: string; message: M }
+  | Extract<TranscriptRow<M>, { kind: "synthetic-group" }>
+  | {
+      kind: "assistant-part";
+      key: string;
+      message: M;
+      part: NonNullable<M["content"]>[number];
+      index: number;
+      streaming: boolean;
+      /** Last text part of its message (streaming caret anchor). */
+      lastText: boolean;
+    }
+  | {
+      kind: "tool-group";
+      key: string;
+      entries: Array<
+        AssistantGroupEntry<NonNullable<M["content"]>[number]> & { messageId: string }
+      >;
+    }
+  | { kind: "assistant-actions"; key: string; message: M }
+  | { kind: "assistant-working"; key: string; message: M }
+  | { kind: "assistant-error"; key: string; message: M; errorText: string };
+
+/**
+ * Plan a whole transcript into render blocks, aggregating tool/thought
+ * runs ACROSS assistant step messages within one turn. The server stores
+ * each agent step as its own assistant message (thought + one tool), so
+ * grouping per message explodes one turn into a row per step
+ * (`1 command · 1 thought` × 7) where the TUI shows one summary
+ * (`4 commands · 6 thoughts · 2 reads`). Adjacent tool-groups from
+ * consecutive step messages merge here; narration, user messages,
+ * synthetic results and visible cards (subagent/image/file) break the
+ * run, so narration always stays before the tools it introduces and
+ * between the runs it separates. Empty text placeholders never break a
+ * run. Message actions are deferred until the run they follow ends, so
+ * they cannot split a group either.
+ */
+export function planTurnBlocks<M extends MessageLike>(
+  messages: readonly M[],
+  options: { includeReasoning?: boolean } = {},
+): Array<TurnBlock<M>> {
+  const includeReasoning = options.includeReasoning ?? true;
+  // A failed step that the router recovered from is followed by a
+  // provider-failover notice; its red "Turn failed" card would contradict
+  // the fallback answer, so the notice alone carries that story.
+  const recoveredErrorIds = new Set<string>();
+  messages.forEach((message, index) => {
+    const next = messages[index + 1];
+    if (
+      message.id &&
+      next?.type === "synthetic" &&
+      next.metadata?.notice === "provider-failover"
+    ) {
+      recoveredErrorIds.add(message.id);
+    }
+  });
+  const blocks: Array<TurnBlock<M>> = [];
+  let pendingActions: Array<TurnBlock<M>> = [];
+  const flushActions = () => {
+    blocks.push(...pendingActions);
+    pendingActions = [];
+  };
+  for (const row of planTranscriptRows(messages)) {
+    if (row.kind === "synthetic-group") {
+      flushActions();
+      blocks.push(row);
+      continue;
+    }
+    const message = row.message;
+    // Internal system notices (environment/context injections) are for
+    // the model, never the transcript.
+    if (message.type === "system") continue;
+    if (message.type !== "assistant") {
+      // Rows that render nothing (empty synthetic/other notes) must not
+      // break a tool run or leave a spacing gap.
+      const text = messageText(message);
+      if (
+        message.type !== "user" &&
+        !text.trim() &&
+        !parseSyntheticSubagent(message) &&
+        !parseSyntheticImage(message)
+      ) {
+        continue;
+      }
+      flushActions();
+      blocks.push({ kind: "message", key: message.id ?? `message-${blocks.length}`, message });
+      continue;
+    }
+    const parts = message.content ?? [];
+    const streaming = message.time?.completed === undefined;
+    const renderable = parts.some(
+      (part) =>
+        part.type === "tool" ||
+        part.type === "file" ||
+        (part.type === "text" && typeof part.text === "string" && part.text.trim().length > 0) ||
+        (includeReasoning &&
+          part.type === "reasoning" &&
+          typeof part.text === "string" &&
+          part.text.trim().length > 0),
+    );
+    if (!renderable) {
+      // A failed step (provider limit, auth, …) often has empty content:
+      // surface its error instead of silently dropping the turn.
+      const errorText = message.error?.message?.trim();
+      if (errorText && !(message.id && recoveredErrorIds.has(message.id))) {
+        flushActions();
+        blocks.push({
+          kind: "assistant-error",
+          key: `${message.id ?? "assistant"}:error`,
+          message,
+          errorText,
+        });
+        continue;
+      }
+      if (streaming) {
+        flushActions();
+        blocks.push({
+          kind: "assistant-working",
+          key: `${message.id ?? "assistant"}:working`,
+          message,
+        });
+      }
+      continue;
+    }
+    let lastTextIndex = -1;
+    parts.forEach((part, index) => {
+      if (part.type === "text" && part.text) lastTextIndex = index;
+    });
+    for (const entry of planAssistantParts(parts, { includeReasoning })) {
+      if (entry.kind === "tool-group") {
+        const entries = entry.entries.map((groupEntry) => ({
+          ...groupEntry,
+          messageId: message.id ?? "",
+        }));
+        const last = blocks[blocks.length - 1];
+        if (last?.kind === "tool-group") {
+          // Pending actions from an earlier narration land after the
+          // merged run; they never split it.
+          last.entries.push(...entries);
+        } else {
+          blocks.push({
+            kind: "tool-group",
+            key: `${message.id ?? "assistant"}:${entry.key}`,
+            entries,
+          });
+        }
+        continue;
+      }
+      const { part, index } = entry;
+      // Empty placeholders render nothing and must not split a run.
+      if (part.type === "text" && !(part.text ?? "").trim()) continue;
+      if (part.type === "reasoning" && !(part.text ?? "").trim()) continue;
+      blocks.push({
+        kind: "assistant-part",
+        key: `${message.id ?? "assistant"}:${part.id ?? index}`,
+        message,
+        part,
+        index,
+        streaming,
+        lastText: index === lastTextIndex,
+      });
+    }
+    const errorText = message.error?.message?.trim();
+    if (errorText && !(message.id && recoveredErrorIds.has(message.id))) {
+      flushActions();
+      blocks.push({
+        kind: "assistant-error",
+        key: `${message.id ?? "assistant"}:error`,
+        message,
+        errorText,
+      });
+    }
+    const text = parts
+      .filter((part) => part.type === "text" && typeof part.text === "string")
+      .map((part) => part.text ?? "")
+      .join("\n");
+    if (text.trim().length > 0 && !streaming) {
+      // One actions row per turn, for the latest narration/answer: a row
+      // under every step narration is spacing noise between tool runs.
+      pendingActions = [{
+        kind: "assistant-actions",
+        key: `${message.id ?? "assistant"}:actions`,
+        message,
+      }];
+    }
+  }
+  flushActions();
+  return blocks;
 }
 
 /** Coarse category for the collapsed summary breakdown. */

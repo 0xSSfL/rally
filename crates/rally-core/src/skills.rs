@@ -17,7 +17,7 @@ const REPORT_CONTENT: &str = include_str!("../../../assets/skill/report.md");
 const TEAM_CONTENT: &str = include_str!("../../../assets/skill/team.md");
 /// `BrowserSkill.info.content` (plugin-browser/src/skill.ts), its operation list included.
 const BROWSER_CONTENT: &str = include_str!("../../../assets/skill/browser.md");
-const BROWSER_DESCRIPTION: &str = "Use the in-app browser: open and read pages, click and fill forms, take screenshots, check console and network logs, and profile performance and memory. Load it before your first browser tool call.";
+const BROWSER_DESCRIPTION: &str = "In-app browser fast path: for open/go to/read/click/fill, do NOT load this skill first — immediately call tools.browser.tabs.open({url}) (signatures are pinned in the catalog), batch follow-ups in one execute program, and answer from the returned title/URL or find result. Load this skill only for advanced work: screenshots, console/network, design inspect, downloads/uploads, or failures.";
 pub const RALLY_DESCRIPTION: &str = "Use this skill for any question about rally itself — how it works, configuring it, its CLI, TUI, HTTP API, agents, commands, skills, tools, permissions, MCP servers, providers and models, sessions and storage, plugins, the background service, and the fleet/Connect features — and for contributing to the rally codebase.";
 const REPORT_DESCRIPTION: &str = "Use when the user wants to report a rally issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI.";
 const TEAM_DESCRIPTION: &str = concat!(

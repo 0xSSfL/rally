@@ -13,15 +13,20 @@
  * Sessions are module-level singletons: hiding the drawer, unmounting the
  * dock or React StrictMode's double effects never tear them down. Panes are
  * only disposed by an explicit close/dispose (or the page going away). A
- * shell that exits leaves an exited tab (status dot + Restart) instead of
- * vanishing, so its final output stays readable.
+ * shell that exits while the drawer is open leaves an exited tab (status
+ * dot + Restart + Close) so its final output stays readable; reopening the
+ * drawer revives exited/error panes into fresh live shells, and exited
+ * server terminals are never adopted as dead tabs.
  */
 import { useEffect, useRef, useSyncExternalStore } from "react";
 
-import { getServerUrl } from "../lib/api";
+import { activeProjectDirectory, getServerUrl } from "../lib/api";
 import {
+  adoptableTerminals,
   createTerminal,
   listTerminals,
+  paneNeedsReviveOnOpen,
+  removeEphemeralTerminal,
   removeTerminal,
   renameTerminal,
   startTerminalSession,
@@ -46,8 +51,10 @@ type Status = TerminalStatus | "idle";
 export interface TerminalPaneState {
   /** Local, stable pane id (`term-1`): mounts and React keys use this. */
   id: string;
-  /** Server-side persistent PTY id; null while a pane has none (ephemeral). */
+  /** Server-side PTY id; null while a pane has none yet. */
   terminalId: string | null;
+  /** Throwaway `/api/pty` pane (no session): close/remove must use that API. */
+  ephemeral: boolean;
   label: string;
   cwd: string;
   command: string;
@@ -206,6 +213,7 @@ function relabelGroup(groupId: string): void {
 function applyInfo(paneId: string, info: TerminalInfo): void {
   patchPane(paneId, {
     terminalId: info.id,
+    ephemeral: false,
     cwd: info.cwd,
     command: info.command,
     foregroundProcess: info.foregroundProcess ?? null,
@@ -221,8 +229,16 @@ function applyInfo(paneId: string, info: TerminalInfo): void {
   }
 }
 
-function removeRemote(terminalId: string, sessionId?: string): void {
-  void getServerUrl().then((serverUrl) => removeTerminal(serverUrl, terminalId, sessionId));
+function removeRemote(pane: Pick<TerminalPaneState, "terminalId" | "ephemeral">): void {
+  if (!pane.terminalId) return;
+  const terminalId = pane.terminalId;
+  if (pane.ephemeral) {
+    // Ephemeral PTYs die through /api/pty; the persistent endpoint 404s
+    // and would leak the running shell.
+    void removeEphemeralTerminal(terminalId, state.directory);
+    return;
+  }
+  void getServerUrl().then((serverUrl) => removeTerminal(serverUrl, terminalId, state.sessionId));
 }
 
 function disconnectPane(id: string): void {
@@ -327,6 +343,7 @@ function makePane(terminalId: string | null, label: string, info?: TerminalInfo)
   return {
     id: nextPaneId(),
     terminalId,
+    ephemeral: !info && !state.sessionId,
     label: info ? terminalTabLabel(info, label) : label,
     cwd: info?.cwd ?? state.directory ?? "",
     command: info?.command ?? "",
@@ -403,8 +420,10 @@ function closeTerminal(paneId: string): void {
     activeGroupId = groups[groups.length - 1]?.id ?? null;
   }
   patch({ panes, groups, activeGroupId });
+  // An error pane may be a live PTY held by another window: closing this
+  // tab must not kill that shell. Every other state owns its PTY.
   if (pane.terminalId && pane.status !== "error") {
-    removeRemote(pane.terminalId, state.sessionId);
+    removeRemote(pane);
   }
 }
 
@@ -496,15 +515,28 @@ function reconnect(paneId?: string): void {
   if (!pane) return;
   disconnectPane(target);
   // Restarting an exited shell spawns a fresh PTY in the same tab/pane;
-  // reconnecting a live one reattaches the same PTY (takeover).
-  const exited = pane.status === "closed";
+  // reconnecting a live one reattaches the same PTY (takeover). An errored
+  // ephemeral pane's PTY is gone or unreachable with no takeover semantics,
+  // so it also starts fresh instead of bouncing through another dead state.
+  const fresh = pane.status === "closed" || (pane.status === "error" && pane.ephemeral);
   patchPane(target, {
     session: null,
     status: "connecting",
     errorMessage: undefined,
-    ...(exited ? { terminalId: null } : {}),
+    ...(fresh ? { terminalId: null } : {}),
   });
-  void attachPane(target, { takeover: !exited }).catch(() => undefined);
+  void attachPane(target, { takeover: !fresh }).catch(() => undefined);
+}
+
+/**
+ * Drawer (re)open: exited/error panes revive into live shells in place.
+ * Reopening must never present the dead exited/connection-closed drawer;
+ * the readable-final-output state only lasts while the drawer stays open.
+ */
+function reviveOnOpen(): void {
+  for (const pane of [...state.panes]) {
+    if (paneNeedsReviveOnOpen(pane.status)) reconnect(pane.id);
+  }
 }
 
 function disposeAll(): void {
@@ -564,9 +596,17 @@ async function refreshInfo(): Promise<void> {
 /**
  * Adopt the session's server terminals into tabs, restoring the persisted
  * grouping/order/labels where terminal ids still match; leftovers get their
- * own tabs. Exited terminals adopt as exited tabs (Restart available).
+ * own tabs. Exited terminals are cleaned up, never adopted as dead tabs —
+ * reopening always lands on a live shell (the caller spawns one when
+ * nothing live remains).
  */
-function adopt(terminals: TerminalInfo[]): void {
+function adopt(allTerminals: TerminalInfo[]): void {
+  const terminals = adoptableTerminals(allTerminals);
+  for (const info of allTerminals) {
+    if (info.status === "exited") {
+      removeRemote({ terminalId: info.id, ephemeral: false });
+    }
+  }
   const layout = loadLayout(state.sessionId, state.directory);
   const byId = new Map(terminals.map((info) => [info.id, info]));
   const held = new Set(state.panes.map((pane) => pane.terminalId).filter(Boolean));
@@ -631,22 +671,35 @@ function adopt(terminals: TerminalInfo[]): void {
 }
 
 function resetTabs(sessionId?: string, directory?: string): void {
-  for (const pane of state.panes) disconnectPane(pane.id);
+  for (const pane of state.panes) {
+    // Persistent PTYs belong to their session and survive for re-adoption;
+    // ephemeral PTYs have no owner to return to, so kill them instead of
+    // leaking a running shell on every session switch.
+    if (pane.ephemeral && pane.status !== "error") removeRemote(pane);
+    disconnectPane(pane.id);
+  }
   mounts.clear();
   patch({ panes: [], groups: [], activeGroupId: null, sessionId, directory });
 }
 
 async function bindSession(sessionId?: string, directory?: string): Promise<void> {
   const generation = ++bindGeneration;
+  // No session location (new thread / home): the selected project's folder
+  // is the terminal cwd, never the server's working directory by accident.
+  const resolvedDirectory =
+    directory ??
+    (!sessionId ? await activeProjectDirectory().catch(() => undefined) : undefined);
+  if (generation !== bindGeneration) return;
   if (state.sessionId === sessionId) {
-    if (state.directory !== directory) patch({ directory });
+    if (state.directory !== resolvedDirectory) patch({ directory: resolvedDirectory });
     if (state.groups.length > 0) {
+      reviveOnOpen();
       void refreshInfo();
       return;
     }
   }
   if (!sessionId) {
-    resetTabs(sessionId, directory);
+    resetTabs(sessionId, resolvedDirectory);
     newTerminal();
     return;
   }
@@ -654,17 +707,22 @@ async function bindSession(sessionId?: string, directory?: string): Promise<void
     const serverUrl = await getServerUrl();
     const terminals = await listTerminals(serverUrl, sessionId);
     if (generation !== bindGeneration) return;
-    if (state.sessionId === sessionId && state.groups.length > 0) return;
-    resetTabs(sessionId, directory);
-    if (terminals.length === 0) {
-      newTerminal();
+    if (state.sessionId === sessionId && state.groups.length > 0) {
+      reviveOnOpen();
       return;
     }
+    resetTabs(sessionId, resolvedDirectory);
     adopt(terminals.slice(0, MAX_TERMINAL_TABS * MAX_TERMINALS_PER_GROUP));
+    // Nothing live to adopt (none, or only exited): spawn a fresh shell
+    // instead of presenting an empty/dead drawer.
+    if (state.groups.length === 0) newTerminal();
   } catch {
     if (generation !== bindGeneration) return;
-    if (state.sessionId === sessionId && state.groups.length > 0) return;
-    resetTabs(sessionId, directory);
+    if (state.sessionId === sessionId && state.groups.length > 0) {
+      reviveOnOpen();
+      return;
+    }
+    resetTabs(sessionId, resolvedDirectory);
     newTerminal();
   }
 }

@@ -9,6 +9,12 @@
 //!   skippedMessages, skippedEvents}`
 //! * `GET  /api/rally/usage/records?from=&to=` → `{"records": [{providerID, modelID, sessionID, timeCreated,
 //!   tokens: {input, output, reasoning, cache: {read, write}}, cost, credentialLabel?}]}`
+//! * `GET  /api/rally/provider-health` → `{generatedAt, records: [{providerID, account?, modelID, state,
+//!   available, retryAt?, remainingMs?, failures, lastOk?, lastError?, errorKind?, quota?, slots?,
+//!   nextFallback?}], nextChangeAt?, lastFailover?, chain, failoverEnabled}` — passive observations from
+//!   this machine's health registry, sanitized (labels/states/kinds only, never credentials or raw
+//!   provider errors); `POST /api/rally/provider-health/action` `{action, providerID, account?, modelID}`
+//!   → `{ok, message, health}` for clear-cooldown / retry-now / manual test-provider.
 //! * `GET  /api/rally/factory/snapshot` → `{"tasks": [{key, root, slug, directory, branch, created, createdBy, teamTasks?}],
 //!   "claims": [{key, root, path, owner, sessionID, expires}], "teamBoards": [{rootSessionID, generationID, status,
 //!   revision, tasks, claims, messages}]}`
@@ -1146,6 +1152,19 @@ pub trait RallyApi: Send + Sync + 'static {
     /// The TUI cannot open the database (it may be talking to another machine), so the range totals it draws must
     /// come from the server: a session's own token total is its whole lifetime, not the selected range.
     async fn usage_records(&self, from: Option<i64>, to: i64) -> Result<Vec<UsageRecordRow>, String>;
+    /// Passive provider health from this machine's registry (`GET /api/rally/provider-health`).
+    /// Sanitized labels/states/kinds only. Default answers `501`.
+    async fn provider_health(&self) -> Result<ProviderHealth, ApiError> {
+        Err(unsupported(UNSUPPORTED_PROVIDER_HEALTH))
+    }
+    /// Owner action on one health row (`POST /api/rally/provider-health/action`):
+    /// clear cooldown, retry now, or a manual provider probe. Default answers `501`.
+    async fn provider_health_action(
+        &self,
+        _request: ProviderHealthActionRequest,
+    ) -> Result<ProviderHealthActionOutcome, ApiError> {
+        Err(unsupported(UNSUPPORTED_PROVIDER_HEALTH))
+    }
     /// Read-only snapshot of task worktrees and live path claims on this machine. Additive: implementations that do
     /// not override it are still valid and answer `501` through the route's "unregistered" check only when the
     /// whole trait is absent; the built-in default returns an empty snapshot for older impls.
@@ -1322,6 +1341,130 @@ struct UsageQuery {
     to: Option<i64>,
 }
 
+/// One quota window as already known to the server (`GET /api/rally/provider-health`).
+/// Unknown quota is represented by the absence of this object, never by zeroes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderQuotaWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<f64>,
+    /// Where the reading came from (`models-endpoint`, `opencode-console`, …).
+    pub source: String,
+    /// Epoch ms the reading was taken; `stale` when older than its source TTL.
+    pub fetched_at: f64,
+    pub stale: bool,
+}
+
+/// Scheduler slot/RPM view for one account, when the account scheduler knows it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSlots {
+    pub limit: usize,
+    pub in_use: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpm: Option<usize>,
+}
+
+/// One provider/account/model health row. Sanitized: labels, state and error *kind* only —
+/// never credentials, base URLs or raw provider errors.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderHealthRow {
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(rename = "modelID")]
+    pub model_id: String,
+    /// `ok | rate_limited | quota_exhausted | auth_failed | overloaded | unreachable`.
+    pub state: String,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_ms: Option<f64>,
+    pub failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<ProviderQuotaWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<ProviderSlots>,
+    /// Cold-turn next fallback from the configured chain, when determinable (`provider/model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_fallback: Option<String>,
+}
+
+/// The last structured failover switch, sanitized like [`ProviderHealthRow`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderFailover {
+    pub at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub from_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_account: Option<String>,
+    pub from_model: String,
+    pub to_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_account: Option<String>,
+    pub to_model: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<f64>,
+}
+
+/// `GET /api/rally/provider-health`: passive health observations from this machine's registry.
+/// A cache of observations, not a live guarantee — `generated_at` says when it was read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderHealth {
+    pub generated_at: f64,
+    pub records: Vec<ProviderHealthRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_change_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failover: Option<ProviderFailover>,
+    /// Configured failover chain entries (`provider/model`, `provider/label/model`), if any.
+    #[serde(default)]
+    pub chain: Vec<String>,
+    pub failover_enabled: bool,
+}
+
+/// The body of `POST /api/rally/provider-health/action`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderHealthActionRequest {
+    /// `clear_cooldown | retry_now | test_provider`.
+    pub action: String,
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(rename = "modelID")]
+    pub model_id: String,
+}
+
+/// The answer of `POST /api/rally/provider-health/action`: what happened, plus fresh health.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderHealthActionOutcome {
+    pub ok: bool,
+    pub message: String,
+    pub health: ProviderHealth,
+}
+
 /// The body of `POST /api/rally/import`.
 #[derive(Debug, Deserialize)]
 struct ImportBody {
@@ -1367,6 +1510,10 @@ pub const UNSUPPORTED_CUSTOM_MODELS: &str = "This rally server cannot manage cus
 /// Message of a `501` for `/api/rally/scheduler`.
 pub const UNSUPPORTED_SCHEDULER: &str = "This rally server cannot manage the scheduler; it must be \
                                         managed on a server built with rally's automation service";
+
+/// Message of a `501` for `/api/rally/provider-health`.
+pub const UNSUPPORTED_PROVIDER_HEALTH: &str = "This rally server cannot report provider health; it must be \
+                                               read on a server built with rally's health registry";
 
 fn unsupported(message: &str) -> ApiError {
     ApiError::Typed {
@@ -1521,6 +1668,31 @@ async fn delete_environment(
     }
 }
 
+
+/// `GET /api/rally/provider-health` — passive health rows from this machine's registry.
+async fn provider_health(State(app): State<Arc<App>>) -> Response {
+    let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED_PROVIDER_HEALTH).into_response() };
+    match rally.provider_health().await {
+        Ok(health) => crate::router::respond::json(StatusCode::OK, &health),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `POST /api/rally/provider-health/action` — clear cooldown / retry now / test provider.
+async fn provider_health_action(
+    State(app): State<Arc<App>>,
+    body: Result<axum::Json<ProviderHealthActionRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let axum::Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return ApiError::invalid_request(rejection.body_text()).into_response(),
+    };
+    let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED_PROVIDER_HEALTH).into_response() };
+    match rally.provider_health_action(body).await {
+        Ok(outcome) => crate::router::respond::json(StatusCode::OK, &outcome),
+        Err(error) => error.into_response(),
+    }
+}
 
 /// `GET /api/rally/sandbox` — default-on state plus bubblewrap availability.
 async fn sandbox_status(State(app): State<Arc<App>>) -> Response {
@@ -2648,6 +2820,8 @@ pub(crate) fn routes() -> Router<Arc<App>> {
         .route("/api/rally/import/sources", get(sources).fallback(not_found))
         .route("/api/rally/import", post(run).fallback(not_found))
         .route("/api/rally/usage/records", get(records).fallback(not_found))
+        .route("/api/rally/provider-health", get(provider_health).fallback(not_found))
+        .route("/api/rally/provider-health/action", post(provider_health_action).fallback(not_found))
         .route("/api/rally/factory/snapshot", get(factory_snapshot).fallback(not_found))
         .route("/api/rally/project", post(create_project).fallback(not_found))
         .route("/api/rally/environments", get(list_environments).post(create_environment).fallback(not_found))

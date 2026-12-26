@@ -54,9 +54,11 @@ pub const LOW_WATER_RATIO: f64 = 0.02;
 /// cost tens of thousands of tokens, and starting one that cannot finish is worse than moving a turn.
 pub const LOW_WATER_MIN: f64 = 1_000_000.0;
 
-/// The `User-Agent` the provider's edge accepts. Its default Python agent is answered with a
-/// Cloudflare 403; a plain `curl` one is not.
-pub const QUOTA_USER_AGENT: &str = "curl/8.5.0";
+/// The `User-Agent` quota probes send: Rally identifies itself honestly. A provider edge that
+/// blocks it yields an unknown quota reading, never an impersonated client.
+pub fn quota_user_agent() -> String {
+    format!("rally/{}", rally_util::version::VERSION)
+}
 
 /// Identity of one credential's slot pool: an integration and a label. Labels are unique per
 /// integration, not globally, so both halves are needed.
@@ -207,6 +209,21 @@ impl SlotPool {
             Some(semaphore) => semaphore.available_permits() > 0,
             None => true,
         }
+    }
+
+    /// `(limit, in_use, rpm)` for health display; `None` when this pool has never seen the key
+    /// and no limits are configured for it (unknown, not zero).
+    pub fn snapshot(&self, key: &SlotKey) -> Option<(usize, usize, Option<usize>)> {
+        let configured = self.limits.lock().get(key).copied();
+        let seen = self.slots.lock().contains_key(key);
+        if !seen && configured.is_none() {
+            return None;
+        }
+        Some((
+            self.key_limit(key),
+            self.in_flight(key),
+            configured.and_then(|limits| limits.rpm).map(|rpm| rpm.get()),
+        ))
     }
 
     /// Requests currently holding a permit for this credential.
@@ -362,7 +379,7 @@ impl CredentialQuotaSource for ModelsEndpointQuota {
         let url = format!("{}/models", probe.base_url.trim_end_matches('/'));
         let headers = vec![
             ("authorization".to_string(), format!("Bearer {}", probe.api_key)),
-            ("user-agent".to_string(), QUOTA_USER_AGENT.to_string()),
+            ("user-agent".to_string(), quota_user_agent()),
             ("accept".to_string(), "application/json".to_string()),
         ];
         let response = self.http.get(&url, &headers).await.ok()?;
@@ -455,6 +472,16 @@ impl QuotaCache {
     /// The last reading, whatever its age.
     pub fn peek(&self, key: &SlotKey) -> Option<CredentialQuota> {
         self.readings.lock().get(key).and_then(|r| r.quota.clone())
+    }
+
+    /// The last reading with its timestamp and staleness, for health display. A failed probe
+    /// (quota `None`) is unknown, not zero.
+    pub fn peek_reading(&self, key: &SlotKey, now_ms: f64) -> Option<(CredentialQuota, f64, bool)> {
+        let readings = self.readings.lock();
+        let reading = readings.get(key)?;
+        let quota = reading.quota.clone()?;
+        let stale = now_ms - reading.read_at > *self.ttl_ms.lock();
+        Some((quota, reading.read_at, stale))
     }
 
     /// Remaining tokens, when a reading is fresh enough to act on.
@@ -1413,7 +1440,7 @@ mod tests {
     }
 
     #[test]
-    fn a_models_endpoint_probe_sends_the_key_and_the_accepted_user_agent() {
+    fn a_models_endpoint_probe_sends_the_key_and_an_honest_user_agent() {
         // The transport is injectable, so this test needs no network: it asserts on the request the
         // probe would send and on the headers it reads back.
         struct Fixed;
@@ -1422,7 +1449,10 @@ mod tests {
             async fn get(&self, url: &str, headers: &[(String, String)]) -> Result<Response, String> {
                 assert_eq!(url, "https://example.test/v1/models");
                 assert!(headers.iter().any(|(k, v)| k == "authorization" && v == "Bearer sk-test"));
-                assert!(headers.iter().any(|(k, v)| k == "user-agent" && v == QUOTA_USER_AGENT), "the edge 403s the default agent");
+                assert!(
+                    headers.iter().any(|(k, v)| k == "user-agent" && v.starts_with("rally/") && !v.contains("curl")),
+                    "quota probes identify as Rally, never impersonate another client: {headers:?}"
+                );
                 Ok(Response {
                     status: 200,
                     body: json!({"data": []}).to_string(),

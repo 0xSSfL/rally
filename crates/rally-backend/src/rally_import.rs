@@ -53,6 +53,17 @@ impl rally_server::RallyApi for Engine {
         crate::rally_usage::records(self, from, to).await
     }
 
+    async fn provider_health(&self) -> Result<rally_server::ProviderHealth, rally_server::ApiError> {
+        Ok(self.health_snapshot())
+    }
+
+    async fn provider_health_action(
+        &self,
+        request: rally_server::ProviderHealthActionRequest,
+    ) -> Result<rally_server::ProviderHealthActionOutcome, rally_server::ApiError> {
+        self.health_action(request).await
+    }
+
     /// The read-only factory floor of this machine's database: task worktrees and live path claims
     /// (see [`crate::rally_factory`]).
     async fn factory_snapshot(&self) -> Result<rally_server::rally_api::FactorySnapshot, String> {

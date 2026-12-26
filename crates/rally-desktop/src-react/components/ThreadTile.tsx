@@ -23,6 +23,7 @@ import {
   type SessionInfo,
 } from "../lib/api";
 import { isEventForSession, useLiveRefresh, useRemote } from "../lib/hooks";
+import { modelRefsDiffer } from "../lib/modelVariants";
 import { Composer, Transcript, type SendPayload } from "./chat";
 import { Icon } from "./icons";
 
@@ -69,11 +70,20 @@ export function ThreadTile({
     async ({ text, model, files, agents, skills, command }: SendPayload) => {
       setError("");
       setAwaitingReply(true);
-      if (
-        model &&
-        (model.id !== session?.model?.id || model.providerID !== session?.model?.providerID)
-      ) {
-        await setSessionModel(sessionId, model);
+      // Apply a picked model/effort (variant-only changes included) to
+      // this tile's session before prompting. A rejection is surfaced
+      // with the draft kept; the variant is never silently downgraded.
+      if (model && modelRefsDiffer(model, session?.model)) {
+        try {
+          await setSessionModel(sessionId, model);
+        } catch (cause) {
+          setError(
+            `Could not switch to ${model.providerID}/${model.id}` +
+              `${model.variant ? ` (${model.variant})` : ""}: ${errorMessage(cause)}`,
+          );
+          setAwaitingReply(false);
+          return false;
+        }
       }
       // A server slash command executes on this tile's session, never as
       // prompt text; failure keeps the draft (return false).
@@ -95,13 +105,19 @@ export function ThreadTile({
       }
       const sent = await sendPrompt(sessionId, text, { files, agents, skills });
       if (!sent) {
-        setError("Could not send the message. Check the server connection.");
+        setError(
+          model?.variant
+            ? `Could not send with ${model.providerID}/${model.id} at ${model.variant} effort — ` +
+                "the server did not accept it, and the effort was not changed for you. " +
+                "Your draft is kept; pick another effort or check the connection."
+            : "Could not send the message. Check the server connection.",
+        );
         setAwaitingReply(false);
       }
       reload();
       return sent;
     },
-    [sessionId, reload, session?.model?.id, session?.model?.providerID],
+    [sessionId, reload, session?.model],
   );
 
   const onStop = useCallback(async () => {

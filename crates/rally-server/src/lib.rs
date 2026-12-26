@@ -39,7 +39,8 @@ pub use rally_api::{
     SandboxStatus, SandboxUpdateRequest, MemoryConfig, MemoryDecisionRequest, MemoryHit, MemoryLessonInput,
     MemoryProposal, MemoryProposalInput, MemoryQueue, MemorySearchRequest, MemorySearchResult,
     MemorySessionEndRequest, MemorySessionEndResult, MemoryVaultStatus, ImportSummary, ProjectCreateMode, ProjectCreateOutcome, ProjectCreateRequest, RallyApi, UsageCacheRow,
-    UsageRecordRow, UsageTokensRow, SchedulerDirectory, SchedulerList,
+    UsageRecordRow, UsageTokensRow, SchedulerDirectory, SchedulerList, ProviderFailover, ProviderHealth,
+    ProviderHealthActionOutcome, ProviderHealthActionRequest, ProviderHealthRow, ProviderQuotaWindow, ProviderSlots,
 };
 pub use server::{RallyApiRef, RouterHandle, RunningServer, ServerOptions, router, serve};
 

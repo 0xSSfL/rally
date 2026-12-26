@@ -231,7 +231,7 @@ fn prompt(has_more_tools: bool) -> String {
     }
     out.push_str(" cannot be called directly: they only work as JavaScript inside the `execute` tool. Every other tool you have is a normal tool call: call it directly, never inside `execute`.\n\n");
     if has_more_tools {
-        out.push_str("The catalog is partial. Before calling a tool that is not listed below, find it with the global `search(...)` function. Do not guess tool names. Each result's `path` is the complete call expression: write it out as code, for example `await tools.ns.tool_name({ ... })`. Do not use it as a key such as `tools[path]`.\n\n- ");
+        out.push_str("The catalog is partial. Before calling a tool that is not listed below, find it with the global `search(...)` function. Do not guess tool names. Each result's `path` is the complete call expression: write it out as code, for example `await tools.ns.tool_name({ ... })`. Do not use it as a key such as `tools[path]`. If a whole namespace is absent (e.g. no `browser` tools), it is unavailable in this session — do not search for it at all, and do not substitute webfetch/websearch/shell for a browser request: say the browser is unavailable here and stop (offer a plain fetch only if the user then asks for one).\n\n- ");
         out.push_str(SEARCH_SIGNATURE);
     } else {
         out.push_str("The catalog is complete. Do not guess tool names.");
@@ -344,7 +344,13 @@ pub fn update(previous: &Summary, current: &Summary, lookup: &dyn Fn(&str) -> Op
     if !restated.is_empty() {
         let mut lines = vec!["New tools are available:".to_string()];
         for namespace in &restated {
-            let shown = fit(namespace.tools.iter().filter_map(|path| lookup(path)).collect(), budget);
+            // Pinned/essential listings (the summary's entries) first, so a
+            // mid-session attach delta shows e.g. browser.tabs.open within
+            // budget instead of path-order trivia.
+            let pinned: Vec<&String> = namespace.entries.iter().map(|entry| &entry.path).collect();
+            let mut ordered: Vec<&String> = pinned.clone();
+            ordered.extend(namespace.tools.iter().filter(|path| !pinned.contains(path)));
+            let shown = fit(ordered.iter().filter_map(|path| lookup(path)).collect(), budget);
             lines.push(namespace_line(namespace, Some(shown.len())));
             lines.extend(shown.into_iter().map(|entry| entry.line));
         }

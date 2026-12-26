@@ -20,6 +20,7 @@ pub mod rally_import;
 pub mod rally_memory;
 pub mod rally_memory_loop;
 pub mod rally_project;
+pub mod rally_provider_health;
 pub mod rally_skill_candidates;
 pub mod rally_sandbox;
 pub mod rally_usage;

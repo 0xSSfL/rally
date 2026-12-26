@@ -494,7 +494,9 @@ jobs:
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
             libgtk-3-dev libglib2.0-dev libgdk-pixbuf-2.0-dev libpango1.0-dev \
             libcairo2-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
-            patchelf squashfs-tools fuse rpm file
+            patchelf squashfs-tools fuse rpm file \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-tools
           sudo modprobe fuse || true
 
       - uses: actions/setup-node@v7
@@ -544,6 +546,13 @@ jobs:
           collect rpm      '*.rpm'      "rally-desktop-$TAG-linux-x64.rpm"
           chmod 755 "dist/rally-desktop-$TAG-linux-x64.AppImage"
           ls -l dist
+      # YouTube/video regression gate: the AppImage must bundle loadable
+      # GStreamer plugins, not just GStreamer core (see script header).
+      - name: Verify AppImage media framework
+        run: scripts/verify-appimage-media.sh "dist/rally-desktop-$TAG-linux-x64.AppImage"
+        env:
+          TAG: ${{ needs.setup.outputs.tag }}
+
       - uses: actions/upload-artifact@v7
         with:
           name: rally-desktop-linux-x64

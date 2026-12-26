@@ -574,6 +574,11 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         if stream_interrupted {
             return Err(StepError::Interrupted);
         }
+        // A mapped provider failure (quota/auth/overload, or retries exhausted) is the router's
+        // input, not a defect: `Failed` lets the runner record health and switch models.
+        if let Some(error) = llm_error {
+            return Err(StepError::Failed(StepFailed(error)));
+        }
         return Err(StepError::Defect(f.into()));
     }
     if !declines.is_empty() {

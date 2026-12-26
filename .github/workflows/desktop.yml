@@ -7,6 +7,7 @@ on:
     paths:
       - "crates/rally-desktop/**"
       - ".github/workflows/desktop.yml"
+      - "scripts/verify-appimage-media.sh"
 
 permissions:
   contents: read
@@ -36,7 +37,12 @@ jobs:
             libjavascriptcoregtk-4.1-dev \
             patchelf \
             squashfs-tools \
-            fuse
+            fuse \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-libav \
+            gstreamer1.0-tools
           sudo modprobe fuse || true
 
       - name: Install Node
@@ -53,6 +59,12 @@ jobs:
       - name: Build desktop app (AppImage)
         working-directory: crates/rally-desktop
         run: npm run desktop:build
+
+      - name: Verify AppImage media framework
+        run: |
+          appimage="$(find crates/rally-desktop/src-tauri/target/fast-release/bundle/appimage -maxdepth 1 -name '*.AppImage' | head -n 1)"
+          test -n "$appimage"
+          scripts/verify-appimage-media.sh "$appimage"
 
       - name: Upload AppImage
         uses: actions/upload-artifact@v4

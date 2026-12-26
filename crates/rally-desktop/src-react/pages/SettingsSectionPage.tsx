@@ -7,6 +7,7 @@ import { SandboxSettings } from "../components/SandboxSettings";
 import { EnvironmentsSettings } from "../components/settings/EnvironmentsSettings";
 import { MemorySettings } from "../components/settings/MemorySettings";
 import { PolicySettings } from "../components/settings/PolicySettings";
+import { ProviderHealthSettings } from "../components/settings/ProviderHealthSettings";
 import { SkillsPluginsSettings } from "../components/settings/SkillsPluginsSettings";
 import AddModelDialog, { AccountRow } from "../components/settings/AddModelDialog";
 import ModelsPage from "./ModelsPage";
@@ -560,6 +561,7 @@ function ProvidersSection({ providers }: { providers: ProviderInfo[] }) {
   const hasAccounts = data.groups.length > 0 || data.standalone.length > 0;
 
   return (
+    <div className="flex flex-col gap-4">
     <Card
       title="Providers"
       description="Service accounts and keys. Add a provider to connect a service — its models are added automatically; multiple accounts stay separate."
@@ -721,6 +723,8 @@ function ProvidersSection({ providers }: { providers: ProviderInfo[] }) {
         </Link>
       </p>
     </Card>
+    <ProviderHealthSettings />
+    </div>
   );
 }
 

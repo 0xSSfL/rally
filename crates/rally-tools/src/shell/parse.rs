@@ -12,6 +12,9 @@ use super::scan::{self, Dialect, ScanOutcome};
 pub struct ScanCommand {
     pub resource: String,
     pub save: String,
+    /// Command words from the command word on (assignments/redirects
+    /// stripped, quotes removed) — for command-word policy checks.
+    pub words: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -256,7 +259,7 @@ pub fn scan(command: &str, shell: &str, cwd: &str, home: &Path) -> Result<ScanRe
             let head: String = item.resource.chars().take(prefix_end).collect();
             let separator =
                 item.resource.chars().nth(prefix_end).filter(|next| matches!(next, '\t' | '\n')).unwrap_or(' ');
-            output.commands.push(ScanCommand { save: format!("{head}{separator}*"), resource: item.resource });
+            output.commands.push(ScanCommand { save: format!("{head}{separator}*"), resource: item.resource, words: item.words.clone() });
             continue;
         }
         let words: Vec<String> = match item.redirect_word_count {
@@ -322,7 +325,7 @@ pub fn scan(command: &str, shell: &str, cwd: &str, home: &Path) -> Result<ScanRe
             }
             _ => conventional,
         };
-        output.commands.push(ScanCommand { resource: item.resource, save });
+        output.commands.push(ScanCommand { resource: item.resource, save, words: item.words.clone() });
     }
     Ok(output)
 }
@@ -989,7 +992,7 @@ mod tests {
     }
 
     fn cmd(resource: &str, save: &str) -> ScanCommand {
-        ScanCommand { resource: resource.into(), save: save.into() }
+        ScanCommand { resource: resource.into(), save: save.into(), words: vec![] }
     }
 
     fn to_json(result: Result<ScanResult, String>) -> Value {
