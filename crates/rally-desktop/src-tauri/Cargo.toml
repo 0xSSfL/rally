@@ -44,7 +44,7 @@ gtk = "0.18"
 webkit2gtk = { version = "2.0", features = ["v2_38"] }
 # Snapshot PNG encoding: webkit2gtk returns a cairo surface, but
 # `Surface::write_to_png` is behind cairo-rs's `png` feature.
-cairo-rs = { version = "0.18", features = ["png"] }
+cairo-rs = { version = "0.22", features = ["png"] }
 
 [profile.release]
 lto = "thin"
