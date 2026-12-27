@@ -412,10 +412,17 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                                 None => std::future::pending().await,
                             }
                         };
+                        // Biased: if the prerequisite settles because it was interrupted,
+                        // cancel/stop must win over the gate opening, or the dependent
+                        // call starts after the user already cancelled the step.
                         tokio::select! {
-                            _ = gate => {}
+                            biased;
                             _ = c.cancelled() => return ToolRun::Interrupted,
                             _ = stopped => return ToolRun::Interrupted,
+                            _ = gate => {}
+                        }
+                        if c.is_cancelled() || st.is_triggered() {
+                            return ToolRun::Interrupted;
                         }
                     }
                     let run = if none {
