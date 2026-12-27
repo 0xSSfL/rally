@@ -1,11 +1,7 @@
-//! Division 3 harvest: exercises `src/tool_schedule.rs` before its one-line
-//! `pub mod tool_schedule;` wiring lands in `lib.rs` (owned by another
-//! division this round). Including it here also runs its unit tests.
+//! Dependency-aware tool scheduling planner, now wired into the runner
+//! (`step.rs` gates each call on `Call::depends_on`).
 
-#[path = "../src/tool_schedule.rs"]
-mod tool_schedule;
-
-use tool_schedule::{plan, Call, Mode};
+use rally_tools::tool_schedule::{plan, Call, Mode};
 
 /// End-to-end shape of a realistic model batch: explore in parallel, then a
 /// same-file edit/read pair that must not race, then verify via shell.
@@ -19,14 +15,14 @@ fn realistic_batch_waves() {
         Call::new("read", vec!["src/main.rs".into()]),
         Call::new("bash", vec![]),
     ];
-    // Legacy (default): everything at once, including the racing pair.
+    // Legacy (explicit rollback): everything at once, including the racing pair.
     assert_eq!(plan(&batch, Mode::Legacy, 0).waves, vec![vec![0, 1, 2, 3, 4, 5]]);
     // Barriers: reads together; edit waits for the read of the same file;
     // re-read waits for the edit; shell alone last. Width stays 3.
     let p = plan(&batch, Mode::Barriers, 0);
     assert_eq!(p.waves, vec![vec![0, 1, 2], vec![3], vec![4], vec![5]]);
     assert_eq!(p.max_width(), 3);
-    assert_eq!(p.conflicts_serialized, 2);
+    assert_eq!(p.conflicts_serialized, 3); // grep src also observes the edit
 }
 
 /// Micro-benchmark (ignored by default):

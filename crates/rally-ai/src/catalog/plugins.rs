@@ -182,8 +182,8 @@ impl CatalogPlugin for DataPlugins {
 
 /// The keyless part of the built-in OpenCode Zen provider plugin (`core/src/plugin/provider/opencode.ts`):
 /// without `RALLY_API_KEY` (or the upstream `OPENCODE_API_KEY`), an active `opencode` connection or a configured
-/// `apiKey`, the `opencode` provider is enabled with the `"public"` key and every model with a positive input price
-/// is disabled, leaving the free models usable. Runs after models.dev and before configured providers, like upstream.
+/// `apiKey`, the `opencode` provider is enabled with the `"public"` key and every model that is not
+/// catalog-free is disabled, leaving the free models usable. Runs after models.dev and before configured providers, like upstream.
 pub struct OpencodeZen {
     /// `RALLY_API_KEY` is set or the `opencode` integration has an active connection.
     pub connected: bool,
@@ -219,7 +219,7 @@ impl CatalogPlugin for OpencodeZen {
             return;
         }
         for (pid, mid) in editor.list(Some(OPENCODE_PROVIDER)) {
-            let paid = editor.get(&pid, &mid).is_some_and(|m| m.cost.iter().any(|c| c.input > 0.0));
+            let paid = editor.get(&pid, &mid).is_none_or(|m| !m.catalog_free());
             if paid {
                 editor.update(&pid, &mid, |model| model.enabled = false);
             }

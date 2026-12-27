@@ -60,10 +60,11 @@ pub fn calculate_cost(costs: &[Cost], t: &TokenUsage) -> f64 {
         .max_by_key(|c| c.tier_size.unwrap())
         .or_else(|| costs.iter().find(|c| c.tier_size.is_none()));
     let Some(c) = tier else { return 0.0 };
-    (t.input as f64 * c.input
-        + (t.output + t.reasoning) as f64 * c.output
-        + t.cache.read as f64 * c.cache_read
-        + t.cache.write as f64 * c.cache_write)
+    let price = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    (t.input as f64 * price(c.input)
+        + (t.output + t.reasoning) as f64 * price(c.output)
+        + t.cache.read as f64 * price(c.cache_read)
+        + t.cache.write as f64 * price(c.cache_write))
         / 1_000_000.0
 }
 

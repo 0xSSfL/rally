@@ -493,7 +493,7 @@ fn loads_configured_providers_and_applies_later_model_overrides() {
     assert_eq!(v(&model.capabilities), json!({"tools": true, "input": ["text"], "output": ["text"]}));
     assert!(!model.enabled);
     assert_eq!(v(&model.limit), json!({"context": 100, "output": 75}));
-    assert_eq!(v(&model.cost), json!([{"input": 1, "output": 2, "cache": {"read": 0, "write": 0}}]));
+    assert_eq!(v(&model.cost), json!([{"input": 1, "output": 2, "cache": {"read": -1, "write": -1}}]));
     assert_eq!(v(&model.settings), json!({"baseURL": "https://example.test", "retained": true}));
     assert_eq!(v(&model.headers), json!({"first": "first", "shared": "last", "last": "last"}));
     assert_eq!(model.variants.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["fast", "slow"]);

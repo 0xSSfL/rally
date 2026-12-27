@@ -34,10 +34,18 @@ fn chain_entry_text(entry: &router::ChainEntry) -> String {
 /// Cold-turn next fallback for one row: the first fixed chain entry that is not this row and is
 /// not cooling down. `None` when the chain cannot answer (policy tier needs a catalog arena).
 fn next_fallback(health: &Health, config: &router::Config, row: &Key, now_ms: f64) -> Option<String> {
-    if !config.enabled {
+    if !config.enabled || config.on.is_empty() {
+        return None;
+    }
+    // Pricing/wildcard resolution needs the catalog arena; do not promise a fallback here.
+    if config.free_only || config.policy == router::Policy::FreeFirst || config.max_cost_per_million.is_some()
+        || config.chain.iter().any(|entry| entry.account_wildcard || entry.model_wildcard) {
         return None;
     }
     config.chain.iter().filter_map(|entry| entry.fixed()).find_map(|target| {
+        if !router::target_allowed(config, &target.provider_id, None) {
+            return None;
+        }
         let key = Key::new(target.provider_id.clone(), target.credential_label.clone(), target.model_id.clone());
         if key == *row || !health.available(&key, now_ms) {
             return None;
@@ -120,6 +128,12 @@ impl Engine {
             }),
             chain: config.chain.iter().map(chain_entry_text).collect(),
             failover_enabled: config.enabled && !config.on.is_empty(),
+            exclusive_chain: config.exclusive_chain,
+            allowed_providers: config.allowed_providers.clone(),
+            free_only: config.free_only || config.policy == router::Policy::FreeFirst,
+            max_cost_per_million: config.max_cost_per_million,
+            wait_for_reset: config.wait_for_reset,
+            max_wait_ms: config.max_wait_ms,
         }
     }
 
