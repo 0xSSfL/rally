@@ -643,7 +643,12 @@ impl ModelInfo {
     }
 
     pub fn free(&self) -> bool {
-        !self.cost.is_empty() && self.cost.iter().all(|c| c.input == 0.0 && c.output == 0.0 && c.cache.read == 0.0 && c.cache.write == 0.0)
+        // Catalog-free label: known-zero input/output and no known positive cache price.
+        // Negative cache values are the unknown-pricing sentinel, not a charge.
+        !self.cost.is_empty()
+            && self.cost.iter().all(|c| {
+                c.input == 0.0 && c.output == 0.0 && c.cache.read <= 0.0 && c.cache.write <= 0.0
+            })
     }
 }
 

@@ -2005,6 +2005,17 @@ mod tests {
         model.cost[0].cache.read = -1.0;
         assert_eq!(total_cost(&model), None);
         assert!(!is_known_free(&model));
+        // Catalog-free is not spending-free: zero input/output with unknown cache pricing
+        // remains ineligible for free-only failover.
+        model.cost = vec![Cost {
+            input: 0.0,
+            output: 0.0,
+            cache: rally_ai::catalog::CostCache { read: -1.0, write: -1.0 },
+            ..Default::default()
+        }];
+        assert!(model.catalog_free());
+        assert!(!is_known_free(&model));
+        assert_eq!(total_cost(&model), None);
     }
 
     #[test]
