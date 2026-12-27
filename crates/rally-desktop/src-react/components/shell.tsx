@@ -1314,14 +1314,6 @@ export function Sidebar({
                     id={`project-chats-${project.id}`}
                     className="ml-4 mt-px flex flex-col gap-px border-l border-sidebar-border/60 pl-2"
                   >
-                    <button
-                      type="button"
-                      onClick={() => newThreadInProject(project)}
-                      className="flex h-[28px] items-center gap-1.5 rounded-md px-2 text-xs font-medium leading-none text-sidebar-muted-foreground outline-none transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
-                    >
-                      <Icon name="plus" className="size-3.5 shrink-0" />
-                      New thread
-                    </button>
                     {chats.length === 0 ? (
                       <span className="px-2 py-1 text-xs text-sidebar-muted-foreground">
                         {organize.filter === "all" ? "No chats yet" : "No matching chats"}
