@@ -644,8 +644,10 @@ pub fn released(date: &str) -> f64 {
     0.0
 }
 
-/// Unknown price dimension sentinel. Negative prices are never valid charges; router/free
-/// checks reject them as unknown instead of treating missing cache pricing as free.
+/// Unknown price dimension sentinel. Negative prices are never valid charges; router
+/// spending checks reject them as unknown instead of treating missing cache pricing as free.
+/// Catalog listing is weaker (`ModelInfo::catalog_free`): known-zero input/output with unknown
+/// cache pricing stays selectable, but never passes free-only failover.
 const UNKNOWN_PRICE: f64 = -1.0;
 
 /// `{context: {gt | gte}}` as the only condition: a context tier of that size.
