@@ -243,7 +243,7 @@ let savedPane: { url: string; history: BrowserHistory } | null = null;
 
 function listenerError(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
-  return /__TAURI|TAURI_INTERNALS|reading 'invoke'|not a function/i.test(text)
+  return /__TAURI|TAURI_INTERNALS|reading 'invoke'|not a function|^no$/i.test(text.trim())
     ? LISTENERS_UNAVAILABLE
     : text;
 }

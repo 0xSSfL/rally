@@ -5221,7 +5221,15 @@ function AssistantTurn({
             stores={stores}
             onOpenImage={onOpenImage}
             showReasoning={showReasoning}
-            narration={segment.workKeys.has(block.key)}
+            narration={
+              segment.workKeys.has(block.key) ||
+              // Live narration followed by tool work is narration, not
+              // the final answer, even while it is the latest text.
+              (running &&
+                segment.blocks
+                  .slice(segment.blocks.indexOf(block) + 1)
+                  .some((later) => later.kind === "tool-group"))
+            }
           />
         );
       case "assistant-actions":
