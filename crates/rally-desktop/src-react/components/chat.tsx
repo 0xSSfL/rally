@@ -3751,10 +3751,10 @@ function StoredFileView({
     return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [menuOpen]);
 
-  const src = storedFileImageSrc(file);
+  const src = (file.mime ?? "").startsWith("image/") ? storedFileImageSrc(file) : null;
   const href = storedFileHref(file);
   const name = file.name ?? file.uri ?? "Attached file";
-  const isImage = (file.mime ?? "").startsWith("image/") || src !== null;
+  const isImage = src !== null;
   const copyPath = () => {
     void copyText(file.uri ?? name).then((ok) => {
       if (!ok) return;
@@ -4944,11 +4944,14 @@ function AssistantPartBlock({
   stores,
   onOpenImage,
   showReasoning,
+  narration = false,
 }: {
   block: Extract<TurnBlock<MessageInfo>, { kind: "assistant-part" }>;
   stores: TranscriptStores;
   onOpenImage: OpenImage;
   showReasoning: boolean;
+  /** Interleaved work narration: muted, distinct from the final answer. */
+  narration?: boolean;
 }) {
   const { part, message, streaming, lastText } = block;
   if (part.type === "reasoning") {
@@ -4997,7 +5000,7 @@ function AssistantPartBlock({
   }
   if (part.type === "text" && part.text) {
     return (
-      <div dir="auto" className="min-w-0 text-sm leading-[1.65] text-foreground">
+      <div dir="auto" className={`min-w-0 text-sm leading-[1.65] ${narration ? "text-muted [&_strong]:text-muted" : "text-foreground"}`}>
         <Markdown text={part.text} />
         {streaming && lastText && (
           <span
@@ -5158,7 +5161,7 @@ function ThinkingDot() {
     <p role="status" aria-label="Working" className="flex items-center py-1">
       <span
         aria-hidden="true"
-        className="size-2 animate-pulse rounded-full bg-accent motion-reduce:animate-none"
+        className="size-2.5 animate-pulse rounded-full bg-foreground/80 motion-reduce:animate-none"
       />
     </p>
   );
@@ -5218,6 +5221,7 @@ function AssistantTurn({
             stores={stores}
             onOpenImage={onOpenImage}
             showReasoning={showReasoning}
+            narration={segment.workKeys.has(block.key)}
           />
         );
       case "assistant-actions":
@@ -6127,8 +6131,7 @@ export function Transcript({
     busy &&
     !(
       lastSegment?.kind === "turn" &&
-      (lastSegment.workKeys.size > 0 ||
-        lastSegment.blocks.some((block) => block.kind === "assistant-working"))
+      lastSegment.blocks.some((block) => block.kind === "assistant-working")
     );
 
   // Latest id sets for the SSE handler, which must not resubscribe per render.

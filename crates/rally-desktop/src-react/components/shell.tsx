@@ -1803,11 +1803,24 @@ export function Sidebar({
               </div>
             )}
             <div className="flex h-[22px] items-center justify-between px-2">
-              <h3 className="text-sm font-medium text-sidebar-muted-foreground">
-                Recents{" "}
-                <span className="tabular-nums text-sidebar-muted-foreground/70">
-                  {filteredPartition.recent.length}
-                </span>
+              <h3 className="min-w-0 text-sm font-medium text-sidebar-muted-foreground">
+                <button
+                  type="button"
+                  aria-expanded={!collapsedGroups.has("recents")}
+                  aria-controls="sidebar-group-recents"
+                  aria-label={`${collapsedGroups.has("recents") ? "Expand" : "Collapse"} Recents`}
+                  onClick={() => toggleGroup("recents")}
+                  className="flex h-[22px] min-w-0 items-center gap-1 rounded-md text-left outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+                >
+                  <Icon
+                    name={collapsedGroups.has("recents") ? "chevronRight" : "chevronDown"}
+                    className="size-3.5 shrink-0"
+                  />
+                  <span className="min-w-0 truncate">Recents</span>
+                  <span className="shrink-0 tabular-nums text-sidebar-muted-foreground/70">
+                    {filteredPartition.recent.length}
+                  </span>
+                </button>
               </h3>
               <span className="flex items-center gap-2">
                 {runningCount > 0 && (
@@ -1829,7 +1842,7 @@ export function Sidebar({
                 )}
               </span>
             </div>
-            {selectMode && (
+            {!collapsedGroups.has("recents") && selectMode && (
               <div className="mx-1 mb-1.5 flex flex-wrap items-center gap-1 rounded-lg border border-sidebar-border bg-canvas/40 px-2 py-1.5 text-3xs">
                 <span className="tabular-nums text-sidebar-muted-foreground">
                   {selected.size} selected
@@ -1861,7 +1874,7 @@ export function Sidebar({
                 </button>
               </div>
             )}
-            {loading && sortedRoots.length === 0 ? (
+            {collapsedGroups.has("recents") ? null : loading && sortedRoots.length === 0 ? (
               <p className="px-2 py-1 text-xs text-sidebar-muted-foreground">Loading threads…</p>
             ) : sortedRoots.length === 0 ? (
               <p className="px-2 py-1 text-xs text-sidebar-muted-foreground">
@@ -1870,7 +1883,7 @@ export function Sidebar({
                   : "No threads yet. Start a new thread above."}
               </p>
             ) : (
-              <div className="flex flex-col gap-px">
+              <div id="sidebar-group-recents" className="flex flex-col gap-px">
                 {visibleRecent.map((session) =>
                   renderSession(session, { selectable: selectMode, muted: true }),
                 )}

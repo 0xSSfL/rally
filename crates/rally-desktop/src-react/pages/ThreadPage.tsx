@@ -31,6 +31,7 @@ import { selectedEnvironment } from "../lib/environments";
 import { isEventForSession, useLiveRefresh, useRemote } from "../lib/hooks";
 import { sidebarChildStatus, subagentBannerHint } from "../lib/subagentPanel";
 import { modelRefsDiffer } from "../lib/modelVariants";
+import { isTurnRunning } from "../lib/format";
 
 export default function ThreadPage() {
   const { id } = useParams({ from: "/thread/$id" });
@@ -71,7 +72,7 @@ export default function ThreadPage() {
 
   const last = messages[messages.length - 1];
   const streaming = last?.type === "assistant" && last.time?.completed === undefined;
-  const busy = awaitingReply || queue.items.length > 0 || streaming;
+  const busy = awaitingReply || queue.items.length > 0 || streaming || isTurnRunning(session?.time);
   // Honest subagent status for the banner: a streaming/busy turn is
   // working; otherwise the session row decides (outcome, else unknown).
   const childStatus =
