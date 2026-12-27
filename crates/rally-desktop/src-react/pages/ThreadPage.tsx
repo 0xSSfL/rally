@@ -32,6 +32,7 @@ import { isEventForSession, useLiveRefresh, useRemote } from "../lib/hooks";
 import { sidebarChildStatus, subagentBannerHint } from "../lib/subagentPanel";
 import { modelRefsDiffer } from "../lib/modelVariants";
 import { isTurnRunning } from "../lib/format";
+import { toggleHidden, togglePinned, useSessionPrefs } from "../lib/sessionPrefs";
 
 export default function ThreadPage() {
   const { id } = useParams({ from: "/thread/$id" });
@@ -163,6 +164,27 @@ export default function ThreadPage() {
   }, [id, reload]);
 
   const [exporting, setExporting] = useState(false);
+  const [titleMenuOpen, setTitleMenuOpen] = useState(false);
+  const [sessionPrefs, updateSessionPrefs] = useSessionPrefs();
+  useEffect(() => {
+    if (!titleMenuOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setTitleMenuOpen(false);
+        return;
+      }
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("input, textarea, [contenteditable='true']")) return;
+      const key = event.key.toLowerCase();
+      if (key === "p") { updateSessionPrefs((prefs) => togglePinned(prefs, id)); setTitleMenuOpen(false); }
+      if (key === "r") { renameCancelledRef.current = false; setTitleDraft(session?.title ?? ""); setRenaming(true); setTitleMenuOpen(false); }
+      if (key === "a") { updateSessionPrefs((prefs) => toggleHidden(prefs, id)); setTitleMenuOpen(false); }
+      if (key === "w") { window.open(`/thread/${id}`, "_blank"); setTitleMenuOpen(false); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [titleMenuOpen, id, session?.title, updateSessionPrefs]);
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const renameCancelledRef = useRef(false);
@@ -217,7 +239,7 @@ export default function ThreadPage() {
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
-      <header className="flex h-12 min-w-0 shrink-0 items-center gap-2 overflow-hidden border-b border-border px-3">
+      <header className="relative z-20 flex h-12 min-w-0 shrink-0 items-center gap-2 border-b border-border px-3">
         {parentID ? (
           <Link
             to="/thread/$id"
@@ -251,22 +273,52 @@ export default function ThreadPage() {
             className="h-8 min-w-0 flex-1 rounded-md border border-border bg-canvas px-2 text-sm font-medium text-foreground outline-none focus:border-accent/60"
           />
         ) : (
-          <h1 className="group/title flex min-w-0 flex-1 items-center gap-1 text-sm font-medium text-foreground">
-            <span className="min-w-0 truncate">{session?.title ?? "Thread"}</span>
-            <button
-              type="button"
-              aria-label="Rename thread"
-              title="Rename thread"
-              onClick={() => {
-                renameCancelledRef.current = false;
-                setTitleDraft(session?.title ?? "");
-                setRenaming(true);
-              }}
-              className="grid size-6 shrink-0 place-items-center rounded text-muted opacity-0 outline-none transition-opacity hover:bg-surface hover:text-foreground focus-visible:opacity-100 group-hover/title:opacity-100"
-            >
-              <Icon name="edit" className="size-3" />
-            </button>
-          </h1>
+          <div className="relative min-w-0 flex-1">
+            <h1 className="flex min-w-0 items-center">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={titleMenuOpen}
+                aria-label="Thread actions"
+                onClick={() => setTitleMenuOpen((value) => !value)}
+                className="flex min-w-0 items-center gap-1 rounded-full px-2.5 py-1 text-sm font-medium text-foreground outline-none hover:bg-surface focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                <span className="min-w-0 truncate">{session?.title ?? "Thread"}</span>
+                <Icon name="chevronDown" className="size-3.5 shrink-0 text-muted" />
+              </button>
+            </h1>
+            {titleMenuOpen && (
+              <>
+                <div aria-hidden="true" className="fixed inset-0 z-30" onClick={() => setTitleMenuOpen(false)} />
+                <div
+                  role="menu"
+                  aria-label="Thread actions"
+                  className="absolute left-0 top-full z-40 mt-1 w-64 rounded-2xl border border-border bg-surface py-1.5 shadow-2xl"
+                >
+                  {([
+                    { icon: "pin", label: sessionPrefs.pinned.has(id) ? "Unpin" : "Pin", shortcut: "P", action: () => updateSessionPrefs((prefs) => togglePinned(prefs, id)) },
+                    { icon: "edit", label: "Rename", shortcut: "R", action: () => { renameCancelledRef.current = false; setTitleDraft(session?.title ?? ""); setRenaming(true); } },
+                    { icon: "share", label: "Share / export Markdown", shortcut: "", action: () => void onExport() },
+                    { icon: "copy", label: "Copy title", shortcut: "", action: () => void navigator.clipboard?.writeText(session?.title ?? "") },
+                    { icon: "external", label: "Open in new window", shortcut: "W", action: () => window.open(`/thread/${id}`, "_blank") },
+                    { icon: "archive", label: sessionPrefs.hidden.has(id) ? "Unarchive (show in sidebar)" : "Archive (hide from sidebar)", shortcut: "A", action: () => updateSessionPrefs((prefs) => toggleHidden(prefs, id)) },
+                  ] as const).map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => { item.action(); setTitleMenuOpen(false); }}
+                      className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-13 text-foreground outline-none hover:bg-raised focus-visible:bg-raised"
+                    >
+                      <Icon name={item.icon} className="size-4 shrink-0 text-muted" />
+                      <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                      {item.shortcut && <span className="shrink-0 text-11 text-muted">{item.shortcut}</span>}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
         )}
         <SandboxBadge />
         <span

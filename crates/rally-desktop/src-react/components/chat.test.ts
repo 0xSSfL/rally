@@ -73,6 +73,33 @@ describe("segmentTurnBlocks", () => {
       throw new Error("expected a turn");
     }
   });
+
+  it("tool-then-final settles even if an earlier tool status is stale-running", () => {
+    const segments = segmentTurnBlocks(
+      planTurnBlocks([
+        { id: "u1", type: "user", text: "open youtube", time: { created: 0 } },
+        assistant(
+          "a1",
+          [
+            { type: "text", text: "Opening YouTube now." },
+            {
+              type: "tool",
+              id: "t1",
+              name: "execute",
+              state: { status: "running", input: { code: "tools.browser.tabs.open(...)" } },
+            } as never,
+          ],
+          5_000,
+        ),
+        assistant("a2", [{ type: "text", text: "[YouTube](https://www.youtube.com/) is open." }], 68_000),
+      ]),
+    );
+    const turn = segments[1]!;
+    if (turn.kind !== "turn") throw new Error("expected a turn");
+    expect(turn.settled).toBe(true);
+    expect(turn.running).toBe(false);
+    expect(workedForLabel(68_000, turn.running)).toBe("Worked for 1m 8s");
+  });
 });
 
 describe("workedForLabel", () => {

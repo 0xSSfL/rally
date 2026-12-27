@@ -353,6 +353,8 @@ export function Sidebar({
   loading,
   collapsed = false,
   onOpenPalette,
+  onToggleSidebar,
+  preview = false,
 }: {
   projects: ProjectInfo[];
   /** Chat threads, grouped under the project that owns them. */
@@ -360,6 +362,9 @@ export function Sidebar({
   loading: boolean;
   collapsed?: boolean;
   onOpenPalette?: () => void;
+  onToggleSidebar?: () => void;
+  /** Hover-preview instance: no global dialogs/pollers of its own. */
+  preview?: boolean;
 }) {
   const pathname = useLocation({ select: (location) => location.pathname });
   /** Thread open in the main pane, highlighted in its project's list. */
@@ -389,6 +394,25 @@ export function Sidebar({
   const [showArchived, setShowArchived] = useState(false);
   /** "More" nav flyout (to the right of the sidebar, not inline expansion). */
   const [moreNavOpen, setMoreNavOpen] = useState(false);
+  /** Collapsed-rail hover preview: full sidebar floats over content. */
+  const [hoverPreview, setHoverPreview] = useState(false);
+  const hoverTimer = useRef<number | undefined>(undefined);
+  const showHoverPreview = () => {
+    window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = window.setTimeout(() => setHoverPreview(true), 350);
+  };
+  const hideHoverPreview = (delay = 250) => {
+    window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = window.setTimeout(() => setHoverPreview(false), delay);
+  };
+  useEffect(() => {
+    if (!hoverPreview) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setHoverPreview(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [hoverPreview]);
   const moreButtonRef = useRef<HTMLButtonElement>(null);
   /** Pinned/Projects/custom-section groups collapsed via their header chevron. */
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set());
@@ -1537,12 +1561,32 @@ export function Sidebar({
         collapsed ? "w-14 transition-[width] [transition-duration:var(--panel-animation-ms,150ms)]" : ""
       }`}
     >
-      <div className={`flex h-12 shrink-0 items-center border-b border-sidebar-border ${collapsed ? "justify-center" : "px-3"}`}>
-        <Link to="/" aria-label="Rally home" className="flex min-w-0 items-center gap-2 rounded-md px-1 py-1 text-sidebar-foreground outline-none hover:bg-sidebar-row-hover">
-          <RallyLogo className="size-5 shrink-0" />
-          {!collapsed && <span className="truncate text-[15px] font-semibold">Rally</span>}
-          {!collapsed && <Icon name="chevronDown" className="size-3.5 shrink-0 text-sidebar-muted-foreground" />}
-        </Link>
+      <div
+        onMouseEnter={collapsed ? showHoverPreview : undefined}
+        onMouseLeave={collapsed ? () => hideHoverPreview() : undefined}
+        className={`flex h-12 shrink-0 items-center border-b border-sidebar-border ${collapsed ? "justify-center" : "px-3"}`}
+      >
+        {collapsed ? (
+          <button
+            type="button"
+            onClick={onToggleSidebar}
+            onMouseEnter={showHoverPreview}
+            onMouseLeave={() => hideHoverPreview()}
+            onFocus={showHoverPreview}
+            onBlur={() => hideHoverPreview()}
+            aria-label="Expand sidebar"
+            title={`Expand sidebar (${formatChord(chordFor("toggle-sidebar") ?? "unbound")})`}
+            className="grid size-10 shrink-0 place-items-center rounded-lg text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            <Icon name="panelLeft" className="size-5" />
+          </button>
+        ) : (
+          <Link to="/" aria-label="Rally home" className="flex min-w-0 items-center gap-2 rounded-md px-1 py-1 text-sidebar-foreground outline-none hover:bg-sidebar-row-hover">
+            <RallyLogo className="size-5 shrink-0" />
+            <span className="truncate text-[15px] font-semibold">Rally</span>
+            <Icon name="chevronDown" className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
+          </Link>
+        )}
         {!collapsed && (
           <span className="ml-auto flex items-center gap-0.5">
             {needsYouBadge}
@@ -1558,24 +1602,39 @@ export function Sidebar({
 
       {/* Search is the magnifier in the sidebar header (Ctrl/Cmd+K too);
           no fake filter input above the thread list. */}
+      {/* Collapsed rail, ChatGPT-clean: expand (header), new thread,
+          search, projects — nothing else. No project letter list, no
+          organize/filter clutter; expanding restores the full sidebar. */}
       {collapsed && (
-        <div className="mt-3 flex shrink-0 flex-col items-center gap-1 px-1">
+        <div
+          onMouseEnter={showHoverPreview}
+          onMouseLeave={() => hideHoverPreview()}
+          className="mt-2 flex shrink-0 flex-col items-center gap-1 px-1"
+        >
           {needsYouBadge}
           <button
             type="button"
-            onClick={() => openProjectDialog("open")}
-            title="Add project"
-            aria-label="Add project"
-            className="grid size-8 shrink-0 place-items-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+            onClick={newThread}
+            title="New thread"
+            aria-label="New thread"
+            className="grid size-10 shrink-0 place-items-center rounded-lg text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
           >
-            <Icon name="plus" className="size-4" />
+            <Icon name="plus" className="size-5" />
           </button>
-          {organizeButton("left")}
           {onOpenPalette && (
-            <button type="button" onClick={onOpenPalette} aria-label="Search commands, projects, or threads" title={`Search (${formatChord(chordFor("command-palette") ?? "unbound")})`} className="grid size-8 shrink-0 place-items-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent">
-              <Icon name="search" className="size-[18px]" />
+            <button type="button" onClick={onOpenPalette} aria-label="Search commands, projects, or threads" title={`Search (${formatChord(chordFor("command-palette") ?? "unbound")})`} className="grid size-10 shrink-0 place-items-center rounded-lg text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent">
+              <Icon name="search" className="size-5" />
             </button>
           )}
+          <button
+            type="button"
+            onClick={onToggleSidebar}
+            title="Projects"
+            aria-label="Projects — expand sidebar"
+            className="grid size-10 shrink-0 place-items-center rounded-lg text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            <Icon name="folder" className="size-5" />
+          </button>
         </div>
       )}
 
@@ -1691,7 +1750,7 @@ export function Sidebar({
         </div>
       )}
 
-      <div className="mt-1 min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+      <div className={`mt-1 min-h-0 flex-1 overflow-y-auto px-2 pb-2 ${collapsed ? "hidden" : ""}`}>
         {!collapsed && organize.filter !== "all" && (
           <div className="mb-2 flex items-center gap-2 px-2 text-xs text-sidebar-muted-foreground">
             <span>
@@ -1949,25 +2008,12 @@ export function Sidebar({
 
       <div
         className={`flex shrink-0 items-center gap-0.5 border-t border-border p-2 ${
-          collapsed ? "flex-col" : ""
+          collapsed ? "mt-auto flex-col" : ""
         }`}
       >
-        <SidebarRailLink to="/settings" icon="settings" label="Settings" />
+        <SidebarRailLink to="/settings" icon="settings" label="Settings" large={collapsed} />
         {!collapsed && <SidebarRailLink to="/pull-requests" icon="pull" label="Pull requests" />}
         {!collapsed && <SidebarRailLink to="/usage" icon="chart" label="Usage" />}
-        {/* Collapsed only: expanded, the labelled "New thread" button at the
-            top of the sidebar is the single entry for a new thread. */}
-        {collapsed && (
-          <button
-            type="button"
-            onClick={newThread}
-            title="New thread"
-            aria-label="New thread"
-            className="grid size-8 place-items-center rounded-full text-sidebar-foreground outline-none hover:bg-sidebar-row-hover"
-          >
-            <Icon name="plus" className="size-4" />
-          </button>
-        )}
       </div>
       {!collapsed && (
         <div
@@ -2011,9 +2057,47 @@ export function Sidebar({
         />
       )}
     </aside>
-    {/* Global, non-modal: sandbox network denials surface after the turn. */}
-    <SandboxDenialCard />
-    <AddProjectDialog request={request} onClose={dismiss} />
+    {collapsed && hoverPreview && (
+      <div
+        role="dialog"
+        aria-label="Sidebar preview"
+        onMouseEnter={() => window.clearTimeout(hoverTimer.current)}
+        onMouseLeave={() => hideHoverPreview()}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") setHoverPreview(false);
+        }}
+        className="fixed bottom-2 left-2 top-2 z-50 flex overflow-hidden rounded-2xl border border-sidebar-border shadow-2xl"
+      >
+        <button
+          type="button"
+          aria-label="Pin sidebar open"
+          title="Pin sidebar open"
+          onClick={() => {
+            setHoverPreview(false);
+            onToggleSidebar?.();
+          }}
+          className="absolute right-2 top-2.5 z-10 grid size-7 place-items-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
+        >
+          <Icon name="pin" className="size-4" />
+        </button>
+        <Sidebar
+          projects={projects}
+          sessions={sessions}
+          loading={loading}
+          collapsed={false}
+          preview
+          onOpenPalette={onOpenPalette}
+          onToggleSidebar={() => {
+            setHoverPreview(false);
+            onToggleSidebar?.();
+          }}
+        />
+      </div>
+    )}
+    {/* Global, non-modal: sandbox network denials surface after the turn.
+        The hover preview must not duplicate these globals. */}
+    {!preview && <SandboxDenialCard />}
+    {!preview && <AddProjectDialog request={request} onClose={dismiss} />}
     {worktreeProject && (
       <WorktreeDialog project={worktreeProject} onClose={() => setWorktreeProject(null)} />
     )}
@@ -2021,15 +2105,15 @@ export function Sidebar({
   );
 }
 
-function SidebarRailLink({ to, icon, label }: { to: string; icon: IconName; label: string }) {
+function SidebarRailLink({ to, icon, label, large = false }: { to: string; icon: IconName; label: string; large?: boolean }) {
   return (
     <Link
       to={to as "/settings" | "/pull-requests" | "/usage"}
       title={label}
       aria-label={label}
-      className="grid size-9 place-items-center rounded-lg text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+      className={`grid place-items-center rounded-lg text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent ${large ? "size-10" : "size-9"}`}
     >
-      <Icon name={icon} className="size-[18px]" />
+      <Icon name={icon} className={large ? "size-5" : "size-[18px]"} />
     </Link>
   );
 }

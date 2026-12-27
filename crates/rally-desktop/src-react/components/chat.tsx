@@ -174,6 +174,7 @@ import {
   isSubagentTool,
   isToolActive,
   mergeLiveFragments,
+  nestedInputSummary,
   nestedToolCalls,
   normalizeToolPart,
   parseSyntheticImage,
@@ -183,12 +184,14 @@ import {
   questionAnswers,
   statusLabel,
   subagentInput,
+  isImageViewTool,
   summarizeToolGroup,
   subagentSpawn,
   toolDurationMs,
   toolOutputFiles,
   toolOutputText,
   toolSummary,
+  viewedImageFiles,
   toolTodos,
   withProgressMetadata,
   type ChildStatus,
@@ -4018,9 +4021,9 @@ function ToolDetail({
             <li key={index} className="flex min-w-0 items-center gap-1.5 text-xs">
               <Icon name={call.icon} className="size-3 shrink-0 text-muted" />
               <span className="shrink-0 font-medium text-foreground/80">{call.label}</span>
-              {call.input !== undefined && (
+              {nestedInputSummary(call.input) && (
                 <span dir="ltr" className="bidi-isolate min-w-0 flex-1 truncate font-mono text-3xs text-muted">
-                  {typeof call.input === "string" ? call.input : JSON.stringify(call.input)}
+                  {nestedInputSummary(call.input)}
                 </span>
               )}
               <span className="ml-auto flex shrink-0 items-center gap-1 text-3xs text-muted">
@@ -4390,6 +4393,69 @@ function ToolCard({
 }
 
 /**
+ * Thumbnails for one viewed image. The server's read result carries no
+ * file URI (text only), so workspace images load through the
+ * authenticated fs.read route; content URIs pass through when present.
+ */
+function ViewedImageThumbs({
+  tool,
+  directory,
+  onOpenImage,
+}: {
+  tool: NormalizedTool;
+  directory?: string;
+  onOpenImage: OpenImage;
+}) {
+  const files = viewedImageFiles(tool);
+  const inputPath =
+    typeof tool.input?.path === "string"
+      ? tool.input.path
+      : typeof tool.input?.filePath === "string"
+        ? tool.input.filePath
+        : undefined;
+  const relative = generatedImageRelativePath(directory, inputPath);
+  const [src, setSrc] = useState<string | null>(null);
+  useEffect(() => {
+    if (!src && files[0]?.uri) setSrc(files[0].uri);
+  }, [src, files]);
+  useEffect(() => {
+    if (src || !directory || !relative) return;
+    let live = true;
+    fileUrl(directory, relative)
+      .then((url) => live && setSrc(url))
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [src, directory, relative]);
+  const name = inputPath?.split("/").pop() ?? files[0]?.name ?? "Viewed image";
+  if (!src) {
+    return (
+      <p className="py-0.5 text-xs text-muted" title={inputPath}>
+        {name}
+      </p>
+    );
+  }
+  return (
+    <div className="flex !w-auto shrink-0 flex-wrap gap-2 py-0.5">
+      <button
+        type="button"
+        onClick={() => onOpenImage({ src, name })}
+        aria-label={`View ${name}`}
+        title={name}
+        className="block overflow-hidden rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-primary"
+      >
+        <img
+          src={src}
+          alt={name}
+          className="h-24 w-auto max-w-40 rounded-lg border border-border/60 object-cover"
+        />
+      </button>
+    </div>
+  );
+}
+
+/**
  * A consecutive run of tool calls/thoughts behind one muted summary row
  * (tiny icon, counts, chevron — no `+`, no box). Expanding shows plain
  * indented activity rows with generous spacing; each row keeps its own
@@ -4401,10 +4467,12 @@ function ToolGroup({
   entries,
   stores,
   onOpenImage,
+  directory,
 }: {
   entries: Array<AssistantGroupEntry<MessagePartInfo>>;
   stores: TranscriptStores;
   onOpenImage: OpenImage;
+  directory?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
   const regionID = useId();
@@ -4464,7 +4532,7 @@ function ToolGroup({
         />
       </button>
       {expanded && (
-        <div id={regionID} className="flex flex-col gap-2 py-1.5 ps-5">
+        <div id={regionID} className="ms-[7px] flex flex-wrap gap-2 border-s border-border/60 py-1.5 ps-4 [&>*]:w-full">
           {entries.map((entry) => {
             if (entry.kind === "thought") {
               return (
@@ -4487,6 +4555,16 @@ function ToolGroup({
               );
             }
             const { tool, index } = entry;
+            if (isImageViewTool(tool)) {
+              return (
+                <ViewedImageThumbs
+                  key={tool.id || `${"messageId" in entry ? entry.messageId : ""}:${index}`}
+                  tool={tool}
+                  directory={directory}
+                  onOpenImage={onOpenImage}
+                />
+              );
+            }
             if (isSubagentTool(tool)) {
               const childID = subagentSpawn(tool)?.childID;
               return (
@@ -4944,14 +5022,11 @@ function AssistantPartBlock({
   stores,
   onOpenImage,
   showReasoning,
-  narration = false,
 }: {
   block: Extract<TurnBlock<MessageInfo>, { kind: "assistant-part" }>;
   stores: TranscriptStores;
   onOpenImage: OpenImage;
   showReasoning: boolean;
-  /** Interleaved work narration: muted, distinct from the final answer. */
-  narration?: boolean;
 }) {
   const { part, message, streaming, lastText } = block;
   if (part.type === "reasoning") {
@@ -4999,8 +5074,11 @@ function AssistantPartBlock({
     );
   }
   if (part.type === "text" && part.text) {
+    // Narration is a real main message, live and completed: same size,
+    // colour and line-height as the final answer. Only activity/tool
+    // summary rows are muted small.
     return (
-      <div dir="auto" className={`min-w-0 text-sm leading-[1.65] ${narration ? "text-muted [&_strong]:text-muted" : "text-foreground"}`}>
+      <div dir="auto" className="min-w-0 text-sm leading-[1.65] text-foreground">
         <Markdown text={part.text} />
         {streaming && lastText && (
           <span
@@ -5050,6 +5128,12 @@ export type TranscriptSegment =
       workKeys: ReadonlySet<string>;
       /** Intrinsically running (active tool / streaming / working block). */
       running: boolean;
+      /**
+       * Final answer + actions rendered and nothing running after them:
+       * the turn is done whatever a stale session busy flag says, so the
+       * header reads `Worked for …` and the timer stops.
+       */
+      settled: boolean;
       /** Earliest / latest timestamps seen in the turn, for the header clock. */
       startedAt?: number;
       completedAt?: number;
@@ -5123,13 +5207,33 @@ export function segmentTurnBlocks(blocks: readonly Block[]): TranscriptSegment[]
         workKeys.add(block.key);
       }
     }
+    // Settled: final answer rendered, its actions row after it, and no
+    // tool/working/streaming block after the actions. A stuck busy flag or
+    // an earlier step's stale active status must not keep the header on
+    // "Working for …" with a counting timer after delivery.
+    const finalIndex = current.findIndex((block) => block.key === finalKey);
+    const actionsIndex = current.findIndex(
+      (block, index) => block.kind === "assistant-actions" && index > finalIndex,
+    );
+    const settled =
+      finalKey !== null &&
+      actionsIndex > finalIndex &&
+      !current
+        .slice(actionsIndex + 1)
+        .some(
+          (block) =>
+            block.kind === "tool-group" ||
+            block.kind === "assistant-working" ||
+            (block.kind === "assistant-part" && block.streaming),
+        );
     segments.push({
       kind: "turn",
       key: key ?? current[0]!.key,
       blocks: current,
       finalKey,
       workKeys,
-      running,
+      running: running && !settled,
+      settled,
       startedAt,
       completedAt,
     });
@@ -5182,16 +5286,18 @@ function AssistantTurn({
   showReasoning,
   metrics,
   busy = false,
+  directory,
 }: {
   segment: Extract<TranscriptSegment, { kind: "turn" }>;
   stores: TranscriptStores;
   onOpenImage: OpenImage;
   showReasoning: boolean;
   metrics?: TurnMetrics;
+  directory?: string;
   /** Session-level running signal; only the last turn can be busy. */
   busy?: boolean;
 }) {
-  const running = busy || segment.running;
+  const running = (busy || segment.running) && !segment.settled;
   const hasWork = segment.workKeys.size > 0;
   const [override, setOverride] = useState<boolean | null>(null);
   const expanded = override ?? (running || segment.finalKey === null);
@@ -5213,7 +5319,7 @@ function AssistantTurn({
   const renderBlock = (block: Block): ReactNode => {
     switch (block.kind) {
       case "tool-group":
-        return <ToolGroup entries={block.entries} stores={stores} onOpenImage={onOpenImage} />;
+        return <ToolGroup entries={block.entries} stores={stores} onOpenImage={onOpenImage} directory={directory} />;
       case "assistant-part":
         return (
           <AssistantPartBlock
@@ -5221,15 +5327,6 @@ function AssistantTurn({
             stores={stores}
             onOpenImage={onOpenImage}
             showReasoning={showReasoning}
-            narration={
-              segment.workKeys.has(block.key) ||
-              // Live narration followed by tool work is narration, not
-              // the final answer, even while it is the latest text.
-              (running &&
-                segment.blocks
-                  .slice(segment.blocks.indexOf(block) + 1)
-                  .some((later) => later.kind === "tool-group"))
-            }
           />
         );
       case "assistant-actions":
@@ -5848,6 +5945,7 @@ const MessageRow = memo(function MessageRow({
       stores={stores}
       onOpenImage={onOpenImage}
       showReasoning={showReasoning}
+      directory={directory}
     />
   );
 });
@@ -6137,6 +6235,7 @@ export function Transcript({
   const lastSegment = segments[segments.length - 1];
   const showBusyDot =
     busy &&
+    !(lastSegment?.kind === "turn" && lastSegment.settled) &&
     !(
       lastSegment?.kind === "turn" &&
       lastSegment.blocks.some((block) => block.kind === "assistant-working")
@@ -6645,6 +6744,7 @@ export function Transcript({
                   showReasoning={showReasoning}
                   metrics={metrics}
                   busy={busy && segmentIndex === segments.length - 1}
+                  directory={directory}
                 />
               </div>
             );

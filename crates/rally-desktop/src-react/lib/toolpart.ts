@@ -384,6 +384,25 @@ export interface NestedToolCall {
   input?: unknown;
 }
 
+/**
+ * Human one-liner for a nested call's input: only fields a person reads
+ * (url, query, path, title…). Raw code, JSON and internal IDs (tabID…)
+ * never show in the activity list; the raw modal has the full payload.
+ */
+export function nestedInputSummary(input: unknown): string {
+  if (typeof input === "string") {
+    const text = input.trim();
+    if (!text || /[=;{}]/.test(text) || /\b\w*ID\b/.test(text)) return "";
+    return text.split("\n")[0] ?? "";
+  }
+  if (!isRecord(input)) return "";
+  for (const key of ["url", "query", "title", "path", "filePath", "pattern", "name", "description"]) {
+    const value = str(input[key]);
+    if (value) return value;
+  }
+  return "";
+}
+
 /** `execute` metadata: the nested calls it made, with honest statuses. */
 export function nestedToolCalls(tool: NormalizedTool): NestedToolCall[] {
   const raw = tool.metadata.toolCalls;
@@ -544,15 +563,24 @@ export function toolSummary(tool: NormalizedTool): string {
       return `${done}/${todos.length} done`;
     }
     case "execute": {
+      // Human label only: a model-written description, or what the code
+      // touches ("browser code"). Raw code/IDs never leak into the row —
+      // the raw modal still shows the full payload on demand.
       const calls = nestedToolCalls(tool);
-      const code = inputString(tool, ["description", "code"]);
-      const firstLine = code?.split("\n")[0]?.trim() ?? "";
+      const rawDescription = inputString(tool, ["description"])?.split("\n")[0]?.trim();
+      // A model-written description must not leak code/IDs into the row.
+      const description =
+        rawDescription && !/[=;{}]|\btabID\b|\bconst\b|=>/.test(rawDescription)
+          ? rawDescription
+          : undefined;
+      const code = inputString(tool, ["code"]) ?? "";
+      const subject = description || (/\bbrowser\b/.test(code) ? "browser code" : "");
       if (calls.length > 0) {
-        return firstLine
-          ? `${firstLine} · ${calls.length} call${calls.length === 1 ? "" : "s"}`
+        return subject
+          ? `${subject} · ${calls.length} call${calls.length === 1 ? "" : "s"}`
           : `${calls.length} nested call${calls.length === 1 ? "" : "s"}`;
       }
-      return firstLine;
+      return subject;
     }
     case "skill":
       return inputString(tool, ["id", "name", "skill"]) ?? "";
@@ -598,6 +626,39 @@ export function toolOutputText(tool: NormalizedTool): string {
 
 export function toolOutputFiles(tool: NormalizedTool): ToolContentEntry[] {
   return tool.content.filter((entry) => entry.type === "file" && entry.uri);
+}
+
+const IMAGE_PATH = /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i;
+
+/** Image files this tool viewed (read of an image), for thumbnail rows. */
+export function viewedImageFiles(
+  tool: Pick<NormalizedTool, "name" | "input" | "content">,
+): ToolContentEntry[] {
+  if (splitToolName(tool.name).base !== "read") return [];
+  return tool.content.filter(
+    (entry) =>
+      entry.type === "file" &&
+      entry.uri &&
+      ((entry.mime ?? "").startsWith("image/") || IMAGE_PATH.test(entry.name ?? entry.uri)),
+  );
+}
+
+/** True when a read tool viewed an image (output file or image path). */
+export function isImageViewTool(
+  tool: Pick<NormalizedTool, "name" | "input" | "content"> &
+    Partial<Pick<NormalizedTool, "status">>,
+): boolean {
+  if (splitToolName(tool.name).base !== "read") return false;
+  // A failed/running read has not viewed anything yet.
+  if (tool.status && tool.status !== "completed") return false;
+  if (viewedImageFiles(tool).length > 0) return true;
+  const path =
+    typeof tool.input?.filePath === "string"
+      ? tool.input.filePath
+      : typeof tool.input?.path === "string"
+        ? tool.input.path
+        : "";
+  return IMAGE_PATH.test(path);
 }
 
 export interface ExitInfo {
@@ -1236,7 +1297,7 @@ export function toolCategory(name: string): string {
   }
 }
 
-const CATEGORY_ORDER = ["command", "edit", "read", "search", "web", "subagent", "thought", "tool"] as const;
+const CATEGORY_ORDER = ["image", "command", "edit", "read", "search", "web", "subagent", "thought", "tool"] as const;
 const CATEGORY_PLURALS: Record<string, string> = {
   command: "commands",
   edit: "edits",
@@ -1267,7 +1328,8 @@ export interface ToolGroupSummary {
 
 /** Summary for a collapsed group: category breakdown and honest statuses. */
 export function summarizeToolGroup(
-  tools: readonly Pick<NormalizedTool, "name" | "label" | "status">[],
+  tools: readonly Pick<NormalizedTool, "name" | "label" | "status">[] &
+    readonly Partial<Pick<NormalizedTool, "input" | "content">>[],
   thoughts = 0,
 ): ToolGroupSummary {
   const active = tools.filter((tool) => isToolActive(tool.status)).length;
@@ -1292,13 +1354,18 @@ export function summarizeToolGroup(
   if (unknown > 0) statusParts.push(`${unknown} unknown`);
   const counts = new Map<string, number>();
   for (const tool of tools) {
-    const category = toolCategory(tool.name);
+    const category =
+      tool.input !== undefined && tool.content !== undefined &&
+      isImageViewTool({ name: tool.name, input: tool.input, content: tool.content, status: tool.status })
+        ? "image"
+        : toolCategory(tool.name);
     counts.set(category, (counts.get(category) ?? 0) + 1);
   }
   if (thoughts > 0) counts.set("thought", thoughts);
   const title = CATEGORY_ORDER.filter((category) => counts.has(category))
     .map((category) => {
       const count = counts.get(category)!;
+      if (category === "image") return `Viewed ${count} image${count === 1 ? "" : "s"}`;
       return `${count} ${count === 1 ? category : CATEGORY_PLURALS[category]}`;
     })
     .join(" · ");

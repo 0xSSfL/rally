@@ -527,6 +527,7 @@ pub fn run() {
             browser::browser_open,
             browser::browser_bounds,
             browser::browser_action,
+            browser::browser_screenshot,
             browser::browser_close,
             browser::browser_agent_open,
             browser::browser_agent_bounds,

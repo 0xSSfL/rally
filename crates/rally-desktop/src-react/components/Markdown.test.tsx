@@ -37,6 +37,21 @@ describe("Markdown overflow guards", () => {
     expect(html).not.toContain("flowchart LR");
   });
 
+  it("renders named and bare links accent, underline on hover, wrapping", () => {
+    const html = renderToString(
+      <Markdown
+        text={`[YouTube](https://www.youtube.com/) is open. Raw (https://www.youtube.com/) and long https://example.com/${"a".repeat(120)}.`}
+      />,
+    );
+    expect(html).toContain('href="https://www.youtube.com/"');
+    expect(html).toContain(">YouTube</a>");
+    // Bare URL autolinked, trailing sentence period stays outside the link.
+    expect(html).toContain(`href="https://example.com/${"a".repeat(120)}"`);
+    expect(html).toContain("text-accent");
+    expect(html).toContain("hover:underline");
+    expect(html).toContain("[overflow-wrap:anywhere]");
+  });
+
   it("falls back to code for unsupported diagram syntax, never raw HTML", () => {
     const html = renderToString(
       <Markdown text={"```mermaid\nA --> B\nclick A call evil()\n```\n\n<script>alert(1)</script>"} />,

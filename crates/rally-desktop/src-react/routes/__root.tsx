@@ -392,6 +392,7 @@ function RootLayout() {
           loading={loading}
           collapsed={collapsed}
           onOpenPalette={openPalette}
+          onToggleSidebar={toggleSidebar}
         />
       )}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">

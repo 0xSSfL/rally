@@ -187,11 +187,60 @@ function InlineCode({ text }: { text: string }) {
   );
 }
 
+const LINK_CLASS =
+  "bidi-isolate text-accent no-underline decoration-accent/50 underline-offset-2 [overflow-wrap:anywhere] hover:underline focus-visible:underline";
+
+/** A named or bare link, styled identically: accent, underline on hover. */
+function Link({ href, label, linkKey }: { href: string; label: string; linkKey: string }) {
+  return (
+    <a
+      key={linkKey}
+      href={href}
+      target="_blank"
+      rel="noreferrer noopener"
+      dir={needsLtrIsolation(label) ? "ltr" : "auto"}
+      className={LINK_CLASS}
+    >
+      {label}
+    </a>
+  );
+}
+
+const BARE_URL = /https?:\/\/[^\s<>()[\]{}"']+/g;
+
+/** Trim sentence punctuation a bare URL almost certainly does not own. */
+function trimBareUrl(raw: string): string {
+  let url = raw.replace(/[.,;:!?]+$/, "");
+  while (
+    url.endsWith(")") &&
+    (url.match(/\)/g)?.length ?? 0) > (url.match(/\(/g)?.length ?? 0)
+  ) {
+    url = url.slice(0, -1).replace(/[.,;:!?]+$/, "");
+  }
+  return url;
+}
+
 /**
- * Plain text between inline spans. Inside an RTL block, bare paths, URLs and
- * numbers become isolated LTR islands; in LTR text this is the string itself.
+ * Plain text between inline spans. Bare http(s) URLs autolink with the same
+ * styling as named links (a raw URL in parentheses still reads clean), and
+ * inside an RTL block bare paths/numbers become isolated LTR islands.
  */
 function plainRuns(text: string, keyPrefix: string, rtl: boolean): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  let last = 0;
+  for (const match of text.matchAll(BARE_URL)) {
+    const url = trimBareUrl(match[0]);
+    const href = safeHref(url);
+    if (!href) continue;
+    if (match.index > last) nodes.push(...bidiRuns(text.slice(last, match.index), `${keyPrefix}-p${last}`, rtl));
+    nodes.push(<Link key={`${keyPrefix}-url${match.index}`} linkKey={`${keyPrefix}-url${match.index}`} href={href} label={url} />);
+    last = match.index + url.length;
+  }
+  if (last < text.length) nodes.push(...bidiRuns(text.slice(last), `${keyPrefix}-p${last}`, rtl));
+  return nodes.length > 0 ? nodes : [text];
+}
+
+function bidiRuns(text: string, keyPrefix: string, rtl: boolean): ReactNode[] {
   if (!rtl) return [text];
   return splitBidiRuns(text, true).map((run, index) =>
     run.isolate ? (
@@ -242,22 +291,7 @@ function inline(text: string, keyPrefix: string, rtl = hasRtlScript(text)): Reac
       const split = token.indexOf("](");
       const label = token.slice(1, split);
       const href = safeHref(token.slice(split + 2, -1));
-      nodes.push(
-        href ? (
-          <a
-            key={key}
-            href={href}
-            target="_blank"
-            rel="noreferrer noopener"
-            dir={needsLtrIsolation(label) ? "ltr" : "auto"}
-            className="bidi-isolate text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent"
-          >
-            {label}
-          </a>
-        ) : (
-          label
-        ),
-      );
+      nodes.push(href ? <Link key={key} linkKey={key} href={href} label={label} /> : label);
     } else {
       nodes.push(
         <em key={key}>

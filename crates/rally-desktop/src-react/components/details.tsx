@@ -12,7 +12,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 
-import { useNavigate } from "@tanstack/react-router";
+import { useLocation, useNavigate } from "@tanstack/react-router";
 
 import { api, type SessionInfo } from "../lib/api";
 import { chordFor, formatChord, matchesCommand } from "../lib/keymap";
@@ -22,6 +22,7 @@ import {
   storedRightPanelTabForSession,
   type RightPanelTab,
 } from "../lib/rightPanel";
+import { recentMentions } from "../lib/mentions";
 import { BrowserPane } from "./BrowserPane";
 import { ChangesPane } from "./ChangesPane";
 import { FilesPane } from "./FilesPane";
@@ -202,36 +203,102 @@ function DetailsTab({
 
   return (
     <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
-      <section aria-label="New tab" className="space-y-3">
-        <div className="flex items-baseline justify-between gap-2">
-          <h2 className="text-sm font-semibold text-foreground">New tab</h2>
-          <span className="text-3xs text-muted">{formatChord(chordFor("toggle-right-panel") ?? "unbound")} hides panel</span>
+      <section aria-label="New tab" className="space-y-5 pt-2">
+        <form
+          className="mx-auto flex h-12 w-full max-w-md items-center gap-2 rounded-full border border-border bg-canvas px-4 shadow-sm focus-within:border-accent/60"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const query = launcherQuery.trim();
+            if (!query) return;
+            // URL-looking input opens in the browser tab; anything else
+            // filters the Open cards below.
+            if (/^(https?:\/\/|localhost(:\d+)?(\/|$)|[\w-]+(\.[\w-]+)+(\/\S*)?$)/.test(query)) {
+              onSelect("browser");
+              // BrowserPane may not be mounted yet on first visit: stash
+              // the URL for it to consume on mount, and also dispatch.
+              try {
+                window.sessionStorage.setItem("rally.browser.pending-url", query);
+              } catch {
+                // dispatch below still covers the mounted case
+              }
+              window.setTimeout(
+                () =>
+                  window.dispatchEvent(
+                    new CustomEvent("rally:browser-requested", { detail: { url: query } }),
+                  ),
+                50,
+              );
+              setLauncherQuery("");
+            }
+          }}
+        >
+          <Icon name="search" className="size-4 shrink-0 text-muted" />
+          <input
+            value={launcherQuery}
+            onChange={(event) => setLauncherQuery(event.currentTarget.value)}
+            data-panel-launcher-search=""
+            placeholder="Search panels or enter a URL"
+            aria-label="Search panels or enter a URL"
+            className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted"
+          />
+        </form>
+        <div>
+          <h2 className="mb-2 text-13 font-medium text-muted">Open</h2>
+          <div className="grid grid-cols-2 gap-2.5">
+            {([
+              { label: "Browser", hint: "Open a page", icon: "globe", action: () => onSelect("browser") },
+              { label: "Files", hint: "Browse project", icon: "folder", action: onOpenFiles },
+              { label: "Terminal", hint: "Run commands", icon: "terminal", action: () => window.dispatchEvent(new CustomEvent("rally:toggle-terminal")) },
+              { label: "Changes", hint: "Review diff", icon: "branch", action: () => onSelect("changes") },
+              { label: "Team", hint: "Agents & work", icon: "users", action: () => onSelect("team") },
+              { label: "GitHub", hint: "PRs & issues", icon: "pull", action: () => onSelect("github") },
+            ] as const)
+              .filter((card) => `${card.label} ${card.hint}`.toLowerCase().includes(launcherQuery.trim().toLowerCase()))
+              .map((card) => (
+                <button key={card.label} type="button" onClick={card.action} className="flex min-h-24 flex-col items-start justify-between rounded-2xl border border-border/70 bg-canvas/60 p-3.5 text-left outline-none transition-colors hover:bg-raised focus-visible:ring-2 focus-visible:ring-accent">
+                  <Icon name={card.icon} className="size-5 text-muted" />
+                  <span><span className="block text-sm font-medium text-foreground">{card.label}</span><span className="block text-xs text-muted">{card.hint}</span></span>
+                </button>
+              ))}
+          </div>
         </div>
-        <input
-          value={launcherQuery}
-          onChange={(event) => setLauncherQuery(event.currentTarget.value)}
-          data-panel-launcher-search=""
-          placeholder="Search panels"
-          aria-label="Search panels"
-          className="h-10 w-full rounded-xl border border-border bg-canvas px-3 text-sm text-foreground outline-none placeholder:text-muted focus:border-accent/60"
-        />
-        <div className="grid grid-cols-2 gap-2">
-          {([
-            { label: "Browser", hint: "Open a page", icon: "globe", action: () => onSelect("browser") },
-            { label: "Files", hint: "Browse project", icon: "folder", action: onOpenFiles },
-            { label: "Terminal", hint: "Run commands", icon: "terminal", action: () => window.dispatchEvent(new CustomEvent("rally:toggle-terminal")) },
-            { label: "Changes", hint: "Review diff", icon: "branch", action: () => onSelect("changes") },
-            { label: "Team", hint: "Agents & work", icon: "users", action: () => onSelect("team") },
-            { label: "GitHub", hint: "PRs & issues", icon: "pull", action: () => onSelect("github") },
-          ] as const)
-            .filter((card) => `${card.label} ${card.hint}`.toLowerCase().includes(launcherQuery.trim().toLowerCase()))
-            .map((card) => (
-              <button key={card.label} type="button" onClick={card.action} className="flex min-h-20 flex-col items-start justify-between rounded-xl border border-border/70 bg-canvas/60 p-3 text-left outline-none transition-colors hover:bg-raised focus-visible:ring-2 focus-visible:ring-accent">
-                <Icon name={card.icon} className="size-5 text-muted" />
-                <span><span className="block text-sm font-medium text-foreground">{card.label}</span><span className="block text-xs text-muted">{card.hint}</span></span>
-              </button>
-            ))}
-        </div>
+        {recentMentions().length > 0 && (
+          <div>
+            <h2 className="mb-1 text-13 font-medium text-muted">Suggested</h2>
+            <ul className="divide-y divide-border/50">
+              {recentMentions().slice(0, 6).map((path) => (
+                <li key={path}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      try {
+                        window.sessionStorage.setItem("rally.files.pending-path", path);
+                      } catch {
+                        // Files pane still opens
+                      }
+                      onOpenFiles();
+                      window.setTimeout(
+                        () =>
+                          window.dispatchEvent(
+                            new CustomEvent("rally:files-open-path", { detail: { path } }),
+                          ),
+                        50,
+                      );
+                    }}
+                    title={path}
+                    className="flex w-full items-center gap-2.5 py-2 text-left outline-none hover:bg-canvas focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    <Icon name={path.endsWith("/") ? "folder" : "file"} className="size-4 shrink-0 text-muted" />
+                    <span className="min-w-0 flex-1 truncate text-13 text-foreground">
+                      {path.split("/").filter(Boolean).pop() ?? path}
+                    </span>
+                    <span dir="ltr" className="bidi-isolate min-w-0 max-w-[45%] truncate font-mono text-11 text-muted">{path}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </section>
 
       <section aria-label="Summary" className="rounded-lg border border-border bg-surface p-3">
@@ -474,7 +541,7 @@ function RightPanel({
       <div
         role="tablist"
         aria-label="Right panel tabs"
-        className="flex h-10 shrink-0 items-center gap-1 border-b border-border px-2"
+        className="flex h-11 shrink-0 items-center gap-1 px-2.5"
       >
         {PANEL_TABS.map((tab) => (
           <button
@@ -483,7 +550,7 @@ function RightPanel({
             role="tab"
             aria-selected={active === tab.id}
             onClick={() => onSelect(tab.id)}
-            className={`flex items-center gap-1.5 rounded-md border px-2 py-1 text-2xs outline-none transition-colors ${
+            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-2xs outline-none transition-colors ${
               active === tab.id
                 ? "border-border bg-raised font-medium text-foreground shadow-sm"
                 : "border-transparent text-muted hover:text-foreground"
@@ -610,6 +677,12 @@ const TOGGLE_TERMINAL_EVENT = "rally:toggle-terminal";
 
 export function ActionDock() {
   const navigate = useNavigate();
+  // Settings is a full overlay dialog: the dock, right panel and terminal
+  // hide while it is open so nothing covers or clips settings text. Their
+  // open/tab state is untouched, so returning to the threads restores the
+  // panel exactly as it was.
+  const pathname = useLocation({ select: (location) => location.pathname });
+  const settingsOpen = pathname.startsWith("/settings");
   const [terminalOpen, setTerminalOpen] = useState(false);
   /**
    * Selected tab and open/closed are separate state: closing never clears
@@ -720,6 +793,7 @@ export function ActionDock() {
   // preserving the selected tab for reopening.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (settingsOpen) return;
       if (!matchesCommand(event, "toggle-right-panel")) return;
       event.preventDefault();
       if (panelOpen && !panelLeaving) closePanel();
@@ -727,7 +801,7 @@ export function ActionDock() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [panelOpen, panelLeaving, closePanel, openPanel]);
+  }, [panelOpen, panelLeaving, closePanel, openPanel, settingsOpen]);
 
   // Ctrl/Cmd+J is the chat <-> terminal focus switch (multiplexer style):
   // closed drawer opens and focuses the terminal; focus in the chat moves
@@ -736,6 +810,8 @@ export function ActionDock() {
   // composer's `/terminal` slash command dispatches the same event.
   const terminalOpenRef = useRef(false);
   terminalOpenRef.current = terminalOpen;
+  const settingsOpenRef = useRef(false);
+  settingsOpenRef.current = settingsOpen;
   useEffect(() => {
     const focusComposer = () => {
       const textarea = document.querySelector<HTMLTextAreaElement>(
@@ -772,6 +848,7 @@ export function ActionDock() {
       else switchFocus();
     };
     const onKey = (event: KeyboardEvent) => {
+      if (settingsOpenRef.current) return;
       const mod = event.ctrlKey !== event.metaKey;
       if (mod && event.shiftKey && !event.altKey && terminalOpenRef.current && event.key.toLowerCase() === "j") {
         event.preventDefault();
@@ -863,7 +940,7 @@ export function ActionDock() {
   return (
     <>
       <div
-        className="fixed top-1/2 z-30 -translate-y-1/2 transition-[right] duration-150 ease-out motion-reduce:transition-none"
+        className={`fixed top-1/2 z-30 -translate-y-1/2 transition-[right] duration-150 ease-out motion-reduce:transition-none ${settingsOpen ? "hidden" : ""}`}
         style={{ right: panelOpen ? "var(--rally-panel-reserve, 10px)" : 10 }}
         onPointerLeave={leave}
         onBlur={(event) => {
@@ -967,14 +1044,14 @@ export function ActionDock() {
       {panelMounted && (
         <RightPanel
           active={panelTab}
-          hidden={!panelOpen}
+          hidden={!panelOpen || settingsOpen}
           session={session}
           leaving={panelLeaving}
           onSelect={selectTab}
           onClose={closePanel}
         />
       )}
-      <TerminalDrawer open={terminalOpen} onClose={() => setTerminalOpen(false)} />
+      <TerminalDrawer open={terminalOpen && !settingsOpen} onClose={() => setTerminalOpen(false)} />
     </>
   );
 }
