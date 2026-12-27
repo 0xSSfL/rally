@@ -49,7 +49,7 @@ pub fn description(shell: Option<&str>) -> String {
             "Commands still running after their timeout move to the background.",
             "Background commands return immediately, and you will be notified when they complete.",
             "The current session ID is available in the OPENCODE_SESSION_ID environment variable.",
-            "Never drive the user's desktop from shell: no xdotool, wmctrl, ydotool or other host mouse/keyboard/window-focus automation, and never use shell to operate a browser. Browser work goes through the browser tools, which control only the agent's isolated browser tab and never steal the user's focus or page. Host GUI automation is refused unless the user personally runs it.",
+            "Never drive the user's desktop from shell: no xdotool, wmctrl, ydotool or other host mouse/keyboard/window-focus automation, and never launch or operate a host browser (Chrome/Chromium/Firefox/Brave/xdg-open URL/open/start) from shell (clearly non-GUI --headless/--version/--help testing is allowed). “Open Chrome/browser/search in browser” means the Rally isolated browser tools, which control only the agent's tab and never steal the user's focus or page; if unavailable, say so instead of substituting the host. Host GUI automation is refused unless the user personally runs it.",
             "Put temporary artifacts (screenshots, downloads, scratch files) under /tmp/rally/, never /tmp/opencode/.",
         ]
         .map(String::from),
@@ -59,27 +59,190 @@ pub fn description(shell: Option<&str>) -> String {
 
 
 /// Host GUI-automation commands that take over the user's mouse, keyboard
-/// or window focus. The agent controls only its isolated browser tab via
-/// the browser tools; driving the desktop from shell is refused outright
-/// (owner rule after an agent focused the app and typed into the user's
-/// browser with xdotool/wmctrl). This is a guard against the innocent
-/// agent path, not a hard boundary (`bash -c`, scripts can still bypass).
+/// or window focus, and host browsers / web openers that would launch the
+/// user's own browser. The agent controls only its isolated Rally browser
+/// tab via the browser tools; driving the desktop or launching a host
+/// browser from shell is refused outright (owner rule after an agent
+/// focused the app and typed into the user's browser with xdotool/wmctrl,
+/// and after "open Chrome" was taken to mean the host app). This is a
+/// guard against the innocent agent path, not a hard boundary (`bash -c`,
+/// scripts can still bypass it).
+///
+/// Clearly non-GUI browser invocations stay legal shell work:
+/// `--headless`/`-headless` (headless testing, `--dump-dom`, screenshots
+/// to a file), `--version`/`-version` and `--help`/`-help`/`-h` never
+/// open a window or steal focus. Everything else that would show a
+/// browser window refuses, including an opener handed a local `.html`
+/// file (that opens the host browser just like a URL does); opening a
+/// local non-web file (`xdg-open ./report.pdf`, `open .` in Finder,
+/// `gio info …`) stays legal.
 const HOST_GUI_AUTOMATION: [&str; 3] = ["xdotool", "wmctrl", "ydotool"];
-
-/// Wrappers that execute the following command word.
-const COMMAND_WRAPPERS: [&str; 10] = [
-    "sudo", "env", "command", "exec", "nohup", "time", "nice", "timeout", "stdbuf", "xargs",
+const HOST_BROWSERS: &[&str] = &[
+    "google-chrome", "google-chrome-stable", "google-chrome-beta",
+    "google-chrome-unstable", "chrome", "chromium", "chromium-browser",
+    "firefox", "firefox-esr", "firefox-developer-edition", "librewolf",
+    "waterfox", "floorp", "zen", "zen-browser", "brave", "brave-browser",
+    "brave-browser-beta", "brave-browser-nightly", "microsoft-edge",
+    "microsoft-edge-stable", "microsoft-edge-beta", "microsoft-edge-dev",
+    "msedge", "opera", "vivaldi", "vivaldi-stable", "arc", "safari",
+    "epiphany", "gnome-web", "konqueror", "falkon", "qutebrowser",
+    "tor-browser", "mullvad-browser", "sensible-browser", "www-browser",
+    "x-www-browser", "gnome-www-browser",
+];
+/// Openers that are only a browser launch when handed a web target or a
+/// browser app; opening local files with them stays legal.
+const HOST_OPENERS: [&str; 9] = [
+    "xdg-open", "gio", "open", "start", "start-process", "explorer",
+    "gtk-launch", "flatpak", "snap",
 ];
 
-fn word_basename(word: &str) -> &str {
-    word.rsplit('/').next().unwrap_or(word)
+/// Wrappers that execute the following command word.
+const COMMAND_WRAPPERS: [&str; 13] = [
+    "sudo", "doas", "env", "command", "builtin", "exec", "nohup", "setsid",
+    "time", "nice", "timeout", "stdbuf", "xargs",
+];
+
+/// Basename across `/` and `\`, lowercased, executable suffix stripped:
+/// `/usr/bin/Google-Chrome`, `C:\…\chrome.exe` and `FIREFOX.EXE` all
+/// normalise to the bare program name.
+fn normalize_word(word: &str) -> String {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
+    for suffix in [".exe", ".bat", ".cmd", ".com"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            return stripped.to_string();
+        }
+    }
+    base
 }
 
-/// The first host GUI-automation program a parsed command would execute,
-/// if any. Matches the scanner's command words (assignments/redirects
-/// stripped, quotes removed) and unwraps `sudo`/`env DISPLAY=:0`/
-/// `timeout 5`/… so the canonical forms refuse, while mentions
-/// (`echo xdotool`, `grep -r xdotool src`, `command -v xdotool`) stay legal.
+fn browser_name(normalized: &str) -> Option<&'static str> {
+    HOST_BROWSERS.iter().find(|name| **name == normalized).copied()
+}
+
+/// A browser named as an app/bundle/desktop id (`open -a "Google Chrome"`,
+/// `open -b com.google.Chrome`, `gtk-launch org.mozilla.firefox`,
+/// `flatpak run org.chromium.Chromium`).
+fn names_a_browser(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    if browser_name(&normalize_word(&lower)).is_some() {
+        return true;
+    }
+    let stem = lower.strip_suffix(".desktop").unwrap_or(&lower);
+    browser_name(&normalize_word(stem)).is_some()
+        || [
+            "google chrome", "chromium", "firefox", "brave", "microsoft edge",
+            "com.google.chrome", "org.chromium", "org.mozilla.firefox",
+            "com.brave.browser", "com.microsoft.edgemac", "com.apple.safari",
+            "org.gnome.epiphany", "com.opera", "com.vivaldi", "company.thebrowser",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+/// A web target an opener would hand to the host browser: an http(s)/www
+/// URL or a local web page. Local non-web files are not web targets.
+fn is_web_target(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.") {
+        return true;
+    }
+    let path = lower.split(['?', '#']).next().unwrap_or(&lower);
+    path.ends_with(".html") || path.ends_with(".htm")
+}
+
+/// Clearly non-GUI browser flags: headless testing and version/help
+/// probes never open a window (see the guard comment above).
+fn non_gui_browser_args(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let lower = arg.to_ascii_lowercase();
+        lower == "--headless"
+            || lower.starts_with("--headless=")
+            || lower == "-headless"
+            || matches!(lower.as_str(), "--version" | "-version" | "--help" | "-help" | "-h")
+    })
+}
+
+/// Whether an opener invocation would launch the host browser, as opposed
+/// to opening a local file / Finder / another named app.
+fn opener_launches_browser(base: &str, args: &[String]) -> bool {
+    let positionals: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    match base {
+        // `gio open <web>` / `gio launch <browser>.desktop`; `gio info`,
+        // `gio list`, `gio mime` … never launch anything.
+        "gio" => match positionals.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("open") => positionals[1..].iter().any(|a| is_web_target(a)),
+            Some("launch") => positionals[1..].iter().any(|a| names_a_browser(a)),
+            _ => false,
+        },
+        // macOS `open`: a named app decides (`-a Finder .` and
+        // `-a TextEdit page.html` stay legal, `-a Chrome` does not);
+        // without one, a web target goes to the default browser.
+        "open" => {
+            let mut i = 0;
+            while i < args.len() {
+                let arg = &args[i];
+                if matches!(arg.as_str(), "-a" | "--application" | "-b" | "--bundle") {
+                    return args.get(i + 1).is_some_and(|app| names_a_browser(app));
+                }
+                if let Some(app) = arg.strip_prefix("--application=").or_else(|| arg.strip_prefix("--bundle=")) {
+                    return names_a_browser(app);
+                }
+                i += 1;
+            }
+            args.iter().any(|a| is_web_target(a))
+        }
+        // Windows `start [title] <target>`: a web target or browser as
+        // the thing started. `start ./report.pdf` / `start explorer .`
+        // stay legal, as does `start notepad https://…` (the URL is
+        // notepad's argument, not a browser launch).
+        "start" => {
+            let mut targets = positionals.iter().copied();
+            // An empty quoted title (`start "" https://…`) is not a target.
+            let first = targets.by_ref().find(|a| !a.is_empty());
+            match first {
+                Some(first) if names_a_browser(first) || is_web_target(first) => true,
+                // `start "title" https://…`: a lone title then a web target.
+                Some(_) => targets.next().is_some_and(|a| is_web_target(a))
+                    && positionals.len() == 2,
+                None => false,
+            }
+        }
+        // PowerShell `Start-Process [-FilePath] <target>`: the file path
+        // decides, exactly like `open -a`.
+        "start-process" => {
+            let mut i = 0;
+            while i < args.len() {
+                let lower = args[i].to_ascii_lowercase();
+                if matches!(lower.as_str(), "-filepath" | "-path") {
+                    return args
+                        .get(i + 1)
+                        .is_some_and(|app| names_a_browser(app) || is_web_target(app));
+                }
+                i += 1;
+            }
+            positionals
+                .first()
+                .is_some_and(|a| names_a_browser(a) || is_web_target(a))
+        }
+        // `flatpak run <browser-app-id>` / `snap run <browser>`; listing
+        // or installing stays legal.
+        "flatpak" | "snap" => {
+            positionals.first().is_some_and(|sub| sub.eq_ignore_ascii_case("run"))
+                && positionals[1..].iter().any(|a| names_a_browser(a))
+        }
+        // `gtk-launch <browser>.desktop [url]`.
+        "gtk-launch" => positionals.iter().any(|a| names_a_browser(a)),
+        // `xdg-open <web>`, `explorer <web>`: web target decides.
+        _ => args.iter().any(|a| is_web_target(a)),
+    }
+}
+
+/// The first host GUI-automation / host-browser program a parsed command
+/// would execute, if any. Matches the scanner's command words
+/// (assignments/redirects stripped, quotes removed) and unwraps
+/// `sudo`/`doas`/`env DISPLAY=:0`/`timeout 5`/`setsid`/… so the canonical
+/// forms refuse, while mentions (`echo google-chrome`,
+/// `grep -r firefox src`, `command -v google-chrome`) stay legal.
 pub fn host_gui_automation<'a>(
     commands: impl IntoIterator<Item = &'a [String]>,
 ) -> Option<&'static str> {
@@ -87,17 +250,44 @@ pub fn host_gui_automation<'a>(
         let mut rest: &[String] = words;
         loop {
             let Some(first) = rest.first() else { break };
-            let base = word_basename(first);
+            // `$BROWSER …` is by definition the host browser.
+            if matches!(
+                first.to_ascii_lowercase().as_str(),
+                "$browser" | "${browser}" | "$env:browser"
+            ) {
+                return Some("$BROWSER");
+            }
+            let base = normalize_word(first);
             if let Some(found) = HOST_GUI_AUTOMATION.iter().find(|name| **name == base) {
                 return Some(found);
             }
-            if !COMMAND_WRAPPERS.contains(&base) {
+            if let Some(found) = browser_name(&base) {
+                // Headless/version/help probes never open a window.
+                if non_gui_browser_args(&rest[1..]) {
+                    break;
+                }
+                return Some(found);
+            }
+            if let Some(found) = HOST_OPENERS.iter().find(|name| **name == base) {
+                if opener_launches_browser(&base, &rest[1..]) {
+                    return Some(found);
+                }
                 break;
             }
-            // `command -v/-V xdotool` prints a path; it does not execute.
+            // `python -m webbrowser <url>` opens the host browser too.
+            if matches!(base.as_str(), "python" | "python3")
+                && rest[1..].windows(2).any(|w| w[0] == "-m" && w[1] == "webbrowser")
+            {
+                return Some("python -m webbrowser");
+            }
+            if !COMMAND_WRAPPERS.contains(&base.as_str()) {
+                break;
+            }
+            // `command -v/-V google-chrome` prints a path; it does not execute.
             if base == "command" && rest.get(1).is_some_and(|w| w == "-v" || w == "-V") {
                 break;
             }
+            let wrapper = base;
             rest = &rest[1..];
             // Skip wrapper flags, env assignments and durations
             // (`env DISPLAY=:0 …`, `timeout 5 …`, `nice -n 5 …`).
@@ -113,9 +303,9 @@ pub fn host_gui_automation<'a>(
                 // the value too, or it would mask the real command word.
                 // Wrapper-specific: `sudo -n` takes no value, `nice -n`
                 // does; consuming the wrong token would mask the command.
-                let flag_with_value = match base {
+                let flag_with_value = match wrapper.as_str() {
                     "env" => matches!(word.as_str(), "-u" | "-C" | "--unset" | "--chdir"),
-                    "sudo" => matches!(
+                    "sudo" | "doas" => matches!(
                         word.as_str(),
                         "-u" | "-g" | "-p" | "-C" | "-D" | "-R" | "-T" | "-t" | "--user"
                             | "--group" | "--prompt" | "--chdir"
@@ -124,6 +314,7 @@ pub fn host_gui_automation<'a>(
                     "timeout" => matches!(word.as_str(), "-k" | "-s" | "--kill-after" | "--signal"),
                     "stdbuf" => matches!(word.as_str(), "-i" | "-o" | "-e"),
                     "xargs" => matches!(word.as_str(), "-n" | "-P" | "-I" | "-d" | "-a" | "-E" | "-s"),
+                    "exec" => word == "-a",
                     _ => false,
                 };
                 if flag_with_value {
@@ -347,10 +538,11 @@ impl ShellTool {
             return Err(ToolError::with_cause(
                 leaf,
                 ErrorCause::Error(format!(
-                    "Refused: {program} drives the user's desktop (mouse/keyboard/window focus). \
-                     Use the browser tools instead — they control only the agent's isolated \
-                     browser tab and never steal the user's focus or page. If the user wants \
-                     host GUI automation, they can run it personally."
+                    "Refused: {program} would drive the user's desktop or launch their host browser. \
+                     Use the Rally browser tools instead — they control only the agent's isolated \
+                     browser tab and never steal the user's focus or page. If those tools are \
+                     unavailable, say so honestly instead of substituting the host browser. \
+                     If the user wants host GUI automation, they can run it personally."
                 )),
             ));
         }
@@ -731,7 +923,7 @@ mod tests {
         // 2.3.1 (#63699, #63718).
         assert_eq!(
             description(None),
-            "Execute a shell command and return its output. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Rely on automatic truncation unless filtering the output is more useful. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. The current session ID is available in the OPENCODE_SESSION_ID environment variable. Never drive the user's desktop from shell: no xdotool, wmctrl, ydotool or other host mouse/keyboard/window-focus automation, and never use shell to operate a browser. Browser work goes through the browser tools, which control only the agent's isolated browser tab and never steal the user's focus or page. Host GUI automation is refused unless the user personally runs it. Put temporary artifacts (screenshots, downloads, scratch files) under /tmp/rally/, never /tmp/opencode/."
+            "Execute a shell command and return its output. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Rely on automatic truncation unless filtering the output is more useful. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. The current session ID is available in the OPENCODE_SESSION_ID environment variable. Never drive the user's desktop from shell: no xdotool, wmctrl, ydotool or other host mouse/keyboard/window-focus automation, and never launch or operate a host browser (Chrome/Chromium/Firefox/Brave/xdg-open URL/open/start) from shell (clearly non-GUI --headless/--version/--help testing is allowed). “Open Chrome/browser/search in browser” means the Rally isolated browser tools, which control only the agent's tab and never steal the user's focus or page; if unavailable, say so instead of substituting the host. Host GUI automation is refused unless the user personally runs it. Put temporary artifacts (screenshots, downloads, scratch files) under /tmp/rally/, never /tmp/opencode/."
         );
         assert!(description(Some("bash")).contains(&format!("Commands run on {} using bash. Quote", os_name())));
     }
@@ -770,7 +962,80 @@ mod tests {
         assert_eq!(check("command -v xdotool"), None);
         assert_eq!(check("sudo grep xdotool file"), None);
         assert_eq!(check("cargo test"), None);
+        // Host browsers / web openers refuse; local file open stays legal.
+        assert_eq!(check("google-chrome https://example.com"), Some("google-chrome"));
+        assert_eq!(check("chromium --new-window https://example.com"), Some("chromium"));
+        assert_eq!(check("sudo firefox https://example.com"), Some("firefox"));
+        assert_eq!(check("env DISPLAY=:0 brave https://example.com"), Some("brave"));
+        assert_eq!(check("xdg-open https://example.com"), Some("xdg-open"));
+        assert_eq!(check("gio open https://example.com"), Some("gio"));
+        assert_eq!(check("open -a 'Google Chrome' https://example.com"), Some("open"));
+        assert_eq!(check("start https://example.com"), Some("start"));
+        assert_eq!(check("xdg-open ./report.pdf"), None);
+        assert_eq!(check("xdg-open ./firefox-notes.pdf"), None);
+        assert_eq!(check("gio open ./chromium-report.pdf"), None);
+        assert_eq!(check("xdg-open ./brave.pdf"), None);
+        assert_eq!(check("gio open ./report.pdf"), None);
+        assert_eq!(check("echo google-chrome"), None);
+        assert_eq!(check("grep -r firefox src"), None);
+        assert_eq!(check("command -v google-chrome"), None);
+        // Normalisation: paths, backslashes, .exe, case, variants.
+        assert_eq!(check("/usr/bin/google-chrome-stable https://example.com"), Some("google-chrome-stable"));
+        assert_eq!(check("google-chrome-beta https://example.com"), Some("google-chrome-beta"));
+        assert_eq!(check("FIREFOX.EXE https://example.com"), Some("firefox"));
+        assert_eq!(check("'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' https://example.com"), Some("chrome"));
+        assert_eq!(check("chromium-browser https://example.com"), Some("chromium-browser"));
+        assert_eq!(check("brave-browser https://example.com"), Some("brave-browser"));
+        // Wrappers unwrap to the real command word.
+        assert_eq!(check("setsid google-chrome https://example.com"), Some("google-chrome"));
+        assert_eq!(check("doas -u user firefox https://example.com"), Some("firefox"));
+        assert_eq!(check("builtin command google-chrome https://example.com"), Some("google-chrome"));
+        assert_eq!(check("exec -a browser google-chrome https://example.com"), Some("google-chrome"));
+        assert_eq!(check("nohup setsid brave https://example.com"), Some("brave"));
+        assert_eq!(check("$BROWSER https://example.com"), Some("$BROWSER"));
+        assert_eq!(check("python3 -m webbrowser https://example.com"), Some("python -m webbrowser"));
+        assert_eq!(check("python3 -m pytest -k webbrowser"), None);
+        // Conditional openers: web target / browser app refuses, local
+        // file, Finder, other apps and non-launching subcommands stay legal.
+        assert_eq!(check("xdg-open www.example.com"), Some("xdg-open"));
+        assert_eq!(check("xdg-open ./index.html"), Some("xdg-open"));
+        assert_eq!(check("gio info https://example.com"), None);
+        assert_eq!(check("gio open ./notes.txt"), None);
+        assert_eq!(check("gio launch google-chrome.desktop https://example.com"), Some("gio"));
+        assert_eq!(check("open https://example.com"), Some("open"));
+        assert_eq!(check("open -a Safari https://example.com"), Some("open"));
+        assert_eq!(check("open -b com.google.Chrome https://example.com"), Some("open"));
+        assert_eq!(check("open ."), None);
+        assert_eq!(check("open -a Finder ."), None);
+        assert_eq!(check("open -a TextEdit ./index.html"), None);
+        assert_eq!(check("open ./report.pdf"), None);
+        assert_eq!(check("start chrome https://example.com"), Some("start"));
+        assert_eq!(check("start ./report.pdf"), None);
+        assert_eq!(check("start explorer ."), None);
+        assert_eq!(check("Start-Process https://example.com"), Some("start-process"));
+        assert_eq!(check("Start-Process -FilePath chrome -ArgumentList https://example.com"), Some("start-process"));
+        assert_eq!(check("Start-Process -FilePath notepad -ArgumentList https://example.com"), None);
+        assert_eq!(check("Start-Process ./report.pdf"), None);
+        assert_eq!(check("explorer.exe https://example.com"), Some("explorer"));
+        assert_eq!(check("explorer ."), None);
+        assert_eq!(check("gtk-launch google-chrome.desktop https://example.com"), Some("gtk-launch"));
+        assert_eq!(check("gtk-launch org.gnome.Nautilus ."), None);
+        assert_eq!(check("flatpak run org.chromium.Chromium https://example.com"), Some("flatpak"));
+        assert_eq!(check("flatpak list"), None);
+        assert_eq!(check("snap run chromium https://example.com"), Some("snap"));
+        // Clearly non-GUI browser use stays legal: headless testing and
+        // version/help probes never open a window.
+        assert_eq!(check("google-chrome --headless --dump-dom https://example.com"), None);
+        assert_eq!(check("chromium --headless=new --screenshot=/tmp/rally/x.png https://example.com"), None);
+        assert_eq!(check("firefox -headless -screenshot /tmp/rally/x.png https://example.com"), None);
+        assert_eq!(check("google-chrome --version"), None);
+        assert_eq!(check("firefox --help"), None);
+        assert_eq!(check("brave -h"), None);
+        // …but a GUI launch still refuses.
+        assert_eq!(check("google-chrome --new-window https://example.com"), Some("google-chrome"));
+        assert_eq!(check("firefox --private-window https://example.com"), Some("firefox"));
     }
+
 
     fn info(pid: Option<u32>) -> rally_schema::message::ShellInfo {
         rally_schema::message::ShellInfo {

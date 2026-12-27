@@ -39,14 +39,28 @@ echo "bundled GStreamer plugins: $count in ${plugin_dir#"$appdir"/}"
 # appsink/autoaudiosink (sink), avdec_h264/avdec_aac (libav),
 # opusparse/vp9dec + demuxers (bad/base/good).
 required="appsink autoaudiosink avdec_h264 avdec_aac opusparse opusdec vp9dec qtdemux matroskademux videoconvert audioconvert"
-if command -v gst-inspect-1.0 >/dev/null 2>&1; then
+# Prefer a gst-inspect bundled in the AppImage: a host gst-inspect from a
+# different GStreamer version (e.g. Arch 1.28 vs bundled 1.20) cannot load
+# the bundled plugins and would report every element missing.
+gst_inspect=""
+if [ -x "$appdir/usr/bin/gst-inspect-1.0" ]; then
+  gst_inspect="$appdir/usr/bin/gst-inspect-1.0"
+elif command -v gst-inspect-1.0 >/dev/null 2>&1; then
+  gst_inspect="gst-inspect-1.0"
+fi
+# Likewise point the plugin scanner at the bundled one when present.
+gst_scanner="$(find "$appdir" -name 'gst-plugin-scanner' -type f -perm -u+x | head -n 1)"
+if [ -n "$gst_inspect" ]; then
   lib_dir="$(dirname "$plugin_dir")"
+  scanner_env=()
+  [ -n "$gst_scanner" ] && scanner_env=("GST_PLUGIN_SCANNER=$gst_scanner")
   for element in $required; do
-    if ! GST_PLUGIN_SYSTEM_PATH_1_0="$plugin_dir" \
+    if ! env GST_PLUGIN_SYSTEM_PATH_1_0="$plugin_dir" \
          GST_PLUGIN_PATH_1_0= GST_PLUGIN_PATH= \
+         "${scanner_env[@]}" \
          GST_REGISTRY="$work/registry.bin" \
          LD_LIBRARY_PATH="$lib_dir:$appdir/usr/lib" \
-         gst-inspect-1.0 "$element" >/dev/null 2>&1; then
+         "$gst_inspect" "$element" >/dev/null 2>&1; then
       echo "error: bundled GStreamer cannot load required element: $element" >&2
       exit 1
     fi

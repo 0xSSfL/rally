@@ -8,9 +8,11 @@ import {
   exitInfo,
   formatDuration,
   humanizeToolName,
+  isImageViewTool,
   isBackgroundAck,
   inputRows,
   mergeLiveFragments,
+  nestedInputSummary,
   nestedToolCalls,
   normalizeToolPart,
   parseSyntheticImage,
@@ -30,6 +32,7 @@ import {
   toolOutputText,
   toolSummary,
   toolTodos,
+  viewedImageFiles,
   withProgressMetadata,
   type NormalizedTool,
 } from "./toolpart";
@@ -143,7 +146,7 @@ describe("normalizeToolPart", () => {
 
 describe("labels and icons", () => {
   it("humanizes known, team and MCP-namespaced names", () => {
-    expect(humanizeToolName("websearch")).toBe("Web search");
+    expect(humanizeToolName("websearch")).toBe("Searched web");
     expect(humanizeToolName("todowrite")).toBe("Todo list");
     expect(humanizeToolName("team_claim_task")).toBe("Team claim task");
     expect(humanizeToolName("mcp__github__create_issue")).toBe("Github · Create issue");
@@ -248,8 +251,26 @@ describe("execute nested calls", () => {
     });
     const calls = nestedToolCalls(execute);
     expect(calls.map((c) => c.status)).toEqual(["completed", "error", "unknown"]);
-    expect(calls[0]?.label).toBe("Read");
-    expect(toolSummary(execute)).toContain("3 calls");
+    expect(calls[0]?.label).toBe("Read file");
+    expect(toolSummary(execute)).toBe("3 nested calls");
+  });
+
+  it("never leaks raw code or IDs into the activity label", () => {
+    const execute = tool({
+      name: "execute",
+      state: {
+        status: "completed",
+        input: { code: "const tabID = await tools.browser.tabs.open({url:'https://www.youtube.com/'})" },
+        content: [{ type: "text", text: "done" }],
+        metadata: {},
+      },
+    });
+    expect(toolSummary(execute)).toBe("browser code");
+    expect(nestedInputSummary({ tabID: "abc", url: "https://www.youtube.com/" })).toBe(
+      "https://www.youtube.com/",
+    );
+    expect(nestedInputSummary({ tabID: "abc" })).toBe("");
+    expect(nestedInputSummary("const tabID = 1;")).toBe("");
   });
 });
 
@@ -508,7 +529,7 @@ describe("deriveChildStatus", () => {
 describe("childEventUpdate", () => {
   it("maps tool, text, execution and permission events", () => {
     expect(childEventUpdate("session.tool.called", { name: "grep" })?.activity).toBe(
-      "Running Grep",
+      "Running Searched files",
     );
     expect(childEventUpdate("session.text.delta", { delta: "hello" })?.snippet).toBe("hello");
     // Real wire names are `session.execution.*`; bare spellings are legacy.
@@ -768,7 +789,7 @@ describe("collapsed tool groups", () => {
       failed: 1,
       status: "error",
       title: "1 command · 2 searches",
-      labels: "Grep · Shell",
+      labels: "Searched files · Ran command",
       statusText: "1 running · 1 failed · 1 completed",
     });
   });
@@ -781,7 +802,7 @@ describe("collapsed tool groups", () => {
     expect(summarizeToolGroup([done])).toMatchObject({
       status: "completed",
       title: "1 read",
-      labels: "Read",
+      labels: "Read file",
       statusText: "1 completed",
     });
   });
@@ -1156,5 +1177,33 @@ describe("planTurnBlocks: one summary per turn across step messages", () => {
       { id: "sys1", type: "system", content: [{ type: "text", text: "The environment you are running in is now: x" }] },
     ]);
     expect(blocks.some((b) => b.kind === "message" && b.message.id === "sys1")).toBe(false);
+  });
+});
+
+describe("viewed images activity", () => {
+  const imageRead = (name: string) =>
+    tool({
+      name: "read",
+      state: {
+        status: "completed",
+        input: { filePath: `/tmp/${name}` },
+        content: [{ type: "file", uri: `data:image/png;base64,AA==`, mime: "image/png", name }],
+      },
+    });
+
+  it("labels image reads as Viewed N images", () => {
+    const tools = [imageRead("a.png"), imageRead("b.png")];
+    expect(isImageViewTool(tools[0]!)).toBe(true);
+    expect(viewedImageFiles(tools[0]!)).toHaveLength(1);
+    expect(summarizeToolGroup(tools).title).toBe("Viewed 2 images");
+  });
+
+  it("keeps plain file reads as reads", () => {
+    const plain = tool({
+      name: "read",
+      state: { status: "completed", input: { filePath: "/tmp/a.ts" }, content: [{ type: "text", text: "x" }] },
+    });
+    expect(isImageViewTool(plain)).toBe(false);
+    expect(summarizeToolGroup([plain]).title).toBe("1 read");
   });
 });

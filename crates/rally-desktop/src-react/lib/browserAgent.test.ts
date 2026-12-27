@@ -659,16 +659,11 @@ describe("operation catalog", () => {
   });
 });
 
-describe("explicit consent", () => {
-  it("defaults off: only a persisted explicit enable counts", () => {
-    expect(parseAgentConsent(null)).toBe(false);
-    expect(parseAgentConsent(undefined)).toBe(false);
-    expect(parseAgentConsent("")).toBe(false);
-    expect(parseAgentConsent("off")).toBe(false);
-    expect(parseAgentConsent("true")).toBe(false);
-    // Legacy pane-open-only consent must not silently expand to background attach.
-    expect(parseAgentConsent("on")).toBe(false);
-    expect(parseAgentConsent("on-background-v2")).toBe(true);
+describe("default-on agent browser", () => {
+  it("attaches by default and migrates every legacy stored value", () => {
+    for (const stored of [null, undefined, "", "off", "true", "on", "on-background-v2"]) {
+      expect(parseAgentConsent(stored)).toBe(true);
+    }
   });
 });
 

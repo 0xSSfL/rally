@@ -44,8 +44,8 @@ export interface SidebarOrganizeState {
 
 export const DEFAULT_SIDEBAR_ORGANIZE: SidebarOrganizeState = {
   showProjects: true,
-  // Owner direction: projects lead, Recents start hidden.
-  showRecents: false,
+  // Owner direction (video reference): Pinned/Projects/Recents all visible.
+  showRecents: true,
   sections: [],
   assignments: {},
   hiddenSections: [],

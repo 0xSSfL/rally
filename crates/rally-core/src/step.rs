@@ -67,6 +67,10 @@ pub trait Snapshotter: Send + Sync {
 
 pub enum Outcome {
     Completed { needs_continuation: bool },
+    /// The step ended cleanly but produced no visible text and no local tool call to continue
+    /// from (reasoning-only, whitespace-only, or an empty stream). The turn must not end in
+    /// silence: the runner asks once more for a final answer, then surfaces an honest error.
+    EmptyFinal,
     /// Retry the step after the decision's delay. `fresh_assistant`: output had started, so that message stays as is
     /// (history replays it cut at its last local call that ran) and the retry streams into a new one.
     Retry { error: SessionError, decision: Decision, fresh_assistant: bool },
@@ -408,10 +412,17 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                                 None => std::future::pending().await,
                             }
                         };
+                        // Biased: if the prerequisite settles because it was interrupted,
+                        // cancel/stop must win over the gate opening, or the dependent
+                        // call starts after the user already cancelled the step.
                         tokio::select! {
-                            _ = gate => {}
+                            biased;
                             _ = c.cancelled() => return ToolRun::Interrupted,
                             _ = stopped => return ToolRun::Interrupted,
+                            _ = gate => {}
+                        }
+                        if c.is_cancelled() || st.is_triggered() {
+                            return ToolRun::Interrupted;
                         }
                     }
                     let run = if none {
@@ -697,6 +708,9 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     let needs_continuation = !input.tool_choice_none && record.needs_continuation;
     if record.finish.as_ref().is_some_and(|f| f.finish == rally_schema::types::FinishReason::Length) {
         return Ok(Outcome::OutputLimit { needs_continuation });
+    }
+    if !needs_continuation && !record.visible_text {
+        return Ok(Outcome::EmptyFinal);
     }
     Ok(Outcome::Completed { needs_continuation })
 }

@@ -12,8 +12,8 @@
 //! POST, no server-initiated stream (GET answers 405), no session state. That
 //! keeps the shell free of a new async or web-framework dependency.
 //!
-//! Consent and origin: tool calls refuse unless explicit consent is on
-//! (default off; only a persisted pill/menu enable turns it on) AND the
+//! Attach and origin: tool calls refuse unless the default-on agent
+//! browser is attached (not stopped/incognito) AND the
 //! GUI pane is currently attached to a session with a guest page open —
 //! both synced by the GUI via `browser_agent_set_enabled`, cleared on
 //! pane unmount, and starting off/none so the window between this server
@@ -398,7 +398,7 @@ fn tools() -> Value {
         },
         {
             "name": "browser_console",
-            "description": "Recent page console messages (debug/log/info/warn/error incl. page errors; captured only while agent consent is on), newest last, bounded. Optional level filter and limit (max 200).",
+            "description": "Recent page console messages (debug/log/info/warn/error incl. page errors; captured only while the agent browser is attached), newest last, bounded. Optional level filter and limit (max 200).",
             "inputSchema": { "type": "object", "properties": {
                 "level": { "type": "string", "enum": ["debug", "log", "info", "warn", "error"] },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
@@ -497,7 +497,7 @@ fn call(app: &tauri::AppHandle, params: &Value) -> Result<Value, (i64, String)> 
     let state = app.state::<crate::browser::BrowserState>();
     if !state.agent_enabled() || state.agent_attached_session().is_none() {
         return Ok(json!({
-            "content": [{ "type": "text", "text": "Browser agent control is disabled. Enable agent control in the rally browser pane and keep the attached session open to allow browser tools." }],
+            "content": [{ "type": "text", "text": "Agent browser is not attached (stopped, incognito, or no session). It attaches by default in the desktop app; do not substitute the host browser." }],
             "isError": true
         }));
     }

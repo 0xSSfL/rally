@@ -12,7 +12,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 
-import { useNavigate } from "@tanstack/react-router";
+import { useLocation, useNavigate } from "@tanstack/react-router";
 
 import { api, type SessionInfo } from "../lib/api";
 import { chordFor, formatChord, matchesCommand } from "../lib/keymap";
@@ -22,6 +22,7 @@ import {
   storedRightPanelTabForSession,
   type RightPanelTab,
 } from "../lib/rightPanel";
+import { recentMentions } from "../lib/mentions";
 import { BrowserPane } from "./BrowserPane";
 import { ChangesPane } from "./ChangesPane";
 import { FilesPane } from "./FilesPane";
@@ -108,7 +109,7 @@ export function DetailsPanel({ session }: { session?: SessionInfo }) {
 type PanelTab = RightPanelTab;
 
 const PANEL_TABS: ReadonlyArray<{ id: PanelTab; label: string; icon: IconName }> = [
-  { id: "details", label: "Details", icon: "info" },
+  { id: "details", label: "Summary", icon: "info" },
   { id: "browser", label: "Browser", icon: "globe" },
   { id: "team", label: "Team", icon: "users" },
   { id: "files", label: "Files", icon: "folder" },
@@ -120,16 +121,12 @@ const PANEL_TABS: ReadonlyArray<{ id: PanelTab; label: string; icon: IconName }>
 const DOCK_STRIP = 60;
 const PANEL_STORAGE_KEY = "rally.right-panel-width";
 const PANEL_MIN_WIDTH = 320;
-const PANEL_DEFAULT_WIDTH = 560;
+const PANEL_DEFAULT_WIDTH = 480;
 const PANEL_MAX_VW = 0.7;
 const CONVERSATION_MIN_WIDTH = 240;
-/** Persisted agent-browser consent (BrowserPane AGENT_CONTROL_KEY). */
+/** Agent browser is attached by default; mount its host from launch. */
 function agentConsentPersisted(): boolean {
-  try {
-    return window.localStorage.getItem("rally.browser.agentControl") === "on-background-v2";
-  } catch {
-    return false;
-  }
+  return true;
 }
 
 const PANEL_NARROW_WIDTH = 900;
@@ -170,10 +167,13 @@ function persistPanelWidth(width: number): void {
 function DetailsTab({
   session,
   onOpenFiles,
+  onSelect,
 }: {
   session?: SessionInfo;
   onOpenFiles: () => void;
+  onSelect: (tab: PanelTab) => void;
 }) {
+  const [launcherQuery, setLauncherQuery] = useState("");
   const [status, setStatus] = useState("");
   const [confirmingGit, setConfirmingGit] = useState(false);
   const [initializingGit, setInitializingGit] = useState(false);
@@ -202,8 +202,107 @@ function DetailsTab({
   };
 
   return (
-    <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
-      <section className="rounded-lg border border-border bg-surface p-3">
+    <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+      <section aria-label="New tab" className="space-y-5 pt-2">
+        <form
+          className="mx-auto flex h-12 w-full max-w-md items-center gap-2 rounded-full border border-border bg-canvas px-4 shadow-sm focus-within:border-accent/60"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const query = launcherQuery.trim();
+            if (!query) return;
+            // URL-looking input opens in the browser tab; anything else
+            // filters the Open cards below.
+            if (/^(https?:\/\/|localhost(:\d+)?(\/|$)|[\w-]+(\.[\w-]+)+(\/\S*)?$)/.test(query)) {
+              onSelect("browser");
+              // BrowserPane may not be mounted yet on first visit: stash
+              // the URL for it to consume on mount, and also dispatch.
+              try {
+                window.sessionStorage.setItem("rally.browser.pending-url", query);
+              } catch {
+                // dispatch below still covers the mounted case
+              }
+              window.setTimeout(
+                () =>
+                  window.dispatchEvent(
+                    new CustomEvent("rally:browser-requested", { detail: { url: query } }),
+                  ),
+                50,
+              );
+              setLauncherQuery("");
+            }
+          }}
+        >
+          <Icon name="search" className="size-4 shrink-0 text-muted" />
+          <input
+            value={launcherQuery}
+            onChange={(event) => setLauncherQuery(event.currentTarget.value)}
+            data-panel-launcher-search=""
+            placeholder="Search panels or enter a URL"
+            aria-label="Search panels or enter a URL"
+            className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted"
+          />
+        </form>
+        <div>
+          <h2 className="mb-2 text-13 font-medium text-muted">Open</h2>
+          <div className="grid grid-cols-2 gap-2.5">
+            {([
+              { label: "Browser", hint: "Open a page", icon: "globe", action: () => onSelect("browser") },
+              { label: "Files", hint: "Browse project", icon: "folder", action: onOpenFiles },
+              { label: "Terminal", hint: "Run commands", icon: "terminal", action: () => window.dispatchEvent(new CustomEvent("rally:toggle-terminal")) },
+              { label: "Changes", hint: "Review diff", icon: "branch", action: () => onSelect("changes") },
+              { label: "Team", hint: "Agents & work", icon: "users", action: () => onSelect("team") },
+              { label: "GitHub", hint: "PRs & issues", icon: "pull", action: () => onSelect("github") },
+            ] as const)
+              .filter((card) => `${card.label} ${card.hint}`.toLowerCase().includes(launcherQuery.trim().toLowerCase()))
+              .map((card) => (
+                <button key={card.label} type="button" onClick={card.action} className="flex min-h-24 flex-col items-start justify-between rounded-2xl border border-border/70 bg-canvas/60 p-3.5 text-left outline-none transition-colors hover:bg-raised focus-visible:ring-2 focus-visible:ring-accent">
+                  <Icon name={card.icon} className="size-5 text-muted" />
+                  <span><span className="block text-sm font-medium text-foreground">{card.label}</span><span className="block text-xs text-muted">{card.hint}</span></span>
+                </button>
+              ))}
+          </div>
+        </div>
+        {recentMentions().length > 0 && (
+          <div>
+            <h2 className="mb-1 text-13 font-medium text-muted">Suggested</h2>
+            <ul className="divide-y divide-border/50">
+              {recentMentions().slice(0, 6).map((path) => (
+                <li key={path}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      try {
+                        window.sessionStorage.setItem("rally.files.pending-path", path);
+                      } catch {
+                        // Files pane still opens
+                      }
+                      onOpenFiles();
+                      window.setTimeout(
+                        () =>
+                          window.dispatchEvent(
+                            new CustomEvent("rally:files-open-path", { detail: { path } }),
+                          ),
+                        50,
+                      );
+                    }}
+                    title={path}
+                    className="flex w-full items-center gap-2.5 py-2 text-left outline-none hover:bg-canvas focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    <Icon name={path.endsWith("/") ? "folder" : "file"} className="size-4 shrink-0 text-muted" />
+                    <span className="min-w-0 flex-1 truncate text-13 text-foreground">
+                      {path.split("/").filter(Boolean).pop() ?? path}
+                    </span>
+                    <span dir="ltr" className="bidi-isolate min-w-0 max-w-[45%] truncate font-mono text-11 text-muted">{path}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </section>
+
+      <section aria-label="Summary" className="rounded-lg border border-border bg-surface p-3">
+        <h2 className="mb-2 text-sm font-semibold text-foreground">Summary</h2>
         <div className="flex items-center gap-2">
           <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-accent/20 text-accent">
             <Icon name="folder" className="size-4" />
@@ -442,7 +541,7 @@ function RightPanel({
       <div
         role="tablist"
         aria-label="Right panel tabs"
-        className="flex h-10 shrink-0 items-center gap-1 border-b border-border px-2"
+        className="flex h-11 shrink-0 items-center gap-1 px-2.5"
       >
         {PANEL_TABS.map((tab) => (
           <button
@@ -451,7 +550,7 @@ function RightPanel({
             role="tab"
             aria-selected={active === tab.id}
             onClick={() => onSelect(tab.id)}
-            className={`flex items-center gap-1.5 rounded-md border px-2 py-1 text-2xs outline-none transition-colors ${
+            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-2xs outline-none transition-colors ${
               active === tab.id
                 ? "border-border bg-raised font-medium text-foreground shadow-sm"
                 : "border-transparent text-muted hover:text-foreground"
@@ -464,11 +563,26 @@ function RightPanel({
         <div className="ml-auto flex items-center gap-0.5">
           <button
             type="button"
+            aria-label="New tab"
+            title="New tab — open a panel"
+            onClick={() => {
+              onSelect("details");
+              window.requestAnimationFrame(() =>
+                document.querySelector<HTMLInputElement>("[data-panel-launcher-search]")?.focus(),
+              );
+            }}
+            className="grid size-7 place-items-center rounded-md text-muted outline-none hover:bg-canvas hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            <Icon name="plus" className="size-[18px]" />
+          </button>
+          <button
+            type="button"
             aria-label="Hide panel"
+            title={`Hide panel (${formatChord(chordFor("toggle-right-panel") ?? "unbound")})`}
             onClick={onClose}
             className="grid size-6 place-items-center rounded-md text-muted outline-none hover:bg-canvas hover:text-foreground"
           >
-            <Icon name="panelRight" className="size-3.5" />
+            <Icon name="panelRight" className="size-[18px]" />
           </button>
         </div>
       </div>
@@ -479,7 +593,7 @@ function RightPanel({
             positions all survive. Only the active pane is displayed. */}
         {paneMounted("details") && (
           <div className={active === "details" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
-            <DetailsTab session={session} onOpenFiles={() => onSelect("files")} />
+            <DetailsTab session={session} onOpenFiles={() => onSelect("files")} onSelect={onSelect} />
           </div>
         )}
         {paneMounted("browser") && (
@@ -563,6 +677,12 @@ const TOGGLE_TERMINAL_EVENT = "rally:toggle-terminal";
 
 export function ActionDock() {
   const navigate = useNavigate();
+  // Settings is a full overlay dialog: the dock, right panel and terminal
+  // hide while it is open so nothing covers or clips settings text. Their
+  // open/tab state is untouched, so returning to the threads restores the
+  // panel exactly as it was.
+  const pathname = useLocation({ select: (location) => location.pathname });
+  const settingsOpen = pathname.startsWith("/settings");
   const [terminalOpen, setTerminalOpen] = useState(false);
   /**
    * Selected tab and open/closed are separate state: closing never clears
@@ -576,9 +696,9 @@ export function ActionDock() {
    * Once opened, the panel stays mounted (hidden) so reopening restores
    * every visited tab's exact state instead of remounting its pane.
    */
-  // With persisted agent-browser consent, mount hidden from launch so the
-  // attach host exists and "open <site>" works as the first action; the
-  // user guest page itself is not created until the pane is first shown.
+  // Mount hidden from launch so the default-on attach host exists and
+  // "open <site>" works as the first action; the user guest page itself
+  // is not created until the pane is first shown.
   const [panelMounted, setPanelMounted] = useState(agentConsentPersisted);
   // A closing panel plays the out animation (holding its reserve) before it
   // hides; it never unmounts after the first open.
@@ -669,6 +789,20 @@ export function ActionDock() {
     openPanel();
   };
 
+  // Ctrl/Cmd+Shift+B shows/hides the right panel (Summary/New tab),
+  // preserving the selected tab for reopening.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (settingsOpen) return;
+      if (!matchesCommand(event, "toggle-right-panel")) return;
+      event.preventDefault();
+      if (panelOpen && !panelLeaving) closePanel();
+      else openPanel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [panelOpen, panelLeaving, closePanel, openPanel, settingsOpen]);
+
   // Ctrl/Cmd+J is the chat <-> terminal focus switch (multiplexer style):
   // closed drawer opens and focuses the terminal; focus in the chat moves
   // into the terminal; focus in the terminal returns to the composer with
@@ -676,6 +810,8 @@ export function ActionDock() {
   // composer's `/terminal` slash command dispatches the same event.
   const terminalOpenRef = useRef(false);
   terminalOpenRef.current = terminalOpen;
+  const settingsOpenRef = useRef(false);
+  settingsOpenRef.current = settingsOpen;
   useEffect(() => {
     const focusComposer = () => {
       const textarea = document.querySelector<HTMLTextAreaElement>(
@@ -712,6 +848,7 @@ export function ActionDock() {
       else switchFocus();
     };
     const onKey = (event: KeyboardEvent) => {
+      if (settingsOpenRef.current) return;
       const mod = event.ctrlKey !== event.metaKey;
       if (mod && event.shiftKey && !event.altKey && terminalOpenRef.current && event.key.toLowerCase() === "j") {
         event.preventDefault();
@@ -752,9 +889,15 @@ export function ActionDock() {
       setIndicatorTop(top + dock.scrollTop);
     }
   };
+  // An explicit user browser request reveals the panel/agent tab without
+  // moving focus; unrequested agent activity below only lights the dot.
+  useEffect(() => {
+    const onBrowserRequested = () => selectTab("browser");
+    window.addEventListener("rally:browser-requested", onBrowserRequested);
+    return () => window.removeEventListener("rally:browser-requested", onBrowserRequested);
+  }, [selectTab]);
   // Agent browser activity only lights the dock dot; it never opens the
-  // panel or switches the selected tab. The user opts in via the Browser
-  // dock item / tab (then "Show agent tab" inside the pane).
+  // panel or switches the selected tab.
   useEffect(() => {
     const onAgent = (event: Event) => setAgentBrowserActive(Boolean((event as CustomEvent<boolean>).detail));
     window.addEventListener("rally:agent-browser-active", onAgent);
@@ -797,7 +940,7 @@ export function ActionDock() {
   return (
     <>
       <div
-        className="fixed top-1/2 z-30 -translate-y-1/2 transition-[right] duration-150 ease-out motion-reduce:transition-none"
+        className={`fixed top-1/2 z-30 -translate-y-1/2 transition-[right] duration-150 ease-out motion-reduce:transition-none ${settingsOpen ? "hidden" : ""}`}
         style={{ right: panelOpen ? "var(--rally-panel-reserve, 10px)" : 10 }}
         onPointerLeave={leave}
         onBlur={(event) => {
@@ -819,7 +962,7 @@ export function ActionDock() {
         aria-label="Workspace actions"
         aria-orientation="vertical"
         onKeyDown={onDockKeyDown}
-        className="relative flex max-h-[calc(100dvh-1rem)] flex-col items-center overflow-y-auto rounded-2xl border border-border bg-surface/90 p-1.5 shadow-xl backdrop-blur-md backdrop-saturate-150"
+        className="relative flex max-h-[calc(100dvh-1rem)] flex-col items-center overflow-y-auto rounded-xl border border-border/70 bg-surface/80 p-1 shadow-none backdrop-blur-md"
       >
         {/* One shared hover pill glides to the current item (muted over an active one). */}
         <span
@@ -880,7 +1023,7 @@ export function ActionDock() {
                   />
                   <Icon
                     name={item.icon}
-                    className={`relative z-[1] size-4 ${
+                    className={`relative z-[1] size-5 ${
                       highlighted
                         ? "text-accent"
                         : target === item.id
@@ -901,14 +1044,14 @@ export function ActionDock() {
       {panelMounted && (
         <RightPanel
           active={panelTab}
-          hidden={!panelOpen}
+          hidden={!panelOpen || settingsOpen}
           session={session}
           leaving={panelLeaving}
           onSelect={selectTab}
           onClose={closePanel}
         />
       )}
-      <TerminalDrawer open={terminalOpen} onClose={() => setTerminalOpen(false)} />
+      <TerminalDrawer open={terminalOpen && !settingsOpen} onClose={() => setTerminalOpen(false)} />
     </>
   );
 }

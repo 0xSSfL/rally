@@ -6149,6 +6149,22 @@ pub struct ServerInfo {
     pub paths: ServerInfoPaths,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<ServerInfoCapabilities>,
+    /// Rally extension (not upstream): build/handshake/capabilities identity
+    /// so clients can detect a stale background service. Absent on services
+    /// that predate the handshake. Hand-merged from codegen output for the
+    /// `rally` property added to `assets/openapi.json`, like the other
+    /// Rally extensions in this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rally: Option<ServerInfoRally>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ServerInfoRally {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    pub handshake: i64,
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

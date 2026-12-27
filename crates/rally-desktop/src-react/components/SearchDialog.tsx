@@ -21,6 +21,7 @@ import {
   listModels,
   listPlugins,
   listSkills,
+  openProjectDialog,
   setActiveProjectId,
   type ModelInfo,
   type PluginInfo,
@@ -43,7 +44,7 @@ import { requestOpenThreadTile } from "../lib/threadTiles";
 import { resolvedAppearanceMode, updateAppearance } from "../lib/appearance";
 import { THEMES } from "../lib/theme";
 import { Icon, type IconName } from "./icons";
-import { openNewTaskDialog } from "./NewTaskDialog";
+import { requestNewThread } from "../lib/newThread";
 import { Kbd } from "./ui";
 
 type SearchTab = "all" | "threads" | "projects" | "models" | "commands";
@@ -314,7 +315,10 @@ export function SearchDialog({
       run,
     });
     const list: SearchResult[] = [
-      command("new-thread", "New thread", "Suggestions", "plus", () => openNewTaskDialog()),
+      command("new-thread", "New thread", "Quick actions", "plus", () => { requestNewThread(); void navigate({ to: "/" }); }),
+      command("create-project", "Create project", "Quick actions", "folder", () => openProjectDialog("create")),
+      command("scheduled", "Scheduled", "Quick actions", "calendar", () => void navigate({ to: "/settings/$section", params: { section: "scheduler" } })),
+      command("plugins", "Plugins", "Quick actions", "plug", () => void navigate({ to: "/settings/$section", params: { section: "plugins" } })),
       command("view-conversation", "Conversation", "Views", "chat", () => void navigate({ to: "/" })),
       command("view-usage", "Usage", "Views", "chart", () => void navigate({ to: "/usage" })),
       command("view-pulls", "Pull requests", "Views", "pull", () => void navigate({ to: "/pull-requests" })),
@@ -397,11 +401,19 @@ export function SearchDialog({
         })
         .slice(0, 8);
       const sections: SearchResult[] = [];
+      // Quick actions lead the empty palette; they are not duplicated
+      // again in the Commands section below.
+      if (tab === "all") {
+        sections.push(
+          ...commandResults.filter((result) => result.section === "Quick actions"),
+        );
+      }
       for (const kind of kinds) {
         if (kind === "thread") sections.push(...recent);
         else if (kind === "model") sections.push(...modelResults.slice(0, 5));
         else if (kind === "skill") sections.push(...skillResults.slice(0, 5));
         else if (kind === "plugin") sections.push(...pluginResults.slice(0, 5));
+        else if (kind === "command") sections.push(...byKind[kind].filter((result) => tab !== "all" || result.section !== "Quick actions"));
         else sections.push(...byKind[kind]);
       }
       return { results: sections, truncated: 0 };

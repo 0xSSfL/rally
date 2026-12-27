@@ -261,14 +261,14 @@ impl BrowserState {
         // "default" on a poisoned mutex, which must fail closed here.
         match self.active_profile.lock() {
             Ok(profile) if *profile == INCOGNITO_PROFILE => {
-                return Err("Agent control is off in incognito".into());
+                return Err("Agent browser never attaches in incognito".into());
             }
             Ok(_) => {}
             Err(_) => return Err("The browser is unavailable.".into()),
         }
         if !self.agent_enabled() {
             return Err(
-                "Browser agent control is disabled. Enable agent control in the rally browser pane to allow browser tools."
+                "Agent browser is not attached (stopped, incognito, or no session). It attaches by default in the desktop app; do not substitute the host browser."
                     .into(),
             );
         }
@@ -282,7 +282,7 @@ impl BrowserState {
     fn ensure_agent_epoch(&self, epoch: u64) -> Result<()> {
         self.ensure_agent_allowed()?;
         if self.agent_epoch() != epoch {
-            return Err("Browser agent control changed during the call.".into());
+            return Err("Agent browser attachment changed during the call.".into());
         }
         Ok(())
     }
@@ -310,6 +310,9 @@ pub struct BrowserDownloadEvent {
     pub state: String,
     pub url: String,
     pub path: String,
+    /// Final file size in bytes when finished and statable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// A validated browser profile. The id is a strict slug because a named
@@ -1248,6 +1251,7 @@ pub async fn browser_open(
                                     state: "started".into(),
                                     url: url.to_string(),
                                     path: destination.display().to_string(),
+                                    size: None,
                                 },
                             );
                         }
@@ -1258,6 +1262,10 @@ pub async fn browser_open(
                             emit_download_once(&download_app, BrowserDownloadEvent {
                                     state: if success { "finished" } else { "failed" }.into(),
                                     url: url.to_string(),
+                                    size: path
+                                        .as_ref()
+                                        .and_then(|path| std::fs::metadata(path).ok())
+                                        .map(|meta| meta.len()),
                                     path: path
                                         .map(|path| path.display().to_string())
                                         .unwrap_or_default(),
@@ -1736,7 +1744,7 @@ fn ensure_agent_guest(
         None => parse_profile(Some(&state.profile()))?,
     };
     if profile.is_incognito() {
-        return Err("Agent control is off in incognito".into());
+        return Err("Agent browser never attaches in incognito".into());
     }
     let bounds = bounds.unwrap_or(BrowserBounds {
         x: 0.0,
@@ -1842,6 +1850,7 @@ fn ensure_agent_guest(
                                 state: "started".into(),
                                 url: url.to_string(),
                                 path: destination.display().to_string(),
+                                size: None,
                             },
                         );
                     }
@@ -1852,6 +1861,10 @@ fn ensure_agent_guest(
                         emit_download_once(&download_app, BrowserDownloadEvent {
                                 state: if success { "finished" } else { "failed" }.into(),
                                 url: url.to_string(),
+                                size: path
+                                    .as_ref()
+                                    .and_then(|path| std::fs::metadata(path).ok())
+                                    .map(|meta| meta.len()),
                                 path: path
                                     .map(|path| path.display().to_string())
                                     .unwrap_or_default(),
@@ -2582,6 +2595,76 @@ fn base64_encode(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Menu "Take a screenshot": PNG of the viewed tab (user or agent guest),
+/// returned base64 for the GUI to save as a download. Explicit user action
+/// from the main webview only (`guard`); the agent path keeps its own
+/// epoch/incognito gate in `screenshot` below.
+#[tauri::command]
+pub async fn browser_screenshot(
+    caller: Webview,
+    app: tauri::AppHandle,
+    agent: bool,
+) -> Result<serde_json::Value> {
+    guard(&caller)?;
+    if agent {
+        // Same incognito/attach gate as every other agent action.
+        app.state::<BrowserState>().ensure_agent_allowed()?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let view = if agent { agent_guest(&app)? } else { guest(&app)? };
+        let (sender, receiver) = std::sync::mpsc::channel::<Result<Vec<u8>>>();
+        let sender = Mutex::new(Some(sender));
+        app.run_on_main_thread(move || {
+            let _ = view.with_webview(move |platform| {
+                use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebViewExt};
+                platform.inner().snapshot(
+                    SnapshotRegion::Visible,
+                    SnapshotOptions::NONE,
+                    None::<&webkit2gtk::gio::Cancellable>,
+                    move |result| {
+                        let png = result
+                            .map_err(|error| error.to_string())
+                            .and_then(|surface| {
+                                let mut bytes = Vec::new();
+                                surface
+                                    .write_to_png(&mut bytes)
+                                    .map_err(|_| "Could not encode the screenshot.".to_string())?;
+                                Ok(bytes)
+                            });
+                        if let Ok(mut sender) = sender.lock() {
+                            if let Some(sender) = sender.take() {
+                                let _ = sender.send(png);
+                            }
+                        }
+                    },
+                );
+            });
+        })
+        .map_err(|error| error.to_string())?;
+        // Blocking wait off the async runtime workers.
+        let png = tauri::async_runtime::spawn_blocking(move || {
+            receiver
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|_| "The browser did not answer in time.".to_string())?
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        if png.len() > MAX_SCREENSHOT_BYTES {
+            return Err("Screenshot is too large (over 5 MiB).".into());
+        }
+        Ok(serde_json::json!({
+            "mime": "image/png",
+            "dataBase64": base64_encode(&png),
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, agent);
+        Err("screenshot unavailable in native guest".into())
+    }
 }
 
 /// A PNG of the visible guest. Tauri/wry expose no screenshot API; on
@@ -3380,7 +3463,7 @@ mod tests {
         *state.active_profile.lock().unwrap() = INCOGNITO_PROFILE.into();
         assert_eq!(
             state.ensure_agent_allowed().unwrap_err(),
-            "Agent control is off in incognito"
+            "Agent browser never attaches in incognito"
         );
         *state.active_profile.lock().unwrap() = DEFAULT_PROFILE.into();
         state.agent_enabled.store(false, Ordering::Relaxed);
@@ -3519,9 +3602,11 @@ mod tests {
             state: "finished".into(),
             url: "https://example.test/file.pdf".into(),
             path: "/home/me/Downloads/file.pdf".into(),
+            size: Some(1234),
         };
         let value = serde_json::to_value(event).unwrap();
         assert_eq!(value["state"], "finished");
         assert_eq!(value["path"], "/home/me/Downloads/file.pdf");
+        assert_eq!(value["size"], 1234);
     }
 }

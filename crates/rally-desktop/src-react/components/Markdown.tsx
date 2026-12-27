@@ -187,11 +187,60 @@ function InlineCode({ text }: { text: string }) {
   );
 }
 
+const LINK_CLASS =
+  "bidi-isolate text-accent no-underline decoration-accent/50 underline-offset-2 [overflow-wrap:anywhere] hover:underline focus-visible:underline";
+
+/** A named or bare link, styled identically: accent, underline on hover. */
+function Link({ href, label, linkKey }: { href: string; label: string; linkKey: string }) {
+  return (
+    <a
+      key={linkKey}
+      href={href}
+      target="_blank"
+      rel="noreferrer noopener"
+      dir={needsLtrIsolation(label) ? "ltr" : "auto"}
+      className={LINK_CLASS}
+    >
+      {label}
+    </a>
+  );
+}
+
+const BARE_URL = /https?:\/\/[^\s<>()[\]{}"']+/g;
+
+/** Trim sentence punctuation a bare URL almost certainly does not own. */
+function trimBareUrl(raw: string): string {
+  let url = raw.replace(/[.,;:!?]+$/, "");
+  while (
+    url.endsWith(")") &&
+    (url.match(/\)/g)?.length ?? 0) > (url.match(/\(/g)?.length ?? 0)
+  ) {
+    url = url.slice(0, -1).replace(/[.,;:!?]+$/, "");
+  }
+  return url;
+}
+
 /**
- * Plain text between inline spans. Inside an RTL block, bare paths, URLs and
- * numbers become isolated LTR islands; in LTR text this is the string itself.
+ * Plain text between inline spans. Bare http(s) URLs autolink with the same
+ * styling as named links (a raw URL in parentheses still reads clean), and
+ * inside an RTL block bare paths/numbers become isolated LTR islands.
  */
 function plainRuns(text: string, keyPrefix: string, rtl: boolean): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  let last = 0;
+  for (const match of text.matchAll(BARE_URL)) {
+    const url = trimBareUrl(match[0]);
+    const href = safeHref(url);
+    if (!href) continue;
+    if (match.index > last) nodes.push(...bidiRuns(text.slice(last, match.index), `${keyPrefix}-p${last}`, rtl));
+    nodes.push(<Link key={`${keyPrefix}-url${match.index}`} linkKey={`${keyPrefix}-url${match.index}`} href={href} label={url} />);
+    last = match.index + url.length;
+  }
+  if (last < text.length) nodes.push(...bidiRuns(text.slice(last), `${keyPrefix}-p${last}`, rtl));
+  return nodes.length > 0 ? nodes : [text];
+}
+
+function bidiRuns(text: string, keyPrefix: string, rtl: boolean): ReactNode[] {
   if (!rtl) return [text];
   return splitBidiRuns(text, true).map((run, index) =>
     run.isolate ? (
@@ -242,22 +291,7 @@ function inline(text: string, keyPrefix: string, rtl = hasRtlScript(text)): Reac
       const split = token.indexOf("](");
       const label = token.slice(1, split);
       const href = safeHref(token.slice(split + 2, -1));
-      nodes.push(
-        href ? (
-          <a
-            key={key}
-            href={href}
-            target="_blank"
-            rel="noreferrer noopener"
-            dir={needsLtrIsolation(label) ? "ltr" : "auto"}
-            className="bidi-isolate text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent"
-          >
-            {label}
-          </a>
-        ) : (
-          label
-        ),
-      );
+      nodes.push(href ? <Link key={key} linkKey={key} href={href} label={label} /> : label);
     } else {
       nodes.push(
         <em key={key}>
@@ -273,21 +307,87 @@ function inline(text: string, keyPrefix: string, rtl = hasRtlScript(text)): Reac
 
 /** Heading sizes stay inside the compact chrome scale. */
 const HEADING_CLASS = [
-  "text-base font-semibold text-foreground",
-  "text-base font-semibold text-foreground",
-  "text-sm font-semibold text-foreground",
-  "text-sm font-medium text-foreground",
+  "pt-2 text-[22px] font-semibold leading-tight text-foreground",
+  "pt-2 text-[19px] font-semibold leading-tight text-foreground",
+  "pt-1 text-base font-semibold text-foreground",
+  "text-[15px] font-semibold text-foreground",
   "text-sm font-medium text-foreground",
   "text-sm font-medium text-muted",
 ] as const;
 
-const ALIGN = { left: "text-left", center: "text-center", right: "text-right" } as const;
+const ALIGN = { left: "text-start", center: "text-center", right: "text-right" } as const;
+
+type DiagramNode = { id: string; label: string };
+type DiagramEdge = { from: string; to: string; label?: string };
+
+/**
+ * Safe, tiny flowchart subset for ```mermaid / ```diagram fences:
+ * `A[Label] --> B[Other]` and `A -->|text| B`. Parsed into React cards;
+ * anything outside the subset falls back to the plain code block, so model
+ * output can never inject markup, scripts, or arbitrary diagram features.
+ */
+function parseDiagram(text: string): { nodes: DiagramNode[]; edges: DiagramEdge[] } | null {
+  const nodes = new Map<string, DiagramNode>();
+  const edges: DiagramEdge[] = [];
+  const node = (raw: string): string | null => {
+    const match = /^([A-Za-z0-9_-]+)(?:\[([^\]]+)\]|\(([^)]+)\)|\{([^}]+)\})?$/.exec(raw.trim());
+    if (!match) return null;
+    const id = match[1]!;
+    const label = (match[2] ?? match[3] ?? match[4] ?? id).trim();
+    if (!nodes.has(id) || label !== id) nodes.set(id, { id, label });
+    return id;
+  };
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim().replace(/;$/, "");
+    if (!line || /^(flowchart|graph)\s+(TD|TB|LR|RL|BT)$/i.test(line)) continue;
+    const parts = line.split(/\s*-->(?:\|([^|]+)\|)?\s*/);
+    if (parts.length < 2) {
+      if (!node(line)) return null;
+      continue;
+    }
+    let previous: string | null = null;
+    for (let i = 0; i < parts.length; i += 2) {
+      const id = node(parts[i] ?? "");
+      if (!id) return null;
+      if (previous) edges.push({ from: previous, to: id, label: parts[i - 1]?.trim() || undefined });
+      previous = id;
+    }
+  }
+  return nodes.size >= 2 && edges.length >= 1 ? { nodes: [...nodes.values()], edges } : null;
+}
+
+function DiagramBlock({ text }: { text: string }) {
+  const diagram = parseDiagram(text);
+  if (!diagram) return <CodeBlock lang="diagram" text={text} />;
+  const labelOf = (id: string) => diagram.nodes.find((n) => n.id === id)?.label ?? id;
+  return (
+    <figure dir="auto" aria-label="Diagram" className="min-w-0 rounded-2xl border border-border/70 bg-canvas/50 p-3">
+      <div className="flex flex-wrap items-stretch gap-2">
+        {diagram.nodes.map((node) => (
+          <div key={node.id} className="min-w-28 flex-1 rounded-xl border border-border bg-surface px-3 py-2.5 text-center shadow-sm">
+            <span className="text-sm font-medium leading-snug text-foreground">{inline(node.label, `diagram-${node.id}`)}</span>
+          </div>
+        ))}
+      </div>
+      <figcaption className="mt-3 flex flex-col gap-1 text-xs text-muted">
+        {diagram.edges.map((edge, index) => (
+          <span key={index} className="flex flex-wrap items-center gap-1.5">
+            <span className="font-medium text-foreground/80">{labelOf(edge.from)}</span>
+            <span aria-hidden="true">→</span>
+            <span className="font-medium text-foreground/80">{labelOf(edge.to)}</span>
+            {edge.label ? <span>· {edge.label}</span> : null}
+          </span>
+        ))}
+      </figcaption>
+    </figure>
+  );
+}
 
 /** A fenced block with its language and a copy control. */
 function CodeBlock({ lang, text }: { lang: string; text: string }) {
   const [copied, setCopied] = useState(false);
   return (
-    <div dir="ltr" className="group/code relative min-w-0 overflow-hidden rounded-lg border border-border bg-canvas">
+    <div dir="ltr" className="group/code relative min-w-0 max-w-full overflow-hidden rounded-lg border border-border bg-canvas">
       <div className="flex items-center gap-2 border-b border-border/60 px-2.5 py-0.5">
         <span className="text-3xs uppercase tracking-wide text-muted">{lang || "code"}</span>
         <button
@@ -316,12 +416,16 @@ function CodeBlock({ lang, text }: { lang: string; text: string }) {
 export function Markdown({ text, className = "" }: { text: string; className?: string }) {
   const blocks = useMemo(() => parseBlocks(text), [text]);
   return (
-    <div className={`flex min-w-0 flex-col gap-3 ${className}`}>
+    <div className={`flex min-w-0 max-w-full flex-col gap-4 text-[15px] leading-[1.65] [overflow-wrap:anywhere] ${className}`}>
       {blocks.map((block, index) => {
         const key = `b${index}`;
         switch (block.kind) {
           case "code":
-            return <CodeBlock key={key} lang={block.lang} text={block.text} />;
+            return block.lang === "mermaid" || block.lang === "diagram" ? (
+              <DiagramBlock key={key} text={block.text} />
+            ) : (
+              <CodeBlock key={key} lang={block.lang} text={block.text} />
+            );
           case "heading":
             return (
               <p key={key} dir="auto" className={HEADING_CLASS[block.level - 1] ?? HEADING_CLASS[5]!}>
@@ -334,13 +438,24 @@ export function Markdown({ text, className = "" }: { text: string; className?: s
               <Tag
                 key={key}
                 dir="auto"
-                className={`flex flex-col gap-1.5 ps-5 ${
-                  block.ordered ? "list-decimal" : "list-disc"
-                } marker:text-muted`}
+                className={`flex flex-col gap-2 ${
+                  block.ordered
+                    ? "list-none rounded-2xl border border-border/70 bg-canvas/50 p-3 [counter-reset:workflow]"
+                    : "list-disc ps-5 marker:text-muted"
+                }`}
               >
                 {block.items.map((item, itemIndex) => (
-                  <li key={`${key}-${itemIndex}`} dir="auto" className="min-w-0">
-                    {inline(item, `${key}-${itemIndex}`)}
+                  <li
+                    key={`${key}-${itemIndex}`}
+                    dir="auto"
+                    className={`min-w-0 ${block.ordered ? "flex items-start gap-2.5" : ""}`}
+                  >
+                    {block.ordered && (
+                      <span aria-hidden="true" className="mt-0.5 grid size-5 shrink-0 place-items-center rounded-full bg-raised text-[11px] font-semibold text-muted">
+                        {itemIndex + 1}
+                      </span>
+                    )}
+                    <span className="min-w-0 flex-1">{inline(item, `${key}-${itemIndex}`)}</span>
                   </li>
                 ))}
               </Tag>
@@ -351,7 +466,7 @@ export function Markdown({ text, className = "" }: { text: string; className?: s
               <blockquote
                 key={key}
                 dir="auto"
-                className="border-s-2 border-border ps-3 text-muted"
+                className="rounded-2xl border border-border/70 bg-canvas/50 px-4 py-3 text-foreground/90"
               >
                 {inline(block.lines.join("\n"), key)}
               </blockquote>
@@ -360,16 +475,17 @@ export function Markdown({ text, className = "" }: { text: string; className?: s
             return (
               <div
                 key={key}
-                className="min-w-0 overflow-x-auto rounded-lg border border-border"
+                dir={hasRtlScript(block.header.join(" ")) ? "rtl" : "ltr"}
+                className="min-w-0 overflow-x-auto rounded-2xl border border-border/70"
               >
-                <table className="w-full border-collapse text-12">
+                <table dir={hasRtlScript(block.header.join(" ")) ? "rtl" : "ltr"} className="w-full border-collapse text-sm [overflow-wrap:normal]">
                   <thead className="bg-canvas text-muted">
                     <tr>
                       {block.header.map((cell, cellIndex) => (
                         <th
                           key={cellIndex}
                           dir="auto"
-                          className={`border-b border-border px-2.5 py-1.5 font-medium ${
+                          className={`min-w-28 border-b border-border px-2.5 py-1.5 font-medium [overflow-wrap:anywhere] ${
                             ALIGN[block.align[cellIndex] ?? "left"]
                           }`}
                         >
@@ -388,7 +504,7 @@ export function Markdown({ text, className = "" }: { text: string; className?: s
                           <td
                             key={cellIndex}
                             dir="auto"
-                            className={`px-2.5 py-1.5 align-top text-foreground ${
+                            className={`min-w-28 px-2.5 py-1.5 align-top text-foreground [overflow-wrap:anywhere] ${
                               ALIGN[block.align[cellIndex] ?? "left"]
                             }`}
                           >

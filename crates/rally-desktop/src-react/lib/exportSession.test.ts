@@ -106,8 +106,8 @@ describe("sessionToMarkdown body", () => {
       ],
       exportedAt: EXPORTED,
     });
-    expect(md).toContain("- 🔧 **Grep** (`grep`) — completed: exportSession in src-react");
-    expect(md).toContain("- 🔧 **Shell** (`shell`) — error: false — exit 1");
+    expect(md).toContain("- 🔧 **Searched files** (`grep`) — completed: exportSession in src-react");
+    expect(md).toContain("- 🔧 **Ran command** (`shell`) — error: false — exit 1");
     expect(md).not.toContain("RAW OUTPUT");
     expect(md).toContain("Found it.");
   });

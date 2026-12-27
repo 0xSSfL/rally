@@ -126,7 +126,8 @@ export function browserHistoryTarget(
 export const BROWSER_ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3] as const;
 
 export function clampBrowserZoom(value: number): number {
-  if (!Number.isFinite(value)) return 1;
+  // No stored zoom reads as Number(null) === 0: that is "unset", not 50%.
+  if (!Number.isFinite(value) || value <= 0) return 1;
   return Math.min(3, Math.max(0.5, value));
 }
 

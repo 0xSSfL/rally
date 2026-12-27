@@ -43,7 +43,6 @@ import {
   browserRpcPath,
   isStaleGeneration,
   mimeForDownloadName,
-  AGENT_CONSENT_VALUE,
   parseAgentConsent,
   parsePressKey,
   scrubBrowserAgentText,
@@ -119,10 +118,12 @@ interface BrowserDownloadEvent {
   state: "started" | "finished" | "failed";
   url: string;
   path: string;
+  size?: number;
 }
 
 type BrowserPanel =
   | "menu"
+  | "siteinfo"
   | "profiles"
   | "history"
   | "bookmarks"
@@ -195,10 +196,10 @@ function MenuRow({
       onClick={onClick}
       className="flex w-full items-center gap-2.5 px-3 py-2 text-left outline-none hover:bg-raised disabled:cursor-default disabled:opacity-60 disabled:hover:bg-transparent"
     >
-      <Icon name={icon} className="size-3.5 shrink-0 text-muted" />
+      <Icon name={icon} className="size-4 shrink-0 text-muted" />
       <span className="min-w-0 flex-1">
         <span className="block truncate text-13 text-foreground">{label}</span>
-        {hint && <span className="block text-11 text-muted">{hint}</span>}
+        {hint && <span className="block break-words text-11 text-muted">{hint}</span>}
       </span>
     </button>
   );
@@ -244,7 +245,7 @@ let savedPane: { url: string; history: BrowserHistory } | null = null;
 
 function listenerError(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
-  return /__TAURI|TAURI_INTERNALS|reading 'invoke'|not a function/i.test(text)
+  return /__TAURI|TAURI_INTERNALS|reading 'invoke'|not a function|^no$/i.test(text.trim())
     ? LISTENERS_UNAVAILABLE
     : text;
 }
@@ -289,23 +290,13 @@ function ToolButton({
 }
 
 /**
- * Agent attach (lib/browserAgent.ts): while consent is on in the
- * desktop app with a page loaded, the active session's agent may drive
- * this one guest through the `browser.*` tools — but only after explicit
- * consent: agent control defaults OFF, the first click on the toolbar
- * pill (or the menu row) enables and persists it, and clicking again
- * revokes the grant by stopping the attach and clearing the shell gate.
- * Opening the pane alone is not consent. The browser preview has no
- * native guest to drive, so it never attaches and the pill says so.
- *
- * The agent gets its own isolated native guest/tab: `tabs.open`
- * navigates that hidden, unfocused guest — never the user's page, tab,
- * scroll, form state or keyboard focus — and it is revealed only when
- * the user clicks "Show agent tab". `tabs.close`/Stop destroy only the
- * agent guest. Operations the WebKit guest cannot perform fail with
- * the typed `unsupported` outcome from UNSUPPORTED_OPS.
+ * Agent attach (lib/browserAgent.ts): attached by default in a normal
+ * profile, with no manual enable/consent control. The agent gets its own
+ * isolated native guest/tab; background use never touches the user's
+ * page/focus. An explicit user browser request reveals the panel and
+ * agent tab without stealing composer focus. Stop closes the agent tab
+ * and detaches for the current session only; incognito never attaches.
  */
-const AGENT_CONTROL_KEY = "rally.browser.agentControl";
 const AGENT_CONTENT_CAP = 60_000;
 
 interface AgentTab extends BrowserTabState {
@@ -480,6 +471,13 @@ async function downscalePngBase64(data: string, maxWidth: number): Promise<strin
 export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   const [address, setAddress] = useState(savedPane?.url ?? "");
   const [url, setUrl] = useState(savedPane?.url ?? "");
+  // User tabs (favicon/title/close, persisted). One native guest serves
+  // the active tab, so switching reloads that tab's page — per-tab
+  // guests are a native follow-up, not faked here.
+  const [tabs, setTabs] = useState<Array<{ id: string; url: string; title: string }>>([
+    { id: "tab-1", url: savedPane?.url ?? "", title: "" },
+  ]);
+  const [activeTabId, setActiveTabId] = useState(tabs[0]?.id ?? "tab-1");
   const [history, setHistory] = useState<BrowserHistory>(
     savedPane?.history ?? EMPTY_BROWSER_HISTORY,
   );
@@ -492,6 +490,7 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   /** Isolated agent tab URL (separate guest; user page untouched). */
   const [agentPage, setAgentPage] = useState<string | null>(null);
   const [viewingAgent, setViewingAgent] = useState(false);
+  const explicitBrowserRevealRef = useRef(false);
   const [agentNativeStatus, setAgentNativeStatus] = useState<BrowserStatus | null>(null);
   const [listeners, setListeners] = useState<BrowserListener[]>([]);
   const [listenersLoading, setListenersLoading] = useState(false);
@@ -553,6 +552,7 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   const pickerCleanupRef = useRef<(() => void) | null>(null);
   const frameRef = useRef<HTMLIFrameElement>(null);
   const addressRef = useRef<HTMLInputElement>(null);
+  const navigateRef = useRef<(input: string) => void>(() => undefined);
   const contentRef = useRef<HTMLDivElement>(null);
   // Preview only: loads we initiated ourselves (src set / remount). A load
   // beyond those is an in-page navigation whose address we cannot read.
@@ -569,16 +569,10 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
 
   // --- Agent attach -------------------------------------------------------
   const sessionID = activeSession?.id;
-  // Explicit consent, default OFF: only a persisted "on" from a previous
-  // pill/menu enable counts (parseAgentConsent). First run — and profiles
-  // from before consent existed — start off until the user enables it.
-  const [agentEnabled, setAgentEnabled] = useState<boolean>(() => {
-    try {
-      return parseAgentConsent(window.localStorage.getItem(AGENT_CONTROL_KEY));
-    } catch {
-      return false;
-    }
-  });
+  // Attached by default (legacy stored toggle values migrate on).
+  const agentEnabled = parseAgentConsent(null);
+  const [stoppedSessionIds, setStoppedSessionIds] = useState<ReadonlySet<string>>(() => new Set());
+  const stoppedSessionId = sessionID && stoppedSessionIds.has(sessionID) ? sessionID : null;
   const [agentStatus, setAgentStatus] = useState("detached");
   const [agentDetail, setAgentDetail] = useState("");
   const [agentTabId, setAgentTabId] = useState(newAgentTabId);
@@ -630,8 +624,8 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     };
   }, []);
 
-  // Keep the shell's agent gate in step with consent + attachment. The
-  // shell holds two facts: `enabled` (explicit consent, pane mounted, not
+  // Keep the shell's agent gate in step with default attach + Stop. The
+  // shell holds two facts: `enabled` (default-on, not stopped, not
   // incognito — this gates the GUI executor and the console hook) and
   // `attachedSessionId` (the session this pane is currently attached to,
   // only while a guest page is open in it — the loopback MCP tools
@@ -643,6 +637,7 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   // rejection is ignored (the GUI executor still honours the toggle).
   const agentGateAttachedSessionId =
     agentEnabled &&
+    stoppedSessionId !== sessionID &&
     !incognito &&
     agentStatus === "attached" &&
     sessionID &&
@@ -653,10 +648,10 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   useEffect(() => {
     if (!NATIVE) return;
     void invoke("browser_agent_set_enabled", {
-      enabled: agentEnabled && !incognito,
+      enabled: agentEnabled && stoppedSessionId !== sessionID && !incognito,
       attachedSessionId: agentGateAttachedSessionId,
     }).catch(() => undefined);
-  }, [agentEnabled, incognito, agentGateAttachedSessionId]);
+  }, [agentEnabled, stoppedSessionId, sessionID, incognito, agentGateAttachedSessionId]);
   useEffect(() => {
     if (!NATIVE) return;
     return () => {
@@ -667,22 +662,38 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     };
   }, []);
 
-  const toggleAgentControl = useCallback(() => {
-    if (agentEnabledRef.current) {
-      agentBlankIntentRef.current = false;
-      setAgentPage(null);
-      setViewingAgent(false);
-      agentTabRef.current = { ...agentTabRef.current, open: false, loading: false };
-    }
-    setAgentEnabled((current) => {
-      const next = !current;
-      try {
-        window.localStorage.setItem(AGENT_CONTROL_KEY, next ? AGENT_CONSENT_VALUE : "off");
-      } catch {
-        // The toggle still applies for this mount.
+  const stopAgent = useCallback(() => {
+    explicitBrowserRevealRef.current = false;
+    agentBlankIntentRef.current = false;
+    setAgentPage(null);
+    setViewingAgent(false);
+    agentTabRef.current = { ...agentTabRef.current, open: false, loading: false };
+    setStoppedSessionIds((current) => { const id = sessionRef.current; return id ? new Set(current).add(id) : current; });
+    void invoke("browser_agent_close").catch(() => undefined);
+  }, []);
+  useEffect(() => {
+    const onBrowserRequested = (event: Event) => {
+      const requested = (event as CustomEvent<{ url?: unknown }>).detail?.url;
+      if (typeof requested === "string" && requested.trim()) {
+        // Launcher URL: open in the user's tab.
+        window.setTimeout(() => navigateRef.current(requested), 0);
+        return;
       }
-      return next;
-    });
+      explicitBrowserRevealRef.current = true;
+      setStoppedSessionIds((current) => { const id = sessionRef.current; if (!id || !current.has(id)) return current; const next = new Set(current); next.delete(id); return next; });
+      setViewingAgent(true);
+    };
+    try {
+      const pending = window.sessionStorage.getItem("rally.browser.pending-url");
+      if (pending) {
+        window.sessionStorage.removeItem("rally.browser.pending-url");
+        window.setTimeout(() => navigateRef.current(pending), 0);
+      }
+    } catch {
+      // pending URL is best effort
+    }
+    window.addEventListener("rally:browser-requested", onBrowserRequested);
+    return () => window.removeEventListener("rally:browser-requested", onBrowserRequested);
   }, []);
 
   const agentTab = useCallback((): BrowserTabState => {
@@ -740,7 +751,7 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
       const op = typeof action.type === "string" ? action.type : "";
       const files = asArray(envelope.files);
       const tab = agentTabRef.current;
-      // Session switch / consent off / pane close / server cancel aborts
+      // Session switch / Stop / pane close / server cancel aborts
       // this signal: stop between steps instead of finishing the old
       // session's command against the new state. A guest action already
       // dispatched to the shell cannot be recalled (documented residual);
@@ -1683,12 +1694,13 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     void attachRef.current?.syncState().catch(() => undefined);
   }, [activeProfileId]);
 
-  // Attach while consent is on for the active session; the agent opens
+  // Attach by default for the active session; the agent opens
   // its own isolated guest, so no user page needs to be open and the
   // panel never has to pop open. Preview never attaches.
   const agentAttachWanted =
     NATIVE &&
     agentEnabled &&
+    stoppedSessionId !== sessionID &&
     !incognito &&
     Boolean(sessionID) &&
     Boolean(projectDirectory);
@@ -1838,7 +1850,12 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     agentBlankIntentRef.current = false;
     agentTabRef.current = { ...agentTabRef.current, open: false, loading: false };
     setAgentPage(null);
-    setViewingAgent(false);
+    // Explicit reveal survives only the home->new-session handoff: consume
+    // it on the first session switch so it never leaks into later sessions.
+    setViewingAgent(explicitBrowserRevealRef.current);
+    explicitBrowserRevealRef.current = false;
+    // Stop is per-session and sticky: switching away and back must not
+    // silently re-attach a session the user stopped.
     void invoke("browser_agent_close").catch(() => undefined);
   }, [sessionID]);
 
@@ -1877,6 +1894,27 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   useEffect(() => {
     if (url) savedPane = { url, history };
   }, [url, history]);
+
+  useEffect(() => {
+    if (incognito) return;
+    setTabs((current) =>
+      current.map((tab) =>
+        tab.id === activeTabId && tab.url !== url
+          ? {
+              ...tab,
+              url,
+              // A host-only title never overwrites a real page title.
+              title:
+                title && title !== browserHostLabel(url) ? title : tab.title || title,
+            }
+          : tab,
+      ),
+    );
+  }, [url, title, activeTabId, incognito]);
+
+  // Tabs are session-only: persisting tab URLs would record incognito
+  // browsing (and leak normal titles into incognito), so nothing is
+  // written to storage. The active page still restores via savedPane.
 
   useEffect(() => {
     // History belongs to the active persistent profile; incognito
@@ -2066,10 +2104,15 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     };
   }, []);
 
-  // The address bar follows real navigations unless the user is typing in it.
+  // The address bar always shows the viewed tab's current URL — the
+  // agent tab's page while viewing it, otherwise the user's page —
+  // unless the user is typing in it.
+  const viewedUrl = viewingAgent && agentPage ? agentPage : url;
+  useEffect(() => {
+    if (document.activeElement !== addressRef.current) setAddress(viewedUrl);
+  }, [viewedUrl]);
   useEffect(() => {
     if (!status?.url) return;
-    if (document.activeElement !== addressRef.current) setAddress(status.url);
     setUrl(status.url);
     if (status.title) setTitle(status.title);
   }, [status?.url, status?.title]);
@@ -2178,10 +2221,15 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
 
   // A restored page needs its probe/timeout armed too (preview), and the
   // native guest recreated over the pane (desktop).
-  const restoredUrl = useRef(savedPane?.url ?? "");
+  const restoredUrl = useRef(savedPane?.url ?? tabs[0]?.url ?? "");
   useEffect(() => {
     const restored = restoredUrl.current;
     if (!restored) return;
+    if (!savedPane?.url) {
+      setUrl(restored);
+      setAddress(restored);
+      setTitle(tabs[0]?.title || browserHostLabel(restored));
+    }
     if (NATIVE) {
       openNative(restored);
     } else {
@@ -2221,6 +2269,7 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     addressRef.current?.blur();
     if (NATIVE) {
       setAddress(next);
+      setUrl(next);
       setTitle(browserHostLabel(next));
       openNative(next);
       return;
@@ -2229,6 +2278,8 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     loadInFrame(next);
   };
 
+  navigateRef.current = navigate;
+
   const nativeAction = (action: string) => {
     if (!NATIVE) return false;
     void invoke("browser_action", { action }).catch(report);
@@ -2236,6 +2287,10 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   };
 
   const reload = () => {
+    if (viewingAgent && agentPage) {
+      if (NATIVE) void invoke("browser_agent_action", { action: "reload" }).catch(report);
+      return;
+    }
     if (!url) return;
     setNotice("");
     if (nativeAction("reload")) return;
@@ -2250,6 +2305,10 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
 
   const act = (action: "back" | "forward") => {
     setNotice("");
+    if (viewingAgent && agentPage) {
+      if (NATIVE) void invoke("browser_agent_action", { action }).catch(report);
+      return;
+    }
     if (nativeAction(action)) return;
     const target = browserHistoryTarget(history, action);
     if (!target) return;
@@ -2258,6 +2317,10 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   };
 
   const stopLoading = () => {
+    if (viewingAgent && agentPage) {
+      if (NATIVE) void invoke("browser_agent_action", { action: "stop" }).catch(report);
+      return;
+    }
     if (nativeAction("stop")) return;
     // Preview: window.stop is not reachable cross-origin; settle the
     // pane's own loading state and say the frame itself may continue.
@@ -2315,11 +2378,35 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   };
 
   const copyLink = () => {
-    if (!url) return;
+    if (!viewedUrl) return;
     void navigator.clipboard
-      .writeText(url)
+      .writeText(viewedUrl)
       .then(() => setNotice("Link copied."))
       .catch(() => setNotice("Could not copy the link; copy it from the address bar."));
+  };
+
+  /** Save a PNG of the viewed tab (native guest snapshot). */
+  const takeScreenshot = () => {
+    setPanel(null);
+    if (!NATIVE || !viewedUrl) {
+      setNotice("Screenshots need the desktop app.");
+      return;
+    }
+    if (viewingAgent && incognito) {
+      setNotice("Agent screenshots are never taken in Incognito.");
+      return;
+    }
+    void invoke<{ mime: string; dataBase64: string }>("browser_screenshot", {
+      agent: Boolean(viewingAgent && agentPage),
+    })
+      .then((shot) => {
+        const link = document.createElement("a");
+        link.href = `data:${shot.mime};base64,${shot.dataBase64}`;
+        link.download = `rally-${browserHostLabel(viewedUrl)}.png`;
+        link.click();
+        setNotice("Screenshot download started — check your downloads folder.");
+      })
+      .catch(report);
   };
 
   // --- Element picker -> composer chip (lib/contextChips.ts) -------------
@@ -2473,6 +2560,20 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     );
   };
 
+  // Esc closes the browser menu (and any open browser panel).
+  useEffect(() => {
+    if (!panel || !visible) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      // Consume it: Esc closes the browser menu/popup only, not the
+      // whole right panel (its own Esc handler listens on window too).
+      event.stopPropagation();
+      setPanel(null);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [panel, visible]);
+
   const openPanel = (next: BrowserPanel) => {
     setPanelQuery("");
     setConfirmClearProfileId("");
@@ -2592,8 +2693,57 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
     setNotice(`${profile.name} profile deleted, including its site data and history.`);
   };
 
-  /** Back to the start page: local servers, no page open. */
+  const openTabPage = (tab: { id: string; url: string; title: string }) => {
+    setActiveTabId(tab.id);
+    setViewingAgent(false);
+    setPanel(null);
+    if (!tab.url) {
+      setUrl("");
+      setAddress("");
+      setTitle("");
+      setLoadError("");
+      if (NATIVE) void invoke("browser_close").catch(() => undefined);
+      void loadListeners();
+      window.setTimeout(() => addressRef.current?.focus(), 0);
+      return;
+    }
+    setAddress(tab.url);
+    setTitle(tab.title || browserHostLabel(tab.url));
+    if (NATIVE) {
+      setUrl(tab.url);
+      openNative(tab.url);
+    } else {
+      setHistory(pushBrowserHistory(EMPTY_BROWSER_HISTORY, tab.url));
+      loadInFrame(tab.url);
+    }
+  };
+
+  const newTab = () => {
+    const tab = { id: `tab-${Date.now()}`, url: "", title: "" };
+    setTabs((current) => [...current.slice(-11), tab]);
+    openTabPage(tab);
+  };
+
+  const closeTab = (id: string) => {
+    const index = tabs.findIndex((tab) => tab.id === id);
+    const next = tabs.filter((tab) => tab.id !== id);
+    if (next.length === 0) {
+      const tab = { id: `tab-${Date.now()}`, url: "", title: "" };
+      setTabs([tab]);
+      openTabPage(tab);
+      return;
+    }
+    setTabs(next);
+    if (id === activeTabId) {
+      openTabPage(next[Math.min(index, next.length - 1)]!);
+    }
+  };
+
+  /** Back to the start page: local servers, no page open in this tab. */
   const goStartPage = () => {
+    setTabs((current) =>
+      current.map((tab) => (tab.id === activeTabId ? { ...tab, url: "", title: "" } : tab)),
+    );
     agentBlankedFromRef.current = null;
     setPanel(null);
     setNotice("");
@@ -2662,13 +2812,28 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
 
   const backTarget = browserHistoryTarget(history, "back");
   const forwardTarget = browserHistoryTarget(history, "forward");
-  const canGoBack = NATIVE ? Boolean(status?.canGoBack) : Boolean(backTarget);
-  const canGoForward = NATIVE ? Boolean(status?.canGoForward) : Boolean(forwardTarget);
-  const busy = NATIVE ? Boolean(status?.loading) || loading : loading;
-  const favicon = url ? browserFaviconUrl(url) : null;
+  const canGoBack =
+    viewingAgent && agentPage
+      ? Boolean(agentNativeStatus?.canGoBack)
+      : NATIVE
+        ? Boolean(status?.canGoBack)
+        : Boolean(backTarget);
+  const canGoForward =
+    viewingAgent && agentPage
+      ? Boolean(agentNativeStatus?.canGoForward)
+      : NATIVE
+        ? Boolean(status?.canGoForward)
+        : Boolean(forwardTarget);
+  const busy =
+    viewingAgent && agentPage
+      ? Boolean(agentNativeStatus?.loading)
+      : NATIVE
+        ? Boolean(status?.loading) || loading
+        : loading;
+  const favicon = viewedUrl ? browserFaviconUrl(viewedUrl) : null;
   const bookmarked = url ? isBrowserBookmarked(bookmarks, url) : false;
   const suggestions =
-    addressFocused && address.trim() && address !== url
+    addressFocused && address.trim() && address !== viewedUrl
       ? browserSuggestions(address, visited, bookmarks)
       : [];
   const shownHistory = searchBrowserHistory(visited, panelQuery);
@@ -2679,26 +2844,115 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
       className={`browser-pane flex min-h-0 flex-1 flex-col ${busy ? "browser-loading" : ""}`}
       aria-busy={busy}
     >
-      <div className="browser-toolbar flex shrink-0 items-center gap-1 border-b border-border px-2 py-1.5">
-        <ToolButton
-          icon="arrowLeft"
-          label="Go back"
-          disabled={!canGoBack}
-          onClick={() => act("back")}
-        />
-        <ToolButton
-          icon="arrowRight"
-          label="Go forward"
-          disabled={!canGoForward}
-          onClick={() => act("forward")}
-        />
-        {busy ? (
-          <ToolButton icon="stop" label="Stop loading" onClick={stopLoading} />
-        ) : (
-          <ToolButton icon="refresh" label="Reload page" disabled={!url} onClick={reload} />
+      <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto px-2.5 pt-2 [scrollbar-width:none]">
+        {incognito && (
+          <span className="flex items-center gap-1.5 rounded-full border border-accent/60 px-3 py-1 text-12 text-accent">
+            <Icon name="shield" className="size-3.5" /> Incognito
+          </span>
         )}
+        {!incognito && tabs.map((tab) => {
+          const active = !viewingAgent && tab.id === activeTabId;
+          const label = tab.title || (tab.url ? browserHostLabel(tab.url) : "New tab");
+          const tabFavicon = tab.url ? browserFaviconUrl(tab.url) : null;
+          return (
+            <span
+              key={tab.id}
+              className={`flex min-w-0 max-w-52 shrink-0 items-center gap-1.5 rounded-full border px-3 py-1 text-12 ${
+                active
+                  ? "border-border bg-raised font-medium text-foreground"
+                  : "border-transparent text-muted hover:bg-raised/60 hover:text-foreground"
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => openTabPage(tab)}
+                title={tab.url || "New tab"}
+                className="flex min-w-0 items-center gap-1.5 outline-none"
+              >
+                {tabFavicon ? (
+                  <img src={tabFavicon} alt="" className="size-3.5 shrink-0 rounded-sm" />
+                ) : (
+                  <Icon name="globe" className="size-3.5 shrink-0 text-muted" />
+                )}
+                <span className="min-w-0 truncate">{label}</span>
+              </button>
+              <button
+                type="button"
+                aria-label={`Close tab ${label}`}
+                title="Close tab"
+                onClick={() => closeTab(tab.id)}
+                className="grid size-4 shrink-0 place-items-center rounded-full text-muted outline-none hover:bg-surface hover:text-foreground"
+              >
+                <Icon name="x" className="size-3" />
+              </button>
+            </span>
+          );
+        })}
+        {agentPage && (
+          <span
+            className={`flex min-w-0 max-w-52 shrink-0 items-center gap-1.5 rounded-full border px-3 py-1 text-12 ${
+              viewingAgent
+                ? "border-border bg-raised font-medium text-foreground"
+                : "border-transparent text-muted hover:bg-raised/60 hover:text-foreground"
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => setViewingAgent(true)}
+              title={agentPage}
+              className="flex min-w-0 items-center gap-1.5 outline-none"
+            >
+              {browserFaviconUrl(agentPage) ? (
+                <img src={browserFaviconUrl(agentPage)!} alt="" className="size-3.5 shrink-0 rounded-sm" />
+              ) : (
+                <Icon name="globe" className="size-3.5 shrink-0 text-muted" />
+              )}
+              <span className="min-w-0 truncate">{browserHostLabel(agentPage)}</span>
+              <span className="shrink-0 rounded-full bg-accent/15 px-1.5 py-px text-3xs font-medium text-accent">agent</span>
+            </button>
+            <button
+              type="button"
+              aria-label="Back to my tab"
+              title="Back to my tab (agent keeps browsing)"
+              onClick={() => setViewingAgent(false)}
+              className="grid size-4 shrink-0 place-items-center rounded-full text-muted outline-none hover:bg-surface hover:text-foreground"
+            >
+              <Icon name="x" className="size-3" />
+            </button>
+          </span>
+        )}
+        <button
+          type="button"
+          aria-label="New tab"
+          title="New tab"
+          onClick={newTab}
+          className="grid size-6 shrink-0 place-items-center rounded-full text-muted outline-none hover:bg-raised hover:text-foreground"
+        >
+          <Icon name="plus" className="size-4" />
+        </button>
+      </div>
+      <div className="browser-toolbar flex shrink-0 items-center gap-2 px-2.5 py-2">
+        <div className="flex shrink-0 items-center gap-0.5 rounded-full border border-border/70 bg-canvas/60 px-1 py-0.5">
+          <ToolButton
+            icon="arrowLeft"
+            label="Go back"
+            disabled={!canGoBack}
+            onClick={() => act("back")}
+          />
+          <ToolButton
+            icon="arrowRight"
+            label="Go forward"
+            disabled={!canGoForward}
+            onClick={() => act("forward")}
+          />
+          {busy ? (
+            <ToolButton icon="stop" label="Stop loading" onClick={stopLoading} />
+          ) : (
+            <ToolButton icon="refresh" label="Reload page" disabled={!viewedUrl} onClick={reload} />
+          )}
+        </div>
         <form
-          className="browser-address mx-1 flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-border bg-raised px-2.5 focus-within:border-accent/60"
+          className="browser-address flex h-9 min-w-0 flex-1 items-center gap-1.5 rounded-full border border-border/70 bg-canvas/60 px-3.5 focus-within:border-accent/60"
           onSubmit={(event) => {
             event.preventDefault();
             const chosen = highlighted >= 0 ? suggestions[highlighted] : undefined;
@@ -2706,7 +2960,16 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
             navigate(chosen?.url ?? address);
           }}
         >
-          <Icon name="globe" className="size-3.5 shrink-0 text-muted" />
+          <button
+            type="button"
+            aria-label="Site information"
+            title="Site information"
+            disabled={!viewedUrl}
+            onClick={() => openPanel(panel === "siteinfo" ? null : "siteinfo")}
+            className="grid size-6 shrink-0 place-items-center rounded-full text-muted outline-none hover:bg-raised hover:text-foreground disabled:opacity-50"
+          >
+            <Icon name={viewedUrl.startsWith("https:") ? "shield" : "globe"} className="size-3.5" />
+          </button>
           <input
             ref={addressRef}
             aria-label="Browser URL"
@@ -2721,7 +2984,10 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
             aria-activedescendant={
               highlighted >= 0 ? `browser-suggestion-${highlighted}` : undefined
             }
-            onFocus={() => setAddressFocused(true)}
+            onFocus={(event) => {
+              setAddressFocused(true);
+              event.currentTarget.select();
+            }}
             onBlur={() => {
               // Delay so a suggestion click lands before the list closes.
               window.setTimeout(() => setAddressFocused(false), 120);
@@ -2735,7 +3001,9 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
                 setHighlighted((current) => Math.max(current - 1, -1));
               } else if (event.key === "Escape") {
                 setHighlighted(-1);
+                setAddress(viewedUrl);
                 setAddressFocused(false);
+                event.currentTarget.blur();
               }
             }}
             onChange={(event) => {
@@ -2754,66 +3022,39 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
             <Icon name="arrowRight" className="size-3.5" />
           </button>
         </form>
-        <button
-          type="button"
-          aria-pressed={NATIVE && agentEnabled && !incognito}
-          aria-label={
-            !NATIVE
-              ? "Agent control needs the desktop app"
-              : agentEnabled
-                ? "Disable agent control of this browser"
-                : "Enable agent control of this browser"
-          }
+        <span
+          role="status"
           title={
             !NATIVE
-              ? "Agent control drives the native browser guest, so it only works in the rally desktop app. This preview is not attached."
+              ? "Agent browser drives the native guest in the desktop app; this preview is not attached."
               : incognito
-                ? "Agent control is off in Incognito: this profile is never attached, so the agent cannot see or drive it. Switch to a persistent profile to allow agent control."
-                : agentEnabled
-                ? sessionID && projectDirectory
-                  ? `The active session's agent can use its own isolated browser tab (open, click, type, read) without touching your tab or focus${agentDetail ? `: ${agentDetail}` : ""}. Click to revoke.`
-                  : "Agent control is on, but not attached: open a session/project and the agent can then use its own browser tab. Click to turn off."
-                : "Agent control is off (default): the agent cannot see or drive a browser tab. Click to explicitly enable it while consent is on; the choice is remembered."
+                ? "Agent browser never attaches in Incognito."
+                : stoppedSessionId === sessionID
+                  ? "Agent browser stopped for this session."
+                  : agentStatus === "attached"
+                    ? `Agent browser attached in its own tab${agentDetail ? `: ${agentDetail}` : ""}.`
+                    : `Agent browser: ${agentStatus}.`
           }
-          disabled={!NATIVE}
-          onClick={toggleAgentControl}
-          className={`browser-agent-pill flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-1 text-11 outline-none hover:bg-canvas disabled:cursor-default disabled:hover:bg-transparent ${
-            NATIVE && agentEnabled && !incognito && agentStatus === "attached"
-              ? "border-success/50 text-foreground"
-              : NATIVE && agentEnabled && !incognito && agentStatus === "error"
-                ? "border-accent/60 text-accent"
-                : "border-border text-muted"
-          }`}
+          aria-label="Agent browser status"
+          className="grid size-7 shrink-0 place-items-center rounded-full outline-none"
         >
           <span
             aria-hidden="true"
-            className={`size-1.5 shrink-0 rounded-full ${
-              NATIVE && agentEnabled && !incognito && agentStatus === "attached"
+            className={`size-2 rounded-full ${
+              NATIVE && !incognito && agentStatus === "attached"
                 ? "bg-success"
-                : NATIVE && agentEnabled && !incognito && agentStatus === "error"
+                : NATIVE && !incognito && agentStatus === "error"
                   ? "bg-accent"
                   : "bg-muted/50"
             }`}
           />
-          <span className="browser-agent-pill-label whitespace-nowrap">
-            {!NATIVE
-              ? "Agent: native app only"
-              : incognito || !agentEnabled
-                ? "Agent: off"
-                : agentStatus === "attached"
-                  ? "Agent: attached"
-                  : agentStatus === "replaced"
-                    ? "Agent: replaced"
-                    : agentStatus === "error"
-                      ? "Agent: error"
-                      : sessionID && projectDirectory
-                        ? "Agent: connecting"
-                        : "Agent: detached"}
-          </span>
-        </button>
+        </span>
+        {agentPage && (
+          <ToolButton icon="stop" label="Stop agent" onClick={stopAgent} />
+        )}
         <ToolButton
           label={bookmarked ? "Remove bookmark" : "Bookmark this page"}
-          disabled={!url}
+          disabled={!url || viewingAgent}
           active={bookmarked}
           onClick={() =>
             setBookmarks((current) =>
@@ -2887,70 +3128,118 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
           ))}
         </ul>
       )}
+      {panel === "siteinfo" && viewedUrl && (
+        <>
+          <div aria-hidden="true" className="fixed inset-0 z-30" onClick={() => setPanel(null)} />
+          <section
+            aria-label="Site information"
+            className="relative z-40 ml-2.5 mt-0.5 w-[min(320px,calc(100%-20px))] shrink-0 self-start rounded-2xl border border-border bg-surface py-2 shadow-2xl"
+          >
+            <div className="flex items-center gap-2 px-3.5 pb-2">
+              {favicon ? (
+                <img src={favicon} alt="" className="size-4 shrink-0 rounded-sm" />
+              ) : (
+                <Icon name="globe" className="size-4 shrink-0 text-muted" />
+              )}
+              <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground" title={viewedUrl}>
+                {browserHostLabel(viewedUrl)}
+              </span>
+              <button type="button" aria-label="Close site information" onClick={() => setPanel(null)} className="grid size-6 place-items-center rounded-full text-muted outline-none hover:bg-raised hover:text-foreground">
+                <Icon name="x" className="size-3.5" />
+              </button>
+            </div>
+            <div className="mx-3.5 border-t border-border/70" />
+            <p className="flex items-center gap-2 px-3.5 py-2.5 text-13 text-foreground">
+              <Icon name="shield" className="size-4 shrink-0 text-muted" />
+              {viewedUrl.startsWith("https:")
+                ? "HTTPS connection (certificate not inspected)"
+                : "Connection is not secure (http)"}
+            </p>
+            <div className="flex items-center gap-2 px-3.5 py-2">
+              <Icon name="bell" className="size-4 shrink-0 text-muted" />
+              <span className="flex-1 text-13 text-foreground">Notifications</span>
+              <span className="text-11 text-muted">Prompt not wired yet</span>
+            </div>
+            <button type="button" onClick={() => openPanel("clear")} className="flex w-full items-center gap-2 px-3.5 py-2.5 text-left outline-none hover:bg-raised">
+              <Icon name="database" className="size-4 shrink-0 text-muted" />
+              <span className="flex-1 text-13 text-foreground">Cookies and site data</span>
+              <Icon name="chevronRight" className="size-3.5 shrink-0 text-muted" />
+            </button>
+            <button type="button" onClick={() => openPanel("profiles")} className="flex w-full items-center gap-2 px-3.5 py-2.5 text-left outline-none hover:bg-raised">
+              <Icon name="settings" className="size-4 shrink-0 text-muted" />
+              <span className="flex-1 text-13 text-foreground">Browser settings & profiles</span>
+              <Icon name="external" className="size-3.5 shrink-0 text-muted" />
+            </button>
+          </section>
+        </>
+      )}
       {panel === "menu" && (
-        <nav aria-label="Browser menu" className="max-h-[70%] shrink-0 overflow-y-auto border-b border-border bg-surface py-1">
-          <MenuRow icon="clock" label="History" hint={`${visited.length} visited pages`} onClick={() => openPanel("history")} />
-          <MenuRow icon="book" label="Bookmarks" hint={`${bookmarks.length} saved`} onClick={() => openPanel("bookmarks")} />
-          <MenuRow icon="download" label="Downloads" hint={downloads.length ? `${downloads.length} recorded` : "None yet"} onClick={() => openPanel("downloads")} />
-          <MenuRow
-            icon={incognito ? "shield" : "users"}
-            label="Profiles"
-            hint={
-              incognito
-                ? "Incognito — not recorded, site data discarded"
-                : `${activeProfile.name} — cookies and logins persist`
-            }
-            onClick={() => openPanel("profiles")}
-          />
-          <MenuRow icon="monitor" label="Start page" hint="Local dev servers, one-click open" onClick={goStartPage} />
-          <MenuRow icon="search" label="Find in page" disabled={!url} onClick={() => openPanel("find")} />
-          <MenuRow
-            icon="plug"
-            label="Agent control"
-            hint={
-              !NATIVE
-                ? "Desktop app only — this preview is never attached"
-                : incognito
-                  ? "Off in Incognito — this profile is never attached"
-                  : agentEnabled
-                  ? `On (${agentStatus}) — the active session's agent can drive its own isolated background tab (shared profile cookies/logins) while consent is on, even with the pane closed. Click to revoke.`
-                  : "Off (default) — the agent cannot see or drive a browser tab. Click to explicitly enable; the choice is remembered."
-            }
-            disabled={!NATIVE}
-            onClick={toggleAgentControl}
-          />
+        <>
+        {/* Outside click closes; Esc handled above. In the native app the
+            guest intercepts clicks over the page itself, so the compact
+            in-flow menu also shrinks the guest below it instead of hiding
+            behind the native overlay. */}
+        <div aria-hidden="true" className="fixed inset-0 z-30" onClick={() => setPanel(null)} />
+        <nav
+          aria-label="Browser menu"
+          className="relative z-40 mr-2.5 mt-0.5 max-h-[min(520px,72%)] w-[min(320px,calc(100%-20px))] shrink-0 self-end overflow-y-auto rounded-2xl border border-border bg-surface py-1.5 shadow-2xl"
+        >
+          <MenuRow icon="search" label="Find in page" hint={viewingAgent ? "Your tab only" : undefined} disabled={!url || viewingAgent} onClick={() => openPanel("find")} />
           <div className="flex items-center gap-2 px-3 py-2">
-            <Icon name="expand" className="size-3.5 shrink-0 text-muted" />
-            <span className="flex-1 text-13 text-foreground">Zoom</span>
-            <button type="button" aria-label="Zoom out" onClick={() => applyZoom(stepBrowserZoom(zoom, "out"))} className="grid size-6 place-items-center rounded-md border border-border text-muted outline-none hover:bg-raised hover:text-foreground">−</button>
-            <button type="button" aria-label="Reset zoom" onClick={() => applyZoom(1)} className="min-w-12 text-center text-12 tabular-nums text-muted outline-none hover:text-foreground">
+            <Icon name="expand" className="size-4 shrink-0 text-muted" />
+            <span className="flex-1 text-13 text-foreground">Zoom{viewingAgent ? <span className="block text-11 text-muted">Your tab only</span> : null}</span>
+            <button type="button" aria-label="Zoom out" disabled={viewingAgent} onClick={() => applyZoom(stepBrowserZoom(zoom, "out"))} className="grid size-7 place-items-center rounded-full border border-border text-muted outline-none hover:bg-raised hover:text-foreground">−</button>
+            <button type="button" aria-label="Reset zoom" title="Reset zoom to 100%" onClick={() => applyZoom(1)} className="min-w-12 text-center text-12 tabular-nums text-muted outline-none hover:text-foreground">
               {Math.round(zoom * 100)}%
             </button>
-            <button type="button" aria-label="Zoom in" onClick={() => applyZoom(stepBrowserZoom(zoom, "in"))} className="grid size-6 place-items-center rounded-md border border-border text-muted outline-none hover:bg-raised hover:text-foreground">+</button>
+            <button type="button" aria-label="Zoom in" disabled={viewingAgent} onClick={() => applyZoom(stepBrowserZoom(zoom, "in"))} className="grid size-7 place-items-center rounded-full border border-border text-muted outline-none hover:bg-raised hover:text-foreground">+</button>
           </div>
-          <MenuRow icon="copy" label="Copy link" disabled={!url} onClick={copyLink} />
-          {url && (
-            <a href={url} target="_blank" rel="noreferrer" className="flex w-full items-center gap-2.5 px-3 py-2 text-left outline-none hover:bg-raised">
-              <Icon name="external" className="size-3.5 shrink-0 text-muted" />
+          <MenuRow icon="image" label="Take a screenshot" hint={NATIVE ? undefined : "Desktop app only"} disabled={!NATIVE || !viewedUrl} onClick={takeScreenshot} />
+          <MenuRow icon="copy" label="Copy link" disabled={!viewedUrl} onClick={copyLink} />
+          {viewedUrl && (
+            <a href={viewedUrl} target="_blank" rel="noreferrer" className="flex w-full items-center gap-2.5 px-3 py-2 text-left outline-none hover:bg-raised">
+              <Icon name="external" className="size-4 shrink-0 text-muted" />
               <span className="flex-1 text-13 text-foreground">Open externally</span>
             </a>
           )}
+          <div className="mx-3 my-1.5 border-t border-border/70" />
+          <MenuRow icon="key" label="Passwords and autofill" hint="Needs OS keyring — not enabled" disabled />
+          <MenuRow icon="bell" label="Site permissions" hint="Allow/Block prompt not wired yet" disabled />
+          <MenuRow icon="plug" label="Extensions & user scripts" hint={`${scripts.length} script${scripts.length === 1 ? "" : "s"}`} onClick={() => openPanel("scripts")} />
+          <div className="mx-3 my-1.5 border-t border-border/70" />
+          <MenuRow icon="download" label="Downloads" hint={downloads.length ? `${downloads.length} recorded` : "None yet"} onClick={() => openPanel("downloads")} />
+          <MenuRow icon="clock" label="History" hint={`${visited.length} visited pages`} onClick={() => openPanel("history")} />
+          <MenuRow icon="book" label="Bookmarks" hint={`${bookmarks.length} saved`} onClick={() => openPanel("bookmarks")} />
+          <MenuRow icon="monitor" label="Start page" hint="Local dev servers" onClick={goStartPage} />
+          <div className="mx-3 my-1.5 border-t border-border/70" />
+          <MenuRow
+            icon={incognito ? "shield" : "users"}
+            label="Browser settings"
+            hint={incognito ? "Incognito — not recorded" : activeProfile.name}
+            onClick={() => openPanel("profiles")}
+          />
+          <MenuRow
+            icon="plug"
+            label="Agent browser"
+            hint={
+              !NATIVE
+                ? "Desktop app only"
+                : incognito
+                  ? "Never attached in Incognito"
+                  : `Attached (${agentStatus})`
+            }
+            disabled
+          />
           <MenuRow
             icon="wrench"
             label="DevTools"
-            hint={NATIVE ? "WebKit inspector for this page" : "Desktop app only"}
-            disabled={!NATIVE || !url}
+            hint={NATIVE ? "WebKit inspector" : "Desktop app only"}
+            disabled={!NATIVE || !url || viewingAgent}
             onClick={() => shellAction("devtools")}
-          />
-          <MenuRow icon="plug" label="User scripts & extensions" hint="Site-scoped scripts; WebKit .so extensions on Linux" onClick={() => openPanel("scripts")} />
-          <MenuRow
-            icon="key"
-            label="Passwords"
-            hint="Password saving needs OS keyring — not enabled. Site logins still persist in persistent profiles."
-            disabled
           />
           <MenuRow icon="trash" label="Clear browsing data…" onClick={() => openPanel("clear")} />
         </nav>
+        </>
       )}
       {panel === "profiles" && (
         <section aria-label="Browser profiles" className="flex max-h-[75%] shrink-0 flex-col overflow-y-auto border-b border-border bg-surface px-3 py-2">
@@ -3134,49 +3423,72 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
         </section>
       )}
       {panel === "downloads" && (
-        <section aria-label="Downloads" className="flex max-h-[70%] shrink-0 flex-col border-b border-border bg-surface">
-          <div className="flex items-center gap-2 px-3 py-2">
-            <button type="button" aria-label="Back to browser menu" onClick={() => openPanel("menu")} className="grid size-6 place-items-center rounded-md text-muted outline-none hover:bg-raised hover:text-foreground">
-              <Icon name="arrowLeft" className="size-3.5" />
-            </button>
-            <h2 className="flex-1 text-13 font-medium text-foreground">Downloads</h2>
-            {downloads.length > 0 && (
-              <button type="button" onClick={() => setDownloads([])} className="text-11 text-muted outline-none hover:text-foreground">
-                Clear list
-              </button>
-            )}
-          </div>
-          <ul className="overflow-y-auto pb-1">
-            {downloads.map((download) => (
-              <li key={download.id} className="px-3 py-1.5">
-                <span className="block truncate text-13 text-foreground" title={download.path || download.url}>
-                  {download.path.split(/[\\/]/).pop() || download.url}
-                </span>
-                <span className="block truncate text-11 text-muted">
-                  {download.state === "started"
-                    ? "Downloading…"
-                    : download.state === "finished"
-                      ? `Saved to ${download.path}`
-                      : "Failed or interrupted"}
-                </span>
-              </li>
-            ))}
-            {downloads.length === 0 && (
-              <li className="px-3 py-4 text-center text-11 text-muted">
-                {NATIVE
-                  ? "Downloads from pages will appear here. Progress is not reported by the webview, only start and finish."
-                  : "In the browser preview, downloads are handled by your own browser."}
-              </li>
-            )}
-          </ul>
-          {NATIVE && (
-            <div className="px-3 pb-2">
-              <button type="button" onClick={() => shellAction("open-downloads-folder")} className="flex items-center gap-1.5 text-12 text-muted outline-none hover:text-foreground">
-                <Icon name="folder" className="size-3.5" /> Open downloads folder
+        <>
+          <div aria-hidden="true" className="fixed inset-0 z-30" onClick={() => setPanel(null)} />
+          <section aria-label="Downloads" className="relative z-40 mr-2.5 mt-0.5 flex max-h-[min(480px,72%)] w-[min(340px,calc(100%-20px))] shrink-0 flex-col self-end overflow-hidden rounded-2xl border border-border bg-surface shadow-2xl">
+            <div className="flex items-center gap-2 px-3.5 py-2.5">
+              <h2 className="flex-1 text-sm font-medium text-foreground">Downloads</h2>
+              {downloads.length > 0 && (
+                <button type="button" onClick={() => setDownloads([])} className="text-11 text-muted outline-none hover:text-foreground">
+                  Clear list
+                </button>
+              )}
+              <button type="button" aria-label="Close downloads" onClick={() => setPanel(null)} className="grid size-6 place-items-center rounded-full text-muted outline-none hover:bg-raised hover:text-foreground">
+                <Icon name="x" className="size-3.5" />
               </button>
             </div>
-          )}
-        </section>
+            <ul className="overflow-y-auto pb-1">
+              {downloads.map((download) => (
+                <li key={download.id} className="flex items-center gap-2.5 px-3.5 py-2 hover:bg-raised/60">
+                  <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-canvas text-muted">
+                    <Icon name="file" className="size-4" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-13 text-foreground" title={download.path || download.url}>
+                      {download.path.split(/[\\/]/).pop() || download.url}
+                    </span>
+                    <span className="block truncate text-11 text-muted">
+                      {download.state === "started"
+                        ? "Downloading…"
+                        : download.state === "finished"
+                          ? "Downloaded"
+                          : "Stopped — failed or interrupted"}
+                      {download.state === "finished" && download.size !== undefined
+                        ? ` · ${download.size >= 1024 * 1024 ? `${(download.size / (1024 * 1024)).toFixed(1)} MB` : download.size === 0 ? "0 KB" : `${Math.max(1, Math.round(download.size / 1024))} KB`}`
+                        : ""}
+                      {` · ${new Date(download.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`}
+                    </span>
+                  </span>
+                  {NATIVE && download.state === "finished" && (
+                    <button
+                      type="button"
+                      aria-label="Open downloads folder"
+                      title="Open downloads folder"
+                      onClick={() => shellAction("open-downloads-folder")}
+                      className="grid size-7 shrink-0 place-items-center rounded-full text-muted outline-none hover:bg-surface hover:text-foreground"
+                    >
+                      <Icon name="folder" className="size-4" />
+                    </button>
+                  )}
+                </li>
+              ))}
+              {downloads.length === 0 && (
+                <li className="px-3.5 py-5 text-center text-11 text-muted">
+                  {NATIVE
+                    ? "Downloads from pages will appear here. Progress is not reported by the webview, only start and finish."
+                    : "In the browser preview, downloads are handled by your own browser."}
+                </li>
+              )}
+            </ul>
+            {NATIVE && downloads.length > 0 && (
+              <div className="border-t border-border/70 px-3.5 py-2">
+                <button type="button" onClick={() => shellAction("open-downloads-folder")} className="flex items-center gap-1.5 text-12 text-muted outline-none hover:text-foreground">
+                  <Icon name="folder" className="size-3.5" /> Open downloads folder
+                </button>
+              </div>
+            )}
+          </section>
+        </>
       )}
       {panel === "find" && (
         <div className="flex shrink-0 items-center gap-1.5 border-b border-border bg-surface px-2 py-1.5">
@@ -3460,28 +3772,6 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
             className="grid size-4 shrink-0 place-items-center rounded-sm outline-none hover:text-foreground"
           >
             <Icon name="x" className="size-3" />
-          </button>
-        </div>
-      )}
-      {agentPage && (
-        <div data-testid="agent-browser-status" role="status" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/60 bg-raised px-3 py-2 text-11 text-muted">
-          <span className="min-w-0 flex-1">
-            {viewingAgent ? "Agent tab" : "Agent browser active in its own tab"}: {browserHostLabel(agentPage)}
-            {!viewingAgent && " — your page and focus are untouched."}
-          </span>
-          <button
-            type="button"
-            onClick={() => setViewingAgent((current) => !current)}
-            className="shrink-0 rounded-md border border-border bg-canvas px-2 py-1 font-medium text-foreground outline-none hover:bg-surface"
-          >
-            {viewingAgent ? "Back to my tab" : "Show agent tab"}
-          </button>
-          <button
-            type="button"
-            onClick={() => { if (agentEnabled) toggleAgentControl(); }}
-            className="shrink-0 rounded-md border border-border bg-canvas px-2 py-1 font-medium text-foreground outline-none hover:bg-surface"
-          >
-            Stop agent & revoke consent
           </button>
         </div>
       )}

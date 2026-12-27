@@ -109,6 +109,8 @@ describe("zoom and shell actions", () => {
     expect(stepBrowserZoom(3, "in")).toBe(3);
     expect(stepBrowserZoom(0.5, "out")).toBe(0.5);
     expect(clampBrowserZoom(Number.NaN)).toBe(1);
+    // Unset storage (Number(null) === 0) defaults to 100%, never 50%.
+    expect(clampBrowserZoom(0)).toBe(1);
     expect(clampBrowserZoom(99)).toBe(3);
   });
 

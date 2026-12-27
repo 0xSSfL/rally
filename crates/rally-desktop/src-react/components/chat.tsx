@@ -31,6 +31,7 @@ import {
   listProviders,
   listSessionInbox,
   listSkills,
+  mediaUrl,
   type AgentInfo,
   type FileSystemEntry,
   type MessageInfo,
@@ -68,12 +69,28 @@ import {
 } from "../lib/messageActions";
 import { sendPromptWithDelivery } from "../lib/steer";
 import { forkSession } from "../lib/turns";
+import {
+  deriveTurnMetrics,
+  formatTurnDuration,
+  turnMetricsDetails,
+  turnMetricsSummary,
+  type TurnMetrics,
+} from "../lib/turnMetrics";
+import { BROWSER_REQUESTED_EVENT, isExplicitBrowserRequest } from "../lib/browserIntent";
+import {
+  mergeQueueRows,
+  promptAttemptId,
+  unconfirmedPending,
+  type PromptAttempt,
+} from "../lib/promptQueue";
 import { pushPromptHistory, readPromptHistory } from "../lib/composer";
 import { composerLayout } from "../lib/composerLayout";
 import {
   cycleVariant,
   normalizeVariant,
+  persistLastModel,
   persistVariant,
+  readLastModel,
   readPersistedVariant,
   resolveVariant,
   variantForModelChange,
@@ -157,6 +174,7 @@ import {
   isSubagentTool,
   isToolActive,
   mergeLiveFragments,
+  nestedInputSummary,
   nestedToolCalls,
   normalizeToolPart,
   parseSyntheticImage,
@@ -166,12 +184,14 @@ import {
   questionAnswers,
   statusLabel,
   subagentInput,
+  isImageViewTool,
   summarizeToolGroup,
   subagentSpawn,
   toolDurationMs,
   toolOutputFiles,
   toolOutputText,
   toolSummary,
+  viewedImageFiles,
   toolTodos,
   withProgressMetadata,
   type ChildStatus,
@@ -216,23 +236,28 @@ import {
 } from "./selectionToolbar";
 import { showLocalToast } from "./Notifications";
 
-export function Hero() {
+export function Hero({ projectName }: { projectName?: string } = {}) {
   return (
     <div className="group/draft-hero relative mx-auto w-full max-w-[var(--chat-content-max-width)] px-6 text-center">
       <h1 className="flex w-full flex-col items-center justify-center gap-2 text-center font-normal text-xl text-foreground tracking-tight sm:text-2xl">
-        <span className="max-w-full">
-          What should we build in <span className="font-medium">rally</span>?
-        </span>
+        <span className="max-w-full">Where should we begin{projectName ? <> in <span className="font-medium">{projectName}</span></> : ""}?</span>
       </h1>
-      <p className="mt-2 text-base text-muted-foreground">
-        Start a task and rally&apos;s agents will take it from here.
-      </p>
+
     </div>
   );
 }
 
 export interface SendPayload {
   text: string;
+  /**
+   * Client-generated prompt id (lib/promptQueue.ts): receivers that send
+   * to an existing session must pass it as the prompt `id` so a retry of
+   * the same draft reconciles on the server instead of queueing a
+   * duplicate. Receivers creating a fresh session per attempt must NOT
+   * reuse it across sessions (the server conflicts an id admitted to a
+   * different session).
+   */
+  promptId: string;
   /**
    * The picked model, with `variant` set when a non-Default reasoning
    * effort is chosen (lib/modelVariants.ts). Receivers must apply it
@@ -530,6 +555,13 @@ export interface ComposerProps {
   /** Prompts waiting in the server inbox, shown above the draft. */
   queued?: QueuedPrompt[];
   onCancelQueued?: (id: string) => void;
+  /**
+   * Ids of prompts already delivered into the transcript. A pending
+   * follow-up delivered before the inbox ever listed it (steered into
+   * the running turn, drained after it failed) is confirmed by this,
+   * so it never lingers as a duplicate queued row.
+   */
+  deliveredPromptIds?: ReadonlySet<string>;
 }
 
 export function Composer({
@@ -544,6 +576,7 @@ export function Composer({
   onStop,
   queued = [],
   onCancelQueued,
+  deliveredPromptIds,
 }: ComposerProps) {
   const navigate = useNavigate();
   // State stays local so typing never re-renders the transcript or sidebar.
@@ -578,11 +611,16 @@ export function Composer({
     if (modelTouchedRef.current) return;
     // No session model (home composer): fall back to the Settings default
     // model preference, resolving its provider from the catalog when known.
-    const fallbackId = sessionModelId || getPrefs().defaultModel;
+    const lastModel = sessionModelId ? null : readLastModel();
+    const fallbackId = sessionModelId || getPrefs().defaultModel || lastModel?.id || "";
     const fallbackProviderId =
       sessionModelProviderId ||
       models.find((model) => model.id === fallbackId)?.providerID ||
+      (fallbackId === lastModel?.id ? lastModel.providerID : "") ||
       "";
+    if (sessionModelId && sessionModelProviderId) {
+      persistLastModel(sessionModelProviderId, sessionModelId);
+    }
     setModelId(fallbackId);
     setModelProviderId(fallbackProviderId);
     if (sessionModelId) {
@@ -678,18 +716,25 @@ export function Composer({
   // Prompt stash (park/recall), persisted alongside per-thread drafts.
   const [stash, setStash] = useState<StashEntry[]>(readStash);
   const [stashOpen, setStashOpen] = useState(false);
+  const [plusOpen, setPlusOpen] = useState(false);
+  const [plusIndex, setPlusIndex] = useState(0);
   const [pickedAgents, setPickedAgents] = useState<Array<{ name: string; token: string }>>([]);
   const [pickedSkills, setPickedSkills] = useState<Array<{ id: string; token: string }>>([]);
   /** Inline composer error: rejected attachments, failed sends. */
   const [composerError, setComposerError] = useState<string | null>(null);
   // Follow-ups sent while a turn runs: shown immediately as pending rows
-  // until the server inbox confirms them, so a short queued message never
-  // visually vanishes between send and inbox refresh. `baseline` counts
-  // identical texts already queued, so confirmation means a *new* row.
-  const [pendingQueued, setPendingQueued] = useState<
-    Array<QueuedPrompt & { baseline: number }>
-  >([]);
-  const pendingSeqRef = useRef(0);
+  // until the server inbox (or the transcript, once delivered) confirms
+  // them by prompt id, so a short queued message never visually vanishes
+  // between send and inbox refresh — and never shows twice. Matching by
+  // text count duplicated/hid rows when identical texts drained.
+  const [pendingQueued, setPendingQueued] = useState<QueuedPrompt[]>([]);
+  // Synchronous send guard: the `sending` state only blocks a second
+  // submit after a re-render, so Enter+click (or key repeat) in the same
+  // tick could send the same draft twice as two queued rows.
+  const sendingRef = useRef(false);
+  // Idempotency id of the last unconfirmed attempt: retrying the kept
+  // draft after a failed/lost send reuses it and reconciles server-side.
+  const promptAttemptRef = useRef<PromptAttempt | null>(null);
   const [queueNotice, setQueueNotice] = useState<string | null>(null);
   // Attachment names per queued id, enriched from the inbox payload (the
   // route only passes id+text down; payload.files carries the names).
@@ -843,35 +888,39 @@ export function Composer({
     [modelOpen],
   );
   // Provider-reported usage limits (Go meters / workspace budgets), fetched
-  // when the picker opens and kept afterwards for the trigger badge. The
+  // on mount for the usage banner and refreshed when the picker opens. The
   // server answers null when no provider reports limits; free models then
   // say "Free · limit unknown" in the tooltip only (see lib/usage.ts).
   const [usageLimits, setUsageLimits] = useState<UsageLimits | null>(null);
+  const [dismissedUsageBanner, setDismissedUsageBanner] = useState<string | null>(null);
   useEffect(() => {
-    if (!modelOpen) return;
     let cancelled = false;
-    void getUsageLimits()
-      .then((raw) => {
-        if (!cancelled) setUsageLimits(parseUsageLimits(raw));
-      })
-      .catch(() => undefined);
+    const refresh = () => {
+      void getUsageLimits()
+        .then((raw) => {
+          if (!cancelled) setUsageLimits(parseUsageLimits(raw));
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 60_000);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
     };
   }, [modelOpen]);
 
-  // Confirm pending rows once the inbox lists a new matching prompt; a
-  // pending row the server never confirms expires instead of lingering.
+  // Confirm pending rows by prompt id once the inbox lists them or the
+  // transcript shows them delivered; a pending row neither confirms
+  // expires instead of lingering as a duplicate.
   useEffect(() => {
     if (pendingQueued.length === 0) return;
-    setPendingQueued((current) =>
-      current.filter((pending) => {
-        const confirmed =
-          queued.filter((item) => (item.text ?? "") === (pending.text ?? "")).length >
-          pending.baseline;
-        return !confirmed;
-      }),
-    );
+    setPendingQueued((current) => {
+      const next = unconfirmedPending(current, queued, deliveredPromptIds);
+      // Identity-stable when nothing confirmed: `queued` is rebuilt by
+      // the route every render, and a fresh array here would loop.
+      return next.length === current.length ? current : next;
+    });
     const timers = pendingQueued.map((pending) =>
       window.setTimeout(
         () =>
@@ -881,7 +930,7 @@ export function Composer({
     );
     return () => timers.forEach((timer) => window.clearTimeout(timer));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queued]);
+  }, [queued, deliveredPromptIds]);
 
   // Enrich queued rows with attachment names from the inbox payload.
   //
@@ -965,13 +1014,14 @@ export function Composer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [contextKey, queuedUnknownIdsKey, queuedFilesRetryNonce]);
 
-  const queueItems: QueuedPrompt[] = [
-    ...queued.map((item) => ({
+  const queueItems: QueuedPrompt[] = mergeQueueRows(
+    queued.map((item) => ({
       ...item,
       files: item.files ?? queuedFiles[item.id],
     })),
-    ...pendingQueued,
-  ];
+    pendingQueued,
+    deliveredPromptIds,
+  );
 
   // No server API edits a queued prompt in place: load its text back into
   // the composer (below any existing draft, so nothing typed is lost) and
@@ -1003,9 +1053,14 @@ export function Composer({
         option.id === modelId &&
         (modelProviderId === "" || option.providerID === modelProviderId),
     );
-  const selectedQuotaBadge = selectedModelOption
-    ? modelQuotaBadge(selectedModelOption, usageLimits)
-    : null;
+  const selectedQuotaBadge = modelQuotaBadge(
+    selectedModelOption ?? {
+      id: modelId,
+      name: modelId,
+      providerID: modelProviderId,
+    },
+    usageLimits,
+  );
   const selectedModelName =
     selectedModelOption?.name ??
     // A session model missing from the catalog still shows its real id;
@@ -1311,6 +1366,7 @@ export function Composer({
     modelTouchedRef.current = true;
     setModelId(option.id);
     setModelProviderId(option.providerID);
+    if (option.id) persistLastModel(option.providerID, option.id);
     // Effort follows the model, never a silent mapping: the new model's
     // remembered choice wins, else the current variant is kept only when
     // offered, else Default (the Default model offers none). Re-picking
@@ -1921,6 +1977,7 @@ export function Composer({
     if (
       (value.length === 0 && attachments.length === 0 && chipsText === "") ||
       sending ||
+      sendingRef.current ||
       disabled
     )
       return;
@@ -1956,11 +2013,33 @@ export function Composer({
           text: [invocation.text, chipsText].filter(Boolean).join("\n\n"),
         }
       : undefined;
+    if (isExplicitBrowserRequest(sentText)) {
+      // Reveal panel + agent tab; dispatching never moves composer focus.
+      window.dispatchEvent(new CustomEvent(BROWSER_REQUESTED_EVENT));
+    }
+    // One id per draft attempt, reused on retry of the kept draft so the
+    // server reconciles instead of queueing the same prompt twice.
+    const attempt = promptAttemptId(
+      promptAttemptRef.current,
+      JSON.stringify([
+        contextKey ?? "",
+        sentText,
+        attachments.map((a) => [a.id, a.name, a.size]),
+        agents.map((a) => a.name),
+        skills.map((sk) => sk.id),
+        command ? [command.name, command.text] : null,
+      ]),
+    );
+    promptAttemptRef.current = attempt;
+    // Claim the send synchronously, before any await: a second Enter or
+    // click sees the ref, not the possibly stale `sending` state.
+    sendingRef.current = true;
     setSending(true);
     setComposerError(null);
     try {
       const result = await onSend({
         text: sentText,
+        promptId: attempt.id,
         model: modelRef(),
         files,
         agents,
@@ -1972,20 +2051,25 @@ export function Composer({
         setComposerError("Could not send the message — your draft and attachments are kept.");
         return;
       }
-      if (busy) {
+      // Confirmed: the next send of even identical text is a new prompt.
+      promptAttemptRef.current = null;
+      if (busy && !command) {
         // The turn is running, so this lands in the server inbox; show it
-        // now and let the inbox confirmation replace the pending row.
-        pendingSeqRef.current += 1;
-        setPendingQueued((current) => [
-          ...current,
-          {
-            id: `pending:${pendingSeqRef.current}`,
-            text: sentText.length > 0 ? sentText : undefined,
-            files: attachments.map((attachment) => attachment.name),
-            pending: true,
-            baseline: queued.filter((item) => (item.text ?? "") === sentText).length,
-          },
-        ]);
+        // now under its prompt id and let the inbox/transcript
+        // confirmation replace the pending row (never a second copy).
+        setPendingQueued((current) =>
+          current.some((item) => item.id === attempt.id)
+            ? current
+            : [
+                ...current,
+                {
+                  id: attempt.id,
+                  text: sentText.length > 0 ? sentText : undefined,
+                  files: attachments.map((attachment) => attachment.name),
+                  pending: true,
+                },
+              ],
+        );
       }
       if (value.length > 0) setHistory(pushPromptHistory(value));
       setHistoryIndex(null);
@@ -2004,7 +2088,11 @@ export function Composer({
     } catch {
       setComposerError("Could not send the message — your draft and attachments are kept.");
     } finally {
+      sendingRef.current = false;
       setSending(false);
+      // Disabling the textarea while sending drops focus to <body>; restore
+      // it so explicit browser reveal (and normal sends) never steal caret.
+      requestAnimationFrame(() => { if (document.activeElement === document.body) areaRef.current?.focus(); });
     }
   };
 
@@ -2415,6 +2503,49 @@ export function Composer({
             ) : null}
           </div>
         )}
+      {selectedQuotaBadge &&
+        quotaBadgeVisible(selectedQuotaBadge) &&
+        dismissedUsageBanner !== selectedQuotaBadge.label && (
+          <div
+            role="status"
+            aria-label="Usage limit"
+            className={`flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border px-3 py-2 text-xs ${
+              selectedQuotaBadge.tone === "danger"
+                ? "border-danger/40 bg-danger/10 text-foreground"
+                : "border-warning/40 bg-warning/10 text-foreground"
+            }`}
+          >
+            <Icon name="alertTriangle" className="size-[18px] shrink-0" />
+            <span className="min-w-0 flex-1">
+              <span className="font-medium">{selectedQuotaBadge.label}</span>
+              <span className="block truncate text-muted" title={selectedQuotaBadge.title}>
+                {selectedQuotaBadge.title}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={openModelPicker}
+              className="shrink-0 rounded-md border border-border bg-canvas px-2 py-1 font-medium outline-none hover:bg-raised focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              Choose fallback model
+            </button>
+            <button
+              type="button"
+              onClick={() => void navigate({ to: "/usage" })}
+              className="shrink-0 rounded-md px-2 py-1 font-medium text-muted outline-none hover:bg-raised hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              Usage
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss usage limit banner"
+              onClick={() => setDismissedUsageBanner(selectedQuotaBadge.label)}
+              className="grid size-7 shrink-0 place-items-center rounded-md text-muted outline-none hover:bg-raised hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              <Icon name="x" className="size-4" />
+            </button>
+          </div>
+        )}
       <form
         ref={formRef}
         onSubmit={onSubmit}
@@ -2429,7 +2560,7 @@ export function Composer({
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center gap-2 rounded-composer border-2 border-dashed border-primary bg-surface/90 text-sm font-medium text-foreground"
           >
-            <Icon name="paperclip" className="size-4" />
+            <Icon name="paperclip" className="size-[18px]" />
             Drop files to attach
           </div>
         )}
@@ -2568,16 +2699,49 @@ export function Composer({
             </p>
           )}
           <div className="mt-2 flex min-w-0 flex-nowrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={disabled || sending}
-              aria-label="Attach files"
-              title="Attach files"
-              className="grid size-8 shrink-0 place-items-center rounded-lg border border-border bg-canvas text-muted outline-none transition-colors hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-40"
-            >
-              <Icon name="paperclip" className="size-4" />
-            </button>
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => { setPlusIndex(0); setPlusOpen((open) => !open); }}
+                disabled={disabled || sending}
+                aria-label="Add to message"
+                aria-haspopup="menu"
+                aria-expanded={plusOpen}
+                title="Add to message"
+                className="grid size-8 shrink-0 place-items-center rounded-lg border border-border bg-canvas text-muted outline-none transition-colors hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-40"
+              >
+                <Icon name="paperclip" className="size-[18px]" />
+              </button>
+              {plusOpen && (() => {
+                const insert = (prompt: string) => {
+                  setPlusOpen(false);
+                  setText((current) => current.trim() ? `${current.trimEnd()} ${prompt}` : prompt);
+                  window.setTimeout(() => areaRef.current?.focus(), 0);
+                };
+                const actions = [
+                  { icon: "paperclip" as const, title: "Add photos or files", hint: "Attach from this computer", run: () => { setPlusOpen(false); fileInputRef.current?.click(); } },
+                  { icon: "folder" as const, title: "Project files", hint: "Mention a file with @", run: () => insert("@") },
+                  { icon: "image" as const, title: "Create image", hint: "Ask the agent to generate one", run: () => insert("Create an image of ") },
+                  { icon: "globe" as const, title: "Web search", hint: "Search the web with sources", run: () => insert("Search the web for ") },
+                  { icon: "search" as const, title: "Research report", hint: "Deeper research, cited summary", run: () => insert("Research this deeply and write a cited report: ") },
+                  { icon: "file" as const, title: "Document", hint: "Draft a document in the project", run: () => insert("Draft a document about ") },
+                ];
+                return (
+                  <div role="menu" aria-label="Add to message" onKeyDown={(event) => {
+                    if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setPlusIndex((i) => (i + (event.key === "ArrowDown" ? 1 : -1) + actions.length) % actions.length); }
+                    else if (event.key === "Enter") { event.preventDefault(); actions[plusIndex]?.run(); }
+                    else if (event.key === "Escape") { setPlusOpen(false); areaRef.current?.focus(); }
+                  }} className="absolute bottom-full left-0 z-40 mb-2 w-72 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-border bg-surface p-1.5 shadow-xl">
+                    {actions.map((action, index) => (
+                      <button key={action.title} type="button" role="menuitem" autoFocus={index === plusIndex} onMouseEnter={() => setPlusIndex(index)} onClick={action.run} className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left outline-none ${index === plusIndex ? "bg-raised" : ""}`}>
+                        <Icon name={action.icon} className="size-4 shrink-0 text-muted" />
+                        <span className="min-w-0"><span className="block text-sm text-foreground">{action.title}</span><span className="block truncate text-xs text-muted">{action.hint}</span></span>
+                      </button>
+                    ))}
+                  </div>
+                );
+              })()}
+            </div>
             <input
               ref={fileInputRef}
               type="file"
@@ -2601,7 +2765,7 @@ export function Composer({
               title="Stash this draft or recall a stashed prompt"
               className="relative grid size-8 shrink-0 place-items-center rounded-lg border border-border bg-canvas text-muted outline-none transition-colors hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-40"
             >
-              <Icon name="archive" className="size-4" />
+              <Icon name="archive" className="size-[18px]" />
               {stash.length > 0 && (
                 <span className="absolute -right-1 -top-1 grid min-w-4 place-items-center rounded-full bg-accent px-0.5 text-3xs font-medium text-onaccent">
                   {stash.length}
@@ -2809,7 +2973,7 @@ export function Composer({
                 {dictation.phase === "transcribing" || dictationStarting ? (
                   <Icon name="loader" className="size-4 animate-spin" />
                 ) : (
-                  <Icon name="mic" className="size-4" />
+                  <Icon name="mic" className="size-[18px]" />
                 )}
               </button>
             )}
@@ -3121,13 +3285,27 @@ function plainText(markdown: string): string {
  * stored locally (the server has no rating endpoint), and the menu offers the
  * two things that are genuinely useful: quoting the reply and a plain-text copy.
  */
-function MessageActions({ message, text }: { message: MessageInfo; text: string }) {
+function MessageActions({
+  message,
+  text,
+  metrics,
+}: {
+  message: MessageInfo;
+  text: string;
+  /** Whole-turn metrics (elapsed, tok/s, tokens, cost); see lib/turnMetrics. */
+  metrics?: TurnMetrics;
+}) {
   const [copied, setCopied] = useState(false);
+  const [metricsOpen, setMetricsOpen] = useState(false);
   const [feedback, setFeedback] = useState<Feedback | null>(
     () => readFeedback()[message.id] ?? null,
   );
   const [speaking, setSpeaking] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareFeedback, setShareFeedback] = useState<
+    "copied" | "downloaded" | "shared" | "failed" | null
+  >(null);
   const readAloud = usePrefs().readAloud;
   const canSpeak =
     readAloud && typeof window !== "undefined" && "speechSynthesis" in window;
@@ -3161,9 +3339,38 @@ function MessageActions({ message, text }: { message: MessageInfo; text: string 
   const quote = () => {
     window.dispatchEvent(new CustomEvent<string>("rally:quote", { detail: text }));
   };
+  // Share has no public-link backend: copy / download / native sheet only,
+  // the same honest routes as the user-message share menu.
+  const canNativeShare =
+    typeof navigator !== "undefined" && typeof navigator.share === "function";
+  const shareCopy = () => {
+    void copyText(text).then((ok) => setShareFeedback(ok ? "copied" : "failed"));
+  };
+  const shareDownload = () => {
+    try {
+      downloadTextFile(
+        messageShareFilename(text),
+        messageToMarkdown({ text, createdMs: message.time?.created }),
+      );
+      setShareFeedback("downloaded");
+    } catch {
+      setShareFeedback("failed");
+    }
+  };
+  const shareNative = () => {
+    void navigator
+      .share(messageSharePayload(text))
+      .then(() => setShareFeedback("shared"))
+      .catch((cause: unknown) => {
+        if (isShareAbort(cause)) setShareOpen(false);
+        else setShareFeedback("failed");
+      });
+  };
+  const metricsSummary = metrics ? turnMetricsSummary(metrics) : "";
+  const metricsDetailLines = metrics ? turnMetricsDetails(metrics) : [];
 
   return (
-    <div className="relative flex items-center gap-0.5">
+    <div className="relative flex flex-wrap items-center gap-0.5">
       <ActionButton icon={copied ? "check" : "copy"} label={copied ? "Copied" : "Copy"} onClick={() => copy(text)} />
       <ActionButton icon="thumbsUp" label="Good response" active={feedback === "up"} onClick={() => rate("up")} />
       <ActionButton icon="thumbsDown" label="Bad response" active={feedback === "down"} onClick={() => rate("down")} />
@@ -3175,7 +3382,109 @@ function MessageActions({ message, text }: { message: MessageInfo; text: string 
           onClick={speak}
         />
       )}
-      <ActionButton icon="more" label="More actions" onClick={() => setMenuOpen((open) => !open)} />
+      <ActionButton
+        icon={shareFeedback && shareFeedback !== "failed" ? "check" : "share"}
+        label="Share message"
+        title="Share message (copy or download — no public link)"
+        ariaHasPopup="menu"
+        ariaExpanded={shareOpen}
+        onClick={() => {
+          setMenuOpen(false);
+          setShareFeedback(null);
+          setShareOpen((open) => !open);
+        }}
+      />
+      <ActionButton
+        icon="more"
+        label="More actions"
+        ariaHasPopup="menu"
+        ariaExpanded={menuOpen}
+        onClick={() => {
+          setShareOpen(false);
+          setMenuOpen((open) => !open);
+        }}
+      />
+      <span className="ms-1 shrink-0 whitespace-nowrap">
+        <MessageTime ms={message.time?.completed ?? message.time?.created} />
+      </span>
+      {metricsSummary && (
+        <button
+          type="button"
+          aria-expanded={metricsOpen}
+          aria-label={`Turn metrics: ${metricsSummary}. ${metricsDetailLines.join(" ")}`}
+          title={metricsDetailLines.join("\n")}
+          onClick={() => setMetricsOpen((open) => !open)}
+          className="ms-1.5 rounded px-1 py-0.5 text-2xs tabular-nums text-muted outline-none transition-colors hover:bg-surface hover:text-foreground focus-visible:ring-1 focus-visible:ring-accent"
+        >
+          {metricsSummary}
+        </button>
+      )}
+      {metricsOpen && metricsDetailLines.length > 0 && (
+        <div className="w-full rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted">
+          {metricsDetailLines.map((line) => (
+            <p key={line} className="tabular-nums [overflow-wrap:anywhere]">
+              {line}
+            </p>
+          ))}
+        </div>
+      )}
+      {shareOpen && (
+        <>
+          <div className="fixed inset-0 z-10" onClick={() => setShareOpen(false)} />
+          <div
+            role="menu"
+            aria-label="Share message"
+            className="absolute bottom-full left-0 z-20 mb-1 w-56 rounded-lg border border-border bg-raised p-1 shadow-xl"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={shareCopy}
+              className="flex min-h-6 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-surface"
+            >
+              <Icon
+                name={shareFeedback === "copied" ? "check" : "copy"}
+                className="size-3.5 shrink-0 text-muted"
+              />
+              {shareFeedback === "copied" ? "Copied" : "Copy message text"}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={shareDownload}
+              className="flex min-h-6 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-surface"
+            >
+              <Icon
+                name={shareFeedback === "downloaded" ? "check" : "download"}
+                className="size-3.5 shrink-0 text-muted"
+              />
+              {shareFeedback === "downloaded" ? "Downloaded" : "Download .md (this message)"}
+            </button>
+            {canNativeShare && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={shareNative}
+                className="flex min-h-6 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-surface"
+              >
+                <Icon
+                  name={shareFeedback === "shared" ? "check" : "share"}
+                  className="size-3.5 shrink-0 text-muted"
+                />
+                {shareFeedback === "shared" ? "Shared" : "Share…"}
+              </button>
+            )}
+            {shareFeedback === "failed" && (
+              <span role="alert" className="block px-2 py-1 text-2xs text-danger">
+                That didn&apos;t work — try another option.
+              </span>
+            )}
+            <span className="block px-2 py-1 text-2xs text-muted">
+              No public link — rally has no share-link backend yet.
+            </span>
+          </div>
+        </>
+      )}
       {menuOpen && (
         <>
           <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />
@@ -3400,49 +3709,206 @@ function ImageLightbox({
 }
 
 /**
- * One stored attachment in the transcript: images render inline (click
- * for the lightbox); everything else is a file chip naming it.
+ * A real, loadable href for a stored file, or null when the transcript
+ * only knows its name/path (a mention, a workspace path): those get a
+ * copy-path action instead of a dead link. Exported for tests.
+ */
+export function storedFileHref(file: StoredFileAttachment): string | null {
+  if (file.data && file.mime) return `data:${file.mime};base64,${file.data}`;
+  const uri = file.uri?.trim();
+  if (!uri) return null;
+  if (uri.startsWith("media:")) {
+    const hash = uri.slice("media:".length);
+    return hash ? mediaUrl(hash) : null;
+  }
+  if (/^(https?:|data:|blob:)/.test(uri)) return uri;
+  return null;
+}
+
+/**
+ * One stored attachment in the transcript as a file card: icon, name and
+ * an `Open ⌄` menu whose entries are only the actions that are real for
+ * this file (view image / open link / download / copy path). Images keep
+ * their inline preview above the card row.
  */
 function StoredFileView({
   file,
   onOpenImage,
+  grouped = false,
 }: {
   file: StoredFileAttachment;
   onOpenImage: OpenImage;
+  /** Inside a grouped multi-file card: no own border/radius. */
+  grouped?: boolean;
 }) {
-  const src = storedFileImageSrc(file);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const wrapRef = useRef<HTMLSpanElement>(null);
+  useDismiss(menuOpen, () => setMenuOpen(false));
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!wrapRef.current?.contains(event.target as Node)) setMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [menuOpen]);
+
+  const src = (file.mime ?? "").startsWith("image/") ? storedFileImageSrc(file) : null;
+  const href = storedFileHref(file);
   const name = file.name ?? file.uri ?? "Attached file";
-  if (src) {
-    return (
-      <button
-        type="button"
-        onClick={() => onOpenImage({ src, name: file.name })}
-        aria-label={`View ${name}`}
-        className="block max-w-full overflow-hidden rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-primary"
-      >
-        <img
-          src={src}
-          alt={name}
-          className="max-h-64 w-auto max-w-full rounded-lg border border-border/60 object-contain"
-        />
-      </button>
-    );
+  const isImage = src !== null;
+  const copyPath = () => {
+    void copyText(file.uri ?? name).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1200);
+    });
+  };
+  const menuItemClass =
+    "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-start text-xs text-foreground outline-none hover:bg-raised focus-visible:ring-1 focus-visible:ring-accent";
+  return (
+    <div
+      className={`flex w-full min-w-0 max-w-md flex-col gap-2 ${
+        grouped ? "px-3 py-2.5" : "rounded-xl border border-border bg-canvas px-3 py-2.5"
+      }`}
+    >
+      {src && (
+        <button
+          type="button"
+          onClick={() => onOpenImage({ src, name: file.name })}
+          aria-label={`View ${name}`}
+          className="block max-w-full self-start overflow-hidden rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <img
+            src={src}
+            alt={name}
+            className="max-h-64 w-auto max-w-full rounded-lg border border-border/60 object-contain"
+          />
+        </button>
+      )}
+      <div className="flex min-w-0 items-center gap-2.5">
+        <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-surface text-muted">
+          <Icon name={isImage ? "image" : "file"} className="size-4" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span dir="ltr" title={name} className="bidi-isolate block truncate text-xs font-medium text-foreground">
+            {name}
+          </span>
+          {file.mime && (
+            <span dir="ltr" className="bidi-isolate block truncate text-3xs text-muted">
+              {file.mime}
+            </span>
+          )}
+        </span>
+        <span ref={wrapRef} className="relative shrink-0">
+          <button
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            aria-label={`Open ${name}`}
+            onClick={() => {
+              setCopied(false);
+              setMenuOpen((open) => !open);
+            }}
+            className="flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted outline-none transition-colors hover:bg-surface hover:text-foreground focus-visible:ring-1 focus-visible:ring-accent"
+          >
+            Open
+            <Icon
+              name="chevronDown"
+              className={`size-3.5 transition-transform ${menuOpen ? "rotate-180" : ""}`}
+            />
+          </button>
+          {menuOpen && (
+            <span
+              role="menu"
+              aria-label={`Open ${name}`}
+              className="absolute end-0 top-full z-30 mt-1 block w-52 rounded-lg border border-border bg-surface p-1 shadow-lg"
+            >
+              {src && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenImage({ src, name: file.name });
+                  }}
+                  className={menuItemClass}
+                >
+                  <Icon name="image" className="size-3.5 shrink-0 text-muted" />
+                  View image
+                </button>
+              )}
+              {href && (
+                <a
+                  role="menuitem"
+                  href={href}
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={() => setMenuOpen(false)}
+                  className={menuItemClass}
+                >
+                  <Icon name="external" className="size-3.5 shrink-0 text-muted" />
+                  Open in new tab
+                </a>
+              )}
+              {href && (
+                <a
+                  role="menuitem"
+                  href={href}
+                  download={file.name ?? undefined}
+                  onClick={() => setMenuOpen(false)}
+                  className={menuItemClass}
+                >
+                  <Icon name="download" className="size-3.5 shrink-0 text-muted" />
+                  Download
+                </a>
+              )}
+              <button type="button" role="menuitem" onClick={copyPath} className={menuItemClass}>
+                <Icon
+                  name={copied ? "check" : "copy"}
+                  className="size-3.5 shrink-0 text-muted"
+                />
+                {copied ? "Copied" : file.uri ? "Copy path" : "Copy name"}
+              </button>
+            </span>
+          )}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * A user message's attachments: one file is a lone card; several group
+ * into one card list with an `N items` footer.
+ */
+function UserFileList({
+  files,
+  onOpenImage,
+}: {
+  files: StoredFileAttachment[];
+  onOpenImage: OpenImage;
+}) {
+  if (files.length === 1) {
+    return <StoredFileView file={files[0]!} onOpenImage={onOpenImage} />;
   }
   return (
-    <span className="flex max-w-full items-center gap-2 rounded-lg border border-border bg-canvas px-2.5 py-1.5 text-xs text-foreground">
-      <Icon
-        name={(file.mime ?? "").startsWith("image/") ? "image" : "file"}
-        className="size-4 shrink-0 text-muted"
-      />
-      <span dir="ltr" title={name} className="bidi-isolate min-w-0 truncate font-medium">
-        {name}
-      </span>
-      {file.mime && (
-        <span dir="ltr" className="bidi-isolate shrink-0 text-3xs text-muted">
-          {file.mime}
-        </span>
-      )}
-    </span>
+    <div className="w-full min-w-0 max-w-md rounded-xl border border-border bg-canvas">
+      <div className="divide-y divide-border/60">
+        {files.map((file, index) => (
+          <StoredFileView
+            key={`${file.name ?? file.uri ?? "file"}:${index}`}
+            file={file}
+            onOpenImage={onOpenImage}
+            grouped
+          />
+        ))}
+      </div>
+      <p className="border-t border-border/60 px-3 py-1.5 text-2xs text-muted">
+        {files.length} items
+      </p>
+    </div>
   );
 }
 
@@ -3513,7 +3979,7 @@ function ToolDetail({
         : undefined;
 
   return (
-    <div className="flex flex-col gap-1.5 border-t border-border/50 px-2 py-1.5">
+    <div className="flex flex-col gap-2 py-2 ps-6">
       {facts.length > 0 && <p className="text-3xs text-muted">{facts.join(" · ")}</p>}
       {executeError && <p className="text-3xs text-danger">{executeError}</p>}
 
@@ -3555,9 +4021,9 @@ function ToolDetail({
             <li key={index} className="flex min-w-0 items-center gap-1.5 text-xs">
               <Icon name={call.icon} className="size-3 shrink-0 text-muted" />
               <span className="shrink-0 font-medium text-foreground/80">{call.label}</span>
-              {call.input !== undefined && (
+              {nestedInputSummary(call.input) && (
                 <span dir="ltr" className="bidi-isolate min-w-0 flex-1 truncate font-mono text-3xs text-muted">
-                  {typeof call.input === "string" ? call.input : JSON.stringify(call.input)}
+                  {nestedInputSummary(call.input)}
                 </span>
               )}
               <span className="ml-auto flex shrink-0 items-center gap-1 text-3xs text-muted">
@@ -3711,9 +4177,132 @@ function ToolDetail({
 }
 
 /**
- * One tool call: what ran, its status in words (never icon-only), timing and
- * exit/diff chips, the error message when it failed, and details on demand.
- * Output is only mounted as text, never as HTML.
+ * The full raw payload behind a tool row, for the raw-output modal:
+ * input, output, metadata and status exactly as normalized from the
+ * server part (never re-derived or trimmed). Exported for tests.
+ */
+export function rawToolPayload(tool: NormalizedTool): Record<string, unknown> {
+  return {
+    tool: tool.name,
+    id: tool.id || undefined,
+    status: tool.rawStatus || tool.status,
+    input: tool.input ?? tool.inputRaw ?? undefined,
+    output: toolOutputText(tool) || undefined,
+    content: tool.content.length > 0 ? tool.content : undefined,
+    metadata: Object.keys(tool.metadata).length > 0 ? tool.metadata : undefined,
+    error: tool.error ?? undefined,
+    executed: tool.executed,
+    time: tool.time,
+  };
+}
+
+/** True for the web-search tool, however namespaced (`mcp__x__websearch`). */
+function isWebSearchTool(tool: NormalizedTool): boolean {
+  return tool.name === "websearch" || tool.name.endsWith("__websearch") || tool.name.endsWith(".websearch");
+}
+
+/** Row label: a running web search says so, with the query as its summary. */
+function toolRowLabel(tool: NormalizedTool): string {
+  if (isWebSearchTool(tool) && isToolActive(tool.status)) return "Searching the web";
+  return tool.label;
+}
+
+/** Modal with the tool's full raw JSON: copy, close, scroll. */
+function RawToolModal({ tool, onClose }: { tool: NormalizedTool; onClose: () => void }) {
+  const [copied, setCopied] = useState(false);
+  const json = useMemo(() => {
+    try {
+      return JSON.stringify(rawToolPayload(tool), null, 2);
+    } catch {
+      return String(rawToolPayload(tool));
+    }
+  }, [tool]);
+  useEffect(() => {
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+  const title = `Raw ${tool.name} tool output`;
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        onClick={(event) => event.stopPropagation()}
+        className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-surface shadow-2xl"
+      >
+        <div className="flex items-center gap-2 border-b border-border/60 px-4 py-3">
+          <h2 dir="ltr" className="bidi-isolate min-w-0 flex-1 truncate text-sm font-medium text-foreground">
+            {title}
+          </h2>
+          <button
+            type="button"
+            aria-label="Copy raw tool output"
+            title="Copy raw JSON"
+            onClick={() =>
+              void copyText(json).then((ok) => {
+                if (!ok) return;
+                setCopied(true);
+                window.setTimeout(() => setCopied(false), 1200);
+              })
+            }
+            className="grid size-7 shrink-0 place-items-center rounded text-muted outline-none hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-accent"
+          >
+            <Icon name={copied ? "check" : "copy"} className="size-4" />
+          </button>
+          <button
+            type="button"
+            aria-label="Close raw tool output"
+            title="Close"
+            autoFocus
+            onClick={onClose}
+            className="grid size-7 shrink-0 place-items-center rounded text-muted outline-none hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-accent"
+          >
+            <Icon name="x" className="size-4" />
+          </button>
+        </div>
+        <pre
+          dir="ltr"
+          className="bidi-isolate min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words px-4 py-3 text-left font-mono text-11 leading-[1.55] text-foreground/90"
+        >
+          {json}
+        </pre>
+      </div>
+    </div>
+  );
+}
+
+/** The `{ }` raw-output button that sits at the end of a tool row. */
+function RawToolButton({ tool }: { tool: NormalizedTool }) {
+  const [open, setOpen] = useState(false);
+  const close = useCallback(() => setOpen(false), []);
+  return (
+    <>
+      <button
+        type="button"
+        aria-label={`Raw ${tool.name} tool output`}
+        title="Raw tool output (JSON)"
+        onClick={() => setOpen(true)}
+        className="mt-0.5 grid size-6 shrink-0 place-items-center rounded font-mono text-3xs text-muted opacity-70 outline-none transition-opacity hover:bg-surface hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-accent"
+      >
+        {"{ }"}
+      </button>
+      {open && <RawToolModal tool={tool} onClose={close} />}
+    </>
+  );
+}
+
+/**
+ * One tool call as a plain activity row: what ran, its status, timing and
+ * exit/diff facts, the error message when it failed, details expanding
+ * inline, and a raw-JSON button. No card, no border. Output is only
+ * mounted as text, never as HTML.
  */
 function ToolCard({
   tool: rawTool,
@@ -3733,170 +4322,249 @@ function ToolCard({
   const exit = exitInfo(tool);
   const diff = diffTotals(tool);
   const ack = isBackgroundAck(tool);
+  const failed = tool.status === "error";
 
   return (
-    <div
-      className={`min-w-0 overflow-hidden rounded-lg border ${
-        tool.status === "error"
-          ? "border-danger/60 bg-danger/10"
-          : "border-border/60 bg-canvas/60"
-      }`}
-    >
-      <details className="group/tool">
+    <div className="flex min-w-0 items-start gap-1">
+      <details className="group/tool min-w-0 flex-1">
         <summary
-          className={`flex min-h-7 cursor-pointer select-none items-center gap-2 px-2 py-1 text-3xs [&::-webkit-details-marker]:hidden ${
-            tool.status === "error" ? "text-danger" : "text-muted"
+          className={`flex min-h-7 cursor-pointer select-none items-center gap-2 py-1 text-xs [&::-webkit-details-marker]:hidden ${
+            failed ? "text-danger" : "text-muted"
           }`}
         >
-          <Icon name={tool.icon} className="size-3 shrink-0" />
+          <Icon name={tool.icon} className="size-3.5 shrink-0 opacity-80" />
           <span
             className={`shrink-0 font-medium ${
-              tool.status === "error" ? "font-semibold text-danger" : "text-foreground/80"
+              failed ? "font-semibold text-danger" : "text-foreground/80"
             }`}
           >
-            {tool.label}
+            {toolRowLabel(tool)}
           </span>
           {summary ? (
-            <span dir="ltr" className="bidi-isolate min-w-0 flex-1 truncate text-left font-mono">
+            <span dir="ltr" className="bidi-isolate min-w-0 flex-1 truncate text-left font-mono text-11">
               {summary}
             </span>
           ) : (
             <span className="flex-1" />
           )}
           {diff && (
-            <span dir="ltr" className="bidi-isolate shrink-0 font-mono">
+            <span dir="ltr" className="bidi-isolate shrink-0 font-mono text-11">
               <span className="text-success">+{diff.additions}</span>{" "}
               <span className="text-danger">−{diff.deletions}</span>
             </span>
           )}
-          {exit && <Chip tone={exit.ok ? "success" : "danger"}>{exit.label}</Chip>}
+          {exit && (
+            <span
+              dir="ltr"
+              className={`bidi-isolate shrink-0 font-mono text-11 ${exit.ok ? "text-success" : "text-danger"}`}
+            >
+              {exit.label}
+            </span>
+          )}
           {duration !== null && (
-            <span dir="ltr" className="bidi-isolate shrink-0 font-mono tabular-nums">
+            <span dir="ltr" className="bidi-isolate shrink-0 font-mono text-11 tabular-nums">
               {formatDuration(duration)}
             </span>
           )}
-          <span
-            className={`flex shrink-0 items-center gap-1 ${
-              tool.status === "error"
-                ? "text-danger"
-                : tool.status === "completed" && !ack
-                  ? "text-success"
-                  : "text-muted"
-            }`}
-          >
+          <span className={`flex shrink-0 items-center gap-1 ${failed ? "text-danger" : "text-muted"}`}>
             <StatusIndicator status={ack ? "running" : tool.status} />
-            {ack ? "Started · background" : statusLabel(tool)}
+            {ack || tool.status !== "completed" ? (
+              ack ? "Started · background" : statusLabel(tool)
+            ) : (
+              <span className="sr-only">Completed</span>
+            )}
           </span>
           <Icon
-            name="chevronDown"
-            className="size-3 shrink-0 opacity-60 transition-transform group-open/tool:rotate-180"
+            name="chevronRight"
+            className="size-3 shrink-0 opacity-60 transition-transform group-open/tool:rotate-90"
           />
         </summary>
         <ToolDetail tool={tool} onOpenImage={onOpenImage} />
+        {failed && tool.error && (
+          <p dir="auto" className="py-1 ps-6 text-xs text-danger">
+            {tool.error.message}
+            {tool.error.type ? <span className="text-danger/70"> ({tool.error.type})</span> : null}
+          </p>
+        )}
       </details>
-      {tool.status === "error" && tool.error && (
-        <p dir="auto" className="border-t border-danger/30 bg-danger/5 px-2 py-1 text-xs text-danger">
-          {tool.error.message}
-          {tool.error.type ? <span className="text-danger/70"> ({tool.error.type})</span> : null}
-        </p>
-      )}
+      <RawToolButton tool={tool} />
     </div>
   );
 }
 
 /**
- * A consecutive run of tool calls/thoughts, collapsed by default behind
- * one summary (`+ 2 commands · 1 edit · 1 thought`). Clicking the +
- * expands the individual cards, which keep their own collapsed details.
- * Running and failed work stays visible in the summary — spinner, and
- * when anything failed the whole collapsed row turns red (border, tint,
- * title and count) — without auto-expanding over the narration.
+ * Thumbnails for one viewed image. The server's read result carries no
+ * file URI (text only), so workspace images load through the
+ * authenticated fs.read route; content URIs pass through when present.
+ */
+function ViewedImageThumbs({
+  tool,
+  directory,
+  onOpenImage,
+}: {
+  tool: NormalizedTool;
+  directory?: string;
+  onOpenImage: OpenImage;
+}) {
+  const files = viewedImageFiles(tool);
+  const inputPath =
+    typeof tool.input?.path === "string"
+      ? tool.input.path
+      : typeof tool.input?.filePath === "string"
+        ? tool.input.filePath
+        : undefined;
+  const relative = generatedImageRelativePath(directory, inputPath);
+  const [src, setSrc] = useState<string | null>(null);
+  useEffect(() => {
+    if (!src && files[0]?.uri) setSrc(files[0].uri);
+  }, [src, files]);
+  useEffect(() => {
+    if (src || !directory || !relative) return;
+    let live = true;
+    fileUrl(directory, relative)
+      .then((url) => live && setSrc(url))
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [src, directory, relative]);
+  const name = inputPath?.split("/").pop() ?? files[0]?.name ?? "Viewed image";
+  if (!src) {
+    return (
+      <p className="py-0.5 text-xs text-muted" title={inputPath}>
+        {name}
+      </p>
+    );
+  }
+  return (
+    <div className="flex !w-auto shrink-0 flex-wrap gap-2 py-0.5">
+      <button
+        type="button"
+        onClick={() => onOpenImage({ src, name })}
+        aria-label={`View ${name}`}
+        title={name}
+        className="block overflow-hidden rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-primary"
+      >
+        <img
+          src={src}
+          alt={name}
+          className="h-24 w-auto max-w-40 rounded-lg border border-border/60 object-cover"
+        />
+      </button>
+    </div>
+  );
+}
+
+/**
+ * A consecutive run of tool calls/thoughts behind one muted summary row
+ * (tiny icon, counts, chevron — no `+`, no box). Expanding shows plain
+ * indented activity rows with generous spacing; each row keeps its own
+ * inline detail. Running work names the active tool on the summary row
+ * itself (a running web search reads `Searching the web · <query>`);
+ * failed work turns the row red without auto-expanding over narration.
  */
 function ToolGroup({
   entries,
   stores,
   onOpenImage,
+  directory,
 }: {
   entries: Array<AssistantGroupEntry<MessagePartInfo>>;
   stores: TranscriptStores;
   onOpenImage: OpenImage;
+  directory?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
   const regionID = useId();
+  const tools = entries.flatMap((entry) => (entry.kind === "tool" ? [entry.tool] : []));
   const summary = summarizeToolGroup(
-    entries.flatMap((entry) => (entry.kind === "tool" ? [entry.tool] : [])),
+    tools,
     entries.filter((entry) => entry.kind === "thought").length,
   );
+  const activeTool = tools.find((tool) => isToolActive(tool.status));
+  const failed = summary.failed > 0;
   return (
-    <div
-      className={`min-w-0 overflow-hidden rounded-lg border ${
-        summary.failed > 0
-          ? // Tint only while collapsed: expanded, it would stack under the
-            // inner cards' own tints and wash the non-failed ones pink.
-            `border-danger/60 ${expanded ? "bg-canvas/60" : "bg-danger/10"}`
-          : "border-border/60 bg-canvas/60"
-      }`}
-    >
+    <div className="min-w-0">
       <button
         type="button"
         aria-expanded={expanded}
         aria-controls={expanded ? regionID : undefined}
         aria-label={`${expanded ? "Collapse" : "Expand"} ${summary.title}${summary.labels ? `: ${summary.labels}` : ""}${summary.statusText ? `. ${summary.statusText}` : ""}`}
         onClick={() => setExpanded((value) => !value)}
-        className={`flex min-h-7 w-full cursor-pointer select-none items-center gap-2 px-2 py-1 text-left text-3xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary ${
-          summary.failed > 0
-            ? "text-danger hover:bg-danger/5"
-            : "text-muted hover:bg-raised/60"
+        className={`flex min-h-8 w-full cursor-pointer select-none items-center gap-2 py-1 text-left text-xs outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+          failed ? "text-danger" : "text-muted hover:text-foreground"
         }`}
       >
-        <span aria-hidden="true" className="w-3 shrink-0 text-center font-mono text-xs">
-          {expanded ? "−" : "+"}
-        </span>
+        <Icon
+          name={tools[0]?.icon ?? "spark"}
+          className="size-3.5 shrink-0 opacity-80"
+        />
         <span
-          className={`min-w-0 flex-1 truncate font-medium ${
-            summary.failed > 0 ? "font-semibold text-danger" : "text-foreground/80"
+          className={`shrink-0 font-medium ${
+            failed ? "font-semibold text-danger" : "text-foreground/75"
           }`}
         >
           {summary.title}
         </span>
-        {summary.statusText && (
+        {activeTool ? (
+          <span className="flex min-w-0 flex-1 items-center gap-1.5">
+            <StatusIndicator status={activeTool.status} />
+            <span className="shrink-0">{toolRowLabel(activeTool)}</span>
+            {toolSummary(activeTool) && (
+              <span dir="ltr" className="bidi-isolate min-w-0 truncate text-left font-mono text-11">
+                {toolSummary(activeTool)}
+              </span>
+            )}
+          </span>
+        ) : summary.statusText ? (
           <span
-            className={`flex shrink-0 items-center gap-1 ${
-              summary.failed > 0
-                ? "text-danger"
-                : summary.status === "completed"
-                  ? "text-success"
-                  : "text-muted"
-            }`}
+            className={`flex min-w-0 flex-1 items-center gap-1 ${failed ? "text-danger" : "text-muted"}`}
           >
             <StatusIndicator status={summary.status} />
-            {summary.statusText}
+            <span className="truncate">{summary.statusText}</span>
           </span>
+        ) : (
+          <span className="flex-1" />
         )}
         <Icon
-          name="chevronDown"
-          className={`size-3 shrink-0 opacity-60 transition-transform ${expanded ? "rotate-180" : ""}`}
+          name="chevronRight"
+          className={`size-3.5 shrink-0 opacity-60 transition-transform ${expanded ? "rotate-90" : ""}`}
         />
       </button>
       {expanded && (
-        <div id={regionID} className="flex flex-col gap-1.5 border-t border-border/50 p-1.5">
+        <div id={regionID} className="ms-[7px] flex flex-wrap gap-2 border-s border-border/60 py-1.5 ps-4 [&>*]:w-full">
           {entries.map((entry) => {
             if (entry.kind === "thought") {
               return (
                 <details
                   key={`thought:${"messageId" in entry ? entry.messageId : ""}:${entry.index}`}
-                  className="rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted"
+                  className="group/thought text-xs text-muted"
                 >
-                  <summary className="block min-h-6 cursor-pointer select-none py-0.5 outline-none focus-visible:ring-2 focus-visible:ring-primary">
-                    Thinking
+                  <summary className="flex min-h-7 cursor-pointer select-none items-center gap-2 py-1 outline-none focus-visible:ring-2 focus-visible:ring-primary [&::-webkit-details-marker]:hidden">
+                    <Icon name="spark" className="size-3.5 shrink-0 opacity-80" />
+                    <span className="font-medium text-foreground/75">Thinking</span>
+                    <Icon
+                      name="chevronRight"
+                      className="size-3 shrink-0 opacity-60 transition-transform group-open/thought:rotate-90"
+                    />
                   </summary>
-                  <div className="mt-1.5 border-t border-border/50 pt-1.5">
+                  <div className="py-1.5 ps-6">
                     {entry.text ? <Markdown text={entry.text} /> : <p>Thinking…</p>}
                   </div>
                 </details>
               );
             }
             const { tool, index } = entry;
+            if (isImageViewTool(tool)) {
+              return (
+                <ViewedImageThumbs
+                  key={tool.id || `${"messageId" in entry ? entry.messageId : ""}:${index}`}
+                  tool={tool}
+                  directory={directory}
+                  onOpenImage={onOpenImage}
+                />
+              );
+            }
             if (isSubagentTool(tool)) {
               const childID = subagentSpawn(tool)?.childID;
               return (
@@ -3924,12 +4592,12 @@ function ToolGroup({
 }
 
 const CHILD_STATUS_TONES: Record<ChildStatus, string> = {
-  working: "border-warning/40 text-warning",
-  waiting: "border-warning/40 text-warning",
-  done: "border-success/40 text-success",
-  failed: "border-danger/40 text-danger",
-  cancelled: "border-border text-muted",
-  unknown: "border-border text-muted",
+  working: "text-warning",
+  waiting: "text-warning",
+  done: "text-success",
+  failed: "text-danger",
+  cancelled: "text-muted",
+  unknown: "text-muted",
 };
 
 /**
@@ -3999,12 +4667,12 @@ function SubagentCard({
   const output = toolOutputText(tool);
 
   return (
-    <div
-      className={`min-w-0 overflow-hidden rounded-lg border bg-canvas/60 ${
-        status === "failed" ? "border-danger/40" : "border-border/60"
-      }`}
-    >
-      <div className="flex min-h-7 items-center gap-2 px-2 py-1 text-3xs text-muted">
+    <div className="min-w-0">
+      <div
+        className={`flex min-h-7 items-center gap-2 py-1 text-xs ${
+          status === "failed" ? "text-danger" : "text-muted"
+        }`}
+      >
         <Icon name="bot" className="size-3.5 shrink-0 text-accent" />
         {childID ? (
           <Link
@@ -4030,9 +4698,7 @@ function SubagentCard({
             {formatDuration(elapsed)}
           </span>
         )}
-        <span
-          className={`flex shrink-0 items-center gap-1 rounded border px-1.5 py-px ${CHILD_STATUS_TONES[status]}`}
-        >
+        <span className={`flex shrink-0 items-center gap-1 ${CHILD_STATUS_TONES[status]}`}>
           {status === "working" || status === "waiting" ? (
             <span
               aria-hidden="true"
@@ -4049,6 +4715,7 @@ function SubagentCard({
             ? statusLabel(tool)
             : childStatusLabel(status)}
         </span>
+        <RawToolButton tool={tool} />
         {childID && (
           <Link
             to="/thread/$id"
@@ -4061,7 +4728,7 @@ function SubagentCard({
         )}
       </div>
       {(activity || live?.snippet) && status !== "done" && (
-        <div className="border-t border-border/50 px-2 py-1">
+        <div className="py-1 ps-6">
           {activity && <p className="text-3xs text-muted">{activity}</p>}
           {live?.snippet && (
             <p dir="auto" className="truncate text-xs text-foreground/70">
@@ -4071,15 +4738,15 @@ function SubagentCard({
         </div>
       )}
       {(input.prompt || output) && (
-        <details className="group/sub border-t border-border/50">
-          <summary className="flex min-h-6 cursor-pointer select-none items-center gap-1 px-2 py-0.5 text-3xs text-muted [&::-webkit-details-marker]:hidden">
+        <details className="group/sub">
+          <summary className="flex min-h-6 cursor-pointer select-none items-center gap-1 py-0.5 ps-6 text-3xs text-muted [&::-webkit-details-marker]:hidden">
             <Icon
               name="chevronDown"
               className="size-3 opacity-60 transition-transform group-open/sub:rotate-180"
             />
             Prompt &amp; spawn details
           </summary>
-          <div className="flex flex-col gap-1.5 px-2 pb-1.5">
+          <div className="flex flex-col gap-1.5 pb-1.5 ps-6">
             {input.prompt && (
               <pre dir="auto" className={`${PRE_CLASS} whitespace-pre-wrap`}>
                 {input.prompt}
@@ -4094,7 +4761,7 @@ function SubagentCard({
         </details>
       )}
       {tool.status === "error" && tool.error && (
-        <p dir="auto" className="border-t border-danger/30 bg-danger/5 px-2 py-1 text-xs text-danger">
+        <p dir="auto" className="py-1 ps-6 text-xs text-danger">
           {tool.error.message}
         </p>
       )}
@@ -4107,7 +4774,7 @@ function FailoverNoticeCard({ event }: { event: ProviderFailover }) {
   const [open, setOpen] = useState(false);
   const now = Date.now();
   return (
-    <div className="rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted">
+    <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted [overflow-wrap:anywhere]">
       <button
         type="button"
         aria-expanded={open}
@@ -4119,7 +4786,7 @@ function FailoverNoticeCard({ event }: { event: ProviderFailover }) {
         <span aria-hidden="true">{open ? "▾" : "▸"}</span>
       </button>
       {open && (
-        <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+        <dl className="mt-2 grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
           <dt>From</dt>
           <dd>
             {event.fromProvider}/{event.fromModel}
@@ -4183,7 +4850,7 @@ function SyntheticResultCard({
         <span className="flex-1" />
         <MessageTime ms={last?.message.time?.created} />
         <span
-          className={`flex shrink-0 items-center gap-1 rounded border px-1.5 py-px ${CHILD_STATUS_TONES[status]}`}
+          className={`flex shrink-0 items-center gap-1 rounded border border-border/60 px-1.5 py-px ${CHILD_STATUS_TONES[status]}`}
         >
           {status === "done" ? (
             <Icon name="check" className="size-3" />
@@ -4280,7 +4947,7 @@ function ImageResultCard({
         <span className="flex-1" />
         <MessageTime ms={message.time?.created} />
         <span
-          className={`flex shrink-0 items-center gap-1 rounded border px-1.5 py-px ${CHILD_STATUS_TONES[status]}`}
+          className={`flex shrink-0 items-center gap-1 rounded border border-border/60 px-1.5 py-px ${CHILD_STATUS_TONES[status]}`}
         >
           {status === "done" ? (
             <Icon name="check" className="size-3" />
@@ -4365,9 +5032,16 @@ function AssistantPartBlock({
   if (part.type === "reasoning") {
     if (!showReasoning || !part.text) return null;
     return (
-      <details className="rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted">
-        <summary className="block min-h-6 cursor-pointer select-none py-0.5">Thinking</summary>
-        <div className="mt-1.5 border-t border-border/50 pt-1.5">
+      <details className="group/reasoning text-xs text-muted">
+        <summary className="flex min-h-7 cursor-pointer select-none items-center gap-2 py-1 outline-none focus-visible:ring-2 focus-visible:ring-primary [&::-webkit-details-marker]:hidden">
+          <Icon name="spark" className="size-3.5 shrink-0 opacity-80" />
+          <span className="font-medium text-foreground/75">Thinking</span>
+          <Icon
+            name="chevronRight"
+            className="size-3 shrink-0 opacity-60 transition-transform group-open/reasoning:rotate-90"
+          />
+        </summary>
+        <div className="py-1.5 ps-6">
           <Markdown text={part.text} />
         </div>
       </details>
@@ -4400,6 +5074,9 @@ function AssistantPartBlock({
     );
   }
   if (part.type === "text" && part.text) {
+    // Narration is a real main message, live and completed: same size,
+    // colour and line-height as the final answer. Only activity/tool
+    // summary rows are muted small.
     return (
       <div dir="auto" className="min-w-0 text-sm leading-[1.65] text-foreground">
         <Markdown text={part.text} />
@@ -4433,6 +5110,278 @@ function turnBlockSpacing(block: TurnBlock<MessageInfo>): string {
     case "assistant-error":
       return "mt-3";
   }
+}
+
+
+type Block = TurnBlock<MessageInfo>;
+
+/** One render segment: a lone non-assistant block, or a whole assistant turn. */
+export type TranscriptSegment =
+  | { kind: "block"; key: string; block: Block }
+  | {
+      kind: "turn";
+      key: string;
+      blocks: Block[];
+      /** Key of the final answer text block, which always stays visible. */
+      finalKey: string | null;
+      /** Blocks folded under the `Worked for …` header (narration + activity). */
+      workKeys: ReadonlySet<string>;
+      /** Intrinsically running (active tool / streaming / working block). */
+      running: boolean;
+      /**
+       * Final answer + actions rendered and nothing running after them:
+       * the turn is done whatever a stale session busy flag says, so the
+       * header reads `Worked for …` and the timer stops.
+       */
+      settled: boolean;
+      /** Earliest / latest timestamps seen in the turn, for the header clock. */
+      startedAt?: number;
+      completedAt?: number;
+    };
+
+/**
+ * Group consecutive assistant blocks into turns so each turn can carry
+ * one `Worked for Xm Ys ›` header folding its narration + activity,
+ * while the final answer text, actions and errors stay visible. User
+ * messages and synthetic results break turns. Exported for tests.
+ */
+export function segmentTurnBlocks(blocks: readonly Block[]): TranscriptSegment[] {
+  const segments: TranscriptSegment[] = [];
+  let turn: Block[] = [];
+  const flush = () => {
+    if (turn.length === 0) return;
+    const current = turn;
+    turn = [];
+    let finalKey: string | null = null;
+    for (const block of current) {
+      if (
+        block.kind === "assistant-part" &&
+        block.part.type === "text" &&
+        (block.part.text ?? "").trim().length > 0
+      ) {
+        finalKey = block.key;
+      }
+    }
+    const workKeys = new Set<string>();
+    let running = false;
+    let startedAt: number | undefined;
+    let completedAt: number | undefined;
+    let key: string | undefined;
+    const noteTime = (created?: number, completed?: number) => {
+      if (created !== undefined) {
+        startedAt = startedAt === undefined ? created : Math.min(startedAt, created);
+      }
+      if (completed !== undefined) {
+        completedAt =
+          completedAt === undefined ? completed : Math.max(completedAt, completed);
+      }
+    };
+    for (const block of current) {
+      if (block.kind === "tool-group") {
+        workKeys.add(block.key);
+        for (const entry of block.entries) {
+          key ??= entry.messageId || undefined;
+          if (entry.kind === "tool") {
+            if (isToolActive(entry.tool.status)) running = true;
+            noteTime(entry.tool.time.created, entry.tool.time.completed);
+          }
+        }
+        continue;
+      }
+      if (block.kind === "assistant-working") running = true;
+      if (block.kind === "assistant-part" && block.streaming) running = true;
+      if (
+        block.kind === "assistant-part" ||
+        block.kind === "assistant-actions" ||
+        block.kind === "assistant-working" ||
+        block.kind === "assistant-error"
+      ) {
+        key ??= block.message.id || undefined;
+        noteTime(block.message.time?.created, block.message.time?.completed);
+      }
+      if (
+        block.kind === "assistant-part" &&
+        block.key !== finalKey &&
+        (block.part.type === "text" || block.part.type === "reasoning")
+      ) {
+        workKeys.add(block.key);
+      }
+    }
+    // Settled: final answer rendered, its actions row after it, and no
+    // tool/working/streaming block after the actions. A stuck busy flag or
+    // an earlier step's stale active status must not keep the header on
+    // "Working for …" with a counting timer after delivery.
+    const finalIndex = current.findIndex((block) => block.key === finalKey);
+    const actionsIndex = current.findIndex(
+      (block, index) => block.kind === "assistant-actions" && index > finalIndex,
+    );
+    const settled =
+      finalKey !== null &&
+      actionsIndex > finalIndex &&
+      !current
+        .slice(actionsIndex + 1)
+        .some(
+          (block) =>
+            block.kind === "tool-group" ||
+            block.kind === "assistant-working" ||
+            (block.kind === "assistant-part" && block.streaming),
+        );
+    segments.push({
+      kind: "turn",
+      key: key ?? current[0]!.key,
+      blocks: current,
+      finalKey,
+      workKeys,
+      running: running && !settled,
+      settled,
+      startedAt,
+      completedAt,
+    });
+  };
+  for (const block of blocks) {
+    if (block.kind === "message" || block.kind === "synthetic-group") {
+      flush();
+      segments.push({ kind: "block", key: block.key, block });
+    } else {
+      turn.push(block);
+    }
+  }
+  flush();
+  return segments;
+}
+
+/** `Worked for 1m 39s` / live `Working for 1m 39s`. Exported for tests. */
+export function workedForLabel(durationMs: number | undefined, running: boolean): string {
+  const verb = running ? "Working" : "Worked";
+  if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs < 0) {
+    return running ? "Working…" : verb;
+  }
+  return `${verb} for ${formatTurnDuration(durationMs)}`;
+}
+
+/** Thinking, as a single pulsing dot (the label lives in aria only). */
+function ThinkingDot() {
+  return (
+    <p role="status" aria-label="Working" className="flex items-center py-1">
+      <span
+        aria-hidden="true"
+        className="size-2.5 animate-pulse rounded-full bg-foreground/80 motion-reduce:animate-none"
+      />
+    </p>
+  );
+}
+
+/**
+ * One assistant turn: a small muted `Worked for Xm Ys ›` header (live:
+ * `Working for … ›`) folding the whole work section — narration and
+ * activity interleaved as produced — while the final answer and its
+ * actions stay visible. Running turns start expanded and fold when they
+ * complete; a manual toggle wins from then on. A turn with no final
+ * answer yet never folds its only content away by default.
+ */
+function AssistantTurn({
+  segment,
+  stores,
+  onOpenImage,
+  showReasoning,
+  metrics,
+  busy = false,
+  directory,
+}: {
+  segment: Extract<TranscriptSegment, { kind: "turn" }>;
+  stores: TranscriptStores;
+  onOpenImage: OpenImage;
+  showReasoning: boolean;
+  metrics?: TurnMetrics;
+  directory?: string;
+  /** Session-level running signal; only the last turn can be busy. */
+  busy?: boolean;
+}) {
+  const running = (busy || segment.running) && !segment.settled;
+  const hasWork = segment.workKeys.size > 0;
+  const [override, setOverride] = useState<boolean | null>(null);
+  const expanded = override ?? (running || segment.finalKey === null);
+  const now = useNow(running && hasWork);
+  const startedAt = metrics?.startedAt ?? segment.startedAt;
+  const durationMs = running
+    ? startedAt !== undefined
+      ? Math.max(0, now - startedAt)
+      : undefined
+    : (metrics?.elapsedMs ??
+      (segment.startedAt !== undefined && segment.completedAt !== undefined
+        ? Math.max(0, segment.completedAt - segment.startedAt)
+        : undefined));
+  const label = workedForLabel(durationMs, running);
+  const visible = segment.blocks.filter(
+    (block) => expanded || !hasWork || !segment.workKeys.has(block.key),
+  );
+
+  const renderBlock = (block: Block): ReactNode => {
+    switch (block.kind) {
+      case "tool-group":
+        return <ToolGroup entries={block.entries} stores={stores} onOpenImage={onOpenImage} directory={directory} />;
+      case "assistant-part":
+        return (
+          <AssistantPartBlock
+            block={block}
+            stores={stores}
+            onOpenImage={onOpenImage}
+            showReasoning={showReasoning}
+          />
+        );
+      case "assistant-actions":
+        return (
+          <MessageActions
+            message={block.message}
+            text={assistantText(block.message)}
+            metrics={metrics}
+          />
+        );
+      case "assistant-error":
+        return (
+          <div
+            role="alert"
+            className="min-w-0 max-w-full rounded-lg border border-danger/50 bg-danger/10 px-3 py-2 text-sm text-danger [overflow-wrap:anywhere]"
+          >
+            <span className="font-medium">Turn failed.</span> {block.errorText}
+          </div>
+        );
+      case "assistant-working":
+        return <ThinkingDot />;
+      default:
+        return null;
+    }
+  };
+
+  return (
+    <article className="group flex min-w-0 flex-col">
+      {hasWork && (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          aria-label={`${label}. ${expanded ? "Collapse" : "Expand"} work section`}
+          onClick={() => setOverride(!expanded)}
+          className="flex min-h-6 w-fit cursor-pointer select-none items-center gap-1 py-0.5 text-xs text-muted outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <span className="tabular-nums">{label}</span>
+          <Icon
+            name="chevronRight"
+            className={`size-3.5 opacity-70 transition-transform ${expanded ? "rotate-90" : ""}`}
+          />
+        </button>
+      )}
+      {visible.map((block, index) => (
+        <div
+          key={block.key}
+          className={`min-w-0 max-w-full ${
+            index === 0 ? (hasWork ? "mt-2.5" : "mt-0") : turnBlockSpacing(block)
+          }`}
+        >
+          {renderBlock(block)}
+        </div>
+      ))}
+    </article>
+  );
 }
 
 const MessageRow = memo(function MessageRow({
@@ -4677,19 +5626,13 @@ const MessageRow = memo(function MessageRow({
       <div dir="ltr" className="group flex flex-col items-end">
         <div
           dir="auto"
-          className={`min-w-0 rounded-bubble border border-border bg-message px-3.5 py-2.5 text-sm text-foreground ${
+          className={`min-w-0 rounded-bubble border border-border bg-message px-3.5 py-2.5 text-sm text-foreground [overflow-wrap:anywhere] ${
             editing ? "w-full" : "max-w-[80%]"
           }`}
         >
           {files.length > 0 && (
             <div className="mb-2 flex flex-col items-start gap-2">
-              {files.map((file, index) => (
-                <StoredFileView
-                  key={`${file.name ?? file.uri ?? "file"}:${index}`}
-                  file={file}
-                  onOpenImage={onOpenImage}
-                />
-              ))}
+              <UserFileList files={files} onOpenImage={onOpenImage} />
             </div>
           )}
           {editing ? (
@@ -4778,9 +5721,17 @@ const MessageRow = memo(function MessageRow({
             </div>
           ) : (
             text.length > 0 && (
-              <p className={`whitespace-pre-wrap ${long && !expanded ? "line-clamp-6" : ""}`}>
-                <BidiText text={text} />
-              </p>
+              <div className="relative">
+                <p className={`whitespace-pre-wrap ${long && !expanded ? "line-clamp-6" : ""}`}>
+                  <BidiText text={text} />
+                </p>
+                {long && !expanded && (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-message via-message/70 to-transparent"
+                  />
+                )}
+              </div>
             )
           )}
           {/* Timestamp (and expand) stay inside the bubble; the
@@ -4794,11 +5745,18 @@ const MessageRow = memo(function MessageRow({
               is not clickable. */}
           <div className="mt-1 flex h-7 items-center gap-1">
             {long && !editing && (
-              <ActionButton
-                icon="expand"
-                label={expanded ? "Collapse" : "Expand"}
+              <button
+                type="button"
+                aria-expanded={expanded}
                 onClick={() => setExpanded((value) => !value)}
-              />
+                className="flex h-7 items-center gap-0.5 rounded px-1 text-xs font-medium text-muted outline-none transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-accent"
+              >
+                {expanded ? "Show less" : "Show more"}
+                <Icon
+                  name="chevronRight"
+                  className={`size-3.5 transition-transform ${expanded ? "-rotate-90" : "rotate-90"}`}
+                />
+              </button>
             )}
             <span className="shrink-0 whitespace-nowrap">
               <MessageTime ms={message.time?.created} />
@@ -4956,7 +5914,7 @@ const MessageRow = memo(function MessageRow({
     const text = message.text ?? "";
     if (!text) return null;
     return (
-      <div dir="auto" className="rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted">
+      <div dir="auto" className="rounded-lg px-3 py-2 text-xs text-muted">
         <Markdown text={text} />
       </div>
     );
@@ -4965,7 +5923,7 @@ const MessageRow = memo(function MessageRow({
     const text = message.text ?? "";
     if (!text) return null;
     return (
-      <div className="rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted">
+      <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted [overflow-wrap:anywhere]">
         <p className="mb-1 text-3xs font-medium uppercase tracking-wide">{message.type}</p>
         <div dir="auto">
           <Markdown text={text} />
@@ -4979,40 +5937,16 @@ const MessageRow = memo(function MessageRow({
   // message row uses the same blocks so both paths stay identical.
   const blocks = planTurnBlocks([message], { includeReasoning: showReasoning });
   if (blocks.length === 0) return null;
+  const segment = segmentTurnBlocks(blocks)[0];
+  if (!segment || segment.kind !== "turn") return null;
   return (
-    <article className="group flex min-w-0 flex-col">
-      {blocks.map((block) => (
-        <div key={block.key} className={`min-w-0 first:mt-0 ${turnBlockSpacing(block)}`}>
-          {block.kind === "tool-group" ? (
-            <ToolGroup entries={block.entries} stores={stores} onOpenImage={onOpenImage} />
-          ) : block.kind === "assistant-part" ? (
-            <AssistantPartBlock
-              block={block}
-              stores={stores}
-              onOpenImage={onOpenImage}
-              showReasoning={showReasoning}
-            />
-          ) : block.kind === "assistant-actions" ? (
-            <MessageActions message={block.message} text={assistantText(block.message)} />
-          ) : block.kind === "assistant-error" ? (
-            <div
-              role="alert"
-              className="rounded-lg border border-danger/50 bg-danger/10 px-3 py-2 text-sm text-danger"
-            >
-              <span className="font-medium">Turn failed.</span> {block.errorText}
-            </div>
-          ) : block.kind === "assistant-working" ? (
-            <p className="flex items-center gap-2 text-xs text-muted" role="status">
-              <span
-                aria-hidden="true"
-                className="size-3 animate-spin rounded-full border border-muted border-t-transparent"
-              />
-              Working…
-            </p>
-          ) : null}
-        </div>
-      ))}
-    </article>
+    <AssistantTurn
+      segment={segment}
+      stores={stores}
+      onOpenImage={onOpenImage}
+      showReasoning={showReasoning}
+      directory={directory}
+    />
   );
 });
 
@@ -5201,6 +6135,7 @@ export function Transcript({
   sessionID,
   onChildSettled,
   directory,
+  busy = false,
 }: {
   messages: MessageInfo[];
   /** Owning session, for seeding/patching subagent child state. */
@@ -5209,6 +6144,8 @@ export function Transcript({
   directory?: string;
   /** A child reached a terminal state; its synthetic result may have landed. */
   onChildSettled?: () => void;
+  /** A turn is running: shows its live elapsed time (no exact tok/s yet). */
+  busy?: boolean;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -5285,6 +6222,24 @@ export function Transcript({
     () => ({ childStore, progressStore, syntheticByChild }),
     [childStore, progressStore, syntheticByChild],
   );
+
+  // Per-turn metrics (elapsed · tok/s · tokens · cost) for the actions
+  // rows, plus the running turn's live elapsed anchor.
+  const turnMetrics = useMemo(
+    () => deriveTurnMetrics(mergedMessages, { busy }),
+    [mergedMessages, busy],
+  );
+  const segments = useMemo(() => segmentTurnBlocks(blocks), [blocks]);
+  // The busy dot only stands alone before a turn has work of its own to
+  // show (`Working for …` header / working block carry it from then on).
+  const lastSegment = segments[segments.length - 1];
+  const showBusyDot =
+    busy &&
+    !(lastSegment?.kind === "turn" && lastSegment.settled) &&
+    !(
+      lastSegment?.kind === "turn" &&
+      lastSegment.blocks.some((block) => block.kind === "assistant-working")
+    );
 
   // Latest id sets for the SSE handler, which must not resubscribe per render.
   const childIDsRef = useRef(childIDs);
@@ -5648,23 +6603,40 @@ export function Transcript({
     [],
   );
 
-  const onScroll = () => {
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const updateScrollBottom = useCallback(() => {
     const element = scroller.current;
     if (!element) return;
-    stick.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
-  };
+    const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
+    stick.current = distance < 80;
+    setShowScrollBottom(distance > 160);
+  }, []);
+  const onScroll = updateScrollBottom;
 
   useEffect(() => {
     const element = scroller.current;
     if (element && stick.current) element.scrollTop = element.scrollHeight;
-  }, [messages]);
+    updateScrollBottom();
+  }, [messages, updateScrollBottom]);
+
+  const scrollToBottom = () => {
+    const element = scroller.current;
+    if (!element) return;
+    stick.current = true;
+    setShowScrollBottom(false);
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    element.scrollTo({
+      top: element.scrollHeight,
+      behavior: reduced ? "auto" : "smooth",
+    });
+  };
 
   return (
     <div
       ref={scroller}
       onScroll={onScroll}
       tabIndex={-1}
-      className="relative min-h-0 flex-1 overflow-y-auto outline-none"
+      className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto outline-none"
     >
       {findOpen && (
         <>
@@ -5742,58 +6714,88 @@ export function Transcript({
       )}
       <div
         ref={contentRef}
-        className="mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col px-4 py-6 sm:px-6 sm:py-8"
+        className="mx-auto flex w-full min-w-0 max-w-[var(--chat-content-max-width)] flex-col px-4 py-6 sm:px-6 sm:py-8"
       >
-        {blocks.map((block) => (
-          <div key={block.key} className={`min-w-0 first:mt-0 ${turnBlockSpacing(block)}`}>
-            {block.kind === "synthetic-group" ? (
-              <SyntheticResultCard
-                childID={block.childID}
-                agent={block.agent}
-                state={block.state}
-                results={block.results.map(({ message, result }) => ({
-                  message,
-                  body: result.body,
-                }))}
-              />
-            ) : block.kind === "message" ? (
-              <MessageRow
-                message={block.message}
-                stores={stores}
-                onOpenImage={openImage}
-                directory={directory}
-                sessionID={sessionID}
-              />
-            ) : block.kind === "tool-group" ? (
-              <ToolGroup entries={block.entries} stores={stores} onOpenImage={openImage} />
-            ) : block.kind === "assistant-part" ? (
-              <AssistantPartBlock
-                block={block}
-                stores={stores}
-                onOpenImage={openImage}
-                showReasoning={showReasoning}
-              />
-            ) : block.kind === "assistant-actions" ? (
-              <MessageActions message={block.message} text={assistantText(block.message)} />
-            ) : block.kind === "assistant-error" ? (
+        {segments.map((segment, segmentIndex) => {
+          if (segment.kind === "turn") {
+            const metrics = segment.blocks
+              .flatMap((block) =>
+                block.kind === "assistant-actions" ||
+                block.kind === "assistant-part" ||
+                block.kind === "assistant-working" ||
+                block.kind === "assistant-error"
+                  ? [turnMetrics.byMessageId.get(block.message.id)]
+                  : block.kind === "tool-group"
+                    ? block.entries.map((entry) =>
+                        turnMetrics.byMessageId.get(entry.messageId),
+                      )
+                    : [],
+              )
+              .find((entry) => entry !== undefined);
+            return (
               <div
-                role="alert"
-                className="rounded-lg border border-danger/50 bg-danger/10 px-3 py-2 text-sm text-danger"
+                key={segment.key}
+                className="mt-4 min-w-0 max-w-full first:mt-0"
               >
-                <span className="font-medium">Turn failed.</span> {block.errorText}
-              </div>
-            ) : (
-              <p className="flex items-center gap-2 text-xs text-muted" role="status">
-                <span
-                  aria-hidden="true"
-                  className="size-3 animate-spin rounded-full border border-muted border-t-transparent"
+                <AssistantTurn
+                  segment={segment}
+                  stores={stores}
+                  onOpenImage={openImage}
+                  showReasoning={showReasoning}
+                  metrics={metrics}
+                  busy={busy && segmentIndex === segments.length - 1}
+                  directory={directory}
                 />
-                Working…
-              </p>
-            )}
+              </div>
+            );
+          }
+          const block = segment.block;
+          return (
+            <div
+              key={segment.key}
+              className={`min-w-0 max-w-full first:mt-0 ${turnBlockSpacing(block)}`}
+            >
+              {block.kind === "synthetic-group" ? (
+                <SyntheticResultCard
+                  childID={block.childID}
+                  agent={block.agent}
+                  state={block.state}
+                  results={block.results.map(({ message, result }) => ({
+                    message,
+                    body: result.body,
+                  }))}
+                />
+              ) : block.kind === "message" ? (
+                <MessageRow
+                  message={block.message}
+                  stores={stores}
+                  onOpenImage={openImage}
+                  directory={directory}
+                  sessionID={sessionID}
+                />
+              ) : null}
+            </div>
+          );
+        })}
+        {showBusyDot && (
+          <div className="mt-3">
+            <ThinkingDot />
           </div>
-        ))}
+        )}
       </div>
+      {showScrollBottom && (
+        <div className="pointer-events-none sticky bottom-4 z-10 flex h-0 justify-center">
+          <button
+            type="button"
+            aria-label="Scroll to bottom"
+            title="Scroll to bottom"
+            onClick={scrollToBottom}
+            className="pointer-events-auto grid size-9 -translate-y-full place-items-center rounded-full border border-border bg-surface text-muted shadow-lg outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary"
+          >
+            <Icon name="chevronDown" className="size-4" />
+          </button>
+        </div>
+      )}
       {(permissions.length > 0 || permissionError) && (
         <div className="sticky bottom-4 z-20 flex flex-col gap-2 px-4 pb-2 sm:px-6">
           {permissionError && (

@@ -2,8 +2,10 @@ import { createRootRoute, Outlet, useLocation, useNavigate } from "@tanstack/rea
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 
 import { Notifications, showLocalToast } from "../components/Notifications";
+import { ServiceVersionBanner } from "../components/ServiceVersionBanner";
 import { StartupGate, startupComplete } from "../components/StartupGate";
 import { CommandPalette, Sidebar, Topbar } from "../components/shell";
+import { RallyLogo } from "../components/icons";
 import { SessionBridge } from "../lib/activeSession";
 import {
   listProjects,
@@ -373,6 +375,14 @@ function RootLayout() {
     [activeId, navigate],
   );
 
+  if (loading && !standalone) {
+    return (
+      <div role="status" aria-label="Loading Rally" className="grid h-dvh w-full place-items-center bg-black text-foreground">
+        <RallyLogo className="size-14 animate-pulse motion-reduce:animate-none" />
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-canvas text-foreground">
       {!standalone && (
@@ -381,10 +391,13 @@ function RootLayout() {
           sessions={sessions}
           loading={loading}
           collapsed={collapsed}
+          onOpenPalette={openPalette}
+          onToggleSidebar={toggleSidebar}
         />
       )}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <ConnectionBanner onRecovered={refresh} />
+        <ServiceVersionBanner />
         {!standalone && (
           <Topbar
             breadcrumb={breadcrumbFor(pathname)}

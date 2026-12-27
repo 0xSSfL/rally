@@ -1,5 +1,5 @@
 import { Link, useParams } from "@tanstack/react-router";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useMemo } from "react";
 
 import { Composer, Transcript, type SendPayload } from "../components/chat";
 import { Icon } from "../components/icons";
@@ -15,6 +15,7 @@ import {
   listAllMessages,
   listMessages,
   listModels,
+  renameSession,
   runSessionCommand,
   sendPrompt,
   setSessionModel,
@@ -30,6 +31,8 @@ import { selectedEnvironment } from "../lib/environments";
 import { isEventForSession, useLiveRefresh, useRemote } from "../lib/hooks";
 import { sidebarChildStatus, subagentBannerHint } from "../lib/subagentPanel";
 import { modelRefsDiffer } from "../lib/modelVariants";
+import { isTurnRunning } from "../lib/format";
+import { toggleHidden, togglePinned, useSessionPrefs } from "../lib/sessionPrefs";
 
 export default function ThreadPage() {
   const { id } = useParams({ from: "/thread/$id" });
@@ -70,7 +73,7 @@ export default function ThreadPage() {
 
   const last = messages[messages.length - 1];
   const streaming = last?.type === "assistant" && last.time?.completed === undefined;
-  const busy = awaitingReply || queue.items.length > 0 || streaming;
+  const busy = awaitingReply || queue.items.length > 0 || streaming || isTurnRunning(session?.time);
   // Honest subagent status for the banner: a streaming/busy turn is
   // working; otherwise the session row decides (outcome, else unknown).
   const childStatus =
@@ -103,7 +106,7 @@ export default function ThreadPage() {
   }, [awaitingReply, queue.items.length, messages.length, last]);
 
   const onSend = useCallback(
-    async ({ text, model, files, agents, skills, command }: SendPayload) => {
+    async ({ text, promptId, model, files, agents, skills, command }: SendPayload) => {
       setError("");
       replyBaseline.current = messages.length;
       setAwaitingReply(true);
@@ -137,7 +140,7 @@ export default function ThreadPage() {
         reload();
         return true;
       }
-      const sent = await sendPrompt(id, text, { files, agents, skills });
+      const sent = await sendPrompt(id, text, { id: promptId, files, agents, skills });
       if (!sent) {
         setError(
           model?.variant
@@ -161,6 +164,46 @@ export default function ThreadPage() {
   }, [id, reload]);
 
   const [exporting, setExporting] = useState(false);
+  const [titleMenuOpen, setTitleMenuOpen] = useState(false);
+  const [sessionPrefs, updateSessionPrefs] = useSessionPrefs();
+  useEffect(() => {
+    if (!titleMenuOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setTitleMenuOpen(false);
+        return;
+      }
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("input, textarea, [contenteditable='true']")) return;
+      const key = event.key.toLowerCase();
+      if (key === "p") { updateSessionPrefs((prefs) => togglePinned(prefs, id)); setTitleMenuOpen(false); }
+      if (key === "r") { renameCancelledRef.current = false; setTitleDraft(session?.title ?? ""); setRenaming(true); setTitleMenuOpen(false); }
+      if (key === "a") { updateSessionPrefs((prefs) => toggleHidden(prefs, id)); setTitleMenuOpen(false); }
+      if (key === "w") { window.open(`/thread/${id}`, "_blank"); setTitleMenuOpen(false); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [titleMenuOpen, id, session?.title, updateSessionPrefs]);
+  const [renaming, setRenaming] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const renameCancelledRef = useRef(false);
+  const commitRename = async () => {
+    if (renameCancelledRef.current) {
+      renameCancelledRef.current = false;
+      setRenaming(false);
+      return;
+    }
+    const title = titleDraft.trim();
+    setRenaming(false);
+    if (!title || title === session?.title) return;
+    try {
+      await renameSession(id, title);
+      reloadSession();
+    } catch (cause) {
+      setError(`Could not rename thread: ${errorMessage(cause)}`);
+    }
+  };
   // Export the session as Obsidian-friendly Markdown. Fetches the message
   // list fresh (every message, paged through the server cursor) rather than
   // exporting possibly-stale screen state; if that fetch fails, the loaded
@@ -189,10 +232,14 @@ export default function ThreadPage() {
   }, [exporting, id, messages, session]);
 
   const queued = queue.items.map((item) => ({ id: item.id, text: inboxItemText(item) }));
+  const deliveredPromptIds = useMemo(
+    () => new Set(messages.map((m) => m.id)),
+    [messages],
+  );
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
-      <header className="flex h-12 min-w-0 shrink-0 items-center gap-2 overflow-hidden border-b border-border px-3">
+      <header className="relative z-20 flex h-12 min-w-0 shrink-0 items-center gap-2 border-b border-border px-3">
         {parentID ? (
           <Link
             to="/thread/$id"
@@ -212,31 +259,89 @@ export default function ThreadPage() {
             <Icon name="arrowLeft" className="size-4" />
           </Link>
         )}
-        <h1 className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
-          {session?.title ?? "Thread"}
-        </h1>
+        {renaming ? (
+          <input
+            autoFocus
+            value={titleDraft}
+            aria-label="Thread title"
+            onChange={(event) => setTitleDraft(event.currentTarget.value)}
+            onBlur={() => void commitRename()}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") event.currentTarget.blur();
+              if (event.key === "Escape") { renameCancelledRef.current = true; setRenaming(false); }
+            }}
+            className="h-8 min-w-0 flex-1 rounded-md border border-border bg-canvas px-2 text-sm font-medium text-foreground outline-none focus:border-accent/60"
+          />
+        ) : (
+          <div className="relative min-w-0 flex-1">
+            <h1 className="flex min-w-0 items-center">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={titleMenuOpen}
+                aria-label="Thread actions"
+                onClick={() => setTitleMenuOpen((value) => !value)}
+                className="flex min-w-0 items-center gap-1 rounded-full px-2.5 py-1 text-sm font-medium text-foreground outline-none hover:bg-surface focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                <span className="min-w-0 truncate">{session?.title ?? "Thread"}</span>
+                <Icon name="chevronDown" className="size-3.5 shrink-0 text-muted" />
+              </button>
+            </h1>
+            {titleMenuOpen && (
+              <>
+                <div aria-hidden="true" className="fixed inset-0 z-30" onClick={() => setTitleMenuOpen(false)} />
+                <div
+                  role="menu"
+                  aria-label="Thread actions"
+                  className="absolute left-0 top-full z-40 mt-1 w-64 rounded-2xl border border-border bg-surface py-1.5 shadow-2xl"
+                >
+                  {([
+                    { icon: "pin", label: sessionPrefs.pinned.has(id) ? "Unpin" : "Pin", shortcut: "P", action: () => updateSessionPrefs((prefs) => togglePinned(prefs, id)) },
+                    { icon: "edit", label: "Rename", shortcut: "R", action: () => { renameCancelledRef.current = false; setTitleDraft(session?.title ?? ""); setRenaming(true); } },
+                    { icon: "share", label: "Share / export Markdown", shortcut: "", action: () => void onExport() },
+                    { icon: "copy", label: "Copy title", shortcut: "", action: () => void navigator.clipboard?.writeText(session?.title ?? "") },
+                    { icon: "external", label: "Open in new window", shortcut: "W", action: () => window.open(`/thread/${id}`, "_blank") },
+                    { icon: "archive", label: sessionPrefs.hidden.has(id) ? "Unarchive (show in sidebar)" : "Archive (hide from sidebar)", shortcut: "A", action: () => updateSessionPrefs((prefs) => toggleHidden(prefs, id)) },
+                  ] as const).map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => { item.action(); setTitleMenuOpen(false); }}
+                      className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-13 text-foreground outline-none hover:bg-raised focus-visible:bg-raised"
+                    >
+                      <Icon name={item.icon} className="size-4 shrink-0 text-muted" />
+                      <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                      {item.shortcut && <span className="shrink-0 text-11 text-muted">{item.shortcut}</span>}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        )}
         <SandboxBadge />
         <span
-          className="hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-border px-1.5 py-0.5 text-11 text-muted min-[700px]:flex"
+          className="hidden size-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-md text-muted hover:bg-surface min-[700px]:flex"
           title={
             selectedEnvironment().id === "local"
               ? "Workspace on this PC (control) · providers configured here"
               : `Workspace in ${selectedEnvironment().name} · providers stay on this PC (control)`
           }
         >
-          <Icon name={selectedEnvironment().id === "local" ? "monitor" : "globe"} className="size-3" />
-          {selectedEnvironment().id === "local" ? "Local" : selectedEnvironment().name}
+          <Icon name={selectedEnvironment().id === "local" ? "monitor" : "globe"} className="size-3.5" />
+          {selectedEnvironment().id === "local" ? <span className="sr-only">Local</span> : selectedEnvironment().name}
         </span>
         {session?.agent && <span className="hidden shrink-0 whitespace-nowrap text-xs text-muted min-[900px]:block">{session.agent}</span>}
         <button
           type="button"
           onClick={() => void onExport()}
           disabled={exporting}
-          title="Export this session as Markdown (Obsidian-ready)"
-          className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-border px-2 text-xs font-medium text-muted outline-none hover:bg-surface hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-50"
+          aria-label={exporting ? "Exporting session as Markdown" : "Share / export session as Markdown"}
+          title={exporting ? "Exporting…" : "Share / export as Markdown"}
+          className="grid size-8 shrink-0 place-items-center rounded-md text-muted outline-none hover:bg-surface hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-50"
         >
-          <Icon name="download" className="size-3.5" />
-          {exporting ? "Exporting…" : "Export .md"}
+          <Icon name="share" className="size-[18px]" />
         </button>
       </header>
       {parentID && childStatus && (
@@ -258,7 +363,7 @@ export default function ThreadPage() {
           </span>
         </div>
       )}
-      <Transcript messages={messages} sessionID={id} onChildSettled={reload} directory={session?.location?.directory} />
+      <Transcript messages={messages} sessionID={id} onChildSettled={reload} directory={session?.location?.directory} busy={busy} />
       {/* The root font is 13px, so max-w-2xl is 546px and the composer's own
           --chat-content-max-width cap (46rem) is 598px — both below the
           composer's 600px "wide" density threshold, so wide (send hint, full
@@ -266,8 +371,8 @@ export default function ThreadPage() {
           its reserve cleared. On roomy windows widen this column to 672px,
           overriding the cap locally; when the panel reserves its column the
           available width still shrinks the composer into compact/tight. */}
-      <div className="min-w-0 shrink-0 px-3 pb-5 pt-2 min-[900px]:px-6 min-[900px]:[--chat-content-max-width:672px]">
-        <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-2 min-[900px]:max-w-[672px]">
+      <div className="min-w-0 shrink-0 px-3 pb-5 pt-2 min-[900px]:px-6 min-[900px]:[--chat-content-max-width:720px]">
+        <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-2 min-[900px]:max-w-[720px]">
           <Composer
             voiceEnabled
             contextKey={id}
@@ -277,6 +382,7 @@ export default function ThreadPage() {
             busy={busy}
             onStop={onStop}
             queued={queued}
+            deliveredPromptIds={deliveredPromptIds}
             onCancelQueued={queue.cancel}
           />
           {error && <p className="text-sm text-muted">{error}</p>}
