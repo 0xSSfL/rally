@@ -15,6 +15,7 @@ import {
 import { useLocation, useNavigate } from "@tanstack/react-router";
 
 import { api, listPermissionsStrict, type SessionInfo } from "../lib/api";
+import { isChatRoute } from "../lib/chatRoute";
 import { pendingQuestionCount } from "../lib/questions";
 import {
   DORMANT_SWEEP_NOW_EVENT,
@@ -881,12 +882,14 @@ const TOGGLE_TERMINAL_EVENT = "rally:toggle-terminal";
 
 export function ActionDock() {
   const navigate = useNavigate();
-  // Settings is a full overlay dialog: the dock, right panel and terminal
-  // hide while it is open so nothing covers or clips settings text. Their
-  // open/tab state is untouched, so returning to the threads restores the
-  // panel exactly as it was.
+  // The dock, right panel and terminal belong to the chat routes only
+  // (`/` and `/thread/$id`; see lib/chatRoute.ts). On every other page —
+  // Settings, Usage, Agents, Issues, … — all three hide so nothing
+  // covers, clips, or reserves space beside it. Their open/tab state is
+  // untouched while hidden, so returning to a chat restores them
+  // exactly as they were.
   const pathname = useLocation({ select: (location) => location.pathname });
-  const settingsOpen = pathname.startsWith("/settings");
+  const chromeHidden = !isChatRoute(pathname);
   const [terminalOpen, setTerminalOpen] = useState(false);
   /**
    * Selected tab and open/closed are separate state: closing never clears
@@ -997,7 +1000,7 @@ export function ActionDock() {
   // preserving the selected tab for reopening.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (settingsOpen) return;
+      if (chromeHidden) return;
       if (!matchesCommand(event, "toggle-right-panel")) return;
       event.preventDefault();
       if (panelOpen && !panelLeaving) closePanel();
@@ -1005,7 +1008,7 @@ export function ActionDock() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [panelOpen, panelLeaving, closePanel, openPanel, settingsOpen]);
+  }, [panelOpen, panelLeaving, closePanel, openPanel, chromeHidden]);
 
   // Ctrl/Cmd+J is the chat <-> terminal focus switch (multiplexer style):
   // closed drawer opens and focuses the terminal; focus in the chat moves
@@ -1014,8 +1017,8 @@ export function ActionDock() {
   // composer's `/terminal` slash command dispatches the same event.
   const terminalOpenRef = useRef(false);
   terminalOpenRef.current = terminalOpen;
-  const settingsOpenRef = useRef(false);
-  settingsOpenRef.current = settingsOpen;
+  const chromeHiddenRef = useRef(false);
+  chromeHiddenRef.current = chromeHidden;
   useEffect(() => {
     const focusComposer = () => {
       const textarea = document.querySelector<HTMLTextAreaElement>(
@@ -1048,11 +1051,14 @@ export function ActionDock() {
       focusComposer();
     };
     const onToggleEvent = (event: Event) => {
+      // Off a chat route the drawer is hidden and its open state is
+      // frozen for restore; a stray toggle must not flip it unseen.
+      if (chromeHiddenRef.current) return;
       if ((event as CustomEvent<string>).detail === "close-drawer") closeDrawer();
       else switchFocus();
     };
     const onKey = (event: KeyboardEvent) => {
-      if (settingsOpenRef.current) return;
+      if (chromeHiddenRef.current) return;
       const mod = event.ctrlKey !== event.metaKey;
       if (mod && event.shiftKey && !event.altKey && terminalOpenRef.current && event.key.toLowerCase() === "j") {
         event.preventDefault();
@@ -1116,23 +1122,24 @@ export function ActionDock() {
   // reattach (hooks/useTerminalSession.ts); ephemeral/exited/error
   // panes are warm but exempt there. The right panel sweeps its own
   // panes on the same tick/event.
-  const terminalSweepStateRef = useRef({ terminalOpen, session });
-  terminalSweepStateRef.current = { terminalOpen, session };
+  const terminalSweepStateRef = useRef({ terminalOpen, chromeHidden, session });
+  terminalSweepStateRef.current = { terminalOpen, chromeHidden, session };
   const runTerminalSweep = useCallback(async (force: boolean) => {
     // Each tick, the shown tab is in use now: stamp its recency before
     // planning (once, up front — the revalidation rebuild below must
     // not refresh it, mirroring the pane sweep), so a long session in
     // one terminal tab ranks most-recently-used for the LRU cap. A
-    // closed drawer (or hidden window) does not stamp: that tab's
-    // idle clock keeps running.
-    if (terminalSweepStateRef.current.terminalOpen && !document.hidden) {
+    // closed drawer (or hidden window, or a non-chat page hiding the
+    // drawer) does not stamp: that tab's idle clock keeps running.
+    const sweepState = terminalSweepStateRef.current;
+    if (sweepState.terminalOpen && !sweepState.chromeHidden && !document.hidden) {
       stampActiveTerminalGroup();
     }
     // Live-state builder, re-invoked by planSweep after the approval
     // fetch so the hibernation below acts on revalidated state.
     const buildCandidates = (): DormantCandidate[] => {
       const state = terminalSweepStateRef.current;
-      const drawerOpen = state.terminalOpen && !document.hidden;
+      const drawerOpen = state.terminalOpen && !state.chromeHidden && !document.hidden;
       const drawer = document.querySelector("[data-thread-terminal-drawer]");
       const drawerFocused = Boolean(
         drawer?.contains(document.activeElement),
@@ -1194,6 +1201,15 @@ export function ActionDock() {
     showTip(null);
   };
 
+  // Navigating off a chat route hides the dock without a pointer-leave;
+  // drop the hover pill/tooltip so neither reappears stale on return.
+  useEffect(() => {
+    if (!chromeHidden) return;
+    window.clearTimeout(tipTimer.current);
+    setTip(null);
+    setTarget(null);
+  }, [chromeHidden]);
+
   const isActive = (id: string) => {
     if (id === "terminal") return terminalOpen;
     // Inspector reflects the panel being open, whichever tab it shows.
@@ -1225,7 +1241,7 @@ export function ActionDock() {
   return (
     <>
       <div
-        className={`fixed top-1/2 z-30 -translate-y-1/2 transition-[right] duration-150 ease-out motion-reduce:transition-none ${settingsOpen ? "hidden" : ""}`}
+        className={`fixed top-1/2 z-30 -translate-y-1/2 transition-[right] duration-150 ease-out motion-reduce:transition-none ${chromeHidden ? "hidden" : ""}`}
         style={{ right: panelOpen ? "var(--rally-panel-reserve, 10px)" : 10 }}
         onPointerLeave={leave}
         onBlur={(event) => {
@@ -1329,7 +1345,7 @@ export function ActionDock() {
       {panelMounted && (
         <RightPanel
           active={panelTab}
-          hidden={!panelOpen || settingsOpen}
+          hidden={!panelOpen || chromeHidden}
           agentBrowserActive={agentBrowserActive}
           session={session}
           leaving={panelLeaving}
@@ -1337,18 +1353,18 @@ export function ActionDock() {
           onClose={closePanel}
         />
       )}
-      <TerminalDrawer open={terminalOpen && !settingsOpen} onClose={() => setTerminalOpen(false)} />
+      <TerminalDrawer open={terminalOpen && !chromeHidden} onClose={() => setTerminalOpen(false)} />
     </>
   );
 }
 
 /**
- * Mount this once near the app root so the dock and its terminal drawer stay
- * alive across every chat/thread view. `ActionDock` is route-agnostic: it
- * takes no location props and reads no route state, and its PTY sessions are
- * module singletons. The root layout gates it off standalone/setup routes
- * (welcome, connect, pair, guest, connect-agent, approve-agent), where a
- * workspace dock only overlaps the calm layout.
+ * Mount this once near the app root, on every route, so the dock, right
+ * panel and terminal drawer stay alive across navigation. `ActionDock`
+ * hides all three itself on any non-chat route (lib/chatRoute.ts) —
+ * including the standalone setup pages — without touching their
+ * open/tab state, so returning to a chat restores them as left instead
+ * of remounting them closed. Its PTY sessions are module singletons.
  */
 export function PersistentActionDock() {
   return <ActionDock />;

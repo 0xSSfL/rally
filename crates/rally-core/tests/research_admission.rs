@@ -357,6 +357,7 @@ async fn research_admission_is_bounded_durable_and_id_complete() {
         recover_continuation: true,
         retry: &mut retry,
         cancel: CancellationToken::new(),
+        resume: None,
         location_closed: Arc::new(|| false),
         interruption: None,
         retry_hook: None,

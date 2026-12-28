@@ -7,7 +7,7 @@ import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { Icon } from "../components/icons";
-import { getUsageLimits, listSessions } from "../lib/api";
+import { getUsageLimits, getUsageRecords } from "../lib/api";
 import { useRemote } from "../lib/hooks";
 import {
   buildUsageSummary,
@@ -48,11 +48,21 @@ export default function UsagePage() {
   const close = useCloseUsage();
   const [windowDays, setWindowDays] = useState<UsageWindowDays>(7);
   const [metric, setMetric] = useState<UsageMetric>("tokens");
+  // Per-step records for the widest window (90 days), aggregated locally per
+  // selected window — never session lifetime totals by creation date.
   const {
-    data: sessions,
+    data: records,
     loading: loadingSessions,
     reload: reloadSessions,
-  } = useRemote(listSessions, [], []);
+  } = useRemote(
+    () => {
+      const start = new Date();
+      start.setHours(0, 0, 0, 0);
+      return getUsageRecords(start.getTime() - 89 * 86_400_000, Date.now() + 60_000);
+    },
+    [],
+    [],
+  );
   const {
     data: limits,
     loading: loadingLimits,
@@ -62,7 +72,7 @@ export default function UsagePage() {
   const isRefreshing = loadingSessions || loadingLimits;
   const parsedLimits = useMemo(() => parseUsageLimits(limits), [limits]);
   const usageWindow = useMemo(() => makeWindow(windowDays), [windowDays]);
-  const summary = useMemo(() => buildUsageSummary(sessions, usageWindow), [sessions, usageWindow]);
+  const summary = useMemo(() => buildUsageSummary(records, usageWindow), [records, usageWindow]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

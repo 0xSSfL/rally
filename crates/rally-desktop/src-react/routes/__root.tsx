@@ -7,6 +7,7 @@ import { StartupGate, startupComplete } from "../components/StartupGate";
 import { CommandPalette, Sidebar, Topbar } from "../components/shell";
 import { RallyLogo } from "../components/icons";
 import { SessionBridge } from "../lib/activeSession";
+import { isChatRoute } from "../lib/chatRoute";
 import {
   listProjects,
   listSessions,
@@ -245,6 +246,7 @@ function RootLayout() {
   }, []);
 
   const standalone = STANDALONE.has(pathname);
+  const chatRoute = isChatRoute(pathname);
   const activeId = pathname.startsWith("/thread/") ? pathname.slice(8) : undefined;
   const activeSession = sessions.find((session) => session.id === activeId);
   const openPalette = useCallback(() => setPaletteOpen(true), []);
@@ -410,11 +412,13 @@ function RootLayout() {
         <div
           className="relative flex min-h-0 min-w-0 flex-1 transition-[padding] duration-150 ease-out motion-reduce:transition-none"
           style={{
-            // Always reserve the floating action dock's gutter (52px card
-            // at right:10px, plus breathing room) so the centered
-            // composer/transcript never slides under it at any width;
-            // the open right panel adds its own reserve on top.
-            paddingRight: standalone ? "0px" : "calc(var(--rally-panel-reserve, 0px) + 4.5rem)",
+            // On chat routes, reserve the floating action dock's gutter
+            // (52px card at right:10px, plus breathing room) so the
+            // centered composer/transcript never slides under it at any
+            // width; the open right panel adds its own reserve on top.
+            // Off chat the dock/panel/terminal are hidden (lib/chatRoute.ts),
+            // so reserve nothing and the page gets the full width.
+            paddingRight: chatRoute ? "calc(var(--rally-panel-reserve, 0px) + 4.5rem)" : "0px",
             // Terminal drawer reserves layout space: chat + composer stay
             // visible above it, never hidden behind the overlay.
             paddingBottom: "var(--rally-terminal-reserve, 0px)",
@@ -505,13 +509,13 @@ function RootLayout() {
           )}
         </div>
       </div>
-      {/* No dock on standalone/setup routes (welcome, connect, pair, guest,
-          connect-agent, approve-agent): it belongs to the workspace. */}
-      {!standalone && (
-        <Suspense fallback={null}>
-          <PersistentActionDock />
-        </Suspense>
-      )}
+      {/* Mounted on every route, standalone included: ActionDock hides
+          the dock, right panel and terminal itself on any non-chat page
+          and restores their open/tab state on return to a chat, which
+          unmounting here would lose. */}
+      <Suspense fallback={null}>
+        <PersistentActionDock />
+      </Suspense>
       <SessionBridge session={activeSession} />
       <Notifications sessions={sessions} />
       <CommandPalette

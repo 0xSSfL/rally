@@ -111,6 +111,9 @@ pub struct Input<'a> {
     pub recover_continuation: bool,
     pub retry: &'a mut Policy,
     pub cancel: CancellationToken,
+    /// The owner's Retry-now signal for this execution, so a request parked on a credential
+    /// cooldown (slot pool) can be resumed manually like a retry wait can.
+    pub resume: Option<Arc<crate::coordinator::RetrySignal>>,
     pub location_closed: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Why the execution is being interrupted, once it is (`input.interruption`): `User` when someone stopped it.
     pub interruption: Option<Arc<dyn Fn() -> Option<crate::coordinator::Reason> + Send + Sync>>,
@@ -293,7 +296,7 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         // the whole stream, not the whole step, is what keeps it "one in-flight request" rather than
         // "one request plus everything the model's tools then do".
         let _slot = match &input.slots {
-            Some(slots) => match slots.acquire(stream_cancel.clone()).await {
+            Some(slots) => match slots.acquire_resumable(stream_cancel.clone(), input.resume.clone()).await {
                 Some(permit) => Some(permit),
                 // Cancelled while queued: the step is over, and the caller reads this as an interruption.
                 None => return Err(AIError::unknown_provider("Request cancelled while waiting for a credential slot")),
@@ -580,7 +583,9 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                 (Some((d, ok)), Some(hook), Some(error)) => {
                     let proposed = if ok { serde_json::json!({ "retry": true, "delay": d.delay }) } else { serde_json::json!({ "retry": false }) };
                     let decided = hook(error.clone(), d.attempt, proposed).await;
-                    if decided.get("retry").and_then(serde_json::Value::as_bool) == Some(true) {
+                    // A hook may tune transient recovery, but it cannot turn a hard stop
+                    // (auth/quota/content/invalid) into a same-credential retry loop.
+                    if !f.is_hard_stop() && decided.get("retry").and_then(serde_json::Value::as_bool) == Some(true) {
                         let delay = decided
                             .get("delay")
                             .and_then(serde_json::Value::as_f64)

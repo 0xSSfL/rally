@@ -83,3 +83,42 @@ async fn panicking_drain_settles_as_failure() {
     assert!(!c.is_active("s"));
     assert_eq!(d.0.lock().clone(), vec!["settled s failed: index out of bounds"]);
 }
+
+/// Retry now wakes only the named session's parked wait; it neither cancels
+/// the execution nor latches for a later wait. A running execution that is
+/// not actually parked reports `false` — no dishonest resume.
+#[tokio::test]
+async fn retry_now_wakes_only_the_named_execution() {
+    struct Parks;
+    #[async_trait]
+    impl Driver for Parks {
+        async fn started(&self, _key: &str) {}
+        async fn drain(&self, _key: &str, _force: bool, _scope: Scope, cancel: CancellationToken) -> Result<(), DrainError> {
+            // Park like a quota wait does, on the coordinator signal handed to the runner.
+            tokio::select! {
+                _ = cancel.cancelled() => Err(DrainError::Interrupted),
+                _ = tokio::time::sleep(Duration::from_secs(60)) => Ok(()),
+            }
+        }
+        async fn settled(&self, _key: &str, _exit: &Exit, _reason: Option<Reason>) {}
+    }
+    let c = Coordinator::new(Arc::new(Parks));
+    assert!(!c.retry_now("missing"), "nothing running, nothing signalled");
+    assert!(c.retry_signal("missing").is_none());
+    c.wake("s", Scope::Input);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!c.retry_now("s"), "running but not parked: nothing to resume");
+    let signal = c.retry_signal("s").expect("running execution exposes its signal");
+    let notified = signal.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    // Park like wait_resumable does: enable first, then claim parked.
+    let parked = signal.park();
+    assert!(c.retry_now("s"));
+    tokio::time::timeout(Duration::from_secs(5), notified).await.expect("waiter woke");
+    drop(parked);
+    assert!(!c.retry_now("s"), "wait over: a stray click resumes nothing");
+    assert!(c.is_active("s"), "retry now does not cancel or settle the execution");
+    assert!(c.interrupt("s", Some(Reason::User), true).await);
+    assert!(!c.retry_now("s"), "settled execution is not signalled");
+}

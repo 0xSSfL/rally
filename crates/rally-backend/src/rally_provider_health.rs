@@ -211,6 +211,28 @@ impl Engine {
         &self,
         request: ProviderHealthActionRequest,
     ) -> Result<ProviderHealthActionOutcome, ApiError> {
+        // Retry now on a parked turn: signal that session's execution only. It starts no
+        // work, cancels nothing, and does not clear any other session's wait; if the turn
+        // is not waiting, the signal is a no-op and the answer says so.
+        if request.action == "resume_wait" {
+            let Some(session_id) = request.session_id.as_deref().filter(|id| !id.is_empty()) else {
+                return Err(ApiError::invalid_request("resume_wait needs a sessionID"));
+            };
+            let resumed = self
+                .app
+                .coordinator
+                .get()
+                .is_some_and(|coordinator| coordinator.retry_now(session_id));
+            return Ok(ProviderHealthActionOutcome {
+                ok: resumed,
+                message: if resumed {
+                    "Retry now sent; the parked wait resumes (concurrency/RPM limits still apply)".to_string()
+                } else {
+                    "No parked retry/quota wait for that session to resume".to_string()
+                },
+                health: self.health_snapshot(),
+            });
+        }
         let key = Key::new(request.provider_id.clone(), request.account.clone(), request.model_id.clone());
         let label = key.display();
         let (ok, message) = match request.action.as_str() {
@@ -239,7 +261,7 @@ impl Engine {
             "test_provider" => self.probe_provider(&request).await,
             other => {
                 return Err(ApiError::invalid_request(format!(
-                    "Unknown provider-health action {other:?}; expected clear_cooldown, retry_now or test_provider"
+                    "Unknown provider-health action {other:?}; expected clear_cooldown, retry_now, test_provider or resume_wait"
                 )));
             }
         };

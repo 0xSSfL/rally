@@ -28,19 +28,17 @@ pub fn base_delay_ms(n: u32) -> f64 {
     (BASE_DELAY_MS * 2f64.powi(exponent)).min(MAX_DELAY_MS)
 }
 
-/// `retryAfterMs` bounded to 15 min, for RateLimit / ProviderInternal reasons only.
+/// `retryAfterMs` bounded to 15 min, for every kind that carries one (a quota reset included:
+/// the delay floor applies wherever a wait is computed from it).
 pub fn retry_after(error: &AIError) -> Option<f64> {
-    match &error.kind {
-        ErrorKind::RateLimit { retry_after_ms, .. } | ErrorKind::ProviderInternal { retry_after_ms } => {
-            retry_after_ms.map(|ms| ms.min(RETRY_AFTER_MAX_MS))
-        }
-        _ => None,
-    }
+    error.retry_after_ms().map(|ms| ms.min(RETRY_AFTER_MAX_MS))
 }
 
-/// Transport failure with code `"Timeout"`.
+/// A timeout, however the transport reported it: the `Timeout` kind or a transport failure
+/// with code `"Timeout"`. Both spend the same bounded timeout allowance.
 pub fn is_timeout(error: &AIError) -> bool {
-    matches!(&error.kind, ErrorKind::Transport { code: Some(code), .. } if code == "Timeout")
+    matches!(&error.kind, ErrorKind::Timeout { .. })
+        || matches!(&error.kind, ErrorKind::Transport { code: Some(code), .. } if code == "Timeout")
 }
 
 /// Retry eligibility: `isRetryable(error) || (outputStarted && interrupted stream)`; context overflow never.

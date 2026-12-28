@@ -262,6 +262,7 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
             recover_continuation: true,
             retry: &mut policy,
             cancel: cancel.clone(),
+            resume: None,
             location_closed: Arc::new(move || location_closed),
             interruption: Some(Arc::new(move || Some(why))),
             retry_hook: None,

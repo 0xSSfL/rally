@@ -133,6 +133,7 @@ import {
 } from "../lib/hooks";
 import { fileUrl } from "../lib/files";
 import { generatedImageRelativePath } from "../lib/imageGeneration";
+import { resolveModelSelection } from "../lib/modelSelection";
 import { getPrefs, getSubmitMode, usePrefs } from "../lib/prefs";
 import {
   failoverLine,
@@ -140,6 +141,7 @@ import {
   healthForModel,
   healthStateLabel,
   parseFailoverNotice,
+  reasonLabel,
   retryLabel,
   type ProviderFailover,
   type ProviderHealth,
@@ -205,6 +207,13 @@ import {
 } from "../lib/toolpart";
 import { Icon, type IconName } from "./icons";
 import { PromptQueue, type QueuedPrompt } from "./PromptQueue";
+import { QuotaWaitBanner } from "./QuotaWaitBanner";
+import {
+  composerOwnsSession,
+  parseRetryScheduled,
+  waitEndedBy,
+  type QuotaWait,
+} from "../lib/quotaWait";
 import { Suggestions, type Suggestion, type SuggestionSection } from "./Suggestions";
 import {
   beginDictation,
@@ -610,12 +619,22 @@ export function Composer({
     }
     if (modelTouchedRef.current) return;
     // No session model (home composer): fall back to the Settings default
-    // model preference, resolving its provider from the catalog when known.
+    // model preference. It persists provider+model together and resolves
+    // as that pair — ids are not unique across providers, so a bare-id
+    // first match could route a local preset to a same-named cloud model.
+    // A legacy bare id that is ambiguous is refused (null) and the last
+    // picked model (also a pair) is used instead of guessing.
     const lastModel = sessionModelId ? null : readLastModel();
-    const fallbackId = sessionModelId || getPrefs().defaultModel || lastModel?.id || "";
+    const prefs = getPrefs();
+    const defaultSelection =
+      !sessionModelId && prefs.defaultModel
+        ? resolveModelSelection(models, prefs.defaultModel, prefs.defaultModelProvider)
+        : null;
+    const fallbackId =
+      sessionModelId || defaultSelection?.modelId || lastModel?.id || "";
     const fallbackProviderId =
       sessionModelProviderId ||
-      models.find((model) => model.id === fallbackId)?.providerID ||
+      defaultSelection?.providerId ||
       (fallbackId === lastModel?.id ? lastModel.providerID : "") ||
       "";
     if (sessionModelId && sessionModelProviderId) {
@@ -677,6 +696,47 @@ export function Composer({
       window.clearInterval(timer);
     };
   }, [sessionId]);
+  // Queued-until-reset wait (`session.retry.scheduled`): the backend sleeps
+  // until the provider-declared reset, then auto-continues. Narrate it with
+  // a live countdown instead of a silent busy spinner; it ends when the
+  // turn resumes/finishes/is interrupted, or goes stale past its reset.
+  // Tick the health chip's countdown every second while a cooldown is
+  // pending (the 15s poll alone would leave the seconds label stale).
+  useEffect(() => {
+    if (!providerHealth?.nextChangeAt || providerHealth.nextChangeAt <= Date.now()) return;
+    const timer = window.setInterval(() => setHealthNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [providerHealth?.nextChangeAt]);
+  const [quotaWait, setQuotaWait] = useState<QuotaWait | null>(null);
+  const [dismissedLimitAt, setDismissedLimitAt] = useState<number | null>(null);
+  useEffect(() => {
+    setQuotaWait(null);
+    setDismissedLimitAt(null);
+  }, [sessionId]);
+  useServerEvents((event) => {
+    if (!sessionId) return;
+    const payload = eventPayload(event);
+    if (payload.sessionID !== sessionId) return;
+    if (event.type === "session.retry.scheduled") {
+      const wait = parseRetryScheduled(payload);
+      if (wait) setQuotaWait(wait);
+    } else if (waitEndedBy(event.type)) {
+      setQuotaWait(null);
+    }
+  });
+  // Busy dropping means the turn ended some way the end events did not
+  // cover (or arrived before this composer subscribed): the wait is over.
+  useEffect(() => {
+    if (!busy) setQuotaWait(null);
+  }, [busy]);
+  useEffect(() => {
+    if (!quotaWait) return;
+    const stale = window.setTimeout(
+      () => setQuotaWait((current) => (current?.at === quotaWait.at ? null : current)),
+      Math.max(0, quotaWait.at - Date.now()) + 120_000,
+    );
+    return () => window.clearTimeout(stale);
+  }, [quotaWait]);
   const [effortOpen, setEffortOpen] = useState(false);
   const [effortIndex, setEffortIndex] = useState(0);
   // Density follows the composer's measured width (sidebar + right panel
@@ -1954,9 +2014,11 @@ export function Composer({
 
   const modelRef = (): ModelRef | null => {
     if (modelId === "") return null;
+    // Provider is part of the selection; only infer it from the catalog
+    // when the id is unambiguous — never a first match across providers.
     const providerID =
       modelProviderId ||
-      models.find((candidate) => candidate.id === modelId)?.providerID ||
+      resolveModelSelection(models, modelId, "")?.providerId ||
       "";
     // Non-Default effort rides on the ref; Default omits the variant,
     // which the server treats as no overlay. A chosen variant is sent
@@ -2424,6 +2486,28 @@ export function Composer({
 
   return (
     <div ref={composerRootRef} data-composer-density={layout.density} className="relative flex w-full max-w-[var(--chat-content-max-width)] flex-col gap-1.5">
+      {/* Gate on this composer owning the active session: sessionId is
+          global, onStop is per-composer — rendering in every composer
+          would let Cancel queue stop the wrong thread. */}
+      {composerOwnsSession(contextKey, sessionId) && (
+        <QuotaWaitBanner
+          wait={quotaWait}
+          busy={busy}
+          healthRow={
+            !quotaWait && dismissedLimitAt !== null && dismissedLimitAt === selectedHealth?.retryAt
+              ? undefined
+              : selectedHealth
+          }
+          failover={
+            providerHealth?.lastFailover && providerHealth.lastFailover.sessionId === sessionId
+              ? providerHealth.lastFailover
+              : undefined
+          }
+          waitForReset={providerHealth?.waitForReset}
+          onCancelQueue={onStop}
+          onDismissLimit={() => setDismissedLimitAt(selectedHealth?.retryAt ?? null)}
+        />
+      )}
       <PromptQueue items={queueItems} onCancel={onCancelQueued} onEdit={editQueued} />
       {queueNotice && (
         <p role="status" className="px-1 text-xs text-muted">
@@ -4772,7 +4856,14 @@ function SubagentCard({
 /** One collapsed provider-failover line; details expand on click. */
 function FailoverNoticeCard({ event }: { event: ProviderFailover }) {
   const [open, setOpen] = useState(false);
-  const now = Date.now();
+  const [now, setNow] = useState(() => Date.now());
+  // Tick while the original provider is still cooling down so the retry
+  // countdown in the line stays live; stop once it has reset.
+  useEffect(() => {
+    if (!event.retryAt || event.retryAt <= Date.now()) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [event.retryAt]);
   return (
     <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted [overflow-wrap:anywhere]">
       <button
@@ -4799,7 +4890,7 @@ function FailoverNoticeCard({ event }: { event: ProviderFailover }) {
           </dd>
           <dt>Reason</dt>
           <dd>
-            {event.reason}
+            {reasonLabel(event.reason)}
             {event.errorKind ? ` · ${event.errorKind}` : ""}
           </dd>
           {retryLabel(event.retryAt, now) && (
@@ -5250,23 +5341,100 @@ export function segmentTurnBlocks(blocks: readonly Block[]): TranscriptSegment[]
   return segments;
 }
 
-/** `Worked for 1m 39s` / live `Working for 1m 39s`. Exported for tests. */
+/**
+ * `Worked for 1m 39s` / live `Working for 1m 39s`. Exported for tests.
+ * The live label counts whole seconds (floor): the header ticks once a
+ * second, so a tenths digit would jump 9.5s → 10.5s and read as fake
+ * precision. The settled label keeps the exact measured duration.
+ */
 export function workedForLabel(durationMs: number | undefined, running: boolean): string {
   const verb = running ? "Working" : "Worked";
   if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs < 0) {
     return running ? "Working…" : verb;
   }
+  if (running && durationMs < 60_000) {
+    return `${verb} for ${Math.floor(durationMs / 1_000)}s`;
+  }
   return `${verb} for ${formatTurnDuration(durationMs)}`;
 }
 
-/** Thinking, as a single pulsing dot (the label lives in aria only). */
-function ThinkingDot() {
+/**
+ * What the running turn is doing right now, for the live indicator:
+ * the latest part's label (active tool, thought, streaming text).
+ * Exported for tests.
+ */
+export function turnActivityLabel(blocks: readonly Block[]): string | undefined {
+  // The latest part wins, full stop: an earlier still-active tool or
+  // streaming part must not keep claiming the label after a newer part
+  // (a finished tool, a thought, narration) has superseded it.
+  for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    const block = blocks[index]!;
+    if (block.kind === "tool-group") {
+      const entry = block.entries[block.entries.length - 1];
+      if (!entry) return undefined;
+      if (entry.kind === "thought") return "Thinking…";
+      return isToolActive(entry.tool.status) ? toolRowLabel(entry.tool) : undefined;
+    }
+    if (block.kind === "assistant-part") {
+      if (!block.streaming) return undefined;
+      if (block.part.type === "reasoning") return "Thinking…";
+      if (block.part.type === "text") return "Writing…";
+      return undefined;
+    }
+    if (block.kind === "assistant-working") return "Thinking…";
+    if (block.kind === "assistant-actions" || block.kind === "assistant-error") {
+      return undefined;
+    }
+    // message / synthetic-group blocks are not activity; keep scanning.
+  }
+  return undefined;
+}
+
+/** Pulsing dot shown while a turn runs; gone once it settles. */
+function WorkingDot() {
   return (
-    <p role="status" aria-label="Working" className="flex items-center py-1">
-      <span
-        aria-hidden="true"
-        className="size-2.5 animate-pulse rounded-full bg-foreground/80 motion-reduce:animate-none"
-      />
+    <span
+      aria-hidden="true"
+      className="size-2 shrink-0 animate-pulse rounded-full bg-accent motion-reduce:animate-none"
+    />
+  );
+}
+
+/**
+ * Live working indicator: pulsing dot + counting `Working for Xs` +
+ * current activity, muted. The aria label omits the seconds so screen
+ * readers are not spammed by the once-a-second tick.
+ */
+function WorkingIndicator({
+  label,
+  activity,
+  announce = true,
+}: {
+  label: string;
+  activity?: string;
+  /**
+   * False when the turn header already announces this state: the
+   * duplicate visual instance stays aria-hidden so there is exactly
+   * one live region per running turn.
+   */
+  announce?: boolean;
+}) {
+  return (
+    <p
+      {...(announce
+        ? { role: "status", "aria-label": activity ? `Working: ${activity}` : "Working" }
+        : { "aria-hidden": true })}
+      className="flex min-h-6 min-w-0 items-center gap-1.5 py-0.5 text-xs text-muted"
+    >
+      <WorkingDot />
+      <span aria-hidden="true" className="shrink-0 tabular-nums">
+        {label}
+      </span>
+      {activity && (
+        <span aria-hidden="true" className="min-w-0 truncate">
+          · {activity}
+        </span>
+      )}
     </p>
   );
 }
@@ -5286,6 +5454,7 @@ function AssistantTurn({
   showReasoning,
   metrics,
   busy = false,
+  busySince,
   directory,
 }: {
   segment: Extract<TranscriptSegment, { kind: "turn" }>;
@@ -5296,13 +5465,18 @@ function AssistantTurn({
   directory?: string;
   /** Session-level running signal; only the last turn can be busy. */
   busy?: boolean;
+  /** When the session-level busy flag first rose; live-clock fallback. */
+  busySince?: number;
 }) {
   const running = (busy || segment.running) && !segment.settled;
   const hasWork = segment.workKeys.size > 0;
   const [override, setOverride] = useState<boolean | null>(null);
   const expanded = override ?? (running || segment.finalKey === null);
-  const now = useNow(running && hasWork);
-  const startedAt = metrics?.startedAt ?? segment.startedAt;
+  const now = useNow(running);
+  const startedAt = metrics?.startedAt ?? segment.startedAt ?? busySince;
+  const activity = running
+    ? (turnActivityLabel(segment.blocks) ?? "Thinking…")
+    : undefined;
   const durationMs = running
     ? startedAt !== undefined
       ? Math.max(0, now - startedAt)
@@ -5347,7 +5521,12 @@ function AssistantTurn({
           </div>
         );
       case "assistant-working":
-        return <ThinkingDot />;
+        // The end-of-turn live indicator. With no folded work the header
+        // row above already carries it, so don't stack a second one; a
+        // settled turn never shows it (stale working block included).
+        return running && hasWork ? (
+          <WorkingIndicator label={label} activity={activity} announce={false} />
+        ) : null;
       default:
         return null;
     }
@@ -5355,26 +5534,38 @@ function AssistantTurn({
 
   return (
     <article className="group flex min-w-0 flex-col">
-      {hasWork && (
+      {hasWork ? (
         <button
           type="button"
           aria-expanded={expanded}
-          aria-label={`${label}. ${expanded ? "Collapse" : "Expand"} work section`}
+          aria-label={`${
+            running ? `Working${activity ? `: ${activity}` : ""}` : label
+          }. ${expanded ? "Collapse" : "Expand"} work section`}
           onClick={() => setOverride(!expanded)}
-          className="flex min-h-6 w-fit cursor-pointer select-none items-center gap-1 py-0.5 text-xs text-muted outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary"
+          className="flex min-h-6 w-fit max-w-full cursor-pointer select-none items-center gap-1.5 py-0.5 text-xs text-muted outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary"
         >
-          <span className="tabular-nums">{label}</span>
+          {running && <WorkingDot />}
+          <span aria-hidden="true" className="shrink-0 tabular-nums">
+            {label}
+          </span>
+          {activity && (
+            <span aria-hidden="true" className="min-w-0 truncate">
+              · {activity}
+            </span>
+          )}
           <Icon
             name="chevronRight"
-            className={`size-3.5 opacity-70 transition-transform ${expanded ? "rotate-90" : ""}`}
+            className={`size-3.5 shrink-0 opacity-70 transition-transform ${expanded ? "rotate-90" : ""}`}
           />
         </button>
+      ) : (
+        running && <WorkingIndicator label={label} activity={activity} />
       )}
       {visible.map((block, index) => (
         <div
           key={block.key}
           className={`min-w-0 max-w-full ${
-            index === 0 ? (hasWork ? "mt-2.5" : "mt-0") : turnBlockSpacing(block)
+            index === 0 ? (hasWork || running ? "mt-2.5" : "mt-0") : turnBlockSpacing(block)
           }`}
         >
           {renderBlock(block)}
@@ -6230,16 +6421,35 @@ export function Transcript({
     [mergedMessages, busy],
   );
   const segments = useMemo(() => segmentTurnBlocks(blocks), [blocks]);
-  // The busy dot only stands alone before a turn has work of its own to
-  // show (`Working for …` header / working block carry it from then on).
+  // When the busy flag first rose, as the live clock's fallback anchor
+  // before any message timestamp exists (just sent, nothing streamed).
+  const [busySince, setBusySince] = useState<number | undefined>(undefined);
+  useEffect(() => {
+    if (busy) {
+      setBusySince((current) => current ?? Date.now());
+    } else {
+      setBusySince(undefined);
+    }
+  }, [busy]);
+  // Live indicator at the end of the transcript, where the reader's eyes
+  // are during a long turn (the turn header carries the same label at
+  // its top). Shown while the session is busy or the last turn is
+  // intrinsically running (active tool / streaming), never once settled,
+  // and not when the turn's own working block already renders it.
   const lastSegment = segments[segments.length - 1];
-  const showBusyDot =
-    busy &&
-    !(lastSegment?.kind === "turn" && lastSegment.settled) &&
-    !(
-      lastSegment?.kind === "turn" &&
-      lastSegment.blocks.some((block) => block.kind === "assistant-working")
-    );
+  const lastTurn = lastSegment?.kind === "turn" ? lastSegment : undefined;
+  const liveRunning = (busy || Boolean(lastTurn?.running)) && !lastTurn?.settled;
+  const showLiveWorking =
+    liveRunning &&
+    !lastTurn?.blocks.some((block) => block.kind === "assistant-working");
+  const liveNow = useNow(showLiveWorking);
+  const liveStartedAt = turnMetrics.live?.startedAt ?? lastTurn?.startedAt ?? busySince;
+  const liveLabel = workedForLabel(
+    liveStartedAt !== undefined ? Math.max(0, liveNow - liveStartedAt) : undefined,
+    true,
+  );
+  const liveActivity =
+    (lastTurn ? turnActivityLabel(lastTurn.blocks) : undefined) ?? "Thinking…";
 
   // Latest id sets for the SSE handler, which must not resubscribe per render.
   const childIDsRef = useRef(childIDs);
@@ -6636,6 +6846,7 @@ export function Transcript({
       ref={scroller}
       onScroll={onScroll}
       tabIndex={-1}
+      data-transcript-scroller="true"
       className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto outline-none"
     >
       {findOpen && (
@@ -6744,6 +6955,9 @@ export function Transcript({
                   showReasoning={showReasoning}
                   metrics={metrics}
                   busy={busy && segmentIndex === segments.length - 1}
+                  busySince={
+                    segmentIndex === segments.length - 1 ? busySince : undefined
+                  }
                   directory={directory}
                 />
               </div>
@@ -6777,9 +6991,13 @@ export function Transcript({
             </div>
           );
         })}
-        {showBusyDot && (
+        {showLiveWorking && (
           <div className="mt-3">
-            <ThinkingDot />
+            <WorkingIndicator
+              label={liveLabel}
+              activity={liveActivity}
+              announce={!lastTurn}
+            />
           </div>
         )}
       </div>

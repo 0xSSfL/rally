@@ -371,6 +371,11 @@ pub fn cache_savings_where(
             continue;
         }
         let price = prices.get(&format!("{}/{}", r.provider_id, r.model_id))?;
+        // A negative price is the unknown-pricing sentinel: savings are
+        // unknown, never `input - (-1)` (more than the input price itself).
+        if !price.input.is_finite() || price.input < 0.0 || !price.cache_read.is_finite() || price.cache_read < 0.0 {
+            return None;
+        }
         total += r.tokens.cache_read as f64 * (price.input - price.cache_read).max(0.0) / 1_000_000.0;
     }
     Some(total)
@@ -610,8 +615,14 @@ pub fn console_quota(info: &Value) -> Option<ProviderQuota> {
 
 const FORK_FILTER: &str = "(session.fork_session_id IS NULL OR message.time_created >= session.time_created)";
 
-/// Assistant-message usage rows from `session_message`, optionally limited to `time_created >= from`.
-/// Mirrors the message query behind `experimental.session.stats` in `rally-backend::stats`.
+/// Assistant-message usage rows from `session_message`, plus the auxiliary
+/// `session.usage.recorded` rows (compaction, title, generate) from the event
+/// log — the same spend the session totals include, so a range total here can
+/// reconcile with them. Auxiliary rows carry no provider/model (the event
+/// does not record one), so they aggregate under an empty provider rather
+/// than being misattributed to the session's current model. Optionally
+/// limited to `time_created >= from`. Mirrors the message query behind
+/// `experimental.session.stats` in `rally-backend::stats`.
 pub fn query_records(db: &Database, from: Option<i64>, to: i64) -> anyhow::Result<Vec<UsageRecord>> {
     let sql = format!(
         "SELECT message.session_id, message.time_created,
@@ -622,9 +633,21 @@ pub fn query_records(db: &Database, from: Option<i64>, to: i64) -> anyhow::Resul
                 json_extract(message.data, '$.metadata.accountLabel')
          FROM session_message AS message JOIN session_v2 AS session ON session.id = message.session_id
          WHERE message.type = 'assistant' AND message.time_created < ? AND {FORK_FILTER}
-           AND (? IS NULL OR message.time_created >= ?)"
+           AND (? IS NULL OR message.time_created >= ?)
+         UNION ALL
+         SELECT event.aggregate_id, event.created,
+                NULL, NULL,
+                json_extract(event.data, '$.tokens.input'), json_extract(event.data, '$.tokens.output'),
+                json_extract(event.data, '$.tokens.reasoning'), json_extract(event.data, '$.tokens.cache.read'),
+                json_extract(event.data, '$.tokens.cache.write'), json_extract(event.data, '$.cost'),
+                NULL
+         FROM event JOIN session_v2 AS session ON session.id = event.aggregate_id
+         WHERE event.type = 'session.usage.recorded.1' AND event.created < ?
+           AND (session.fork_session_id IS NULL OR event.created >= session.time_created)
+           AND (? IS NULL OR event.created >= ?)"
     );
-    let args: Vec<Sql> = vec![Sql::Integer(to), from.map(Sql::Integer).unwrap_or(Sql::Null), from.map(Sql::Integer).unwrap_or(Sql::Null)];
+    let from_sql = || from.map(Sql::Integer).unwrap_or(Sql::Null);
+    let args: Vec<Sql> = vec![Sql::Integer(to), from_sql(), from_sql(), Sql::Integer(to), from_sql(), from_sql()];
     db.with(|c| {
         let mut s = c.prepare(&sql)?;
         s.query_map(rusqlite::params_from_iter(args.iter()), |r| {
@@ -988,7 +1011,48 @@ mod tests {
         let mut prices = HashMap::new();
         prices.insert("opencode/sol".to_string(), crate::usage::Cost { input: 3.0, cache_read: 0.3, ..Default::default() });
         assert_eq!(cache_savings(&[r.clone()], &prices), Some(2.7));
-        assert_eq!(cache_savings(&[r], &HashMap::new()), None);
+        assert_eq!(cache_savings(&[r.clone()], &HashMap::new()), None);
+        // Unknown cache price (-1 sentinel): unknown, not $4.00 of "savings"
+        // on a $3.00 input price.
+        prices.insert("opencode/sol".to_string(), crate::usage::Cost { input: 3.0, cache_read: -1.0, ..Default::default() });
+        assert_eq!(cache_savings(&[r], &prices), None);
+    }
+
+    #[test]
+    fn query_records_includes_auxiliary_usage_events() {
+        let db = Database::memory().unwrap();
+        let created: i64 = 1_767_348_000_000;
+        let assistant = serde_json::json!({"model": {"id": "m", "providerID": "p"},
+            "tokens": {"input": 100, "output": 10, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 5.0});
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('proj', '/p', 0, 0, '[]');
+                 INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('ses_1', 'proj', 's', '/p', 'test', 0, 0);
+                 INSERT INTO event_sequence (aggregate_id, seq) VALUES ('ses_1', 3);",
+            )?;
+            c.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('msg_1', 'ses_1', 'assistant', 1, ?1, ?1, ?2)",
+                rusqlite::params![created, assistant.to_string()],
+            )?;
+            // Title + compaction spend: in the session totals, on no assistant message.
+            for (seq, source, cost) in [(2, "title", 0.30), (3, "compaction", 0.70)] {
+                let data = serde_json::json!({"sessionID": "ses_1", "source": source, "cost": cost,
+                    "tokens": {"input": 10, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}});
+                c.execute(
+                    "INSERT INTO event (id, aggregate_id, seq, created, type, data) VALUES (?1, 'ses_1', ?2, ?3, 'session.usage.recorded.1', ?4)",
+                    rusqlite::params![format!("evt_{seq}"), seq, created, data.to_string()],
+                )?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+        let records = query_records(&db, Some(created - 1), created + 1).unwrap();
+        assert_eq!(records.len(), 3);
+        let total: f64 = records.iter().map(|r| r.cost).sum();
+        assert!((total - 6.0).abs() < 1e-12, "steps $5 + title $0.30 + compaction $0.70, got {total}");
+        assert_eq!(records.iter().filter(|r| r.provider_id.is_empty()).count(), 2);
+        // Outside the window the auxiliary rows drop out with the steps.
+        assert!(query_records(&db, Some(created + 1), created + 2).unwrap().is_empty());
     }
 
     #[test]

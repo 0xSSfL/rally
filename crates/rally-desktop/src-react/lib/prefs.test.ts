@@ -51,6 +51,13 @@ describe("parsePrefs", () => {
     expect(parsed.reduceMotion).toBe(true);
     expect(parsed.threadSort).toBe("name");
     expect(parsed.defaultModel).toBe("some-model");
+    // Legacy blob without the provider half of the pair: "" (the composer
+    // resolves it only when unambiguous).
+    expect(parsed.defaultModelProvider).toBe("");
+    expect(
+      parsePrefs({ defaultModel: "m", defaultModelProvider: "ollama" })
+        .defaultModelProvider,
+    ).toBe("ollama");
     expect(parsed).not.toHaveProperty("notARealPref");
     // Untouched fields keep their defaults.
     expect(parsed.notifications).toBe(DEFAULT_PREFS.notifications);

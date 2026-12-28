@@ -13,8 +13,16 @@
 //!   available, retryAt?, remainingMs?, failures, lastOk?, lastError?, errorKind?, quota?, slots?,
 //!   nextFallback?}], nextChangeAt?, lastFailover?, chain, failoverEnabled}` — passive observations from
 //!   this machine's health registry, sanitized (labels/states/kinds only, never credentials or raw
-//!   provider errors); `POST /api/rally/provider-health/action` `{action, providerID, account?, modelID}`
+//!   provider errors); `POST /api/rally/provider-health/action` `{action, providerID, account?, modelID, sessionID?}` (`resume_wait` + `sessionID` resumes that session's parked retry/quota wait now)
 //!   → `{ok, message, health}` for clear-cooldown / retry-now / manual test-provider.
+//! * Local-model presets: `GET /api/rally/local-presets` → `{presets: [{id, name, providerId,
+//!   modelId, effort?, temperature?, contextTokens?, template, createdAt, updatedAt}],
+//!   activePresetId?, previousSelection?}` (Ollama/LM Studio/vLLM only — a preset can never name a
+//!   cloud or paid provider), `POST /api/rally/local-presets` create/edit, `DELETE
+//!   /api/rally/local-presets/{id}`, `POST /api/rally/local-presets/apply` `{id, currentSelection}`
+//!   records the displaced selection so `POST /api/rally/local-presets/revert` can restore it, and
+//!   `POST /api/rally/local-presets/probe` `{providerId, modelId?, firstToken?}` → `{endpoint,
+//!   reachable, pingMs?, firstTokenMs?, modelFound?, message}` timing the local endpoint only.
 //! * `GET  /api/rally/factory/snapshot` → `{"tasks": [{key, root, slug, directory, branch, created, createdBy, teamTasks?}],
 //!   "claims": [{key, root, path, owner, sessionID, expires}], "teamBoards": [{rootSessionID, generationID, status,
 //!   revision, tasks, claims, messages}]}`
@@ -1197,6 +1205,49 @@ pub trait RallyApi: Send + Sync + 'static {
     async fn delete_environment(&self, _name: &str) -> Result<(), ApiError> {
         Err(unsupported(UNSUPPORTED_ENVIRONMENTS))
     }
+    /// Saved local-model presets + applied/previous selection
+    /// (`GET /api/rally/local-presets`). Default answers `501`.
+    async fn local_presets(&self) -> Result<LocalPresetsState, ApiError> {
+        Err(unsupported(UNSUPPORTED_LOCAL_PRESETS))
+    }
+    /// Create/edit one preset (`POST /api/rally/local-presets`), answering
+    /// the resulting state. A non-local provider is a typed `400`: a preset
+    /// can never route to a cloud or paid provider.
+    async fn local_preset_save(
+        &self,
+        _request: LocalPresetSaveRequest,
+    ) -> Result<LocalPresetsState, ApiError> {
+        Err(unsupported(UNSUPPORTED_LOCAL_PRESETS))
+    }
+    /// Delete one preset (`DELETE /api/rally/local-presets/{id}`), answering
+    /// the resulting state. Deleting the applied preset clears the applied
+    /// marker but keeps the recorded previous selection for revert.
+    async fn local_preset_delete(&self, _id: &str) -> Result<LocalPresetsState, ApiError> {
+        Err(unsupported(UNSUPPORTED_LOCAL_PRESETS))
+    }
+    /// Mark one preset applied, recording the displaced selection
+    /// (`POST /api/rally/local-presets/apply`). The client performs the
+    /// actual model switch; this records it so it can be reverted.
+    async fn local_preset_apply(
+        &self,
+        _request: LocalPresetApplyRequest,
+    ) -> Result<LocalPresetsState, ApiError> {
+        Err(unsupported(UNSUPPORTED_LOCAL_PRESETS))
+    }
+    /// Clear the applied marker (`POST /api/rally/local-presets/revert`),
+    /// answering the state whose `previousSelection` the client restores.
+    async fn local_preset_revert(&self) -> Result<LocalPresetsState, ApiError> {
+        Err(unsupported(UNSUPPORTED_LOCAL_PRESETS))
+    }
+    /// Time one local endpoint (`POST /api/rally/local-presets/probe`):
+    /// models-list ping, and optionally first-token on a benign 1-token
+    /// completion. Local-network endpoints only.
+    async fn local_preset_probe(
+        &self,
+        _request: LocalPresetProbeRequest,
+    ) -> Result<LocalPresetProbeResult, ApiError> {
+        Err(unsupported(UNSUPPORTED_LOCAL_PRESETS))
+    }
     /// The sandbox state (default-on) + bubblewrap availability (`GET /api/rally/sandbox`).
     /// Default answers `501`, like a server with no [`RallyApi`] at all.
     async fn sandbox_status(&self) -> Result<SandboxStatus, ApiError> {
@@ -1457,14 +1508,18 @@ pub struct ProviderHealth {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderHealthActionRequest {
-    /// `clear_cooldown | retry_now | test_provider`.
+    /// `clear_cooldown | retry_now | test_provider | resume_wait`.
     pub action: String,
-    #[serde(rename = "providerID")]
+    /// Empty only for `resume_wait`, which names a session instead of a health row.
+    #[serde(rename = "providerID", default)]
     pub provider_id: String,
     #[serde(default)]
     pub account: Option<String>,
-    #[serde(rename = "modelID")]
+    #[serde(rename = "modelID", default)]
     pub model_id: String,
+    /// `resume_wait`: the session whose parked retry/quota wait resumes now (Retry now).
+    #[serde(rename = "sessionID", default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// The answer of `POST /api/rally/provider-health/action`: what happened, plus fresh health.
@@ -1474,6 +1529,121 @@ pub struct ProviderHealthActionOutcome {
     pub ok: bool,
     pub message: String,
     pub health: ProviderHealth,
+}
+
+/// One user-authored local-model preset: a discovered local model (Ollama,
+/// LM Studio or vLLM only — never a cloud provider) plus the settings the
+/// owner chose for it. `effort` is a catalog variant id the model actually
+/// offers; `temperature`/`contextTokens` are recorded preferences the local
+/// server may honour — Rally does not claim to apply what the catalog does
+/// not report as supported. `template` is normal user-authored system/task
+/// text, stored verbatim.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPreset {
+    pub id: String,
+    pub name: String,
+    /// `lmstudio` | `ollama` | `vllm` — the only providers a preset may name.
+    pub provider_id: String,
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(default)]
+    pub template: String,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+/// The model selection a preset apply displaced, recorded so applying is
+/// reversible: reverting restores exactly this (empty `defaultModel` =
+/// server default).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPresetSelection {
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// `GET /api/rally/local-presets`: every saved preset plus which one is
+/// applied and the selection it displaced.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPresetsState {
+    pub presets: Vec<LocalPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_preset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_selection: Option<LocalPresetSelection>,
+}
+
+/// The body of `POST /api/rally/local-presets` (create, or edit when `id`
+/// names a saved preset).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPresetSaveRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub provider_id: String,
+    pub model_id: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub context_tokens: Option<u64>,
+    #[serde(default)]
+    pub template: String,
+}
+
+/// The body of `POST /api/rally/local-presets/apply`: the client's current
+/// selection, recorded verbatim as the revert target.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPresetApplyRequest {
+    pub id: String,
+    #[serde(default)]
+    pub current_selection: LocalPresetSelection,
+}
+
+/// The body of `POST /api/rally/local-presets/probe`: time one local
+/// endpoint. `firstToken` additionally sends one benign 1-token completion
+/// and measures time to first streamed token.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPresetProbeRequest {
+    pub provider_id: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub first_token: bool,
+}
+
+/// `POST /api/rally/local-presets/probe` answer. Unreachable is a normal
+/// result (`reachable: false` + reason), never an invented number.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPresetProbeResult {
+    pub provider_id: String,
+    /// The endpoint that was probed (configured base URL or the default
+    /// local origin), so the owner can see exactly where it went.
+    pub endpoint: String,
+    pub reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ping_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_token_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_found: Option<bool>,
+    pub message: String,
 }
 
 /// The body of `POST /api/rally/import`.
@@ -1525,6 +1695,10 @@ pub const UNSUPPORTED_SCHEDULER: &str = "This rally server cannot manage the sch
 /// Message of a `501` for `/api/rally/provider-health`.
 pub const UNSUPPORTED_PROVIDER_HEALTH: &str = "This rally server cannot report provider health; it must be \
                                                read on a server built with rally's health registry";
+
+/// Message of a `501` for `/api/rally/local-presets`.
+pub const UNSUPPORTED_LOCAL_PRESETS: &str = "This rally server cannot manage local-model presets; they must be \
+                                             managed on a server built with rally's local-preset store";
 
 fn unsupported(message: &str) -> ApiError {
     ApiError::Typed {
@@ -1701,6 +1875,84 @@ async fn provider_health_action(
     let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED_PROVIDER_HEALTH).into_response() };
     match rally.provider_health_action(body).await {
         Ok(outcome) => crate::router::respond::json(StatusCode::OK, &outcome),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `GET /api/rally/local-presets` — saved presets + applied/previous selection.
+async fn local_presets(State(app): State<Arc<App>>) -> Response {
+    let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED_LOCAL_PRESETS).into_response() };
+    match rally.local_presets().await {
+        Ok(state) => crate::router::respond::json(StatusCode::OK, &state),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `POST /api/rally/local-presets` — create/edit one preset.
+async fn local_preset_save(
+    State(app): State<Arc<App>>,
+    body: Result<axum::Json<LocalPresetSaveRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let axum::Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return ApiError::invalid_request(rejection.body_text()).into_response(),
+    };
+    let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED_LOCAL_PRESETS).into_response() };
+    match rally.local_preset_save(body).await {
+        Ok(state) => crate::router::respond::json(StatusCode::OK, &state),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `DELETE /api/rally/local-presets/{id}` — delete one preset.
+async fn local_preset_delete(
+    State(app): State<Arc<App>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED_LOCAL_PRESETS).into_response() };
+    match rally.local_preset_delete(&id).await {
+        Ok(state) => crate::router::respond::json(StatusCode::OK, &state),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `POST /api/rally/local-presets/apply` — record a preset as applied.
+async fn local_preset_apply(
+    State(app): State<Arc<App>>,
+    body: Result<axum::Json<LocalPresetApplyRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let axum::Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return ApiError::invalid_request(rejection.body_text()).into_response(),
+    };
+    let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED_LOCAL_PRESETS).into_response() };
+    match rally.local_preset_apply(body).await {
+        Ok(state) => crate::router::respond::json(StatusCode::OK, &state),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `POST /api/rally/local-presets/revert` — clear the applied marker.
+async fn local_preset_revert(State(app): State<Arc<App>>) -> Response {
+    let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED_LOCAL_PRESETS).into_response() };
+    match rally.local_preset_revert().await {
+        Ok(state) => crate::router::respond::json(StatusCode::OK, &state),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `POST /api/rally/local-presets/probe` — time one local endpoint.
+async fn local_preset_probe(
+    State(app): State<Arc<App>>,
+    body: Result<axum::Json<LocalPresetProbeRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let axum::Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return ApiError::invalid_request(rejection.body_text()).into_response(),
+    };
+    let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED_LOCAL_PRESETS).into_response() };
+    match rally.local_preset_probe(body).await {
+        Ok(result) => crate::router::respond::json(StatusCode::OK, &result),
         Err(error) => error.into_response(),
     }
 }
@@ -2833,6 +3085,11 @@ pub(crate) fn routes() -> Router<Arc<App>> {
         .route("/api/rally/usage/records", get(records).fallback(not_found))
         .route("/api/rally/provider-health", get(provider_health).fallback(not_found))
         .route("/api/rally/provider-health/action", post(provider_health_action).fallback(not_found))
+        .route("/api/rally/local-presets", get(local_presets).post(local_preset_save).fallback(not_found))
+        .route("/api/rally/local-presets/apply", post(local_preset_apply).fallback(not_found))
+        .route("/api/rally/local-presets/revert", post(local_preset_revert).fallback(not_found))
+        .route("/api/rally/local-presets/probe", post(local_preset_probe).fallback(not_found))
+        .route("/api/rally/local-presets/{id}", delete(local_preset_delete).fallback(not_found))
         .route("/api/rally/factory/snapshot", get(factory_snapshot).fallback(not_found))
         .route("/api/rally/project", post(create_project).fallback(not_found))
         .route("/api/rally/environments", get(list_environments).post(create_environment).fallback(not_found))

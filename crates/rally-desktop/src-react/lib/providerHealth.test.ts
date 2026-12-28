@@ -68,6 +68,9 @@ describe("parseProviderHealth", () => {
 describe("retryLabel", () => {
   it("formats countdown and hides past/unknown", () => {
     expect(retryLabel(NOW + 42 * 60_000, NOW)).toContain("in 42m");
+    expect(retryLabel(NOW + 185_000, NOW)).toContain("in 3m 05s");
+    expect(retryLabel(NOW + 42_000, NOW)).toContain("in 42s");
+    expect(retryLabel(NOW + 3_660_000, NOW)).toContain("in 1h 1m");
     expect(retryLabel(NOW - 1, NOW)).toBe("");
     expect(retryLabel(undefined, NOW)).toBe("");
   });

@@ -261,19 +261,41 @@ impl AIError {
         self.classification() == Some(FailureClassification::ContextOverflow)
     }
 
-    /// `retryAfterMs` for `RateLimit` / `ProviderInternal` reasons (the ones retries wait for; a
-    /// `QuotaExceeded` reason also carries it, for the session error).
+    /// `retryAfterMs` the provider declared, for every kind that carries one. A quota error is
+    /// not retried on the same account, but its reset still drives the queued-until-reset wait,
+    /// so it must not be dropped here.
     pub fn retry_after_ms(&self) -> Option<f64> {
         match &self.kind {
-            ErrorKind::RateLimit { retry_after_ms, .. } | ErrorKind::ProviderInternal { retry_after_ms } => {
-                *retry_after_ms
-            }
+            ErrorKind::RateLimit { retry_after_ms, .. }
+            | ErrorKind::QuotaExceeded { retry_after_ms }
+            | ErrorKind::ProviderInternal { retry_after_ms } => *retry_after_ms,
             _ => None,
         }
     }
 
+    /// Whether this failure is a hard stop for the same credential: retrying it unchanged can
+    /// only repeat the refusal (bad key, exhausted quota, blocked content, malformed request).
+    /// A provider's `x-should-retry: true` or a plugin hook must not turn these into a retry
+    /// loop; recovery is a manual fix, an approved failover, or waiting for the reset.
+    pub fn is_hard_stop(&self) -> bool {
+        matches!(
+            self.kind,
+            ErrorKind::Authentication
+                | ErrorKind::QuotaExceeded { .. }
+                | ErrorKind::ContentPolicy
+                | ErrorKind::InvalidRequest { .. }
+                | ErrorKind::UnsupportedOperation { .. }
+                | ErrorKind::NoRoute { .. }
+        )
+    }
+
     /// `isRetryable(error)` (`provider-error.ts:81-112`).
     pub fn is_retryable(&self) -> bool {
+        // Hard stops stay hard even when a gateway stamps `x-should-retry: true` on the
+        // response (some do on every error): a 401 retried ten times is still a 401.
+        if self.is_hard_stop() {
+            return false;
+        }
         if let Some(http) = &self.http {
             match http.headers.get("x-should-retry").map(String::as_str) {
                 Some("true") => return true,
@@ -282,7 +304,7 @@ impl AIError {
             }
         }
         match &self.kind {
-            ErrorKind::RateLimit { .. } | ErrorKind::ProviderInternal { .. } => true,
+            ErrorKind::RateLimit { .. } | ErrorKind::ProviderInternal { .. } | ErrorKind::Timeout { .. } => true,
             ErrorKind::Transport { delivery, operation, .. } => {
                 delivery.as_deref() != Some("rejected")
                     && (delivery.as_deref() != Some("accepted") || *operation == TransportOperation::Read)
@@ -636,6 +658,15 @@ pub fn classify_provider_failure(input: ProviderFailure) -> AIError {
     if status == Some(402) || has(QUOTA_CODES) || CREDIT_TEXT.is_match(&text) || (status == Some(429) && quota_text(&text)) {
         return make(ErrorKind::QuotaExceeded { retry_after_ms: input.retry_after_ms });
     }
+    // Some providers answer throttling with 403 (not 429). A 403 whose body says rate limit —
+    // and carries no auth code — is a throttle to back off from, not a dead key to fail over.
+    if status == Some(403)
+        && !has(AUTH_CODES)
+        && (codes.iter().any(|c| c.contains("rate_limit") || c == "too_many_requests" || c == "throttlingexception")
+            || RATE_LIMIT_TEXT.is_match(&text))
+    {
+        return make(ErrorKind::RateLimit { retry_after_ms: input.retry_after_ms, rate_limit: input.rate_limit.clone() });
+    }
     if status == Some(401) || status == Some(403) || has(AUTH_CODES) || (status == Some(400) && AUTH_TEXT.is_match(&text)) {
         return make(ErrorKind::Authentication);
     }
@@ -705,26 +736,96 @@ fn clamp_retry_after_ms(millis: f64) -> f64 {
 }
 
 /// Parse `retry-after-ms` / `retry-after` (seconds or HTTP date) from lower-cased headers.
+/// When neither is present, fall back to the rate-limit reset headers providers send instead
+/// (`anthropic-ratelimit-*-reset` RFC 3339, `x-ratelimit-reset-*` durations like `6m0s`, a bare
+/// `x-ratelimit-reset` epoch): the reset is the provider-declared moment retrying is legitimate
+/// again, so the wait must honour it rather than guess a backoff into a still-closed window.
 pub fn retry_after_ms(headers: &IndexMap<String, String>) -> Option<f64> {
     if let Some(ms) = headers.get("retry-after-ms").and_then(|v| v.trim().parse::<f64>().ok()) {
         if ms.is_finite() {
             return Some(clamp_retry_after_ms(ms));
         }
     }
-    let value = headers.get("retry-after")?;
-    if value.is_empty() {
-        return None;
-    }
-    if let Ok(seconds) = value.trim().parse::<f64>() {
-        if seconds.is_finite() {
-            return Some(clamp_retry_after_ms(seconds * 1000.0));
+    if let Some(value) = headers.get("retry-after").filter(|v| !v.trim().is_empty()) {
+        if let Ok(seconds) = value.trim().parse::<f64>() {
+            if seconds.is_finite() {
+                return Some(clamp_retry_after_ms(seconds * 1000.0));
+            }
+        }
+        if let Ok(date) = chrono::DateTime::parse_from_rfc2822(value.trim()) {
+            let diff = date.timestamp_millis() - chrono::Utc::now().timestamp_millis();
+            return Some(clamp_retry_after_ms(diff as f64));
         }
     }
-    if let Ok(date) = chrono::DateTime::parse_from_rfc2822(value.trim()) {
-        let diff = date.timestamp_millis() - chrono::Utc::now().timestamp_millis();
-        return Some(clamp_retry_after_ms(diff as f64));
+    reset_after_ms(headers, chrono::Utc::now().timestamp_millis())
+}
+
+/// Milliseconds until the latest parseable rate-limit reset header, relative to `now_ms`.
+/// The latest wins: retrying when the first window resets but a second is still closed just
+/// earns another 429. Unparseable or past resets contribute nothing.
+fn reset_after_ms(headers: &IndexMap<String, String>, now_ms: i64) -> Option<f64> {
+    let mut latest: Option<f64> = None;
+    for (name, value) in headers {
+        let is_reset = name == "x-ratelimit-reset"
+            || name.starts_with("x-ratelimit-reset-")
+            || (name.starts_with("anthropic-ratelimit-") && name.ends_with("-reset"));
+        if !is_reset {
+            continue;
+        }
+        if let Some(ms) = parse_reset_value(value.trim(), now_ms).filter(|ms| *ms > 0.0) {
+            latest = Some(latest.map_or(ms, |current: f64| current.max(ms)));
+        }
     }
-    None
+    latest.map(clamp_retry_after_ms)
+}
+
+/// One reset header value: an RFC 3339 / HTTP-date instant, an epoch (seconds or ms), or a
+/// duration (`6m0s`, `1.5s`, `500ms`, `2h`). Returns ms from `now_ms` (durations as-is).
+fn parse_reset_value(value: &str, now_ms: i64) -> Option<f64> {
+    if let Ok(date) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some((date.timestamp_millis() - now_ms) as f64);
+    }
+    if let Ok(date) = chrono::DateTime::parse_from_rfc2822(value) {
+        return Some((date.timestamp_millis() - now_ms) as f64);
+    }
+    if let Ok(number) = value.parse::<f64>() {
+        if !number.is_finite() || number <= 0.0 {
+            return None;
+        }
+        // Epoch ms vs epoch seconds vs a bare duration in seconds: an epoch is far larger
+        // than any plausible reset delay, so magnitude decides.
+        return Some(if number > 1e11 {
+            number - now_ms as f64
+        } else if number > 1e9 {
+            number * 1000.0 - now_ms as f64
+        } else {
+            number * 1000.0
+        });
+    }
+    // Composite duration: one or more `<number><unit>` groups covering the whole value.
+    let mut rest = value;
+    let mut total_ms = 0.0;
+    let mut groups = 0;
+    while !rest.is_empty() {
+        let split = rest.find(|c: char| c.is_ascii_alphabetic())?;
+        let (amount, tail) = rest.split_at(split);
+        let amount: f64 = amount.parse().ok()?;
+        let unit_ms = if tail.starts_with("ms") {
+            1.0
+        } else {
+            match tail.chars().next()? {
+                's' => 1_000.0,
+                'm' => 60_000.0,
+                'h' => 3_600_000.0,
+                'd' => 86_400_000.0,
+                _ => return None,
+            }
+        };
+        total_ms += amount * unit_ms;
+        groups += 1;
+        rest = if tail.starts_with("ms") { &tail[2..] } else { &tail[1..] };
+    }
+    (groups > 0 && total_ms.is_finite()).then_some(total_ms)
 }
 
 static OPENAI_LIMIT: Lazy<Regex> = Lazy::new(|| re(r"^x-ratelimit-limit-(.+)$"));
@@ -928,6 +1029,66 @@ mod tests {
         let body = r#"{"error":{"code":"insufficient_quota","message":"quota"}}"#;
         let e = http_failure("quota".into(), Some("https://example.test"), Some(429), &h, Some(body.into()));
         assert!(matches!(e.kind, ErrorKind::QuotaExceeded { retry_after_ms: Some(ms) } if ms == 30_000.0));
-        assert_eq!(e.retry_after_ms(), None);
+        assert_eq!(e.retry_after_ms(), Some(30_000.0));
+    }
+    #[test]
+    fn hard_stops_ignore_x_should_retry() {
+        let mut h = IndexMap::new();
+        h.insert("x-should-retry".to_string(), "true".to_string());
+        for (status, body) in [
+            (401, r#"{"error":{"message":"bad key"}}"#),
+            (403, r#"{"error":{"message":"forbidden"}}"#),
+            (429, r#"{"error":{"code":"insufficient_quota","message":"quota"}}"#),
+            (400, r#"{"error":{"message":"bad parameter"}}"#),
+        ] {
+            let e = http_failure("x".into(), Some("https://example.test"), Some(status), &h, Some(body.into()));
+            assert!(!e.is_retryable(), "{status} {} must not retry-loop", e.tag());
+            assert!(e.is_hard_stop(), "{status} {}", e.tag());
+        }
+        // A transient failure with the same header still retries.
+        let e = http_failure("x".into(), Some("https://example.test"), Some(503), &h, None);
+        assert!(e.is_retryable());
+        assert!(AIError::new(ErrorKind::Timeout { timeout_ms: None }, "slow").is_retryable());
+    }
+
+    #[test]
+    fn throttling_403_is_a_rate_limit_not_auth() {
+        let e = classify("Rate limit exceeded, slow down", Some(403), None);
+        assert_eq!(e.tag(), "RateLimit");
+        assert!(e.is_retryable());
+        // An explicit auth code on a 403 stays auth even with limit wording nearby.
+        let e = classify("rate limit", Some(403), Some(r#"{"error":{"type":"authentication_error","message":"rate limit"}}"#));
+        assert_eq!(e.tag(), "Authentication");
+        assert!(!e.is_retryable());
+    }
+
+    #[test]
+    fn reset_headers_supply_retry_after() {
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut h = IndexMap::new();
+        h.insert("x-ratelimit-reset-requests".to_string(), "6m0s".to_string());
+        h.insert("x-ratelimit-reset-tokens".to_string(), "1s".to_string());
+        assert_eq!(retry_after_ms(&h), Some(360_000.0), "latest window wins");
+        let mut h = IndexMap::new();
+        h.insert("anthropic-ratelimit-requests-reset".to_string(), chrono::DateTime::from_timestamp_millis(now + 90_000).unwrap().to_rfc3339());
+        let ms = retry_after_ms(&h).unwrap();
+        assert!((89_000.0..=90_000.0).contains(&ms), "{ms}");
+        let mut h = IndexMap::new();
+        h.insert("x-ratelimit-reset".to_string(), ((now + 45_000) / 1000).to_string());
+        let ms = retry_after_ms(&h).unwrap();
+        assert!((44_000.0..=45_000.0).contains(&ms), "{ms}");
+        // Retry-After still wins over a reset header; garbage resets are ignored.
+        let mut h = IndexMap::new();
+        h.insert("retry-after".to_string(), "5".to_string());
+        h.insert("x-ratelimit-reset-requests".to_string(), "6m0s".to_string());
+        assert_eq!(retry_after_ms(&h), Some(5_000.0));
+        let mut h = IndexMap::new();
+        h.insert("x-ratelimit-reset-requests".to_string(), "soon".to_string());
+        assert_eq!(retry_after_ms(&h), None);
+        // End to end: a 429 with only a reset header carries the wait.
+        let mut h = IndexMap::new();
+        h.insert("x-ratelimit-reset-requests".to_string(), "30s".to_string());
+        let e = http_failure("slow".into(), Some("https://example.test"), Some(429), &h, None);
+        assert_eq!(e.retry_after_ms(), Some(30_000.0));
     }
 }

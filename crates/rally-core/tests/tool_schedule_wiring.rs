@@ -206,6 +206,7 @@ async fn conflicting_calls_serialize_independent_calls_stay_parallel() {
                 recover_continuation: true,
                 retry: &mut policy,
                 cancel,
+                resume: None,
                 location_closed: Arc::new(|| false),
                 interruption: user_stop.then(|| Arc::new(|| Some(rally_core::coordinator::Reason::User)) as Arc<dyn Fn() -> Option<rally_core::coordinator::Reason> + Send + Sync>),
                 retry_hook: None,
