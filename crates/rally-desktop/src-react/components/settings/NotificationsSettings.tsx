@@ -5,7 +5,29 @@ import {
   useNotificationPrivacy,
   usePrefs,
 } from "../../lib/prefs";
-import { previewSound } from "../../lib/sounds";
+import { previewSound, type SoundWhen } from "../../lib/sounds";
+
+const SOUND_WHEN_OPTIONS: ReadonlyArray<{
+  id: SoundWhen;
+  label: string;
+  hint: string;
+}> = [
+  {
+    id: "never",
+    label: "Never",
+    hint: "No event sounds. Preview still plays.",
+  },
+  {
+    id: "background",
+    label: "Background",
+    hint: "Turn finished plays only when rally is unfocused or another thread is open. Error and approval always play.",
+  },
+  {
+    id: "always",
+    label: "Always",
+    hint: "Every enabled event plays, even while you watch that thread.",
+  },
+];
 
 /**
  * The one Notifications settings page: in-app toasts, desktop (OS)
@@ -79,6 +101,37 @@ export function NotificationsSettings() {
             checked={prefs.sounds}
             onChange={(value) => setPref("sounds", value)}
           />
+        </Row>
+        <Row
+          label="When to play"
+          hint={
+            prefs.sounds
+              ? SOUND_WHEN_OPTIONS.find((option) => option.id === prefs.soundWhen)
+                  ?.hint
+              : "Needs sounds to be on."
+          }
+        >
+          <div
+            role="group"
+            aria-label="When to play sounds"
+            className="inline-flex rounded-lg border border-border bg-canvas p-0.5"
+          >
+            {SOUND_WHEN_OPTIONS.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                aria-pressed={prefs.soundWhen === option.id}
+                onClick={() => setPref("soundWhen", option.id)}
+                className={`rounded-md px-3 py-1 text-sm outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                  prefs.soundWhen === option.id
+                    ? "bg-accent font-medium text-onaccent"
+                    : "text-muted hover:text-foreground"
+                }`}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
         </Row>
         <Row
           label="Volume"

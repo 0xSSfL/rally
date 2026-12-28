@@ -3,17 +3,31 @@ import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_PREFS, type Prefs } from "./prefs";
 import {
   clampVolume,
+  createSoundArbiter,
+  installAudioUnlock,
   playSound,
   previewSound,
   shouldPlaySound,
   suppressDoneAfterError,
+  whenAllows,
   SOUND_KINDS,
   toneSpec,
+  type SoundContext,
   type SoundKind,
 } from "./sounds";
 
 function prefs(patch: Partial<Prefs> = {}): Prefs {
   return { ...DEFAULT_PREFS, ...patch };
+}
+
+/** Unfocused: every kind may play under the default background rule. */
+const AWAY: SoundContext = { windowFocused: false };
+/** Focused on the event's own thread: done/message stay silent. */
+const WATCHING: SoundContext = { windowFocused: true, isActiveSession: true };
+
+/** A fresh arbiter per play, so dedupe/burst state never leaks across tests. */
+function freshArbiter() {
+  return createSoundArbiter({ coalesceMs: 0 });
 }
 
 /** Minimal fake AudioContext recording scheduled oscillators. */
@@ -111,16 +125,66 @@ describe("clampVolume", () => {
   });
 });
 
-describe("shouldPlaySound", () => {
-  it("defaults allow every kind", () => {
+describe("whenAllows", () => {
+  it("never silences everything, always allows everything", () => {
     for (const kind of SOUND_KINDS) {
-      expect(shouldPlaySound(kind, prefs())).toBe(true);
+      expect(whenAllows(kind, "never", AWAY)).toBe(false);
+      expect(whenAllows(kind, "never", WATCHING)).toBe(false);
+      expect(whenAllows(kind, "always", AWAY)).toBe(true);
+      expect(whenAllows(kind, "always", WATCHING)).toBe(true);
+    }
+  });
+
+  it("background: error/approval always, done/message only away", () => {
+    // Watching the event's own thread: only failed/blocked work dings.
+    expect(whenAllows("error", "background", WATCHING)).toBe(true);
+    expect(whenAllows("approval", "background", WATCHING)).toBe(true);
+    expect(whenAllows("done", "background", WATCHING)).toBe(false);
+    expect(whenAllows("message", "background", WATCHING)).toBe(false);
+    // Focused but another thread open: done/message play.
+    const otherThread: SoundContext = {
+      windowFocused: true,
+      isActiveSession: false,
+    };
+    expect(whenAllows("done", "background", otherThread)).toBe(true);
+    expect(whenAllows("message", "background", otherThread)).toBe(true);
+    // Unfocused plays even if that thread is the open one.
+    const unfocusedActive: SoundContext = {
+      windowFocused: false,
+      isActiveSession: true,
+    };
+    for (const kind of SOUND_KINDS) {
+      expect(whenAllows(kind, "background", unfocusedActive)).toBe(true);
+      expect(whenAllows(kind, "background", AWAY)).toBe(true);
+    }
+  });
+});
+
+describe("shouldPlaySound", () => {
+  it("defaults (background) allow every kind while away", () => {
+    for (const kind of SOUND_KINDS) {
+      expect(shouldPlaySound(kind, prefs(), AWAY)).toBe(true);
+    }
+    // …but not done/message while watching that thread.
+    expect(shouldPlaySound("done", prefs(), WATCHING)).toBe(false);
+    expect(shouldPlaySound("error", prefs(), WATCHING)).toBe(true);
+    expect(shouldPlaySound("approval", prefs(), WATCHING)).toBe(true);
+  });
+
+  it("soundWhen never/always override the context", () => {
+    for (const kind of SOUND_KINDS) {
+      expect(shouldPlaySound(kind, prefs({ soundWhen: "never" }), AWAY)).toBe(
+        false,
+      );
+      expect(
+        shouldPlaySound(kind, prefs({ soundWhen: "always" }), WATCHING),
+      ).toBe(true);
     }
   });
 
   it("master switch silences everything", () => {
     for (const kind of SOUND_KINDS) {
-      expect(shouldPlaySound(kind, prefs({ sounds: false }))).toBe(false);
+      expect(shouldPlaySound(kind, prefs({ sounds: false }), AWAY)).toBe(false);
     }
   });
 
@@ -132,17 +196,17 @@ describe("shouldPlaySound", () => {
       message: { soundMessage: false },
     };
     for (const kind of SOUND_KINDS) {
-      expect(shouldPlaySound(kind, prefs(gates[kind]))).toBe(false);
+      expect(shouldPlaySound(kind, prefs(gates[kind]), AWAY)).toBe(false);
       for (const other of SOUND_KINDS) {
         if (other !== kind) {
-          expect(shouldPlaySound(other, prefs(gates[kind]))).toBe(true);
+          expect(shouldPlaySound(other, prefs(gates[kind]), AWAY)).toBe(true);
         }
       }
     }
   });
 
   it("zero volume silences everything", () => {
-    expect(shouldPlaySound("done", prefs({ soundVolume: 0 }))).toBe(false);
+    expect(shouldPlaySound("done", prefs({ soundVolume: 0 }), AWAY)).toBe(false);
   });
 });
 
@@ -150,7 +214,10 @@ describe("playSound", () => {
   it("schedules the spec's tones on the context", async () => {
     const { context, oscillators } = fakeContext();
     await expect(
-      playSound("done", prefs(), { createContext: () => context }),
+      playSound("done", prefs(), AWAY, {
+        createContext: () => context,
+        arbiter: freshArbiter(),
+      }),
     ).resolves.toBe(true);
     expect(oscillators).toHaveLength(toneSpec("done").length);
     expect(oscillators[0]!.frequency.value).toBe(toneSpec("done")[0]!.frequency);
@@ -162,27 +229,38 @@ describe("playSound", () => {
   it("does not touch the context when gated off", async () => {
     const createContext = vi.fn(() => fakeContext().context);
     await expect(
-      playSound("done", prefs({ sounds: false }), { createContext }),
+      playSound("done", prefs({ sounds: false }), AWAY, { createContext }),
     ).resolves.toBe(false);
     await expect(
-      playSound("error", prefs({ soundError: false }), { createContext }),
+      playSound("error", prefs({ soundError: false }), AWAY, { createContext }),
+    ).resolves.toBe(false);
+    // soundWhen: never, and done while watching that thread.
+    await expect(
+      playSound("error", prefs({ soundWhen: "never" }), AWAY, { createContext }),
+    ).resolves.toBe(false);
+    await expect(
+      playSound("done", prefs(), WATCHING, { createContext }),
     ).resolves.toBe(false);
     expect(createContext).not.toHaveBeenCalled();
   });
 
   it("never throws without an AudioContext or when creation fails", async () => {
     await expect(
-      playSound("done", prefs(), { createContext: () => null }),
+      playSound("done", prefs(), AWAY, {
+        createContext: () => null,
+        arbiter: freshArbiter(),
+      }),
     ).resolves.toBe(false);
     await expect(
-      playSound("done", prefs(), {
+      playSound("done", prefs(), AWAY, {
         createContext: () => {
           throw new Error("no audio");
         },
+        arbiter: freshArbiter(),
       }),
     ).resolves.toBe(false);
     // No deps in the test environment: no window.AudioContext, still silent.
-    await expect(playSound("message", prefs())).resolves.toBe(false);
+    await expect(playSound("message", prefs(), AWAY, { arbiter: freshArbiter() })).resolves.toBe(false);
   });
 
   it("resumes a suspended context and schedules only once running", async () => {
@@ -196,7 +274,10 @@ describe("playSound", () => {
     });
     mutable.resume = resume;
     await expect(
-      playSound("done", prefs(), { createContext: () => fake.context }),
+      playSound("done", prefs(), AWAY, {
+        createContext: () => fake.context,
+        arbiter: freshArbiter(),
+      }),
     ).resolves.toBe(true);
     expect(resume).toHaveBeenCalledOnce();
     expect(fake.oscillators.length).toBeGreaterThan(0);
@@ -208,7 +289,10 @@ describe("playSound", () => {
       resume: async () => undefined, // resolves, but state stays suspended
     });
     await expect(
-      playSound("done", prefs(), { createContext: () => context }),
+      playSound("done", prefs(), AWAY, {
+        createContext: () => context,
+        arbiter: freshArbiter(),
+      }),
     ).resolves.toBe(false);
     expect(oscillators).toHaveLength(0);
   });
@@ -219,9 +303,10 @@ describe("playSound", () => {
       resume: () => new Promise<void>(() => undefined),
     });
     await expect(
-      playSound("done", prefs(), {
+      playSound("done", prefs(), AWAY, {
         createContext: () => context,
         resumeTimeoutMs: 10,
+        arbiter: freshArbiter(),
       }),
     ).resolves.toBe(false);
     expect(oscillators).toHaveLength(0);
@@ -235,13 +320,19 @@ describe("playSound", () => {
       },
     });
     await expect(
-      playSound("done", prefs(), { createContext: () => rejecting.context }),
+      playSound("done", prefs(), AWAY, {
+        createContext: () => rejecting.context,
+        arbiter: freshArbiter(),
+      }),
     ).resolves.toBe(false);
     expect(rejecting.oscillators).toHaveLength(0);
 
     const closed = fakeContext({ state: "closed" });
     await expect(
-      playSound("done", prefs(), { createContext: () => closed.context }),
+      playSound("done", prefs(), AWAY, {
+        createContext: () => closed.context,
+        arbiter: freshArbiter(),
+      }),
     ).resolves.toBe(false);
     expect(closed.oscillators).toHaveLength(0);
   });
@@ -250,7 +341,12 @@ describe("playSound", () => {
 describe("previewSound", () => {
   it("plays regardless of toggles, respecting volume", async () => {
     const { context, oscillators } = fakeContext();
-    const off = prefs({ sounds: false, soundDone: false, soundVolume: 0.5 });
+    const off = prefs({
+      sounds: false,
+      soundDone: false,
+      soundWhen: "never",
+      soundVolume: 0.5,
+    });
     await expect(
       previewSound("done", off, { createContext: () => context }),
     ).resolves.toBe(true);
@@ -273,5 +369,239 @@ describe("suppressDoneAfterError", () => {
     expect(suppressDoneAfterError(10_000, 14_999)).toBe(true);
     expect(suppressDoneAfterError(10_000, 15_000)).toBe(false);
     expect(suppressDoneAfterError(10_000, 60_000)).toBe(false);
+  });
+});
+
+describe("createSoundArbiter", () => {
+  /** Arbiter on a manual clock/scheduler: flush() runs the coalesce timer. */
+  function manualArbiter() {
+    let now = 0;
+    const timers: Array<() => void> = [];
+    const arbiter = createSoundArbiter({
+      now: () => now,
+      schedule: (fn) => {
+        timers.push(fn);
+      },
+    });
+    return {
+      arbiter,
+      advance: (ms: number) => {
+        now += ms;
+      },
+      flush: () => {
+        for (const fn of timers.splice(0)) fn();
+      },
+    };
+  }
+  const plays = () => vi.fn(async () => true);
+
+  it("coalesces a burst to the single highest-priority tone", async () => {
+    const { arbiter, flush } = manualArbiter();
+    const done = plays();
+    const approval = plays();
+    const error = plays();
+    const results = Promise.all([
+      arbiter.request("done", "ses_1", done),
+      arbiter.request("approval", "ses_2", approval),
+      arbiter.request("error", "ses_3", error),
+    ]);
+    flush();
+    await expect(results).resolves.toEqual([false, false, true]);
+    expect(done).not.toHaveBeenCalled();
+    expect(approval).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledOnce();
+  });
+
+  it("breaks priority ties by earliest request", async () => {
+    const { arbiter, flush } = manualArbiter();
+    const first = plays();
+    const second = plays();
+    const results = Promise.all([
+      arbiter.request("done", "ses_1", first),
+      arbiter.request("done", "ses_2", second),
+    ]);
+    flush();
+    await expect(results).resolves.toEqual([true, false]);
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).not.toHaveBeenCalled();
+  });
+
+  it("dedupes the same event for the same session, then allows it again", async () => {
+    const { arbiter, advance, flush } = manualArbiter();
+    const first = arbiter.request("approval", "ses_1", plays());
+    flush();
+    await expect(first).resolves.toBe(true);
+    advance(1_000);
+    // Same kind+session within the dedupe window: silent, no flush needed.
+    await expect(arbiter.request("approval", "ses_1", plays())).resolves.toBe(
+      false,
+    );
+    // A different session is a different event.
+    const other = arbiter.request("approval", "ses_2", plays());
+    flush();
+    await expect(other).resolves.toBe(true);
+    advance(3_001); // 4_001ms after ses_1 sounded
+    const again = arbiter.request("approval", "ses_1", plays());
+    flush();
+    await expect(again).resolves.toBe(true);
+  });
+
+  it("drops a duplicate that is still pending", async () => {
+    const { arbiter, flush } = manualArbiter();
+    const play = plays();
+    const first = arbiter.request("done", "ses_1", play);
+    await expect(arbiter.request("done", "ses_1", plays())).resolves.toBe(false);
+    flush();
+    await expect(first).resolves.toBe(true);
+    expect(play).toHaveBeenCalledOnce();
+  });
+
+  it("suppresses lower priority right after higher, not the reverse", async () => {
+    const { arbiter, advance, flush } = manualArbiter();
+    const error = arbiter.request("error", "ses_1", plays());
+    flush();
+    await expect(error).resolves.toBe(true);
+    advance(500);
+    await expect(arbiter.request("done", "ses_2", plays())).resolves.toBe(false);
+    await expect(arbiter.request("approval", "ses_2", plays())).resolves.toBe(
+      false,
+    );
+    advance(800); // past the suppression window
+    const done = arbiter.request("done", "ses_2", plays());
+    flush();
+    await expect(done).resolves.toBe(true);
+    // Higher after lower plays immediately (approval after done).
+    advance(500);
+    const approval = arbiter.request("approval", "ses_3", plays());
+    flush();
+    await expect(approval).resolves.toBe(true);
+  });
+
+  it("caps bursts, lets errors through, and recovers after the window", async () => {
+    const { arbiter, advance, flush } = manualArbiter();
+    for (const session of ["ses_1", "ses_2", "ses_3"]) {
+      const result = arbiter.request("done", session, plays());
+      flush();
+      await expect(result).resolves.toBe(true);
+      advance(100);
+    }
+    // Cap reached: the next done is dropped…
+    const capped = arbiter.request("done", "ses_4", plays());
+    flush();
+    await expect(capped).resolves.toBe(false);
+    // …but an error still sounds.
+    const error = arbiter.request("error", "ses_4", plays());
+    flush();
+    await expect(error).resolves.toBe(true);
+    // After the rolling window drains, done plays again.
+    advance(10_001);
+    const recovered = arbiter.request("done", "ses_5", plays());
+    flush();
+    await expect(recovered).resolves.toBe(true);
+  });
+
+  it("a tone that never sounded does not dedupe or cap the next ask", async () => {
+    const { arbiter, flush } = manualArbiter();
+    const failed = arbiter.request("done", "ses_1", async () => false);
+    flush();
+    await expect(failed).resolves.toBe(false);
+    const retry = arbiter.request("done", "ses_1", plays());
+    flush();
+    await expect(retry).resolves.toBe(true);
+  });
+
+  it("a coalesced-away request can be re-asked later", async () => {
+    const { arbiter, advance, flush } = manualArbiter();
+    const results = Promise.all([
+      arbiter.request("done", "ses_1", plays()),
+      arbiter.request("error", "ses_2", plays()),
+    ]);
+    flush();
+    await expect(results).resolves.toEqual([false, true]);
+    advance(1_300); // past lower-after-higher suppression
+    const again = arbiter.request("done", "ses_1", plays());
+    flush();
+    await expect(again).resolves.toBe(true);
+  });
+});
+
+describe("installAudioUnlock", () => {
+  function fakeTarget() {
+    const listeners = new Map<string, Set<() => void>>();
+    return {
+      target: {
+        addEventListener: (type: string, listener: () => void) => {
+          if (!listeners.has(type)) listeners.set(type, new Set());
+          listeners.get(type)!.add(listener);
+        },
+        removeEventListener: (type: string, listener: () => void) => {
+          listeners.get(type)?.delete(listener);
+        },
+      },
+      dispatch: (type: string) => {
+        for (const listener of [...(listeners.get(type) ?? [])]) listener();
+      },
+      count: () =>
+        [...listeners.values()].reduce((sum, set) => sum + set.size, 0),
+    };
+  }
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("resumes on the first click/key, then stops listening", async () => {
+    const fake = fakeContext({ state: "suspended" });
+    const mutable = fake.context as unknown as {
+      state: string;
+      resume: () => Promise<void>;
+    };
+    const resume = vi.fn(async () => {
+      mutable.state = "running";
+    });
+    mutable.resume = resume;
+    const { target, dispatch, count } = fakeTarget();
+    installAudioUnlock({ target, createContext: () => fake.context });
+    expect(count()).toBe(2); // pointerdown + keydown
+    dispatch("keydown");
+    await tick();
+    expect(resume).toHaveBeenCalledOnce();
+    expect(count()).toBe(0);
+    dispatch("pointerdown");
+    await tick();
+    expect(resume).toHaveBeenCalledOnce();
+  });
+
+  it("is idempotent and stays armed when resume is refused", async () => {
+    const fake = fakeContext({ state: "suspended" });
+    const mutable = fake.context as unknown as {
+      state: string;
+      resume: () => Promise<void>;
+    };
+    let refuse = true;
+    mutable.resume = vi.fn(async () => {
+      if (refuse) throw new Error("autoplay blocked");
+      mutable.state = "running";
+    });
+    const { target, dispatch, count } = fakeTarget();
+    const uninstall = installAudioUnlock({
+      target,
+      createContext: () => fake.context,
+    });
+    installAudioUnlock({ target, createContext: () => fake.context });
+    expect(count()).toBe(2); // second install added nothing
+    dispatch("pointerdown");
+    await tick();
+    expect(count()).toBe(2); // refused: still armed for the next gesture
+    refuse = false;
+    dispatch("pointerdown");
+    await tick();
+    expect(count()).toBe(0);
+    uninstall(); // safe after auto-uninstall
+  });
+
+  it("stops listening when there is no AudioContext to unlock", async () => {
+    const { target, dispatch, count } = fakeTarget();
+    installAudioUnlock({ target, createContext: () => null });
+    dispatch("pointerdown");
+    await tick();
+    expect(count()).toBe(0);
   });
 });

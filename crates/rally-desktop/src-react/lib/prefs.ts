@@ -23,6 +23,15 @@ import { useSyncExternalStore } from "react";
 
 export type ThreadSort = "recent" | "name" | "status";
 
+/**
+ * When event sounds may play (lib/sounds.ts owns the exact rule):
+ * `"never"` silences every event sound, `"background"` (default) plays
+ * turn-finished only when Rally is unfocused or another thread is open
+ * while error/approval always play, and `"always"` plays every enabled
+ * event even while watching that thread. Settings Preview ignores this.
+ */
+export type SoundWhen = "never" | "background" | "always";
+
 export interface Prefs {
   /**
    * Legacy mirror of appearance `mode === "system"` (lib/appearance.ts
@@ -41,6 +50,8 @@ export interface Prefs {
    * Independent of `notifications`: sound-only (no toasts) is a valid setup.
    */
   sounds: boolean;
+  /** When event sounds may play; see {@link SoundWhen}. Needs `sounds`. */
+  soundWhen: SoundWhen;
   /** Sound when a turn finishes (`session.idle`). Needs `sounds`. */
   soundDone: boolean;
   /** Sound when a turn fails (`session.execution.failed`). Needs `sounds`. */
@@ -85,6 +96,7 @@ export const DEFAULT_PREFS: Readonly<Prefs> = {
   notifications: true,
   completionAlerts: true,
   sounds: true,
+  soundWhen: "background",
   soundDone: true,
   soundError: true,
   soundApproval: true,
@@ -115,6 +127,7 @@ export const NOTIFICATION_PRIVACY_STORAGE_KEY = "rally.notificationPrivacy";
 export const PREFS_CHANGED_EVENT = "rally:prefs-changed";
 
 const THREAD_SORTS: readonly ThreadSort[] = ["recent", "name", "status"];
+const SOUND_WHENS: readonly SoundWhen[] = ["never", "background", "always"];
 
 function bool(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
@@ -141,6 +154,9 @@ export function parsePrefs(raw: unknown): Prefs {
     notifications: bool(source.notifications, DEFAULT_PREFS.notifications),
     completionAlerts: bool(source.completionAlerts, DEFAULT_PREFS.completionAlerts),
     sounds: bool(source.sounds, DEFAULT_PREFS.sounds),
+    soundWhen: SOUND_WHENS.includes(source.soundWhen as SoundWhen)
+      ? (source.soundWhen as SoundWhen)
+      : DEFAULT_PREFS.soundWhen,
     soundDone: bool(source.soundDone, DEFAULT_PREFS.soundDone),
     soundError: bool(source.soundError, DEFAULT_PREFS.soundError),
     soundApproval: bool(source.soundApproval, DEFAULT_PREFS.soundApproval),

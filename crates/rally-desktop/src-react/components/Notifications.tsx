@@ -18,7 +18,12 @@
  * already renders as a card in the thread). A done sound within a few
  * seconds of an error sound for the same session is suppressed — a
  * failed turn also goes idle. Sounds are gated by their own prefs, not
- * by `notifications`, so a sound-only setup (no toasts) works.
+ * by `notifications`, so a sound-only setup (no toasts) works. The
+ * `soundWhen` pref (default background: done only while unfocused or
+ * in another thread, error/approval always) and one arbiter in
+ * lib/sounds.ts decide whether an event dings; when its Rally tone
+ * sounds, the OS notification is sent silent, so one event makes
+ * exactly one sound.
  *
  * A completion notification carries a preview of the reply (first ~120
  * chars) so it is obvious whether switching back is worth it — unless the
@@ -26,14 +31,19 @@
  * generic "Reply ready" and no reply text leaves the app, in-app or OS.
  */
 import { invoke } from "@tauri-apps/api/core";
-import { useNavigate } from "@tanstack/react-router";
+import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { listMessages, type SessionInfo } from "../lib/api";
 import { lastAssistantPreview } from "../lib/exportSession";
 import { useServerEvents } from "../lib/hooks";
 import { getNotificationPrivacy, getPrefs } from "../lib/prefs";
-import { playSound, suppressDoneAfterError } from "../lib/sounds";
+import {
+  installAudioUnlock,
+  playSound,
+  suppressDoneAfterError,
+  type SoundContext,
+} from "../lib/sounds";
 import { Icon } from "./icons";
 
 interface Toast {
@@ -69,10 +79,14 @@ const ACTION_TOAST_MS = 12000;
 const DEDUPE_MS = 4000;
 const MAX_TOASTS = 3;
 
-/** Best-effort OS notification; only used when the window is in the background. */
-function notifyDesktop(title: string, body: string): void {
+/**
+ * Best-effort OS notification; only used when the window is in the
+ * background. `silent` is set when the event's Rally tone sounded, so
+ * the OS does not add a second sound for the same event.
+ */
+function notifyDesktop(title: string, body: string, silent: boolean): void {
   if (document.hasFocus()) return;
-  void invoke("notify_desktop", { title, body }).catch(() => undefined);
+  void invoke("notify_desktop", { title, body, silent }).catch(() => undefined);
 }
 
 /**
@@ -86,6 +100,7 @@ function notificationPrivacyOn(): boolean {
 
 export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
   const navigate = useNavigate();
+  const pathname = useLocation({ select: (location) => location.pathname });
   const [toasts, setToasts] = useState<Toast[]>([]);
   const nextId = useRef(1);
   const recent = useRef(new Map<string, number>());
@@ -138,12 +153,49 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
     return true;
   }, []);
 
+  // Unlock the AudioContext on the first click/key anywhere, so the
+  // first event tone is not dropped by autoplay policy. This
+  // component is mounted app-wide (routes/__root.tsx).
+  useEffect(() => installAudioUnlock(), []);
+
+  /**
+   * Where the person is relative to `sessionID`, for the `soundWhen`
+   * rule: window focus/visibility, and whether that session's thread
+   * is the one on screen (`/thread/<id>`).
+   */
+  const soundContext = useCallback(
+    (sessionID?: string): SoundContext => {
+      const thread = /^\/thread\/(.+)$/.exec(pathname);
+      let openSessionID: string | undefined;
+      if (thread) {
+        try {
+          openSessionID = decodeURIComponent(thread[1]!);
+        } catch {
+          openSessionID = thread[1]; // malformed escape: compare raw
+        }
+      }
+      return {
+        windowFocused:
+          document.hasFocus() && document.visibilityState === "visible",
+        isActiveSession:
+          sessionID !== undefined && openSessionID === sessionID,
+        sessionID,
+      };
+    },
+    [pathname],
+  );
+
   const deliver = useCallback(
     (
       title: string,
       body: string,
       tone: Toast["tone"],
       sessionID?: string,
+      // Resolves whether the event's Rally tone sounded; the OS
+      // notification waits for it (arbitration is a few hundred ms)
+      // and stays silent when it did — one event, one sound. The
+      // in-app toast never waits.
+      sounded?: Promise<boolean>,
     ) => {
       addToast({
         title,
@@ -154,7 +206,14 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
           ? { actionLabel: "Open", actionPath: `/thread/${encodeURIComponent(sessionID)}` }
           : {}),
       });
-      notifyDesktop(title, body);
+      if (sounded) {
+        void sounded.then(
+          (played) => notifyDesktop(title, body, played),
+          () => notifyDesktop(title, body, false),
+        );
+      } else {
+        notifyDesktop(title, body, false);
+      }
     },
     [addToast],
   );
@@ -223,13 +282,14 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
         ? payload.resources.filter((value): value is string => typeof value === "string")
         : [];
       if (!claim(`${type}:${sessionID}:${action}`)) return;
-      void playSound("approval", prefs);
+      const sounded = playSound("approval", prefs, soundContext(sessionID));
       if (!prefs.notifications) return;
       deliver(
         "Permission needed",
         `${where}: ${action}${resources.length > 0 ? ` (${resources.slice(0, 2).join(", ")})` : ""}`,
         "warning",
         sessionID,
+        sounded,
       );
     } else if (type === "form.created") {
       // A structured question parked on a session: work blocks on the
@@ -241,26 +301,30 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
           : {};
       const formID = typeof form.id === "string" ? form.id : undefined;
       if (!claim(`${type}:${formID ?? sessionID}`)) return;
-      void playSound("approval", prefs);
+      void playSound("approval", prefs, soundContext(sessionID));
     } else if (type === "session.execution.failed") {
       if (!claim(`${type}:${sessionID}`)) return;
       lastErrorSound.current.set(sessionID ?? "", Date.now());
-      void playSound("error", prefs);
+      void playSound("error", prefs, soundContext(sessionID));
     } else if (type === "session.idle") {
       if (!claim(`${type}:${sessionID}`)) return;
-      if (
-        !suppressDoneAfterError(
-          lastErrorSound.current.get(sessionID ?? ""),
-          Date.now(),
-        )
-      ) {
-        void playSound("done", prefs);
-      }
+      const sounded = suppressDoneAfterError(
+        lastErrorSound.current.get(sessionID ?? ""),
+        Date.now(),
+      )
+        ? Promise.resolve(false)
+        : playSound("done", prefs, soundContext(sessionID));
       if (!prefs.notifications || !prefs.completionAlerts) return;
       const privacy = notificationPrivacyOn();
       if (privacy || !sessionID) {
         // Privacy on: generic body, no reply text — and no fetch either.
-        deliver("Turn finished", privacy ? "Reply ready" : where, "info", sessionID);
+        deliver(
+          "Turn finished",
+          privacy ? "Reply ready" : where,
+          "info",
+          sessionID,
+          sounded,
+        );
         return;
       }
       // The idle event carries no reply text, so fetch the tail of the
@@ -270,7 +334,7 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
       void listMessages(sessionID)
         .then((messages) => lastAssistantPreview(messages) ?? where)
         .catch(() => where)
-        .then((body) => deliver("Turn finished", body, "info", sessionID));
+        .then((body) => deliver("Turn finished", body, "info", sessionID, sounded));
     }
   });
 
