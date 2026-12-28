@@ -357,21 +357,13 @@ export function buildUsageSummary(
     totalTokens: number;
   }) => right.totalTokens - left.totalTokens || right.costUsd - left.costUsd;
 
-  // A thread with no recorded tokens and no cost (e.g. one whose provider
-  // was never recorded, shown as "Unknown · 1 thread · 0") is noise in the
-  // breakdowns, not usage. Drop zero rows from the provider/model lists;
-  // the thread still counts in `sessions` and its period above. A row with
-  // cost but no tokens (or vice versa) is real usage and stays.
-  const hasUsage = (row: { costUsd: number; totalTokens: number }) =>
-    row.costUsd > 0 || row.totalTokens > 0;
-
   return {
     sessions: sessionsCount,
     costUsd,
     tokens,
     periods,
-    providers: [...providers.values()].filter(hasUsage).sort(byMetric),
-    models: [...models.values()].filter(hasUsage).sort(byMetric),
+    providers: [...providers.values()].sort(byMetric),
+    models: [...models.values()].sort(byMetric),
   };
 }
 

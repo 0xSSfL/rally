@@ -238,33 +238,3 @@ describe("ledgerRows", () => {
     expect(last?.cumulativeTokens).toBe(1750);
   });
 });
-
-describe("buildUsageSummary zero rows", () => {
-  it("hides zero-token zero-cost providers/models but keeps the thread count", () => {
-    const window = makeWindow(7, new Date(NOW));
-    const base = { cost: 0, time: { created: NOW, updated: NOW } };
-    const summary = buildUsageSummary(
-      [
-        // No model recorded, no usage: the "Unknown · 1 thread · 0" row.
-        { id: "ses_unknown", ...base } as never,
-        {
-          id: "ses_real",
-          ...base,
-          model: { providerID: "opencode", id: "big-model" },
-          tokens: { input: 32_000_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-        } as never,
-        // Cost without tokens is real usage and stays visible.
-        {
-          id: "ses_cost",
-          ...base,
-          cost: 1.25,
-          model: { providerID: "anthropic", id: "paid-model" },
-        } as never,
-      ],
-      window,
-    );
-    expect(summary.sessions).toBe(3);
-    expect(summary.providers.map((p) => p.label)).toEqual(["OpenCode Zen", "Anthropic"]);
-    expect(summary.models.map((m) => m.label)).toEqual(["big-model", "paid-model"]);
-  });
-});

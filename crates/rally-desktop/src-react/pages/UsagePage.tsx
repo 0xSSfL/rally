@@ -269,6 +269,10 @@ function UsageOverview({
 }) {
   const nextReset = nextQuotaReset(limits);
   const ledger = ledgerRows(summary, windowDays === 1 ? "hour" : "day");
+  const ledgerPeak = ledger.reduce(
+    (max, row) => Math.max(max, metric === "cost" ? row.costUsd : row.tokens),
+    0,
+  );
   const total = metric === "cost" ? summary.costUsd : summary.tokens.totalTokens;
   const totalLabel = metric === "cost" ? formatUsd(total) : formatTokens(total);
   const valueOf = (value: { costUsd: number; totalTokens: number }) =>
@@ -303,7 +307,12 @@ function UsageOverview({
           Next quota reset: {nextReset.label} — {formatResetClock(nextReset.resetsAt)}
           <span className="text-xs">(see Limits)</span>
         </p>
-      ) : null}
+      ) : (
+        <p className="flex flex-wrap items-center gap-1.5 text-sm text-muted">
+          <Icon name="clock" className="size-4 shrink-0 text-muted" />
+          No quota reset reported by this server — reset time unknown.
+        </p>
+      )}
       {summary.costUsd > 0 && summary.tokens.totalTokens === 0 ? (
         <p className="text-sm text-muted">
           This server reports cost but no token counts for its threads.
@@ -327,11 +336,7 @@ function UsageOverview({
           </div>
 
           {rankedProviders.length === 0 ? (
-            <p className="text-sm text-muted">
-              {summary.sessions > 0
-                ? "No recorded usage in this window."
-                : "No threads in this window."}
-            </p>
+            <p className="text-sm text-muted">No threads in this window.</p>
           ) : (
             rankedProviders.map((provider) => {
               const value = valueOf(provider);
@@ -368,8 +373,7 @@ function UsageOverview({
 
         <div className="flex min-w-0 flex-col gap-3">
           <h2 className="text-sm font-medium text-foreground">{chartTitle}</h2>
-          <BarChart
-            title={chartTitle}
+          <AreaChart
             values={chartValues}
             labels={chartLabels}
             format={metric === "cost" ? formatUsd : formatTokens}
@@ -402,22 +406,19 @@ function UsageOverview({
         <h2 className="text-sm font-medium text-foreground">
           Usage ledger · {windowDays === 1 ? "hourly" : "daily"}
         </h2>
-        <BarChart
-          title={`Usage ledger, ${windowDays === 1 ? "hourly" : "daily"}`}
-          values={ledger.map((row) => (metric === "cost" ? row.costUsd : row.tokens))}
-          labels={ledger.map((row) => row.label)}
-          titles={ledger.map(
-            (row) =>
-              `${row.label}: ${
-                metric === "cost"
-                  ? formatUsd(row.costUsd)
-                  : `${formatTokens(row.tokens)} tokens`
-              } · ${row.sessions} ${row.sessions === 1 ? "thread" : "threads"}`,
-          )}
-          format={metric === "cost" ? formatUsd : formatTokens}
-          plotClassName="h-28"
-          showAllLabels={ledger.length <= 7}
-        />
+        <div aria-hidden="true" className="flex h-24 items-end gap-1">
+          {ledger.map((row) => {
+            const value = metric === "cost" ? row.costUsd : row.tokens;
+            return (
+              <div
+                key={row.key}
+                title={`${row.label}: ${metric === "cost" ? formatUsd(value) : `${formatTokens(value)} tokens`} · ${row.sessions} thread(s)`}
+                className="min-w-1 flex-1 rounded-t bg-accent/70"
+                style={{ height: `${ledgerPeak > 0 ? Math.max(2, (value / ledgerPeak) * 100) : 2}%` }}
+              />
+            );
+          })}
+        </div>
         <div className="max-h-64 overflow-y-auto rounded-lg border border-border">
           <table className="w-full text-sm">
             <caption className="sr-only">Usage ledger by period with cumulative totals</caption>
@@ -511,13 +512,6 @@ function UsageOverview({
           </tbody>
         </table>
       </section>
-
-      {!nextReset && !loading ? (
-        <p className="text-xs text-muted">
-          No reset time is shown here when the server doesn&rsquo;t report
-          one — see Limits for what it does report.
-        </p>
-      ) : null}
     </div>
   );
 }
@@ -583,48 +577,55 @@ function ShareBar({
   );
 }
 
-/**
- * One bar per period — never a smoothed curve. Daily/hourly totals are
- * discrete buckets; a curve between them invents values for moments that
- * were never measured (and turns one busy day into a swooping hill).
- * Bar widths are capped so a 7-day window does not render one giant block,
- * heights are scaled to a labelled nice maximum (not silently to the peak),
- * and a zero period draws no bar at all.
- */
-function BarChart({
-  title,
+interface Point {
+  readonly x: number;
+  readonly y: number;
+}
+
+function smoothPath(points: readonly Point[]): string {
+  const first = points[0];
+  if (first === undefined) return "";
+  let path = `M${first.x.toFixed(2)},${first.y.toFixed(2)}`;
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const from = points[index];
+    const to = points[index + 1];
+    if (from === undefined || to === undefined) continue;
+    const middle = (from.x + to.x) / 2;
+    path += ` C${middle.toFixed(2)},${from.y.toFixed(2)} ${middle.toFixed(2)},${to.y.toFixed(2)} ${to.x.toFixed(2)},${to.y.toFixed(2)}`;
+  }
+  return path;
+}
+
+function AreaChart({
   values,
   labels,
-  titles,
   format,
-  plotClassName = "h-56",
-  showAllLabels = false,
 }: {
-  readonly title: string;
   readonly values: readonly number[];
   readonly labels: readonly string[];
-  readonly titles?: readonly string[];
   readonly format: (value: number) => string;
-  readonly plotClassName?: string;
-  readonly showAllLabels?: boolean;
 }) {
   const width = 960;
   const height = 224;
-  const plotTop = 22;
+  const plotTop = 8;
   const peak = values.reduce((max, value) => Math.max(max, value), 0);
-  const peakIndex = values.indexOf(peak);
   const { max, ticks } = niceScale(peak, 4);
-  const count = Math.max(values.length, 1);
-  const slot = width / count;
-  const barWidth = Math.min(slot * 0.62, 56);
+  const count = values.length;
+  const xAt = (index: number) => (count <= 1 ? width / 2 : (index / (count - 1)) * width);
   const yAt = (value: number) => height - (max > 0 ? (value / max) * (height - plotTop) : 0);
+  const points = values.map((value, index) => ({ x: xAt(index), y: yAt(value) }));
+  const line = smoothPath(points);
+  const area =
+    line === ""
+      ? ""
+      : `${line} L${xAt(Math.max(count - 1, 0)).toFixed(2)},${height} L${xAt(0).toFixed(2)},${height} Z`;
   const labelIndexes =
     count <= 3 ? values.map((_, index) => index) : [0, Math.floor((count - 1) / 2), count - 1];
 
   return (
     <div className="flex flex-col gap-1">
       <div className="flex gap-2">
-        <div aria-hidden="true" className={`relative w-14 shrink-0 ${plotClassName}`}>
+        <div aria-hidden="true" className="relative h-56 w-14 shrink-0">
           {ticks.map((tick) => (
             <span
               key={tick}
@@ -635,18 +636,19 @@ function BarChart({
             </span>
           ))}
         </div>
-        <div className={`relative flex-1 ${plotClassName}`}>
+        <div className="relative h-56 flex-1">
           <svg
             className="h-full w-full"
             viewBox={`0 0 ${width} ${height}`}
             preserveAspectRatio="none"
-            role="img"
-            aria-label={
-              peak > 0
-                ? `${title}. Peak ${format(peak)}${labels[peakIndex] ? ` on ${labels[peakIndex]}` : ""}.`
-                : `${title}. No activity in this window.`
-            }
+            aria-hidden="true"
           >
+            <defs>
+              <linearGradient id="rally-usage-area" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="var(--color-accent)" stopOpacity="0.35" />
+                <stop offset="100%" stopColor="var(--color-accent)" stopOpacity="0" />
+              </linearGradient>
+            </defs>
             {ticks.map((tick) => (
               <line
                 key={tick}
@@ -660,61 +662,29 @@ function BarChart({
                 vectorEffect="non-scaling-stroke"
               />
             ))}
-            {values.map((value, index) => {
-              if (value <= 0) return null;
-              const barHeight = Math.max(height - yAt(value), 2);
-              return (
-                <rect
-                  key={labels[index] ?? index}
-                  x={slot * index + (slot - barWidth) / 2}
-                  y={height - barHeight}
-                  width={barWidth}
-                  height={barHeight}
-                  rx={2}
-                  fill="var(--color-accent)"
-                  fillOpacity={index === peakIndex ? 1 : 0.7}
-                >
-                  <title>{titles?.[index] ?? `${labels[index] ?? ""}: ${format(value)}`}</title>
-                </rect>
-              );
-            })}
+            {area ? <path d={area} fill="url(#rally-usage-area)" /> : null}
+            {line ? (
+              <path
+                d={line}
+                fill="none"
+                stroke="var(--color-accent)"
+                strokeWidth={2}
+                vectorEffect="non-scaling-stroke"
+              />
+            ) : null}
           </svg>
-          {peak > 0 ? (
-            <span
-              aria-hidden="true"
-              className="pointer-events-none absolute -translate-x-1/2 whitespace-nowrap text-2xs font-medium text-foreground tabular-nums"
-              style={{
-                left: `${(((peakIndex + 0.5) / count) * 100).toFixed(2)}%`,
-                top: `calc(${((yAt(peak) / height) * 100).toFixed(2)}% - 1.1rem)`,
-              }}
-            >
-              {format(peak)}
-            </span>
-          ) : (
+          {peak === 0 ? (
             <div className="pointer-events-none absolute inset-0 grid place-items-center text-xs text-muted">
               No activity in this window.
             </div>
-          )}
+          ) : null}
         </div>
       </div>
-      {showAllLabels ? (
-        <div aria-hidden="true" className="flex gap-2">
-          <span className="w-14 shrink-0" />
-          <div className="flex flex-1">
-            {labels.map((label, index) => (
-              <span key={index} className="min-w-0 flex-1 truncate text-center text-3xs text-muted">
-                {label}
-              </span>
-            ))}
-          </div>
-        </div>
-      ) : (
-        <div aria-hidden="true" className="flex justify-between pl-16 text-3xs text-muted">
-          {labelIndexes.map((index) => (
-            <span key={index}>{labels[index] ?? ""}</span>
-          ))}
-        </div>
-      )}
+      <div className="flex justify-between pl-14 text-3xs text-muted">
+        {labelIndexes.map((index) => (
+          <span key={index}>{labels[index] ?? ""}</span>
+        ))}
+      </div>
     </div>
   );
 }
