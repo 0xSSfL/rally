@@ -272,7 +272,20 @@ fn project(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
             )?;
         }
         E::MessageContentUpdated { .. } => run(c, e, seq)?,
-        E::UsageRecorded { session_id, cost, tokens, .. } => apply_usage(c, session_id, *cost, tokens, None)?,
+        E::UsageRecorded { session_id, cost, tokens, .. } => {
+            apply_usage(c, session_id, *cost, tokens, None)?;
+            // Auxiliary spend (compaction/title/generate) lives on no assistant
+            // message, so without an event-log row it is invisible to every
+            // per-record usage read (`query_records`, session stats) while the
+            // session totals include it. Persist this one event type in the
+            // log those reads already query. `store_seq` first: the log's FK
+            // points at `event_sequence`, normally written after projection.
+            store_seq(c, session_id, seq)?;
+            c.execute(
+                "INSERT INTO event (id, aggregate_id, seq, created, type, data) VALUES (?, ?, ?, ?, 'session.usage.recorded.1', ?)",
+                params![e.id, session_id, seq, created as i64, e.event.data().to_string()],
+            )?;
+        }
         E::Forked { .. } => project_fork(c, e, seq)?,
         E::InboxDelivered { session_id, inbox_id } => {
             let row: Option<(String, String)> = c
@@ -1647,5 +1660,37 @@ mod tests {
         let mut rows = [("msg_a".to_string(), "assistant".to_string(), data.to_string())];
         db.with(|c| crate::stored::with_parts(c, &mut rows)).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&rows[0].2).unwrap()["content"], content);
+    }
+
+    #[test]
+    fn usage_recorded_persists_an_event_log_row() {
+        let db = crate::Database::memory().unwrap();
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 0, 0, '[]');
+                 INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('ses_x', 'global', 's', '/tmp', 'v', 1, 1);",
+            )
+        })
+        .unwrap();
+        let event = SessionEvent::UsageRecorded {
+            session_id: "ses_x".into(),
+            source: "title".into(),
+            cost: 0.30,
+            tokens: TokenUsage { input: 10, output: 1, reasoning: 0, cache: CacheUsage::default() },
+        };
+        let committing = Committing { id: "evt_1", created: 42, metadata: None, event: &event, media: false, part_rows: false };
+        db.commit_session_event(committing).unwrap();
+        let (kind, created, data): (String, i64, String) = db
+            .with(|c| c.query_row("SELECT type, created, data FROM event WHERE aggregate_id = 'ses_x'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))
+            .unwrap();
+        assert_eq!((kind.as_str(), created), ("session.usage.recorded.1", 42));
+        let data: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(data["source"], "title");
+        assert_eq!(data["cost"], 0.30);
+        assert_eq!(data["tokens"]["input"], 10);
+        // Session totals still include it exactly once.
+        let (cost, tokens) = db.session_usage("ses_x").unwrap().unwrap();
+        assert_eq!(cost, 0.30);
+        assert_eq!(tokens.input, 10);
     }
 }

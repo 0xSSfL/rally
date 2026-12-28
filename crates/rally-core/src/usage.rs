@@ -61,10 +61,16 @@ pub fn calculate_cost(costs: &[Cost], t: &TokenUsage) -> f64 {
         .or_else(|| costs.iter().find(|c| c.tier_size.is_none()));
     let Some(c) = tier else { return 0.0 };
     let price = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    // A negative cache price is the catalog's unknown-pricing sentinel, not a
+    // free cache: price unknown cache dimensions at the input rate instead of
+    // silently recording $0 for them (unknown is never free, as in the
+    // router's spending check). A known zero stays zero, so a declared-free
+    // model (input 0, cache unknown) still costs $0.
+    let cache_price = |v: f64| if v.is_finite() && v >= 0.0 { v } else { price(c.input) };
     (t.input as f64 * price(c.input)
         + (t.output + t.reasoning) as f64 * price(c.output)
-        + t.cache.read as f64 * price(c.cache_read)
-        + t.cache.write as f64 * price(c.cache_write))
+        + t.cache.read as f64 * cache_price(c.cache_read)
+        + t.cache.write as f64 * cache_price(c.cache_write))
         / 1_000_000.0
 }
 
@@ -90,6 +96,30 @@ mod tests {
         assert!((calculate_cost(&costs, &small) - 0.0045).abs() < 1e-12);
         let big = TokenUsage { input: 300_000, output: 0, reasoning: 0, cache: CacheUsage::default() };
         assert!((calculate_cost(&costs, &big) - 1.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unknown_cache_price_is_not_free() {
+        // Catalog fixture: $3/$15 per 1M, cache dimensions unknown (-1 sentinel).
+        let unknown = vec![Cost { input: 3.0, output: 15.0, cache_read: -1.0, cache_write: -1.0, ..Default::default() }];
+        let t = TokenUsage {
+            input: 100_000,
+            output: 10_000,
+            reasoning: 5_000,
+            cache: CacheUsage { read: 900_000, write: 100_000 },
+        };
+        // 0.30 input + 0.225 output/reasoning + 1M cache tokens at the $3 input rate.
+        assert!((calculate_cost(&unknown, &t) - 3.525).abs() < 1e-12);
+        // Known cache prices are used as-is.
+        let known = vec![Cost { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75, ..Default::default() }];
+        assert!((calculate_cost(&known, &t) - (0.525 + 0.27 + 0.375)).abs() < 1e-12);
+        // Declared-free (input/output 0, cache unknown) and known-zero cache stay $0.
+        let free = vec![Cost { input: 0.0, output: 0.0, cache_read: -1.0, cache_write: -1.0, ..Default::default() }];
+        assert_eq!(calculate_cost(&free, &t), 0.0);
+        let zero_cache = vec![Cost { input: 3.0, output: 15.0, cache_read: 0.0, cache_write: 0.0, ..Default::default() }];
+        assert!((calculate_cost(&zero_cache, &t) - 0.525).abs() < 1e-12);
+        // No pricing at all is unknown: recorded as a $0 floor, never invented.
+        assert_eq!(calculate_cost(&[], &t), 0.0);
     }
 
     // session-usage.test.ts: the reported cost beats the catalog price, a reported zero included.

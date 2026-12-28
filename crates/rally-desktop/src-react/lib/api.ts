@@ -2097,6 +2097,41 @@ export async function listPermissionsStrict(): Promise<PermissionInfo[]> {
   return value as PermissionInfo[];
 }
 
+/** One recorded assistant step (or auxiliary compaction/title/generate row). */
+export interface UsageRecordInfo {
+  providerID: string;
+  modelID: string;
+  sessionID: string;
+  timeCreated: number;
+  tokens: {
+    input: number;
+    output: number;
+    reasoning: number;
+    cache: { read: number; write: number };
+  };
+  cost: number;
+  credentialLabel?: string;
+}
+
+/**
+ * `GET /api/rally/usage/records?from=&to=` — per-step recorded usage in
+ * `[from, to)`, the same rows the TUI/CLI aggregate. The Usage page must use
+ * these, not session lifetime totals bucketed by session creation (which
+ * drops old sessions' recent spend, misattributes model switches, and only
+ * ever saw the newest 100 sessions).
+ */
+export function getUsageRecords(from: number, to: number): Promise<UsageRecordInfo[]> {
+  return safe<unknown>(`/rally/usage/records?from=${Math.floor(from)}&to=${Math.floor(to)}`, {}).then(
+    (value) => {
+      const records =
+        value !== null && typeof value === "object" && !Array.isArray(value)
+          ? (value as Record<string, unknown>).records
+          : value;
+      return asArray<UsageRecordInfo>(records);
+    },
+  );
+}
+
 /** `GET /api/experimental/usage/limits`
  *
  * The server answers `{ data: null }` when no provider reports limits, so a
