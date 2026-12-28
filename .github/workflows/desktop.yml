@@ -83,7 +83,14 @@ jobs:
         working-directory: crates/rally-desktop
         run: npm ci
 
-      - name: Build desktop app (AppImage)
+      # bundle.targets is "all" in tauri.conf.json, so this already builds
+      # AppImage + .deb + .rpm (the .deb/.rpm declare the system
+      # WebKitGTK/GTK — added by the Tauri bundler — plus the GStreamer
+      # plugins listed in tauri.conf.json, so they are a few MB next to the
+      # ~150 MB AppImage). Upload all three: the small packages are the
+      # ones most users should install, and CI is where a bundling
+      # regression in any format should surface, not at release time.
+      - name: Build desktop app (AppImage/deb/rpm)
         working-directory: crates/rally-desktop
         run: npm run desktop:build
 
@@ -93,9 +100,25 @@ jobs:
           test -n "$appimage"
           scripts/verify-appimage-media.sh "$appimage"
 
-      - name: Upload AppImage
+      # Exactly one of each format, with sizes in the log so the
+      # AppImage-vs-deb/rpm gap stays visible on every run.
+      - name: Verify bundles
+        run: |
+          set -euo pipefail
+          bundle=crates/rally-desktop/src-tauri/target/fast-release/bundle
+          for spec in "appimage *.AppImage" "deb *.deb" "rpm *.rpm"; do
+            set -- $spec
+            count="$(find "$bundle/$1" -maxdepth 1 -type f -name "$2" | wc -l)"
+            [ "$count" -eq 1 ] || { echo "error: expected exactly 1 $2 in $bundle/$1, found $count" >&2; exit 1; }
+          done
+          ls -lh "$bundle"/appimage/*.AppImage "$bundle"/deb/*.deb "$bundle"/rpm/*.rpm
+
+      - name: Upload AppImage/deb/rpm
         uses: actions/upload-artifact@v7
         with:
           name: rally-desktop-linux
-          path: crates/rally-desktop/src-tauri/target/fast-release/bundle/appimage/*.AppImage
+          path: |
+            crates/rally-desktop/src-tauri/target/fast-release/bundle/appimage/*.AppImage
+            crates/rally-desktop/src-tauri/target/fast-release/bundle/deb/*.deb
+            crates/rally-desktop/src-tauri/target/fast-release/bundle/rpm/*.rpm
           if-no-files-found: error
