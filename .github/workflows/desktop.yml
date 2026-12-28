@@ -12,14 +12,37 @@ on:
 permissions:
   contents: read
 
+env:
+  # Same pin as ci.yml / release.yml: this workflow builds the AppImage people
+  # test, so it must use the compiler releases are built with, not floating stable.
+  RUST_VERSION: "1.100.0"
+  CARGO_TERM_COLOR: always
+  # Incremental artifacts are useless in CI and bloat the rust-cache entry.
+  # (The fast-release profile enables incremental for local iteration; this
+  # env var overrides it here.)
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   build-linux:
     runs-on: ubuntu-22.04
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      # src-tauri is a standalone crate with its own Cargo.lock and target dir;
+      # point the cache at it or nothing is cached. Own key: this job builds
+      # the fast-release profile, ci.yml's desktop job only `cargo check`s and
+      # release.yml builds the release profile — sharing one entry would thrash.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-appimage
+          workspaces: crates/rally-desktop/src-tauri
+          cache-on-failure: true
 
       - name: Install Linux build dependencies
         run: |
@@ -42,21 +65,32 @@ jobs:
             gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad \
             gstreamer1.0-libav \
-            gstreamer1.0-tools
+            gstreamer1.0-tools \
+            cmake \
+            clang \
+            libclang-dev
           sudo modprobe fuse || true
 
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: "22"
           cache: npm
           cache-dependency-path: crates/rally-desktop/package-lock.json
 
+      # `npm ci`, not `npm install`: exact package-lock tree (as ci.yml).
       - name: Install frontend dependencies
         working-directory: crates/rally-desktop
-        run: npm install
+        run: npm ci
 
-      - name: Build desktop app (AppImage)
+      # bundle.targets is "all" in tauri.conf.json, so this already builds
+      # AppImage + .deb + .rpm (the .deb/.rpm declare the system
+      # WebKitGTK/GTK — added by the Tauri bundler — plus the GStreamer
+      # plugins listed in tauri.conf.json, so they are a few MB next to the
+      # ~150 MB AppImage). Upload all three: the small packages are the
+      # ones most users should install, and CI is where a bundling
+      # regression in any format should surface, not at release time.
+      - name: Build desktop app (AppImage/deb/rpm)
         working-directory: crates/rally-desktop
         run: npm run desktop:build
 
@@ -66,9 +100,25 @@ jobs:
           test -n "$appimage"
           scripts/verify-appimage-media.sh "$appimage"
 
-      - name: Upload AppImage
-        uses: actions/upload-artifact@v4
+      # Exactly one of each format, with sizes in the log so the
+      # AppImage-vs-deb/rpm gap stays visible on every run.
+      - name: Verify bundles
+        run: |
+          set -euo pipefail
+          bundle=crates/rally-desktop/src-tauri/target/fast-release/bundle
+          for spec in "appimage *.AppImage" "deb *.deb" "rpm *.rpm"; do
+            set -- $spec
+            count="$(find "$bundle/$1" -maxdepth 1 -type f -name "$2" | wc -l)"
+            [ "$count" -eq 1 ] || { echo "error: expected exactly 1 $2 in $bundle/$1, found $count" >&2; exit 1; }
+          done
+          ls -lh "$bundle"/appimage/*.AppImage "$bundle"/deb/*.deb "$bundle"/rpm/*.rpm
+
+      - name: Upload AppImage/deb/rpm
+        uses: actions/upload-artifact@v7
         with:
           name: rally-desktop-linux
-          path: crates/rally-desktop/src-tauri/target/fast-release/bundle/appimage/*.AppImage
+          path: |
+            crates/rally-desktop/src-tauri/target/fast-release/bundle/appimage/*.AppImage
+            crates/rally-desktop/src-tauri/target/fast-release/bundle/deb/*.deb
+            crates/rally-desktop/src-tauri/target/fast-release/bundle/rpm/*.rpm
           if-no-files-found: error

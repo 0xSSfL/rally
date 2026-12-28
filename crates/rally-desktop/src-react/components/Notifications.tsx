@@ -10,19 +10,47 @@
  * osascript; there is no notification plugin and no OS click callback, so
  * click-to-open lives on the in-app toast's Open button).
  *
+ * The same events also play a short generated sound (lib/sounds.ts):
+ * `session.idle` → done, `permission.asked` and `form.created` (a
+ * structured question parking on the session) → approval, and
+ * `session.execution.failed` → error (sound only; the failure itself is
+ * already shown in the thread, so no extra toast; likewise a question
+ * already renders as a card in the thread). A done sound within a few
+ * seconds of an error sound for the same session is suppressed — a
+ * failed turn also goes idle. Sounds are gated by their own prefs, not
+ * by `notifications`, so a sound-only setup (no toasts) works. The
+ * `soundWhen` pref (default background: done only while unfocused or
+ * in another thread — a thread visible in a tile counts as watched —
+ * error/approval always) and one arbiter in lib/sounds.ts decide
+ * whether an event dings. playSound's tri-state outcome decides the
+ * OS notification's silence: silent when the Rally tone sounded and
+ * when it was deliberately suppressed (never/off/volume-0, coalesced,
+ * deduped, burst-capped, done-after-error), unsilent only when
+ * rendering genuinely failed, so the OS ding is the fallback and
+ * never overrides the user's sound settings.
+ *
  * A completion notification carries a preview of the reply (first ~120
  * chars) so it is obvious whether switching back is worth it — unless the
  * notification-privacy preference is on, in which case the body is a
  * generic "Reply ready" and no reply text leaves the app, in-app or OS.
  */
 import { invoke } from "@tauri-apps/api/core";
-import { useNavigate } from "@tanstack/react-router";
+import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { listMessages, type SessionInfo } from "../lib/api";
 import { lastAssistantPreview } from "../lib/exportSession";
 import { useServerEvents } from "../lib/hooks";
 import { getNotificationPrivacy, getPrefs } from "../lib/prefs";
+import {
+  installAudioUnlock,
+  osNotificationSilent,
+  playSound,
+  suppressDoneAfterError,
+  type SoundContext,
+  type SoundOutcome,
+} from "../lib/sounds";
+import { renderedTileSessionIds, sessionIsWatched } from "../lib/threadTiles";
 import { Icon } from "./icons";
 
 interface Toast {
@@ -58,10 +86,15 @@ const ACTION_TOAST_MS = 12000;
 const DEDUPE_MS = 4000;
 const MAX_TOASTS = 3;
 
-/** Best-effort OS notification; only used when the window is in the background. */
-function notifyDesktop(title: string, body: string): void {
+/**
+ * Best-effort OS notification; only used when the window is in the
+ * background. `silent` follows the event's sound outcome (see
+ * osNotificationSilent): only a genuine render failure lets the OS
+ * add its ding.
+ */
+function notifyDesktop(title: string, body: string, silent: boolean): void {
   if (document.hasFocus()) return;
-  void invoke("notify_desktop", { title, body }).catch(() => undefined);
+  void invoke("notify_desktop", { title, body, silent }).catch(() => undefined);
 }
 
 /**
@@ -75,9 +108,12 @@ function notificationPrivacyOn(): boolean {
 
 export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
   const navigate = useNavigate();
+  const pathname = useLocation({ select: (location) => location.pathname });
   const [toasts, setToasts] = useState<Toast[]>([]);
   const nextId = useRef(1);
   const recent = useRef(new Map<string, number>());
+  /** Last error-sound time per session, for done-after-error suppression. */
+  const lastErrorSound = useRef(new Map<string, number>());
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
 
@@ -125,12 +161,56 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
     return true;
   }, []);
 
+  // Unlock the AudioContext on the first click/key anywhere, so the
+  // first event tone is not dropped by autoplay policy. This
+  // component is mounted app-wide (routes/__root.tsx).
+  useEffect(() => installAudioUnlock(), []);
+
+  /**
+   * Where the person is relative to `sessionID`, for the `soundWhen`
+   * rule: window focus/visibility, and whether that session's thread
+   * is on screen — the route thread (`/thread/<id>`) or a thread
+   * visible in a tile beside it (renderedTileSessionIds reads the
+   * live tile DOM, so width-hidden overflow tiles do not count).
+   * Watching a tile finish must not ding under the background rule
+   * any more than watching the main thread does.
+   */
+  const soundContext = useCallback(
+    (sessionID?: string): SoundContext => {
+      const thread = /^\/thread\/(.+)$/.exec(pathname);
+      let openSessionID: string | undefined;
+      if (thread) {
+        try {
+          openSessionID = decodeURIComponent(thread[1]!);
+        } catch {
+          openSessionID = thread[1]; // malformed escape: compare raw
+        }
+      }
+      return {
+        windowFocused:
+          document.hasFocus() && document.visibilityState === "visible",
+        isActiveSession: sessionIsWatched(
+          sessionID,
+          openSessionID,
+          renderedTileSessionIds(),
+        ),
+        sessionID,
+      };
+    },
+    [pathname],
+  );
+
   const deliver = useCallback(
     (
       title: string,
       body: string,
       tone: Toast["tone"],
       sessionID?: string,
+      // The event's tri-state sound outcome; the OS notification
+      // waits for it (arbitration is a few hundred ms) and stays
+      // silent for sounded/suppressed, speaking only on a genuine
+      // render failure. The in-app toast never waits.
+      outcome?: Promise<SoundOutcome>,
     ) => {
       addToast({
         title,
@@ -141,17 +221,18 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
           ? { actionLabel: "Open", actionPath: `/thread/${encodeURIComponent(sessionID)}` }
           : {}),
       });
-      notifyDesktop(title, body);
+      if (outcome) {
+        void outcome.then(
+          (result) => notifyDesktop(title, body, osNotificationSilent(result)),
+          // playSound never rejects; if it somehow did, that is a
+          // genuine failure, so the OS ding is the fallback.
+          () => notifyDesktop(title, body, false),
+        );
+      } else {
+        notifyDesktop(title, body, false);
+      }
     },
     [addToast],
-  );
-
-  const push = useCallback(
-    (key: string, title: string, body: string, tone: Toast["tone"], sessionID?: string) => {
-      if (!claim(key)) return;
-      deliver(title, body, tone, sessionID);
-    },
-    [claim, deliver],
   );
 
   // Local toasts (e.g. "no voice model installed" from the composer mic)
@@ -205,8 +286,6 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
 
   useServerEvents(({ type, data }) => {
     const prefs = getPrefs();
-    if (!prefs.notifications) return;
-    if (type === "session.idle" && !prefs.completionAlerts) return;
     const payload = (data.data ?? {}) as Record<string, unknown>;
     const sessionID = typeof payload.sessionID === "string" ? payload.sessionID : undefined;
     const session = sessionID
@@ -219,19 +298,52 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
       const resources = Array.isArray(payload.resources)
         ? payload.resources.filter((value): value is string => typeof value === "string")
         : [];
-      push(
-        `${type}:${sessionID}:${action}`,
+      if (!claim(`${type}:${sessionID}:${action}`)) return;
+      const outcome = playSound("approval", prefs, soundContext(sessionID));
+      if (!prefs.notifications) return;
+      deliver(
         "Permission needed",
         `${where}: ${action}${resources.length > 0 ? ` (${resources.slice(0, 2).join(", ")})` : ""}`,
         "warning",
         sessionID,
+        outcome,
       );
+    } else if (type === "form.created") {
+      // A structured question parked on a session: work blocks on the
+      // answer, same as a permission request. Sound only — the question
+      // card itself renders in the thread. Payload: `{ form: {...} }`.
+      const form =
+        payload.form !== null && typeof payload.form === "object"
+          ? (payload.form as Record<string, unknown>)
+          : {};
+      const formID = typeof form.id === "string" ? form.id : undefined;
+      if (!claim(`${type}:${formID ?? sessionID}`)) return;
+      void playSound("approval", prefs, soundContext(sessionID));
+    } else if (type === "session.execution.failed") {
+      if (!claim(`${type}:${sessionID}`)) return;
+      lastErrorSound.current.set(sessionID ?? "", Date.now());
+      void playSound("error", prefs, soundContext(sessionID));
     } else if (type === "session.idle") {
       if (!claim(`${type}:${sessionID}`)) return;
+      // Done-after-error is a deliberate suppression, not a render
+      // failure: the OS notification stays silent behind the error.
+      const outcome: Promise<SoundOutcome> = suppressDoneAfterError(
+        lastErrorSound.current.get(sessionID ?? ""),
+        Date.now(),
+      )
+        ? Promise.resolve("suppressed")
+        : playSound("done", prefs, soundContext(sessionID));
+      if (!prefs.notifications || !prefs.completionAlerts) return;
       const privacy = notificationPrivacyOn();
       if (privacy || !sessionID) {
         // Privacy on: generic body, no reply text — and no fetch either.
-        deliver("Turn finished", privacy ? "Reply ready" : where, "info", sessionID);
+        deliver(
+          "Turn finished",
+          privacy ? "Reply ready" : where,
+          "info",
+          sessionID,
+          outcome,
+        );
         return;
       }
       // The idle event carries no reply text, so fetch the tail of the
@@ -241,7 +353,7 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
       void listMessages(sessionID)
         .then((messages) => lastAssistantPreview(messages) ?? where)
         .catch(() => where)
-        .then((body) => deliver("Turn finished", body, "info", sessionID));
+        .then((body) => deliver("Turn finished", body, "info", sessionID, outcome));
     }
   });
 

@@ -100,7 +100,7 @@ export function PolicySettings() {
   );
 
   return (
-    <>
+    <div className="flex flex-col gap-6">
       <Card
         title="Effective policy"
         description="Derived from the agent's real permission rules (allow / ask / deny, last match wins), using the Codex labels. Approximate matches say so — rally enforces rules, and the bash sandbox jail (Settings → Environments) is a separate shell-only layer."
@@ -194,6 +194,6 @@ export function PolicySettings() {
           currentExact={policy?.approvalExact ?? false}
         />
       </Card>
-    </>
+    </div>
   );
 }

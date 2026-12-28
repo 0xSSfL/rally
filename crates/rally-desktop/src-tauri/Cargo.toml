@@ -56,3 +56,10 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+
+# A/B only (docs/BUILDING.md "Thin vs fat LTO"): identical to `release`
+# except fat LTO, so the two binaries differ by exactly one variable.
+# Releases are cut from `release` (thin) until a measured A/B says otherwise.
+[profile.release-fat]
+inherits = "release"
+lto = "fat"

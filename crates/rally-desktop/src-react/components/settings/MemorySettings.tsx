@@ -159,7 +159,7 @@ export function MemorySettings() {
   const lessonCapture = config?.lessonCaptureEnabled ?? false;
 
   return (
-    <>
+    <div className="flex flex-col gap-6">
       <Card
         title="Obsidian memory — Memory Vault"
         description="Rally's second long memory. The vault stays on this PC (control) and is never copied wholesale to a server."
@@ -381,6 +381,6 @@ export function MemorySettings() {
           ))
         )}
       </Card>
-    </>
+    </div>
   );
 }

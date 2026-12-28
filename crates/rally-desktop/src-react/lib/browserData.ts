@@ -81,6 +81,7 @@ export const BROWSER_STORAGE_KEYS = {
   downloads: "rally.browser.downloads",
   scripts: "rally.browser.userscripts",
   zoom: "rally.browser.zoom",
+  zoomMigrated: "rally.browser.zoomMigratedV1",
   profiles: "rally.browser.profiles",
   activeProfile: "rally.browser.activeProfile",
   listenerScope: "rally.browser.listenerScope",

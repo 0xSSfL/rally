@@ -469,18 +469,29 @@ fn copy_text(text: String) {
 
 /// A desktop notification for work that finished while the window was in the
 /// background. Best effort: a missing notification daemon is not an error.
+/// `silent` is set when the event's own Rally tone already sounded, so the
+/// OS does not add a second sound for the same event (one event, one sound).
 #[tauri::command]
-fn notify_desktop(title: String, body: String) {
+fn notify_desktop(title: String, body: String, silent: bool) {
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("notify-send")
-            .args(["--app-name=rally", "--icon=utilities-terminal", &title, &body])
+        let mut command = std::process::Command::new("notify-send");
+        command.args(["--app-name=rally", "--icon=utilities-terminal"]);
+        if silent {
+            // Freedesktop hint: ask the daemon not to play its own sound.
+            command.arg("--hint=boolean:suppress-sound:true");
+        }
+        let _ = command
+            .args([&title, &body])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
     }
     #[cfg(target_os = "macos")]
     {
+        // No `sound name` is ever attached, so the notice is silent either
+        // way; `silent` needs no handling here.
+        let _ = silent;
         let script = format!("display notification {:?} with title {:?}", body, title);
         let _ = std::process::Command::new("osascript")
             .args(["-e", &script])
@@ -489,7 +500,7 @@ fn notify_desktop(title: String, body: String) {
             .spawn();
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let _ = (title, body);
+    let _ = (title, body, silent);
 }
 
 pub fn run() {
