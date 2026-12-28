@@ -18,6 +18,7 @@ import { api, listPermissionsStrict, type SessionInfo } from "../lib/api";
 import { pendingQuestionCount } from "../lib/questions";
 import {
   DORMANT_SWEEP_NOW_EVENT,
+  currentMemoryPressure,
   getDormantPrefs,
   hostAudioPlaying,
   jsHeapBytes,
@@ -34,8 +35,8 @@ import {
   type RightPanelTab,
 } from "../lib/rightPanel";
 import {
-  hibernatableTerminalCount,
   hibernateTerminalPanes,
+  terminalWarmPanes,
 } from "../hooks/useTerminalSession";
 import { recentMentions } from "../lib/mentions";
 import { BrowserPane } from "./BrowserPane";
@@ -416,11 +417,21 @@ async function planSweep(
 ): Promise<string[]> {
   const prefs = getDormantPrefs();
   if (!force && !prefs.enabled) return [];
+  // Memory-pressure tier: measured heap/device signals where the runtime
+  // exposes them (inert where it does not), hysteresis inside
+  // lib/dormant.ts. Manual sweep ignores it — it already sweeps all.
+  const memoryPressure =
+    !force &&
+    prefs.memoryPressureEnabled &&
+    currentMemoryPressure() === "high";
   const context = (now: number) => ({
     enabled: prefs.enabled,
     idleMinutes: prefs.idleMinutes,
     now,
     force,
+    maxWarmPanes: prefs.maxWarmPanes,
+    maxWarmTerminals: prefs.maxWarmTerminals,
+    memoryPressure,
   });
   if (planDormantSweep(buildCandidates(), context(Date.now())).length === 0) {
     return [];
@@ -575,6 +586,7 @@ function RightPanel({
       const audioPlaying = hostAudioPlaying();
       return [...state.visited].map((tab) => ({
         id: tab,
+        kind: "pane" as const,
         lastActiveAt: lastActiveRef.current.get(tab) ?? mountedAtRef.current,
         visible: !state.hidden && state.active === tab && !document.hidden,
         focused: focusedTab === tab,
@@ -1095,39 +1107,44 @@ export function ActionDock() {
     return () => window.removeEventListener("rally:agent-browser-active", onAgent);
   }, []);
 
-  // Dormant sweep for the terminal drawer: after the idle threshold with
-  // the drawer closed, drop the xterm surfaces + sockets. The PTYs are
-  // server-owned and replay on reattach (hooks/useTerminalSession.ts);
-  // ephemeral panes are excluded there. The right panel sweeps its own
+  // Dormant sweep for the terminal drawer: per terminal pane, so the
+  // LRU cap (lib/dormant.ts) can hibernate the least recently used
+  // xterms beyond the cap — including hidden tabs while the drawer is
+  // open — and the idle threshold drops the rest once the drawer has
+  // been closed long enough. The PTYs are server-owned and replay on
+  // reattach (hooks/useTerminalSession.ts); ephemeral/exited/error
+  // panes are warm but exempt there. The right panel sweeps its own
   // panes on the same tick/event.
-  const terminalLastActiveRef = useRef(Date.now());
-  useEffect(() => {
-    terminalLastActiveRef.current = Date.now();
-  }, [terminalOpen]);
   const terminalSweepStateRef = useRef({ terminalOpen, session });
   terminalSweepStateRef.current = { terminalOpen, session };
   const runTerminalSweep = useCallback(async (force: boolean) => {
     // Live-state builder, re-invoked by planSweep after the approval
     // fetch so the hibernation below acts on revalidated state.
-    let firstBuild = true;
     const buildCandidates = (): DormantCandidate[] => {
-      if (hibernatableTerminalCount() === 0) return [];
       const state = terminalSweepStateRef.current;
-      const visible = state.terminalOpen && !document.hidden;
-      if (firstBuild && visible) terminalLastActiveRef.current = Date.now();
-      firstBuild = false;
+      const drawerOpen = state.terminalOpen && !document.hidden;
       const drawer = document.querySelector("[data-thread-terminal-drawer]");
-      return [
-        {
-          id: "terminal",
-          lastActiveAt: terminalLastActiveRef.current,
+      const drawerFocused = Boolean(
+        drawer?.contains(document.activeElement),
+      );
+      const audioPlaying = hostAudioPlaying();
+      const busy = isTurnRunning(state.session?.time);
+      return terminalWarmPanes().map((pane) => {
+        const visible = drawerOpen && pane.activeGroup;
+        return {
+          id: pane.id,
+          kind: "terminal" as const,
+          lastActiveAt: pane.lastActiveAt,
           visible,
-          focused: Boolean(drawer?.contains(document.activeElement)),
-          busy: isTurnRunning(state.session?.time),
+          // Focus can only be inside a shown pane; treat the whole
+          // active tab as focused while the drawer owns the keyboard.
+          focused: visible && drawerFocused,
+          busy,
           pendingApproval: false,
-          audioPlaying: hostAudioPlaying(),
-        },
-      ];
+          audioPlaying,
+          exempt: !pane.hibernatable,
+        };
+      });
     };
     const freed = await planSweep(buildCandidates, force);
     if (freed.length === 0) {
@@ -1135,11 +1152,19 @@ export function ActionDock() {
       return;
     }
     const heapBeforeBytes = jsHeapBytes();
-    if (hibernateTerminalPanes() === 0) {
+    const hibernated = hibernateTerminalPanes(freed);
+    if (hibernated.length === 0) {
       if (force) recordDormantSweep({ at: Date.now(), freed: [] });
       return;
     }
-    recordSweep(freed, heapBeforeBytes);
+    recordSweep(
+      [
+        hibernated.length === 1
+          ? "terminal"
+          : `terminal ×${hibernated.length}`,
+      ],
+      heapBeforeBytes,
+    );
   }, []);
   useEffect(() => {
     const timer = window.setInterval(

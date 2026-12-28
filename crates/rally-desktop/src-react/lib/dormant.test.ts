@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  DEFAULT_DORMANT_PREFS,
+  assessMemoryPressure,
   clampIdleMinutes,
+  clampWarmCap,
   dormantEligible,
+  effectiveIdleMinutes,
   mergeDormantSweep,
   parseDormantPrefs,
   parseDormantSweepRecord,
@@ -146,27 +150,57 @@ describe("planDormantSweep", () => {
 });
 
 describe("parseDormantPrefs", () => {
-  it("defaults to enabled, 30 minutes", () => {
-    expect(parseDormantPrefs(null)).toEqual({ enabled: true, idleMinutes: 30 });
-    expect(parseDormantPrefs("not json")).toEqual({
+  it("defaults to enabled, 30 minutes, caps 3 panes / 4 terminals, pressure on", () => {
+    expect(DEFAULT_DORMANT_PREFS).toEqual({
       enabled: true,
       idleMinutes: 30,
+      maxWarmPanes: 3,
+      maxWarmTerminals: 4,
+      memoryPressureEnabled: true,
     });
-    expect(parseDormantPrefs("[1]")).toEqual({ enabled: true, idleMinutes: 30 });
+    expect(parseDormantPrefs(null)).toEqual(DEFAULT_DORMANT_PREFS);
+    expect(parseDormantPrefs("not json")).toEqual(DEFAULT_DORMANT_PREFS);
+    expect(parseDormantPrefs("[1]")).toEqual(DEFAULT_DORMANT_PREFS);
   });
 
-  it("round-trips stored prefs and clamps the minutes", () => {
+  it("migrates pre-cap stored prefs to the default caps", () => {
     expect(parseDormantPrefs('{"enabled":false,"idleMinutes":45}')).toEqual({
+      ...DEFAULT_DORMANT_PREFS,
       enabled: false,
       idleMinutes: 45,
     });
-    expect(parseDormantPrefs('{"enabled":true,"idleMinutes":0}').idleMinutes).toBe(1);
+  });
+
+  it("round-trips stored prefs and clamps minutes and caps", () => {
+    expect(
+      parseDormantPrefs(
+        '{"enabled":true,"idleMinutes":0,"maxWarmPanes":0,"maxWarmTerminals":99,"memoryPressureEnabled":false}',
+      ),
+    ).toEqual({
+      enabled: true,
+      idleMinutes: 1,
+      maxWarmPanes: 1,
+      maxWarmTerminals: 36,
+      memoryPressureEnabled: false,
+    });
     expect(
       parseDormantPrefs('{"enabled":true,"idleMinutes":99999}').idleMinutes,
     ).toBe(24 * 60);
     expect(
-      parseDormantPrefs('{"enabled":"yes","idleMinutes":"soon"}'),
-    ).toEqual({ enabled: true, idleMinutes: 30 });
+      parseDormantPrefs(
+        '{"enabled":"yes","idleMinutes":"soon","maxWarmPanes":"many","memoryPressureEnabled":"yes"}',
+      ),
+    ).toEqual(DEFAULT_DORMANT_PREFS);
+  });
+});
+
+describe("clampWarmCap", () => {
+  it("rounds, bounds, and falls back on garbage", () => {
+    expect(clampWarmCap(3.6, 3, 12)).toBe(4);
+    expect(clampWarmCap(-2, 3, 12)).toBe(1);
+    expect(clampWarmCap(50, 3, 12)).toBe(12);
+    expect(clampWarmCap(Number.NaN, 3, 12)).toBe(3);
+    expect(clampWarmCap(undefined, 4, 36)).toBe(4);
   });
 });
 
@@ -207,5 +241,220 @@ describe("parseDormantSweepRecord", () => {
     expect(parseDormantSweepRecord(null)).toBeNull();
     expect(parseDormantSweepRecord('{"freed":[]}')).toBeNull();
     expect(parseDormantSweepRecord("nope")).toBeNull();
+  });
+});
+
+describe("planDormantSweep LRU caps", () => {
+  /** Warm pane used `minutesAgo` ago — inside the 30 min idle window. */
+  const warmPane = (id: string, minutesAgo: number, extra = {}) =>
+    candidate({ id, lastActiveAt: NOW - minutesAgo * MINUTE, ...extra });
+  const warmTerminal = (id: string, minutesAgo: number, extra = {}) =>
+    candidate({
+      id,
+      kind: "terminal" as const,
+      lastActiveAt: NOW - minutesAgo * MINUTE,
+      ...extra,
+    });
+
+  it("evicts least recently used panes beyond the cap, even if idle < threshold", () => {
+    const plan = planDormantSweep(
+      [
+        warmPane("details", 1, { visible: true }),
+        warmPane("files", 2),
+        warmPane("changes", 5),
+        warmPane("team", 9),
+        warmPane("github", 20),
+      ],
+      context({ maxWarmPanes: 3 }),
+    );
+    // Keep details/files/changes (3 warmest); evict LRU-first.
+    expect(plan).toEqual(["github", "team"]);
+  });
+
+  it("caps terminals separately from panes", () => {
+    const plan = planDormantSweep(
+      [
+        warmPane("details", 1, { visible: true }),
+        warmPane("files", 2),
+        warmPane("changes", 3),
+        warmPane("team", 4),
+        warmTerminal("term-1", 1, { visible: true }),
+        warmTerminal("term-2", 2),
+        warmTerminal("term-3", 3),
+        warmTerminal("term-4", 4),
+        warmTerminal("term-5", 5),
+        warmTerminal("term-6", 6),
+      ],
+      context({ maxWarmPanes: 3, maxWarmTerminals: 4 }),
+    );
+    expect(plan).toEqual(["term-6", "term-5", "team"]);
+  });
+
+  it("does nothing at or under the cap, and nothing without a cap", () => {
+    const panes = [warmPane("files", 2), warmPane("changes", 5)];
+    expect(planDormantSweep(panes, context({ maxWarmPanes: 3 }))).toEqual([]);
+    expect(planDormantSweep(panes, context({ maxWarmPanes: 2 }))).toEqual([]);
+    expect(planDormantSweep(panes, context())).toEqual([]);
+  });
+
+  it("never evicts protected surfaces for the cap; they count toward it", () => {
+    const plan = planDormantSweep(
+      [
+        warmPane("details", 1, { visible: true }),
+        warmPane("files", 2),
+        warmPane("changes", 3),
+        // Oldest, but the browser is never auto-swept: it stays warm
+        // past the cap and the next-oldest evictable pane goes instead.
+        warmPane("browser", 25, { manualOnly: true }),
+        warmPane("team", 10),
+      ],
+      context({ maxWarmPanes: 3 }),
+    );
+    expect(plan).toEqual(["team"]);
+  });
+
+  it.each([
+    ["visible", { visible: true }],
+    ["focused", { focused: true }],
+    ["busy", { busy: true }],
+    ["pending permission or question", { pendingApproval: true }],
+    ["audio playing", { audioPlaying: true }],
+    ["exempt (ephemeral/exited terminal)", { exempt: true }],
+  ] as const)("cap never evicts a %s surface", (_label, extra) => {
+    const plan = planDormantSweep(
+      [
+        warmTerminal("term-1", 1, { visible: true }),
+        warmTerminal("term-2", 2),
+        warmTerminal("term-3", 3),
+        warmTerminal("term-4", 4),
+        // LRU beyond the cap of 4, but protected:
+        warmTerminal("term-5", 20, extra),
+      ],
+      context({ maxWarmTerminals: 4 }),
+    );
+    expect(plan).toEqual([]);
+  });
+
+  it("unknown/future timestamps rank most-recent for the cap (fail closed)", () => {
+    const plan = planDormantSweep(
+      [
+        warmPane("details", 1, { visible: true }),
+        warmPane("files", 2),
+        candidate({ id: "changes", lastActiveAt: 0 }),
+        warmPane("team", 9),
+      ],
+      context({ maxWarmPanes: 3 }),
+    );
+    expect(plan).toEqual(["team"]);
+  });
+
+  it("cap eviction respects enabled=false; manual sweep ignores caps", () => {
+    const panes = [
+      warmPane("files", 2),
+      warmPane("changes", 5),
+      warmPane("team", 9),
+      warmPane("github", 20),
+    ];
+    expect(
+      planDormantSweep(panes, context({ enabled: false, maxWarmPanes: 3 })),
+    ).toEqual([]);
+    // Manual sweep frees every unprotected surface, cap or not.
+    expect(
+      planDormantSweep(panes, context({ force: true, maxWarmPanes: 3 })),
+    ).toEqual(["github", "team", "changes", "files"]);
+  });
+
+  it("idle-eligible and cap excess union, LRU-first", () => {
+    const plan = planDormantSweep(
+      [
+        warmPane("details", 1, { visible: true }),
+        warmPane("files", 2),
+        warmPane("changes", 3),
+        warmPane("team", 8), // cap excess only
+        candidate({ id: "github", lastActiveAt: NOW - 90 * MINUTE }), // both
+      ],
+      context({ maxWarmPanes: 3 }),
+    );
+    expect(plan).toEqual(["github", "team"]);
+  });
+});
+
+describe("memory pressure tier", () => {
+  it("shortens idle to 10 minutes under high pressure, never lengthens", () => {
+    expect(effectiveIdleMinutes(30, true)).toBe(10);
+    expect(effectiveIdleMinutes(5, true)).toBe(5);
+    expect(effectiveIdleMinutes(30, false)).toBe(30);
+    expect(effectiveIdleMinutes(30, undefined)).toBe(30);
+  });
+
+  it("sweeps a 12-minute-idle pane only under pressure, LRU-first", () => {
+    const panes = [
+      candidate({ id: "files", lastActiveAt: NOW - 12 * MINUTE }),
+      candidate({ id: "changes", lastActiveAt: NOW - 20 * MINUTE }),
+      candidate({ id: "team", lastActiveAt: NOW - 5 * MINUTE }),
+    ];
+    expect(planDormantSweep(panes, context())).toEqual([]);
+    expect(planDormantSweep(panes, context({ memoryPressure: true }))).toEqual(
+      ["changes", "files"],
+    );
+  });
+
+  it("pressure never overrides the hard rules or the browser exemption", () => {
+    const panes = [
+      candidate({ id: "browser", manualOnly: true, lastActiveAt: NOW - 20 * MINUTE }),
+      candidate({ id: "team", busy: true, lastActiveAt: NOW - 20 * MINUTE }),
+      candidate({ id: "files", audioPlaying: true, lastActiveAt: NOW - 20 * MINUTE }),
+      candidate({ id: "changes", pendingApproval: true, lastActiveAt: NOW - 20 * MINUTE }),
+      candidate({ id: "details", visible: true, lastActiveAt: NOW - 20 * MINUTE }),
+    ];
+    expect(planDormantSweep(panes, context({ memoryPressure: true }))).toEqual(
+      [],
+    );
+  });
+
+  it("enters high at 75% heap, exits only below 60% (hysteresis)", () => {
+    const at = (ratio: number) => ({
+      heapUsedBytes: ratio * 1000,
+      heapLimitBytes: 1000,
+    });
+    expect(assessMemoryPressure(at(0.74), "normal")).toBe("normal");
+    expect(assessMemoryPressure(at(0.75), "normal")).toBe("high");
+    // Hovering between the lines keeps the previous level: no flapping.
+    expect(assessMemoryPressure(at(0.65), "high")).toBe("high");
+    expect(assessMemoryPressure(at(0.65), "normal")).toBe("normal");
+    expect(assessMemoryPressure(at(0.59), "high")).toBe("normal");
+  });
+
+  it("low device memory lowers the heap lines", () => {
+    const signals = (ratio: number) => ({
+      heapUsedBytes: ratio * 1000,
+      heapLimitBytes: 1000,
+      deviceMemoryGb: 2,
+    });
+    expect(assessMemoryPressure(signals(0.59), "normal")).toBe("normal");
+    expect(assessMemoryPressure(signals(0.6), "normal")).toBe("high");
+    expect(assessMemoryPressure(signals(0.5), "high")).toBe("high");
+    expect(assessMemoryPressure(signals(0.44), "high")).toBe("normal");
+    // A roomy device keeps the standard lines.
+    expect(
+      assessMemoryPressure({ ...signals(0.65), deviceMemoryGb: 8 }, "normal"),
+    ).toBe("normal");
+  });
+
+  it("device memory alone: ≤2 GB is high, more is normal", () => {
+    expect(assessMemoryPressure({ deviceMemoryGb: 2 }, "normal")).toBe("high");
+    expect(assessMemoryPressure({ deviceMemoryGb: 1 }, "normal")).toBe("high");
+    expect(assessMemoryPressure({ deviceMemoryGb: 4 }, "high")).toBe("normal");
+  });
+
+  it("no signals at all: normal, tier inert, never estimated", () => {
+    expect(assessMemoryPressure({}, "normal")).toBe("normal");
+    expect(assessMemoryPressure({}, "high")).toBe("normal");
+    expect(
+      assessMemoryPressure({ heapUsedBytes: 900 }, "normal"),
+    ).toBe("normal");
+    expect(
+      assessMemoryPressure({ heapUsedBytes: 900, heapLimitBytes: 0 }, "normal"),
+    ).toBe("normal");
   });
 });

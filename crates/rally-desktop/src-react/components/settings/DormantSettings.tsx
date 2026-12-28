@@ -10,20 +10,105 @@ import { useState, useSyncExternalStore } from "react";
 
 import {
   DORMANT_MAX_IDLE_MINUTES,
+  DORMANT_MAX_WARM_PANES,
+  DORMANT_MAX_WARM_TERMINALS,
   DORMANT_MIN_IDLE_MINUTES,
+  DORMANT_MIN_WARM_CAP,
+  DORMANT_PRESSURE_IDLE_MINUTES,
+  assessMemoryPressure,
   getDormantPrefs,
   getLastDormantSweep,
+  memoryPressureSignals,
+  peekMemoryPressure,
   requestDormantSweepNow,
   setDormantPrefs,
   subscribeDormantPrefs,
   subscribeLastDormantSweep,
+  type DormantPrefs,
 } from "../../lib/dormant";
 import { Button, Card, Row, TextInput, Toggle } from "../ui";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+/** Number setting with a local draft, so typing "45" does not clamp "4". */
+function NumberRow({
+  label,
+  hint,
+  unit,
+  value,
+  min,
+  max,
+  disabled,
+  onCommit,
+}: {
+  label: string;
+  hint: string;
+  unit?: string;
+  value: number;
+  min: number;
+  max: number;
+  disabled?: boolean;
+  onCommit: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = () => {
+    if (draft === null) return;
+    const parsed = Number(draft);
+    if (Number.isFinite(parsed) && draft.trim() !== "") onCommit(parsed);
+    setDraft(null);
+  };
+  return (
+    <Row label={label} hint={hint}>
+      <TextInput
+        type="number"
+        min={min}
+        max={max}
+        step={1}
+        aria-label={label}
+        className="w-20 text-right"
+        value={draft ?? String(value)}
+        disabled={disabled}
+        onChange={(event) => setDraft(event.currentTarget.value)}
+        onBlur={commit}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") event.currentTarget.blur();
+        }}
+      />
+      {unit ? <span className="text-sm text-muted">{unit}</span> : null}
+    </Row>
+  );
+}
+
+/** What the pressure tier can actually measure in this runtime, honestly. */
+function pressureHint(prefs: DormantPrefs): string {
+  const base = `Under high measured memory pressure, sweep after ${DORMANT_PRESSURE_IDLE_MINUTES} idle minutes instead (least recently used first).`;
+  if (!prefs.memoryPressureEnabled) return base;
+  const signals = memoryPressureSignals();
+  const level = assessMemoryPressure(signals, peekMemoryPressure());
+  const measured: string[] = [];
+  if (
+    signals.heapUsedBytes !== undefined &&
+    signals.heapLimitBytes !== undefined &&
+    signals.heapLimitBytes > 0
+  ) {
+    measured.push(
+      `JS heap ${formatBytes(signals.heapUsedBytes)} of ${formatBytes(signals.heapLimitBytes)} (${Math.round((signals.heapUsedBytes / signals.heapLimitBytes) * 100)}%)`,
+    );
+  }
+  if (signals.deviceMemoryGb !== undefined) {
+    measured.push(`device memory ~${signals.deviceMemoryGb} GB`);
+  }
+  if (measured.length === 0) {
+    return `${base} This runtime exposes no heap or device-memory signal, so the tier stays off until it does.`;
+  }
+  return `${base} Right now: ${measured.join(" · ")} — pressure ${level}.`;
 }
 
 export function DormantSettings() {
@@ -37,18 +122,7 @@ export function DormantSettings() {
     getLastDormantSweep,
     getLastDormantSweep,
   );
-  // Local draft so typing "45" does not clamp the intermediate "4".
-  const [minutesDraft, setMinutesDraft] = useState<string | null>(null);
   const [sweepRequested, setSweepRequested] = useState(false);
-
-  const commitMinutes = () => {
-    if (minutesDraft === null) return;
-    const value = Number(minutesDraft);
-    if (Number.isFinite(value) && minutesDraft.trim() !== "") {
-      setDormantPrefs({ idleMinutes: value });
-    }
-    setMinutesDraft(null);
-  };
 
   const heapDelta =
     lastSweep?.heapBeforeBytes !== undefined &&
@@ -59,7 +133,7 @@ export function DormantSettings() {
   return (
     <Card
       title="Dormant sweep"
-      description="Hibernate right-panel panes and terminal surfaces that have been sleeping, to give memory back. They wake on click and terminal shells keep running. The automatic sweep never closes the browser pane — audio playing inside it can't be detected from here. Sweep now can close it: the active page restores on wake, but inactive browser tabs and unsaved form state in pages are lost. A visible or focused pane, a running session, a pending permission or question, and playing audio are never swept."
+      description="Hibernate right-panel panes and terminal surfaces that have been sleeping, to give memory back. They wake on click and terminal shells keep running. Beyond the warm caps below, the least recently used surfaces hibernate even before the idle time. The automatic sweep never closes the browser pane — audio playing inside it can't be detected from here. Sweep now can close it: the active page restores on wake, but inactive browser tabs and unsaved form state in pages are lost. A visible or focused pane, a running session, a pending permission or question, and playing audio are never swept."
     >
       <Row
         label="Sweep sleeping surfaces"
@@ -71,26 +145,42 @@ export function DormantSettings() {
           label="Sweep sleeping surfaces"
         />
       </Row>
-      <Row
+      <NumberRow
         label="Idle before sweeping"
         hint={`Minutes a surface must stay hidden and unused (${DORMANT_MIN_IDLE_MINUTES}–${DORMANT_MAX_IDLE_MINUTES}).`}
-      >
-        <TextInput
-          type="number"
-          min={DORMANT_MIN_IDLE_MINUTES}
-          max={DORMANT_MAX_IDLE_MINUTES}
-          step={1}
-          aria-label="Idle minutes before sweeping"
-          className="w-20 text-right"
-          value={minutesDraft ?? String(prefs.idleMinutes)}
-          disabled={!prefs.enabled}
-          onChange={(event) => setMinutesDraft(event.currentTarget.value)}
-          onBlur={commitMinutes}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") event.currentTarget.blur();
-          }}
+        unit="min"
+        value={prefs.idleMinutes}
+        min={DORMANT_MIN_IDLE_MINUTES}
+        max={DORMANT_MAX_IDLE_MINUTES}
+        disabled={!prefs.enabled}
+        onCommit={(idleMinutes) => setDormantPrefs({ idleMinutes })}
+      />
+      <NumberRow
+        label="Max warm panes"
+        hint={`Right-panel panes kept mounted at most (${DORMANT_MIN_WARM_CAP}–${DORMANT_MAX_WARM_PANES}); least recently used beyond this hibernate first. The browser pane counts but is never auto-swept.`}
+        value={prefs.maxWarmPanes}
+        min={DORMANT_MIN_WARM_CAP}
+        max={DORMANT_MAX_WARM_PANES}
+        disabled={!prefs.enabled}
+        onCommit={(maxWarmPanes) => setDormantPrefs({ maxWarmPanes })}
+      />
+      <NumberRow
+        label="Max warm terminals"
+        hint={`Terminal surfaces kept alive at most (${DORMANT_MIN_WARM_CAP}–${DORMANT_MAX_WARM_TERMINALS}); shells keep running server-side and replay on wake.`}
+        value={prefs.maxWarmTerminals}
+        min={DORMANT_MIN_WARM_CAP}
+        max={DORMANT_MAX_WARM_TERMINALS}
+        disabled={!prefs.enabled}
+        onCommit={(maxWarmTerminals) => setDormantPrefs({ maxWarmTerminals })}
+      />
+      <Row label="Memory-pressure sweep" hint={pressureHint(prefs)}>
+        <Toggle
+          checked={prefs.memoryPressureEnabled}
+          onChange={(memoryPressureEnabled) =>
+            setDormantPrefs({ memoryPressureEnabled })
+          }
+          label="Memory-pressure sweep"
         />
-        <span className="text-sm text-muted">min</span>
       </Row>
       <Row
         label="Sweep now"
@@ -105,7 +195,7 @@ export function DormantSettings() {
                   ? ` · JS heap ${heapDelta >= 0 ? "−" : "+"}${formatBytes(Math.abs(heapDelta))} (excludes native browser guests)`
                   : " · JS heap unmeasured in this runtime"
               }.`
-            : "No sweep yet this install. Manual sweep ignores the idle time, never the safety rules."
+            : "No sweep yet this install. Manual sweep ignores the idle time and caps, never the safety rules."
         }
       >
         <Button

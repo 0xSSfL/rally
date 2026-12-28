@@ -112,6 +112,18 @@ const connecting = new Map<string, Promise<void>>();
 const statusUnsubs = new Map<string, () => void>();
 const mounts = new Map<string, HTMLElement>();
 const epochs = new Map<string, number>();
+/**
+ * Last time each pane was the shown/used terminal (ms epoch), for the
+ * dormant sweep's LRU cap (lib/dormant.ts): stamped on creation/adoption,
+ * tab/pane activation, reconnect and drawer reopen of the active tab.
+ * Background output does not stamp — LRU here is user recency, and the
+ * PTY keeps running server-side either way.
+ */
+const lastActiveAt = new Map<string, number>();
+const stampActive = (paneId: string) => lastActiveAt.set(paneId, Date.now());
+const stampGroupActive = (group: TerminalGroupState | undefined) => {
+  for (const paneId of group?.paneIds ?? []) stampActive(paneId);
+};
 let bindGeneration = 0;
 let groupSeq = 0;
 
@@ -342,8 +354,10 @@ function nextPaneId(): string {
 }
 
 function makePane(terminalId: string | null, label: string, info?: TerminalInfo): TerminalPaneState {
+  const id = nextPaneId();
+  stampActive(id);
   return {
-    id: nextPaneId(),
+    id,
     terminalId,
     ephemeral: !info && !state.sessionId,
     label: info ? terminalTabLabel(info, label) : label,
@@ -403,6 +417,7 @@ function closeTerminal(paneId: string): void {
   closingIds.add(paneId);
   disconnectPane(paneId);
   mounts.delete(paneId);
+  lastActiveAt.delete(paneId);
   closingIds.delete(paneId);
   const panes = state.panes.filter((entry) => entry.id !== paneId);
   let groups = state.groups
@@ -440,6 +455,10 @@ function setActiveGroup(groupId: string): void {
   const group = findGroup(groupId);
   if (!group) return;
   patch({ activeGroupId: groupId });
+  stampGroupActive(group);
+  // A tab the dormant sweep hibernated wakes on select (reattach +
+  // scrollback replay); exited panes keep their final output readable.
+  wakeGroup(group);
   relabelGroup(groupId);
   findPane(group.activePaneId)?.session?.fit();
   findPane(group.activePaneId)?.session?.focus();
@@ -452,6 +471,8 @@ function setActiveTerminal(paneId: string): void {
     activeGroupId: group.id,
     groups: state.groups.map((g) => (g.id === group.id ? { ...g, activePaneId: paneId } : g)),
   });
+  stampGroupActive(group);
+  wakeGroup(group);
   relabelGroup(group.id);
 }
 
@@ -515,6 +536,7 @@ function reconnect(paneId?: string): void {
   const target = paneId ?? group?.activePaneId ?? state.panes[0]!.id;
   const pane = findPane(target);
   if (!pane) return;
+  stampActive(target);
   disconnectPane(target);
   // Restarting an exited shell spawns a fresh PTY in the same tab/pane;
   // reconnecting a live one reattaches the same PTY (takeover). An errored
@@ -531,18 +553,17 @@ function reconnect(paneId?: string): void {
 }
 
 /**
- * Drawer (re)open: exited/error panes revive into live shells in place.
- * Reopening must never present the dead exited/connection-closed drawer;
- * the readable-final-output state only lasts while the drawer stays open.
- * Hibernated panes (dormant sweep dropped their xterm, see
- * hibernateTerminalPanes) reattach to the same server PTY, which replays
- * its buffered output.
+ * Wake a tab's hibernated panes (dormant sweep dropped their xterm, see
+ * hibernateTerminalPanes): reattach to the same server PTY, which
+ * replays its buffered output. Exited/error panes are left alone —
+ * their final output stays readable until an explicit Restart or a
+ * drawer reopen with that tab active.
  */
-function reviveOnOpen(): void {
-  for (const pane of [...state.panes]) {
-    if (paneNeedsReviveOnOpen(pane.status)) reconnect(pane.id);
-    else if (
-      pane.status === "idle" &&
+function wakeGroup(group: TerminalGroupState | undefined): void {
+  for (const paneId of group?.paneIds ?? []) {
+    const pane = findPane(paneId);
+    if (
+      pane?.status === "idle" &&
       !pane.session &&
       pane.terminalId &&
       !pane.ephemeral
@@ -550,6 +571,24 @@ function reviveOnOpen(): void {
       void attachPane(pane.id).catch(() => undefined);
     }
   }
+}
+
+/**
+ * Drawer (re)open: the active tab's exited panes revive into live
+ * shells in place — reopening must never present the dead exited
+ * drawer — and its hibernated panes reattach.
+ * Hidden tabs stay as they are (hibernated ones wake on select, exited
+ * ones keep their final output): reopening the drawer must not rewarm
+ * every terminal past the dormant sweep's LRU cap.
+ */
+function reviveOnOpen(): void {
+  const group = findGroup(state.activeGroupId);
+  stampGroupActive(group);
+  for (const paneId of group?.paneIds ?? []) {
+    const pane = findPane(paneId);
+    if (pane && paneNeedsReviveOnOpen(pane.status)) reconnect(pane.id);
+  }
+  wakeGroup(group);
 }
 
 /** Panes the dormant sweep may hibernate: live persistent PTYs only. */
@@ -568,19 +607,49 @@ function hibernatablePanes(): TerminalPaneState[] {
   );
 }
 
-export function hibernatableTerminalCount(): number {
-  return hibernatablePanes().length;
+/** One warm terminal surface, as the dormant sweep sees it. */
+export interface TerminalWarmPane {
+  id: string;
+  /** Last shown/used (ms epoch); 0 = unknown. */
+  lastActiveAt: number;
+  /** In the active tab (shown whenever the drawer is open). */
+  activeGroup: boolean;
+  /**
+   * False for warm-but-never-hibernatable panes (ephemeral, exited,
+   * error): they count toward the LRU cap but are never evicted by it.
+   */
+  hibernatable: boolean;
+}
+
+/** Every pane holding a live xterm surface + socket right now. */
+export function terminalWarmPanes(): TerminalWarmPane[] {
+  const hibernatable = new Set(hibernatablePanes().map((pane) => pane.id));
+  const active = findGroup(state.activeGroupId);
+  return state.panes
+    .filter((pane) => pane.session !== null)
+    .map((pane) => ({
+      id: pane.id,
+      lastActiveAt: lastActiveAt.get(pane.id) ?? 0,
+      activeGroup: Boolean(active?.paneIds.includes(pane.id)),
+      hibernatable: hibernatable.has(pane.id),
+    }));
 }
 
 /**
- * Dormant sweep: dispose the xterm surface + WebSocket of every
- * hibernatable pane, keeping tab/group state and the server PTY id. The
- * shell and its foreground process keep running server-side; reopening
- * the drawer reattaches and the server replays scrollback (reviveOnOpen).
- * Returns how many panes were hibernated.
+ * Dormant sweep: dispose the xterm surface + WebSocket of the named
+ * hibernatable panes (all of them when `ids` is absent), keeping
+ * tab/group state and the server PTY id. The shell and its foreground
+ * process keep running server-side; selecting the tab (or reopening the
+ * drawer with it active) reattaches and the server replays scrollback.
+ * Returns the ids actually hibernated.
  */
-export function hibernateTerminalPanes(): number {
-  const panes = hibernatablePanes();
+export function hibernateTerminalPanes(
+  ids?: readonly string[],
+): string[] {
+  const wanted = ids ? new Set(ids) : null;
+  const panes = hibernatablePanes().filter(
+    (pane) => !wanted || wanted.has(pane.id),
+  );
   for (const pane of panes) {
     disconnectPane(pane.id);
     patchPane(pane.id, {
@@ -589,7 +658,7 @@ export function hibernateTerminalPanes(): number {
       errorMessage: undefined,
     });
   }
-  return panes.length;
+  return panes.map((pane) => pane.id);
 }
 
 function disposeAll(): void {
@@ -598,6 +667,7 @@ function disposeAll(): void {
   statusUnsubs.clear();
   connecting.clear();
   mounts.clear();
+  lastActiveAt.clear();
   patch({ panes: [], groups: [], activeGroupId: null });
 }
 
@@ -732,6 +802,7 @@ function resetTabs(sessionId?: string, directory?: string): void {
     disconnectPane(pane.id);
   }
   mounts.clear();
+  lastActiveAt.clear();
   patch({ panes: [], groups: [], activeGroupId: null, sessionId, directory });
 }
 
@@ -817,6 +888,16 @@ export function useTerminalSession(
   const current = useSyncExternalStore(subscribe, snapshot, snapshot);
   const latest = useRef(current);
   latest.current = current;
+
+  // Closing the drawer restarts the shown tab's idle clock: a long
+  // typing session must not read as idle the moment the drawer closes.
+  useEffect(() => {
+    if (open) return;
+    const group = latest.current.groups.find(
+      (g) => g.id === latest.current.activeGroupId,
+    );
+    stampGroupActive(group);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
