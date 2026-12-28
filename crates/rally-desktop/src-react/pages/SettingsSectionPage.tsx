@@ -575,10 +575,16 @@ function ProvidersSection({ providers }: { providers: ProviderInfo[] }) {
       title="Providers"
       description="Service accounts and keys. Add a provider to connect a service — its models are added automatically; multiple accounts stay separate."
       actions={
-        <Button variant="primary" onClick={() => setDialog({})}>
-          <Icon name="plus" className="size-4" />
-          Add provider
-        </Button>
+        <span className="flex flex-wrap gap-2">
+          <Button onClick={() => setDialog({ forceCustom: true })}>
+            <Icon name="plus" className="size-4" />
+            Add custom provider
+          </Button>
+          <Button variant="primary" onClick={() => setDialog({})}>
+            <Icon name="plus" className="size-4" />
+            Add provider
+          </Button>
+        </span>
       }
     >
       {dialog && (
@@ -647,11 +653,11 @@ function ProvidersSection({ providers }: { providers: ProviderInfo[] }) {
                   +
                 </span>
                 <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
-                  Custom OpenAI-compatible
+                  Custom providers
                 </span>
                 <Button size="xs" onClick={() => setDialog({ forceCustom: true })}>
                   <Icon name="plus" className="size-3.5" />
-                  Add custom
+                  Add custom provider
                 </Button>
               </div>
               <div className="divide-y divide-border rounded-lg border border-border">
@@ -673,21 +679,6 @@ function ProvidersSection({ providers }: { providers: ProviderInfo[] }) {
                         <span className="truncate font-mono text-11 text-muted">
                           {provider.baseUrl}
                         </span>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          onClick={() =>
-                            setDialog({
-                              forceCustom: true,
-                              initialCustom: {
-                                name: baseName,
-                                baseUrl: provider.baseUrl,
-                              },
-                            })
-                          }
-                        >
-                          Add account
-                        </Button>
                       </div>
                       {accountRow(customAccount(provider))}
                     </div>
