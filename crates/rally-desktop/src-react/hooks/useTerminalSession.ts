@@ -37,6 +37,7 @@ import {
   type TerminalStatus,
 } from "../lib/terminal";
 import {
+  createTerminalRecency,
   cycleIndex,
   directoryLabel,
   layoutKey,
@@ -116,14 +117,23 @@ const epochs = new Map<string, number>();
  * Last time each pane was the shown/used terminal (ms epoch), for the
  * dormant sweep's LRU cap (lib/dormant.ts): stamped on creation/adoption,
  * tab/pane activation, reconnect and drawer reopen of the active tab.
- * Background output does not stamp — LRU here is user recency, and the
- * PTY keeps running server-side either way.
+ * Switching tabs also stamps the OUTGOING group at switch time, and
+ * each dormant-sweep tick stamps the active group while the drawer is
+ * open (stampActiveTerminalGroup), so a long session in one tab never
+ * reads as idle since first selection. Background output does not
+ * stamp — LRU here is user recency, and the PTY keeps running
+ * server-side either way.
  */
-const lastActiveAt = new Map<string, number>();
-const stampActive = (paneId: string) => lastActiveAt.set(paneId, Date.now());
+const recency = createTerminalRecency();
+const stampActive = (paneId: string) => recency.stamp([paneId]);
 const stampGroupActive = (group: TerminalGroupState | undefined) => {
-  for (const paneId of group?.paneIds ?? []) stampActive(paneId);
+  recency.stamp(group?.paneIds ?? []);
 };
+/** Tab switch: outgoing group was in use until now, incoming from now. */
+const stampGroupSwitch = (
+  outgoing: TerminalGroupState | undefined,
+  incoming: TerminalGroupState,
+) => recency.switchTo(outgoing?.paneIds, incoming.paneIds);
 let bindGeneration = 0;
 let groupSeq = 0;
 
@@ -372,6 +382,9 @@ function makePane(terminalId: string | null, label: string, info?: TerminalInfo)
 /** New tab with one fresh terminal, scoped to the session/worktree/env cwd. */
 function newTerminal(): void {
   if (state.groups.length >= MAX_TERMINAL_TABS) return;
+  // Creating a tab switches away from the current one: it was in use
+  // until now, so its recency restarts here, not at its selection.
+  stampGroupActive(findGroup(state.activeGroupId));
   const fallback = `Terminal ${state.groups.length + 1}`;
   const pane = makePane(null, directoryLabel(state.directory, fallback));
   const group: TerminalGroupState = {
@@ -417,7 +430,7 @@ function closeTerminal(paneId: string): void {
   closingIds.add(paneId);
   disconnectPane(paneId);
   mounts.delete(paneId);
-  lastActiveAt.delete(paneId);
+  recency.delete(paneId);
   closingIds.delete(paneId);
   const panes = state.panes.filter((entry) => entry.id !== paneId);
   let groups = state.groups
@@ -454,8 +467,11 @@ function closeGroup(groupId: string): void {
 function setActiveGroup(groupId: string): void {
   const group = findGroup(groupId);
   if (!group) return;
+  const outgoing = findGroup(state.activeGroupId);
   patch({ activeGroupId: groupId });
-  stampGroupActive(group);
+  // Stamp the outgoing group too: it was shown until this switch, so
+  // the LRU cap must not evict it as if idle since first selection.
+  stampGroupSwitch(outgoing, group);
   // A tab the dormant sweep hibernated wakes on select (reattach +
   // scrollback replay); exited panes keep their final output readable.
   wakeGroup(group);
@@ -467,11 +483,14 @@ function setActiveGroup(groupId: string): void {
 function setActiveTerminal(paneId: string): void {
   const group = state.groups.find((g) => g.paneIds.includes(paneId));
   if (!group) return;
+  const outgoing = findGroup(state.activeGroupId);
   patch({
     activeGroupId: group.id,
     groups: state.groups.map((g) => (g.id === group.id ? { ...g, activePaneId: paneId } : g)),
   });
-  stampGroupActive(group);
+  // Same outgoing stamp as a tab switch when the pane lives in
+  // another group; within one group this just restamps it.
+  stampGroupSwitch(outgoing, group);
   wakeGroup(group);
   relabelGroup(group.id);
 }
@@ -621,6 +640,18 @@ export interface TerminalWarmPane {
   hibernatable: boolean;
 }
 
+/**
+ * Dormant-sweep tick: stamp the active group as used now. The sweep
+ * owner (components/details.tsx) calls this each tick while the
+ * drawer is open, before planning, so a tab shown for a long session
+ * ranks most-recently-used for the LRU cap instead of idle since it
+ * was selected. Never call it for a closed drawer — a hidden tab's
+ * idle clock must keep running.
+ */
+export function stampActiveTerminalGroup(): void {
+  stampGroupActive(findGroup(state.activeGroupId));
+}
+
 /** Every pane holding a live xterm surface + socket right now. */
 export function terminalWarmPanes(): TerminalWarmPane[] {
   const hibernatable = new Set(hibernatablePanes().map((pane) => pane.id));
@@ -629,7 +660,7 @@ export function terminalWarmPanes(): TerminalWarmPane[] {
     .filter((pane) => pane.session !== null)
     .map((pane) => ({
       id: pane.id,
-      lastActiveAt: lastActiveAt.get(pane.id) ?? 0,
+      lastActiveAt: recency.get(pane.id),
       activeGroup: Boolean(active?.paneIds.includes(pane.id)),
       hibernatable: hibernatable.has(pane.id),
     }));
@@ -667,7 +698,7 @@ function disposeAll(): void {
   statusUnsubs.clear();
   connecting.clear();
   mounts.clear();
-  lastActiveAt.clear();
+  recency.clear();
   patch({ panes: [], groups: [], activeGroupId: null });
 }
 
@@ -802,7 +833,7 @@ function resetTabs(sessionId?: string, directory?: string): void {
     disconnectPane(pane.id);
   }
   mounts.clear();
-  lastActiveAt.clear();
+  recency.clear();
   patch({ panes: [], groups: [], activeGroupId: null, sessionId, directory });
 }
 

@@ -36,6 +36,7 @@ import {
 } from "../lib/rightPanel";
 import {
   hibernateTerminalPanes,
+  stampActiveTerminalGroup,
   terminalWarmPanes,
 } from "../hooks/useTerminalSession";
 import { recentMentions } from "../lib/mentions";
@@ -1118,6 +1119,15 @@ export function ActionDock() {
   const terminalSweepStateRef = useRef({ terminalOpen, session });
   terminalSweepStateRef.current = { terminalOpen, session };
   const runTerminalSweep = useCallback(async (force: boolean) => {
+    // Each tick, the shown tab is in use now: stamp its recency before
+    // planning (once, up front — the revalidation rebuild below must
+    // not refresh it, mirroring the pane sweep), so a long session in
+    // one terminal tab ranks most-recently-used for the LRU cap. A
+    // closed drawer (or hidden window) does not stamp: that tab's
+    // idle clock keeps running.
+    if (terminalSweepStateRef.current.terminalOpen && !document.hidden) {
+      stampActiveTerminalGroup();
+    }
     // Live-state builder, re-invoked by planSweep after the approval
     // fetch so the hibernation below acts on revalidated state.
     const buildCandidates = (): DormantCandidate[] => {

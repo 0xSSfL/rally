@@ -320,9 +320,13 @@ export function dormantEligible(
  * Automatic sweep = idle-eligible ∪ LRU-cap excess: per kind, the
  * `maxWarm*` most recently used warm surfaces are kept and the rest are
  * eligible even if idle for less than the threshold. Protected
- * surfaces count toward the cap but are never evicted by it, and a
- * surface with an unknown/future timestamp ranks as most-recent (fail
- * closed), so cap excess always has a provable last-used time.
+ * surfaces count toward the cap but are never evicted by it. Cap
+ * eviction additionally requires a provable last-used timestamp
+ * (finite, > 0, not in the future): an unknown/future/NaN timestamp
+ * ranks as most-recent and is never cap-evicted, even when such
+ * surfaces alone exceed the cap and spill into the excess tail —
+ * they count toward the cap like protected surfaces, so provable
+ * LRU surfaces beyond them still go.
  */
 export function planDormantSweep(
   candidates: readonly DormantCandidate[],
@@ -344,8 +348,12 @@ export function planDormantSweep(
         .map((candidate, index) => ({ candidate, index }))
         .filter(({ candidate }) => (candidate.kind ?? "pane") === kind);
       if (warm.length <= cap) continue;
+      const provable = (candidate: DormantCandidate) =>
+        Number.isFinite(candidate.lastActiveAt) &&
+        candidate.lastActiveAt > 0 &&
+        candidate.lastActiveAt <= context.now;
       const recency = (candidate: DormantCandidate) =>
-        candidate.lastActiveAt > 0 && candidate.lastActiveAt <= context.now
+        provable(candidate)
           ? candidate.lastActiveAt
           : Number.POSITIVE_INFINITY;
       // Most recently used first; the tail beyond the cap is excess.
@@ -354,7 +362,11 @@ export function planDormantSweep(
           recency(b.candidate) - recency(a.candidate) || a.index - b.index,
       );
       for (const { candidate } of ranked.slice(Math.max(0, cap))) {
-        if (!hardBlocked(candidate, false)) eligible.add(candidate.id);
+        // Never cap-evict on an unprovable timestamp (unknown/future/
+        // NaN): fail closed even in the excess tail.
+        if (provable(candidate) && !hardBlocked(candidate, false)) {
+          eligible.add(candidate.id);
+        }
       }
     }
   }

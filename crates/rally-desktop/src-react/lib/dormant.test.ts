@@ -348,6 +348,42 @@ describe("planDormantSweep LRU caps", () => {
     expect(plan).toEqual(["team"]);
   });
 
+  it("never cap-evicts unknown/future/NaN timestamps, even spilling past the cap", () => {
+    // Unknowns alone exceed the cap: they rank most-recent, spill
+    // into the excess tail, and must still not be evicted — cap
+    // eviction requires a provable timestamp.
+    const unknowns = [
+      candidate({ id: "a", lastActiveAt: 0 }),
+      candidate({ id: "b", lastActiveAt: NOW + MINUTE }),
+      candidate({ id: "c", lastActiveAt: Number.NaN }),
+      candidate({ id: "d", lastActiveAt: Number.POSITIVE_INFINITY }),
+    ];
+    expect(planDormantSweep(unknowns, context({ maxWarmPanes: 1 }))).toEqual(
+      [],
+    );
+    expect(
+      planDormantSweep(
+        unknowns.map((c) => ({ ...c, kind: "terminal" as const })),
+        context({ maxWarmTerminals: 2 }),
+      ),
+    ).toEqual([]);
+  });
+
+  it("unknown timestamps count toward the cap; provable LRU beyond them still goes", () => {
+    const plan = planDormantSweep(
+      [
+        candidate({ id: "unknown-1", lastActiveAt: 0 }),
+        candidate({ id: "unknown-2", lastActiveAt: NOW + MINUTE }),
+        warmPane("files", 2),
+        warmPane("team", 9),
+      ],
+      context({ maxWarmPanes: 2 }),
+    );
+    // The two unprovable panes occupy the cap and are never evicted;
+    // the provable panes beyond it are cap excess, LRU-first.
+    expect(plan).toEqual(["team", "files"]);
+  });
+
   it("cap eviction respects enabled=false; manual sweep ignores caps", () => {
     const panes = [
       warmPane("files", 2),

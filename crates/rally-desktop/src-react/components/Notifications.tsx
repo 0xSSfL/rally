@@ -20,10 +20,14 @@
  * failed turn also goes idle. Sounds are gated by their own prefs, not
  * by `notifications`, so a sound-only setup (no toasts) works. The
  * `soundWhen` pref (default background: done only while unfocused or
- * in another thread, error/approval always) and one arbiter in
- * lib/sounds.ts decide whether an event dings; when its Rally tone
- * sounds, the OS notification is sent silent, so one event makes
- * exactly one sound.
+ * in another thread — a thread visible in a tile counts as watched —
+ * error/approval always) and one arbiter in lib/sounds.ts decide
+ * whether an event dings. playSound's tri-state outcome decides the
+ * OS notification's silence: silent when the Rally tone sounded and
+ * when it was deliberately suppressed (never/off/volume-0, coalesced,
+ * deduped, burst-capped, done-after-error), unsilent only when
+ * rendering genuinely failed, so the OS ding is the fallback and
+ * never overrides the user's sound settings.
  *
  * A completion notification carries a preview of the reply (first ~120
  * chars) so it is obvious whether switching back is worth it — unless the
@@ -40,10 +44,13 @@ import { useServerEvents } from "../lib/hooks";
 import { getNotificationPrivacy, getPrefs } from "../lib/prefs";
 import {
   installAudioUnlock,
+  osNotificationSilent,
   playSound,
   suppressDoneAfterError,
   type SoundContext,
+  type SoundOutcome,
 } from "../lib/sounds";
+import { renderedTileSessionIds, sessionIsWatched } from "../lib/threadTiles";
 import { Icon } from "./icons";
 
 interface Toast {
@@ -81,8 +88,9 @@ const MAX_TOASTS = 3;
 
 /**
  * Best-effort OS notification; only used when the window is in the
- * background. `silent` is set when the event's Rally tone sounded, so
- * the OS does not add a second sound for the same event.
+ * background. `silent` follows the event's sound outcome (see
+ * osNotificationSilent): only a genuine render failure lets the OS
+ * add its ding.
  */
 function notifyDesktop(title: string, body: string, silent: boolean): void {
   if (document.hasFocus()) return;
@@ -161,7 +169,11 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
   /**
    * Where the person is relative to `sessionID`, for the `soundWhen`
    * rule: window focus/visibility, and whether that session's thread
-   * is the one on screen (`/thread/<id>`).
+   * is on screen — the route thread (`/thread/<id>`) or a thread
+   * visible in a tile beside it (renderedTileSessionIds reads the
+   * live tile DOM, so width-hidden overflow tiles do not count).
+   * Watching a tile finish must not ding under the background rule
+   * any more than watching the main thread does.
    */
   const soundContext = useCallback(
     (sessionID?: string): SoundContext => {
@@ -177,8 +189,11 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
       return {
         windowFocused:
           document.hasFocus() && document.visibilityState === "visible",
-        isActiveSession:
-          sessionID !== undefined && openSessionID === sessionID,
+        isActiveSession: sessionIsWatched(
+          sessionID,
+          openSessionID,
+          renderedTileSessionIds(),
+        ),
         sessionID,
       };
     },
@@ -191,11 +206,11 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
       body: string,
       tone: Toast["tone"],
       sessionID?: string,
-      // Resolves whether the event's Rally tone sounded; the OS
-      // notification waits for it (arbitration is a few hundred ms)
-      // and stays silent when it did — one event, one sound. The
-      // in-app toast never waits.
-      sounded?: Promise<boolean>,
+      // The event's tri-state sound outcome; the OS notification
+      // waits for it (arbitration is a few hundred ms) and stays
+      // silent for sounded/suppressed, speaking only on a genuine
+      // render failure. The in-app toast never waits.
+      outcome?: Promise<SoundOutcome>,
     ) => {
       addToast({
         title,
@@ -206,9 +221,11 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
           ? { actionLabel: "Open", actionPath: `/thread/${encodeURIComponent(sessionID)}` }
           : {}),
       });
-      if (sounded) {
-        void sounded.then(
-          (played) => notifyDesktop(title, body, played),
+      if (outcome) {
+        void outcome.then(
+          (result) => notifyDesktop(title, body, osNotificationSilent(result)),
+          // playSound never rejects; if it somehow did, that is a
+          // genuine failure, so the OS ding is the fallback.
           () => notifyDesktop(title, body, false),
         );
       } else {
@@ -282,14 +299,14 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
         ? payload.resources.filter((value): value is string => typeof value === "string")
         : [];
       if (!claim(`${type}:${sessionID}:${action}`)) return;
-      const sounded = playSound("approval", prefs, soundContext(sessionID));
+      const outcome = playSound("approval", prefs, soundContext(sessionID));
       if (!prefs.notifications) return;
       deliver(
         "Permission needed",
         `${where}: ${action}${resources.length > 0 ? ` (${resources.slice(0, 2).join(", ")})` : ""}`,
         "warning",
         sessionID,
-        sounded,
+        outcome,
       );
     } else if (type === "form.created") {
       // A structured question parked on a session: work blocks on the
@@ -308,11 +325,13 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
       void playSound("error", prefs, soundContext(sessionID));
     } else if (type === "session.idle") {
       if (!claim(`${type}:${sessionID}`)) return;
-      const sounded = suppressDoneAfterError(
+      // Done-after-error is a deliberate suppression, not a render
+      // failure: the OS notification stays silent behind the error.
+      const outcome: Promise<SoundOutcome> = suppressDoneAfterError(
         lastErrorSound.current.get(sessionID ?? ""),
         Date.now(),
       )
-        ? Promise.resolve(false)
+        ? Promise.resolve("suppressed")
         : playSound("done", prefs, soundContext(sessionID));
       if (!prefs.notifications || !prefs.completionAlerts) return;
       const privacy = notificationPrivacyOn();
@@ -323,7 +342,7 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
           privacy ? "Reply ready" : where,
           "info",
           sessionID,
-          sounded,
+          outcome,
         );
         return;
       }
@@ -334,7 +353,7 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
       void listMessages(sessionID)
         .then((messages) => lastAssistantPreview(messages) ?? where)
         .catch(() => where)
-        .then((body) => deliver("Turn finished", body, "info", sessionID, sounded));
+        .then((body) => deliver("Turn finished", body, "info", sessionID, outcome));
     }
   });
 

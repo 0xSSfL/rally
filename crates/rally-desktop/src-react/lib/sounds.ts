@@ -24,14 +24,40 @@
  * the single highest-priority tone (error > approval > done >
  * message), repeats of the same event for the same session dedupe,
  * and a burst cap bounds how many tones a busy minute can produce.
- * One event, one sound — the caller uses playSound's result to keep
- * the OS notification silent when a Rally tone played.
+ * One event, one sound — playSound resolves a tri-state
+ * {@link SoundOutcome} and the caller keeps the OS notification
+ * silent for `sounded` and `suppressed` alike, letting it speak only
+ * on a genuine `render-failed` (see {@link osNotificationSilent}).
  */
 import type { Prefs, SoundWhen } from "./prefs";
 
 export type { SoundWhen };
 
 export type SoundKind = "done" | "error" | "approval" | "message";
+
+/**
+ * How one event's sound request ended — the distinction the OS
+ * notification's `silent` flag needs:
+ * - `sounded`: the Rally tone was scheduled; the OS must not add a
+ *   second sound for the same event.
+ * - `suppressed`: deliberately no tone — prefs gate it (`never`,
+ *   master/per-event off, volume 0, `soundWhen` background while
+ *   watching), arbitration coalesced/deduped/capped it behind another
+ *   tone, or a done was suppressed after an error. The user's
+ *   settings / the tone that did play already cover the event, so
+ *   the OS notification stays silent too; an OS ding here would
+ *   override an explicit "never"/off/volume-0 choice.
+ * - `render-failed`: a tone was wanted and won arbitration but could
+ *   not render (no AudioContext, suspended/closed, render threw).
+ *   Only then may the OS notification speak, as the fallback sound.
+ */
+export type SoundOutcome = "sounded" | "suppressed" | "render-failed";
+
+/** OS notification silence for an outcome: silent unless rendering
+ * genuinely failed (see {@link SoundOutcome}). Pure. */
+export function osNotificationSilent(outcome: SoundOutcome): boolean {
+  return outcome !== "render-failed";
+}
 
 export const SOUND_KINDS: readonly SoundKind[] = [
   "done",
@@ -291,13 +317,15 @@ export interface SoundArbiter {
   /**
    * Ask to play `kind` for `sessionID`. `play` renders the tone and
    * resolves whether it actually sounded; it is only called if this
-   * request wins arbitration. Resolves whether this request sounded.
+   * request wins arbitration. Resolves `sounded`, `suppressed`
+   * (coalesced away / deduped / priority- or burst-capped), or
+   * `render-failed` (won, but `play` reported or threw a failure).
    */
   request(
     kind: SoundKind,
     sessionID: string | undefined,
     play: () => Promise<boolean>,
-  ): Promise<boolean>;
+  ): Promise<SoundOutcome>;
 }
 
 interface PendingSound {
@@ -305,20 +333,21 @@ interface PendingSound {
   key: string;
   requestedAt: number;
   play: () => Promise<boolean>;
-  resolve: (played: boolean) => void;
+  resolve: (outcome: SoundOutcome) => void;
 }
 
 /**
  * One-event-one-sound arbitration. Requests collect for
  * {@link SOUND_COALESCE_MS}, then exactly one — the highest priority,
- * earliest on a tie — may sound; the rest resolve false. On top of
+ * earliest on a tie — may sound; the rest resolve `suppressed`. On top of
  * that: same kind+session dedupe ({@link SOUND_DEDUPE_MS}, counted
  * from when a tone actually sounded, so a coalesced-away request can
  * be re-asked), lower-after-higher suppression
  * ({@link SOUND_PRIORITY_SUPPRESS_MS}), and the burst cap. A winner
  * whose render fails (no/suspended AudioContext) un-marks itself, so
  * dedupe and the cap only ever count tones that sounded — and the
- * caller learns it did not sound, so the OS notification may speak.
+ * caller learns `render-failed`, so the OS notification may speak
+ * as the fallback (suppressed requests keep it silent).
  *
  * `now`/`schedule` are injectable so arbitration is unit-testable
  * without real timers.
@@ -366,7 +395,7 @@ export function createSoundArbiter(deps?: {
         candidate.kind === "error" || sounded.length < SOUND_BURST_MAX,
     );
     for (const candidate of batch) {
-      if (candidate !== winner) candidate.resolve(false);
+      if (candidate !== winner) candidate.resolve("suppressed");
     }
     if (!winner) return;
     // Mark before rendering so a batch landing during the render
@@ -383,11 +412,11 @@ export function createSoundArbiter(deps?: {
     winner.play().then(
       (played) => {
         if (!played) unmark();
-        winner.resolve(played);
+        winner.resolve(played ? "sounded" : "render-failed");
       },
       () => {
         unmark();
-        winner.resolve(false);
+        winner.resolve("render-failed");
       },
     );
   };
@@ -399,18 +428,18 @@ export function createSoundArbiter(deps?: {
       const key = `${kind}:${sessionID ?? ""}`;
       const last = lastSoundedAt.get(key);
       if (last !== undefined && at - last < SOUND_DEDUPE_MS) {
-        return Promise.resolve(false);
+        return Promise.resolve("suppressed");
       }
       if (pending.some((candidate) => candidate.key === key)) {
-        return Promise.resolve(false);
+        return Promise.resolve("suppressed");
       }
       const outranked = sounded.some(
         (entry) =>
           at - entry.at < SOUND_PRIORITY_SUPPRESS_MS &&
           SOUND_PRIORITY[entry.kind] > SOUND_PRIORITY[kind],
       );
-      if (outranked) return Promise.resolve(false);
-      return new Promise<boolean>((resolve) => {
+      if (outranked) return Promise.resolve("suppressed");
+      return new Promise<SoundOutcome>((resolve) => {
         pending.push({ kind, key, requestedAt: at, play, resolve });
         if (!flushScheduled) {
           flushScheduled = true;
@@ -432,17 +461,19 @@ export interface PlaySoundDeps extends SoundDeps {
 /**
  * Play `kind` if the prefs allow it here (master + per-event + volume
  * + `soundWhen`) and it wins arbitration against near-simultaneous
- * events. Resolves whether this event's tone actually sounded — the
- * caller keeps the OS notification silent exactly when it did, so one
- * event makes one sound. Never throws.
+ * events. Resolves the tri-state {@link SoundOutcome}: a prefs gate
+ * is `suppressed` (never/off/volume-0/watching — the OS notification
+ * stays silent, honoring the choice), arbitration losses are
+ * `suppressed`, and only a wanted tone that could not render is
+ * `render-failed` (the OS may speak). Never throws.
  */
 export async function playSound(
   kind: SoundKind,
   prefs: Prefs,
   context: SoundContext,
   deps?: PlaySoundDeps,
-): Promise<boolean> {
-  if (!shouldPlaySound(kind, prefs, context)) return false;
+): Promise<SoundOutcome> {
+  if (!shouldPlaySound(kind, prefs, context)) return "suppressed";
   const arbiter = deps?.arbiter ?? sharedArbiter;
   return arbiter.request(kind, context.sessionID, () =>
     render(kind, clampVolume(prefs.soundVolume), deps),
@@ -538,6 +569,8 @@ export const ERROR_DONE_SUPPRESS_MS = 5_000;
 /**
  * True when a done sound at `now` should be suppressed because an error
  * sound for the same session played at `lastErrorAt` (undefined = never).
+ * The caller reports that as the `suppressed` outcome, so the done
+ * event's OS notification stays silent behind the error tone.
  */
 export function suppressDoneAfterError(
   lastErrorAt: number | undefined,

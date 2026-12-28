@@ -5,6 +5,7 @@ import {
   clampVolume,
   createSoundArbiter,
   installAudioUnlock,
+  osNotificationSilent,
   playSound,
   previewSound,
   shouldPlaySound,
@@ -218,7 +219,7 @@ describe("playSound", () => {
         createContext: () => context,
         arbiter: freshArbiter(),
       }),
-    ).resolves.toBe(true);
+    ).resolves.toBe("sounded");
     expect(oscillators).toHaveLength(toneSpec("done").length);
     expect(oscillators[0]!.frequency.value).toBe(toneSpec("done")[0]!.frequency);
     expect(oscillators[0]!.startedAt).toBe(10);
@@ -226,31 +227,35 @@ describe("playSound", () => {
     expect(oscillators[1]!.stoppedAt).toBeGreaterThan(oscillators[1]!.startedAt!);
   });
 
-  it("does not touch the context when gated off", async () => {
+  it("resolves suppressed (OS-silent) and does not touch the context when gated off", async () => {
     const createContext = vi.fn(() => fakeContext().context);
     await expect(
       playSound("done", prefs({ sounds: false }), AWAY, { createContext }),
-    ).resolves.toBe(false);
+    ).resolves.toBe("suppressed");
     await expect(
       playSound("error", prefs({ soundError: false }), AWAY, { createContext }),
-    ).resolves.toBe(false);
+    ).resolves.toBe("suppressed");
     // soundWhen: never, and done while watching that thread.
     await expect(
       playSound("error", prefs({ soundWhen: "never" }), AWAY, { createContext }),
-    ).resolves.toBe(false);
+    ).resolves.toBe("suppressed");
     await expect(
       playSound("done", prefs(), WATCHING, { createContext }),
-    ).resolves.toBe(false);
+    ).resolves.toBe("suppressed");
+    // Volume 0 is a deliberate suppression too, not a render failure.
+    await expect(
+      playSound("done", prefs({ soundVolume: 0 }), AWAY, { createContext }),
+    ).resolves.toBe("suppressed");
     expect(createContext).not.toHaveBeenCalled();
   });
 
-  it("never throws without an AudioContext or when creation fails", async () => {
+  it("resolves render-failed (OS may speak), never throws, without an AudioContext or when creation fails", async () => {
     await expect(
       playSound("done", prefs(), AWAY, {
         createContext: () => null,
         arbiter: freshArbiter(),
       }),
-    ).resolves.toBe(false);
+    ).resolves.toBe("render-failed");
     await expect(
       playSound("done", prefs(), AWAY, {
         createContext: () => {
@@ -258,9 +263,9 @@ describe("playSound", () => {
         },
         arbiter: freshArbiter(),
       }),
-    ).resolves.toBe(false);
+    ).resolves.toBe("render-failed");
     // No deps in the test environment: no window.AudioContext, still silent.
-    await expect(playSound("message", prefs(), AWAY, { arbiter: freshArbiter() })).resolves.toBe(false);
+    await expect(playSound("message", prefs(), AWAY, { arbiter: freshArbiter() })).resolves.toBe("render-failed");
   });
 
   it("resumes a suspended context and schedules only once running", async () => {
@@ -278,7 +283,7 @@ describe("playSound", () => {
         createContext: () => fake.context,
         arbiter: freshArbiter(),
       }),
-    ).resolves.toBe(true);
+    ).resolves.toBe("sounded");
     expect(resume).toHaveBeenCalledOnce();
     expect(fake.oscillators.length).toBeGreaterThan(0);
   });
@@ -293,7 +298,7 @@ describe("playSound", () => {
         createContext: () => context,
         arbiter: freshArbiter(),
       }),
-    ).resolves.toBe(false);
+    ).resolves.toBe("render-failed");
     expect(oscillators).toHaveLength(0);
   });
 
@@ -308,7 +313,7 @@ describe("playSound", () => {
         resumeTimeoutMs: 10,
         arbiter: freshArbiter(),
       }),
-    ).resolves.toBe(false);
+    ).resolves.toBe("render-failed");
     expect(oscillators).toHaveLength(0);
   });
 
@@ -324,7 +329,7 @@ describe("playSound", () => {
         createContext: () => rejecting.context,
         arbiter: freshArbiter(),
       }),
-    ).resolves.toBe(false);
+    ).resolves.toBe("render-failed");
     expect(rejecting.oscillators).toHaveLength(0);
 
     const closed = fakeContext({ state: "closed" });
@@ -333,7 +338,7 @@ describe("playSound", () => {
         createContext: () => closed.context,
         arbiter: freshArbiter(),
       }),
-    ).resolves.toBe(false);
+    ).resolves.toBe("render-failed");
     expect(closed.oscillators).toHaveLength(0);
   });
 });
@@ -370,6 +375,24 @@ describe("suppressDoneAfterError", () => {
     expect(suppressDoneAfterError(10_000, 15_000)).toBe(false);
     expect(suppressDoneAfterError(10_000, 60_000)).toBe(false);
   });
+
+  it("is a suppressed outcome: the done OS notification stays silent", () => {
+    // The caller maps a suppressed done to the "suppressed" outcome
+    // (Notifications.tsx), never to "render-failed".
+    expect(suppressDoneAfterError(10_000, 12_000)).toBe(true);
+    expect(osNotificationSilent("suppressed")).toBe(true);
+  });
+});
+
+describe("osNotificationSilent", () => {
+  it("silent for sounded and suppressed, unsilent only on render failure", () => {
+    expect(osNotificationSilent("sounded")).toBe(true);
+    // never/off/volume-0/coalesced/deduped/burst/done-after-error all
+    // resolve "suppressed" (covered above) and must not let the OS
+    // ding override the user's settings or double the winning tone.
+    expect(osNotificationSilent("suppressed")).toBe(true);
+    expect(osNotificationSilent("render-failed")).toBe(false);
+  });
 });
 
 describe("createSoundArbiter", () => {
@@ -395,7 +418,7 @@ describe("createSoundArbiter", () => {
   }
   const plays = () => vi.fn(async () => true);
 
-  it("coalesces a burst to the single highest-priority tone", async () => {
+  it("coalesces a burst to the single highest-priority tone; losers are suppressed", async () => {
     const { arbiter, flush } = manualArbiter();
     const done = plays();
     const approval = plays();
@@ -406,7 +429,7 @@ describe("createSoundArbiter", () => {
       arbiter.request("error", "ses_3", error),
     ]);
     flush();
-    await expect(results).resolves.toEqual([false, false, true]);
+    await expect(results).resolves.toEqual(["suppressed", "suppressed", "sounded"]);
     expect(done).not.toHaveBeenCalled();
     expect(approval).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledOnce();
@@ -421,7 +444,7 @@ describe("createSoundArbiter", () => {
       arbiter.request("done", "ses_2", second),
     ]);
     flush();
-    await expect(results).resolves.toEqual([true, false]);
+    await expect(results).resolves.toEqual(["sounded", "suppressed"]);
     expect(first).toHaveBeenCalledOnce();
     expect(second).not.toHaveBeenCalled();
   });
@@ -430,29 +453,27 @@ describe("createSoundArbiter", () => {
     const { arbiter, advance, flush } = manualArbiter();
     const first = arbiter.request("approval", "ses_1", plays());
     flush();
-    await expect(first).resolves.toBe(true);
+    await expect(first).resolves.toBe("sounded");
     advance(1_000);
     // Same kind+session within the dedupe window: silent, no flush needed.
-    await expect(arbiter.request("approval", "ses_1", plays())).resolves.toBe(
-      false,
-    );
+    await expect(arbiter.request("approval", "ses_1", plays())).resolves.toBe("suppressed");
     // A different session is a different event.
     const other = arbiter.request("approval", "ses_2", plays());
     flush();
-    await expect(other).resolves.toBe(true);
+    await expect(other).resolves.toBe("sounded");
     advance(3_001); // 4_001ms after ses_1 sounded
     const again = arbiter.request("approval", "ses_1", plays());
     flush();
-    await expect(again).resolves.toBe(true);
+    await expect(again).resolves.toBe("sounded");
   });
 
   it("drops a duplicate that is still pending", async () => {
     const { arbiter, flush } = manualArbiter();
     const play = plays();
     const first = arbiter.request("done", "ses_1", play);
-    await expect(arbiter.request("done", "ses_1", plays())).resolves.toBe(false);
+    await expect(arbiter.request("done", "ses_1", plays())).resolves.toBe("suppressed");
     flush();
-    await expect(first).resolves.toBe(true);
+    await expect(first).resolves.toBe("sounded");
     expect(play).toHaveBeenCalledOnce();
   });
 
@@ -460,54 +481,52 @@ describe("createSoundArbiter", () => {
     const { arbiter, advance, flush } = manualArbiter();
     const error = arbiter.request("error", "ses_1", plays());
     flush();
-    await expect(error).resolves.toBe(true);
+    await expect(error).resolves.toBe("sounded");
     advance(500);
-    await expect(arbiter.request("done", "ses_2", plays())).resolves.toBe(false);
-    await expect(arbiter.request("approval", "ses_2", plays())).resolves.toBe(
-      false,
-    );
+    await expect(arbiter.request("done", "ses_2", plays())).resolves.toBe("suppressed");
+    await expect(arbiter.request("approval", "ses_2", plays())).resolves.toBe("suppressed");
     advance(800); // past the suppression window
     const done = arbiter.request("done", "ses_2", plays());
     flush();
-    await expect(done).resolves.toBe(true);
+    await expect(done).resolves.toBe("sounded");
     // Higher after lower plays immediately (approval after done).
     advance(500);
     const approval = arbiter.request("approval", "ses_3", plays());
     flush();
-    await expect(approval).resolves.toBe(true);
+    await expect(approval).resolves.toBe("sounded");
   });
 
-  it("caps bursts, lets errors through, and recovers after the window", async () => {
+  it("burst-caps to suppressed, lets errors through, and recovers after the window", async () => {
     const { arbiter, advance, flush } = manualArbiter();
     for (const session of ["ses_1", "ses_2", "ses_3"]) {
       const result = arbiter.request("done", session, plays());
       flush();
-      await expect(result).resolves.toBe(true);
+      await expect(result).resolves.toBe("sounded");
       advance(100);
     }
     // Cap reached: the next done is dropped…
     const capped = arbiter.request("done", "ses_4", plays());
     flush();
-    await expect(capped).resolves.toBe(false);
+    await expect(capped).resolves.toBe("suppressed");
     // …but an error still sounds.
     const error = arbiter.request("error", "ses_4", plays());
     flush();
-    await expect(error).resolves.toBe(true);
+    await expect(error).resolves.toBe("sounded");
     // After the rolling window drains, done plays again.
     advance(10_001);
     const recovered = arbiter.request("done", "ses_5", plays());
     flush();
-    await expect(recovered).resolves.toBe(true);
+    await expect(recovered).resolves.toBe("sounded");
   });
 
   it("a tone that never sounded does not dedupe or cap the next ask", async () => {
     const { arbiter, flush } = manualArbiter();
     const failed = arbiter.request("done", "ses_1", async () => false);
     flush();
-    await expect(failed).resolves.toBe(false);
+    await expect(failed).resolves.toBe("render-failed");
     const retry = arbiter.request("done", "ses_1", plays());
     flush();
-    await expect(retry).resolves.toBe(true);
+    await expect(retry).resolves.toBe("sounded");
   });
 
   it("a coalesced-away request can be re-asked later", async () => {
@@ -517,11 +536,11 @@ describe("createSoundArbiter", () => {
       arbiter.request("error", "ses_2", plays()),
     ]);
     flush();
-    await expect(results).resolves.toEqual([false, true]);
+    await expect(results).resolves.toEqual(["suppressed", "sounded"]);
     advance(1_300); // past lower-after-higher suppression
     const again = arbiter.request("done", "ses_1", plays());
     flush();
-    await expect(again).resolves.toBe(true);
+    await expect(again).resolves.toBe("sounded");
   });
 });
 

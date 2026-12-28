@@ -145,6 +145,51 @@ export function visibleTiles(
   };
 }
 
+/** Minimal tile element surface {@link renderedTileSessionIds} needs. */
+export interface TileElementLike {
+  getAttribute(name: string): string | null;
+  getClientRects(): { length: number };
+}
+
+/**
+ * Session ids of the tiles actually rendered right now, read from the
+ * live DOM (`data-tile-id`, set by the root layout on the primary
+ * cell and by ThreadTile on each extra tile). This is the ground
+ * truth for "on screen": width-hidden overflow tiles are not
+ * rendered at all, a still-loading tile has no element yet, and a
+ * `display: none` subtree reports no client rects — none of those
+ * count as visible. Duplicates and empty ids collapse.
+ */
+export function renderedTileSessionIds(
+  doc: Pick<Document, "querySelectorAll"> = document,
+): string[] {
+  const ids: string[] = [];
+  for (const element of doc.querySelectorAll("[data-tile-id]")) {
+    const tile = element as unknown as TileElementLike;
+    const id = tile.getAttribute("data-tile-id");
+    if (!id || ids.includes(id)) continue;
+    if (tile.getClientRects().length === 0) continue;
+    ids.push(id);
+  }
+  return ids;
+}
+
+/**
+ * Whether `sessionId`'s thread is on screen: it is the route
+ * (primary) thread, or it is visible in a rendered tile beside it.
+ * The sound `background` rule treats both as watched, so a turn
+ * finishing in a visible tile does not ding at the person looking
+ * at it. An unknown/absent session is never watched. Pure.
+ */
+export function sessionIsWatched(
+  sessionId: string | undefined,
+  primaryId: string | undefined,
+  renderedTileIds: readonly string[],
+): boolean {
+  if (!sessionId) return false;
+  return sessionId === primaryId || renderedTileIds.includes(sessionId);
+}
+
 /**
  * Move tile focus through [primary, ...visibleTiles] with wraparound.
  * Returns the newly focused session id (the primary when nothing tiles).
