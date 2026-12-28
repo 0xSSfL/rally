@@ -377,7 +377,7 @@ export default function SettingsSectionPage() {
   }
 
   return (
-    <div className="mx-auto max-w-3xl space-y-5">
+    <div className="mx-auto flex max-w-3xl flex-col gap-6">
       <div>
         <h1 className="text-lg font-semibold tracking-tight text-foreground">{label}</h1>
         <p className="mt-1 text-sm text-muted">

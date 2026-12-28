@@ -22,7 +22,10 @@ export function NotificationsSettings() {
   const notificationPrivacy = useNotificationPrivacy();
 
   return (
-    <>
+    // Two distinct cards with a clear gap between them: the settings
+    // page spaces its card entries, but this component is one entry
+    // holding both cards, so the separation lives here.
+    <div className="flex flex-col gap-6">
       <Card
         title="Notifications"
         description="Toasts inside rally, and a desktop notice from your OS when the window is unfocused."
@@ -127,6 +130,6 @@ export function NotificationsSettings() {
           </Row>
         ))}
       </Card>
-    </>
+    </div>
   );
 }
