@@ -36,6 +36,27 @@ export interface Prefs {
   notifications: boolean;
   /** Notify when a thread finishes a turn (`session.idle`). Needs `notifications`. */
   completionAlerts: boolean;
+  /**
+   * Master switch for generated notification sounds (lib/sounds.ts).
+   * Independent of `notifications`: sound-only (no toasts) is a valid setup.
+   */
+  sounds: boolean;
+  /** Sound when a turn finishes (`session.idle`). Needs `sounds`. */
+  soundDone: boolean;
+  /** Sound when a turn fails (`session.execution.failed`). Needs `sounds`. */
+  soundError: boolean;
+  /**
+   * Sound when work blocks on an answer (`permission.asked` /
+   * `form.created`). Needs `sounds`.
+   */
+  soundApproval: boolean;
+  /**
+   * Reserved for incoming messages: no such event exists yet, so there is
+   * deliberately no settings row for it. Kept so stored prefs round-trip.
+   */
+  soundMessage: boolean;
+  /** Sound volume, 0–1. */
+  soundVolume: number;
   /** Whether the left thread sidebar starts expanded. */
   showSidebar: boolean;
   /** Sidebar thread ordering. */
@@ -63,6 +84,12 @@ export const DEFAULT_PREFS: Readonly<Prefs> = {
   reduceMotion: false,
   notifications: true,
   completionAlerts: true,
+  sounds: true,
+  soundDone: true,
+  soundError: true,
+  soundApproval: true,
+  soundMessage: true,
+  soundVolume: 0.5,
   showSidebar: true,
   threadSort: "recent",
   sendWithEnter: true,
@@ -93,6 +120,13 @@ function bool(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
 }
 
+/** A finite number clamped into 0–1, else the fallback. */
+function unitInterval(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.min(1, Math.max(0, value))
+    : fallback;
+}
+
 /**
  * Validate an untrusted stored value into a complete {@link Prefs}.
  * Unknown keys are dropped, wrong-typed values fall back to defaults, so a
@@ -106,6 +140,12 @@ export function parsePrefs(raw: unknown): Prefs {
     reduceMotion: bool(source.reduceMotion, DEFAULT_PREFS.reduceMotion),
     notifications: bool(source.notifications, DEFAULT_PREFS.notifications),
     completionAlerts: bool(source.completionAlerts, DEFAULT_PREFS.completionAlerts),
+    sounds: bool(source.sounds, DEFAULT_PREFS.sounds),
+    soundDone: bool(source.soundDone, DEFAULT_PREFS.soundDone),
+    soundError: bool(source.soundError, DEFAULT_PREFS.soundError),
+    soundApproval: bool(source.soundApproval, DEFAULT_PREFS.soundApproval),
+    soundMessage: bool(source.soundMessage, DEFAULT_PREFS.soundMessage),
+    soundVolume: unitInterval(source.soundVolume, DEFAULT_PREFS.soundVolume),
     showSidebar: bool(source.showSidebar, DEFAULT_PREFS.showSidebar),
     threadSort: THREAD_SORTS.includes(source.threadSort as ThreadSort)
       ? (source.threadSort as ThreadSort)

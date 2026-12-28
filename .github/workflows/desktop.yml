@@ -12,14 +12,37 @@ on:
 permissions:
   contents: read
 
+env:
+  # Same pin as ci.yml / release.yml: this workflow builds the AppImage people
+  # test, so it must use the compiler releases are built with, not floating stable.
+  RUST_VERSION: "1.100.0"
+  CARGO_TERM_COLOR: always
+  # Incremental artifacts are useless in CI and bloat the rust-cache entry.
+  # (The fast-release profile enables incremental for local iteration; this
+  # env var overrides it here.)
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   build-linux:
     runs-on: ubuntu-22.04
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      # src-tauri is a standalone crate with its own Cargo.lock and target dir;
+      # point the cache at it or nothing is cached. Own key: this job builds
+      # the fast-release profile, ci.yml's desktop job only `cargo check`s and
+      # release.yml builds the release profile — sharing one entry would thrash.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-appimage
+          workspaces: crates/rally-desktop/src-tauri
+          cache-on-failure: true
 
       - name: Install Linux build dependencies
         run: |
@@ -42,19 +65,23 @@ jobs:
             gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad \
             gstreamer1.0-libav \
-            gstreamer1.0-tools
+            gstreamer1.0-tools \
+            cmake \
+            clang \
+            libclang-dev
           sudo modprobe fuse || true
 
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: "22"
           cache: npm
           cache-dependency-path: crates/rally-desktop/package-lock.json
 
+      # `npm ci`, not `npm install`: exact package-lock tree (as ci.yml).
       - name: Install frontend dependencies
         working-directory: crates/rally-desktop
-        run: npm install
+        run: npm ci
 
       - name: Build desktop app (AppImage)
         working-directory: crates/rally-desktop
@@ -67,7 +94,7 @@ jobs:
           scripts/verify-appimage-media.sh "$appimage"
 
       - name: Upload AppImage
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rally-desktop-linux
           path: crates/rally-desktop/src-tauri/target/fast-release/bundle/appimage/*.AppImage

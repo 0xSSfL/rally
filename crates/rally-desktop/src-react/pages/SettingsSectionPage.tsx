@@ -14,6 +14,7 @@ import ModelsPage from "./ModelsPage";
 import SchedulerPage from "./SchedulerPage";
 import { KeybindingsSettings } from "../components/settings/KeybindingsSettings";
 import { AppearanceSettings } from "../components/settings/AppearanceSettings";
+import { DormantSettings } from "../components/settings/DormantSettings";
 import { ThemeImportSettings } from "../components/settings/ThemeImportSettings";
 import { Badge, Button, Card, Row, Select, TextInput, Toggle } from "../components/ui";
 import {
@@ -62,6 +63,7 @@ import {
   type ThreadSort,
 } from "../lib/prefs";
 import { isSettingsSection, sectionLabel } from "../lib/settings";
+import { previewSound } from "../lib/sounds";
 import {
   cancelVoiceModelDownload,
   DARIJA_CATALOG_NOTE,
@@ -202,6 +204,68 @@ export default function SettingsSectionPage() {
               />
             </Row>
           </Card>,
+          <Card
+            title="Sounds"
+            description="Short generated tones for agent events. Independent of notifications above — sounds can play with toasts off."
+          >
+            <Row label="Sounds" hint="Master switch for all notification sounds.">
+              <Toggle
+                label="Sounds"
+                checked={prefs.sounds}
+                onChange={(value) => setPref("sounds", value)}
+              />
+            </Row>
+            <Row
+              label="Volume"
+              hint="Preview plays even when a sound is toggled off, at this volume."
+            >
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={Math.round(prefs.soundVolume * 100)}
+                aria-label="Sound volume"
+                className="w-36 accent-[var(--color-accent)]"
+                onChange={(event) =>
+                  setPref("soundVolume", Number(event.currentTarget.value) / 100)
+                }
+              />
+              <span className="w-10 text-right text-sm text-muted">
+                {Math.round(prefs.soundVolume * 100)}%
+              </span>
+            </Row>
+            {(
+              [
+                ["done", "soundDone", "Turn finished", "When a thread finishes work."],
+                ["error", "soundError", "Error", "When a turn fails."],
+                [
+                  "approval",
+                  "soundApproval",
+                  "Approval needed",
+                  "When a permission request or a question blocks work waiting for your answer.",
+                ],
+                // No Message row: there is no incoming-message event to
+                // wire it to yet. The soundMessage pref stays for compat.
+              ] as const
+            ).map(([kind, pref, label, hint]) => (
+              <Row key={kind} label={label} hint={prefs.sounds ? hint : "Needs sounds to be on."}>
+                <Button
+                  variant="ghost"
+                  aria-label={`Preview ${label.toLowerCase()} sound`}
+                  onClick={() => void previewSound(kind, prefs)}
+                >
+                  Preview
+                </Button>
+                <Toggle
+                  label={`${label} sound`}
+                  checked={prefs[pref]}
+                  onChange={(value) => setPref(pref, value)}
+                />
+              </Row>
+            ))}
+          </Card>,
+          <DormantSettings key="dormant" />,
           <Card title="Sidebar" description="How the thread list looks and sorts.">
             <Row label="Show sidebar" hint="Start with the thread sidebar expanded.">
               <Toggle

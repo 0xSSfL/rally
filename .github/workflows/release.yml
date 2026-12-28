@@ -57,6 +57,7 @@ env:
   # compiler it was written against. Keep in step with ci.yml.
   RUST_VERSION: "1.100.0"
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0" # fresh runner: incremental only bloats the cache
   ZIG_VERSION: "0.13.0"
   ZIGBUILD_VERSION: "0.25.1"
   # Workspace Cargo.toml version == the UPSTREAM (OpenCode) compatibility version
@@ -266,6 +267,11 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Shared with ci.yml's rust job (same command/toolchain/lock), so a
+          # tag build restores main CI's warm cache instead of recompiling.
+          shared-key: workspace-tests
+          cache-on-failure: true
       # --locked: release built from exactly the tree the tests ran against.
       # Tests needing $RALLY_SCRATCH are skipped here by design (docs/BUILDING.md).
       - run: cargo test --workspace --no-fail-fast --locked
@@ -485,6 +491,7 @@ jobs:
         with:
           workspaces: crates/rally-desktop/src-tauri
           key: gui-linux-x64
+          cache-on-failure: true
 
       # Same system deps as .github/workflows/desktop.yml, plus rpm tooling.
       - name: Install Linux build dependencies
@@ -496,7 +503,8 @@ jobs:
             libcairo2-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
             patchelf squashfs-tools fuse rpm file \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-tools
+            gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-tools \
+            cmake clang libclang-dev
           sudo modprobe fuse || true
 
       - uses: actions/setup-node@v7

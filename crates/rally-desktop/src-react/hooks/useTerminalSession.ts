@@ -12,7 +12,9 @@
  *
  * Sessions are module-level singletons: hiding the drawer, unmounting the
  * dock or React StrictMode's double effects never tear them down. Panes are
- * only disposed by an explicit close/dispose (or the page going away). A
+ * only disposed by an explicit close/dispose (or the page going away), or
+ * hibernated by the dormant sweep (xterm dropped, PTY kept, reattach on
+ * reopen — see hibernateTerminalPanes). A
  * shell that exits while the drawer is open leaves an exited tab (status
  * dot + Restart + Close) so its final output stays readable; reopening the
  * drawer revives exited/error panes into fresh live shells, and exited
@@ -532,11 +534,62 @@ function reconnect(paneId?: string): void {
  * Drawer (re)open: exited/error panes revive into live shells in place.
  * Reopening must never present the dead exited/connection-closed drawer;
  * the readable-final-output state only lasts while the drawer stays open.
+ * Hibernated panes (dormant sweep dropped their xterm, see
+ * hibernateTerminalPanes) reattach to the same server PTY, which replays
+ * its buffered output.
  */
 function reviveOnOpen(): void {
   for (const pane of [...state.panes]) {
     if (paneNeedsReviveOnOpen(pane.status)) reconnect(pane.id);
+    else if (
+      pane.status === "idle" &&
+      !pane.session &&
+      pane.terminalId &&
+      !pane.ephemeral
+    ) {
+      void attachPane(pane.id).catch(() => undefined);
+    }
   }
+}
+
+/** Panes the dormant sweep may hibernate: live persistent PTYs only. */
+function hibernatablePanes(): TerminalPaneState[] {
+  return state.panes.filter(
+    (pane) =>
+      pane.session !== null &&
+      pane.terminalId !== null &&
+      // Ephemeral /api/pty shells have no owner and no replay guarantee:
+      // dropping their socket could kill the shell, so they stay resident.
+      !pane.ephemeral &&
+      // Exited/error panes hold their final output in the xterm surface;
+      // hibernating would destroy the readable end state.
+      pane.status !== "closed" &&
+      pane.status !== "error",
+  );
+}
+
+export function hibernatableTerminalCount(): number {
+  return hibernatablePanes().length;
+}
+
+/**
+ * Dormant sweep: dispose the xterm surface + WebSocket of every
+ * hibernatable pane, keeping tab/group state and the server PTY id. The
+ * shell and its foreground process keep running server-side; reopening
+ * the drawer reattaches and the server replays scrollback (reviveOnOpen).
+ * Returns how many panes were hibernated.
+ */
+export function hibernateTerminalPanes(): number {
+  const panes = hibernatablePanes();
+  for (const pane of panes) {
+    disconnectPane(pane.id);
+    patchPane(pane.id, {
+      session: null,
+      status: "idle",
+      errorMessage: undefined,
+    });
+  }
+  return panes.length;
 }
 
 function disposeAll(): void {

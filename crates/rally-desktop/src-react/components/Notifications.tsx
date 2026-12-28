@@ -10,6 +10,16 @@
  * osascript; there is no notification plugin and no OS click callback, so
  * click-to-open lives on the in-app toast's Open button).
  *
+ * The same events also play a short generated sound (lib/sounds.ts):
+ * `session.idle` → done, `permission.asked` and `form.created` (a
+ * structured question parking on the session) → approval, and
+ * `session.execution.failed` → error (sound only; the failure itself is
+ * already shown in the thread, so no extra toast; likewise a question
+ * already renders as a card in the thread). A done sound within a few
+ * seconds of an error sound for the same session is suppressed — a
+ * failed turn also goes idle. Sounds are gated by their own prefs, not
+ * by `notifications`, so a sound-only setup (no toasts) works.
+ *
  * A completion notification carries a preview of the reply (first ~120
  * chars) so it is obvious whether switching back is worth it — unless the
  * notification-privacy preference is on, in which case the body is a
@@ -23,6 +33,7 @@ import { listMessages, type SessionInfo } from "../lib/api";
 import { lastAssistantPreview } from "../lib/exportSession";
 import { useServerEvents } from "../lib/hooks";
 import { getNotificationPrivacy, getPrefs } from "../lib/prefs";
+import { playSound, suppressDoneAfterError } from "../lib/sounds";
 import { Icon } from "./icons";
 
 interface Toast {
@@ -78,6 +89,8 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const nextId = useRef(1);
   const recent = useRef(new Map<string, number>());
+  /** Last error-sound time per session, for done-after-error suppression. */
+  const lastErrorSound = useRef(new Map<string, number>());
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
 
@@ -146,14 +159,6 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
     [addToast],
   );
 
-  const push = useCallback(
-    (key: string, title: string, body: string, tone: Toast["tone"], sessionID?: string) => {
-      if (!claim(key)) return;
-      deliver(title, body, tone, sessionID);
-    },
-    [claim, deliver],
-  );
-
   // Local toasts (e.g. "no voice model installed" from the composer mic)
   // are direct feedback for something the person just did, so they are not
   // gated by the notification preferences and never go to the OS daemon.
@@ -205,8 +210,6 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
 
   useServerEvents(({ type, data }) => {
     const prefs = getPrefs();
-    if (!prefs.notifications) return;
-    if (type === "session.idle" && !prefs.completionAlerts) return;
     const payload = (data.data ?? {}) as Record<string, unknown>;
     const sessionID = typeof payload.sessionID === "string" ? payload.sessionID : undefined;
     const session = sessionID
@@ -219,15 +222,41 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
       const resources = Array.isArray(payload.resources)
         ? payload.resources.filter((value): value is string => typeof value === "string")
         : [];
-      push(
-        `${type}:${sessionID}:${action}`,
+      if (!claim(`${type}:${sessionID}:${action}`)) return;
+      void playSound("approval", prefs);
+      if (!prefs.notifications) return;
+      deliver(
         "Permission needed",
         `${where}: ${action}${resources.length > 0 ? ` (${resources.slice(0, 2).join(", ")})` : ""}`,
         "warning",
         sessionID,
       );
+    } else if (type === "form.created") {
+      // A structured question parked on a session: work blocks on the
+      // answer, same as a permission request. Sound only — the question
+      // card itself renders in the thread. Payload: `{ form: {...} }`.
+      const form =
+        payload.form !== null && typeof payload.form === "object"
+          ? (payload.form as Record<string, unknown>)
+          : {};
+      const formID = typeof form.id === "string" ? form.id : undefined;
+      if (!claim(`${type}:${formID ?? sessionID}`)) return;
+      void playSound("approval", prefs);
+    } else if (type === "session.execution.failed") {
+      if (!claim(`${type}:${sessionID}`)) return;
+      lastErrorSound.current.set(sessionID ?? "", Date.now());
+      void playSound("error", prefs);
     } else if (type === "session.idle") {
       if (!claim(`${type}:${sessionID}`)) return;
+      if (
+        !suppressDoneAfterError(
+          lastErrorSound.current.get(sessionID ?? ""),
+          Date.now(),
+        )
+      ) {
+        void playSound("done", prefs);
+      }
+      if (!prefs.notifications || !prefs.completionAlerts) return;
       const privacy = notificationPrivacyOn();
       if (privacy || !sessionID) {
         // Privacy on: generic body, no reply text — and no fetch either.

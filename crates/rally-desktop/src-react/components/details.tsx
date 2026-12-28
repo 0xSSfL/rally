@@ -14,7 +14,18 @@ import {
 
 import { useLocation, useNavigate } from "@tanstack/react-router";
 
-import { api, type SessionInfo } from "../lib/api";
+import { api, listPermissionsStrict, type SessionInfo } from "../lib/api";
+import { pendingQuestionCount } from "../lib/questions";
+import {
+  DORMANT_SWEEP_NOW_EVENT,
+  getDormantPrefs,
+  hostAudioPlaying,
+  jsHeapBytes,
+  planDormantSweep,
+  recordDormantSweep,
+  type DormantCandidate,
+} from "../lib/dormant";
+import { isTurnRunning } from "../lib/format";
 import { chordFor, formatChord, matchesCommand } from "../lib/keymap";
 import {
   persistRightPanelTab,
@@ -22,6 +33,10 @@ import {
   storedRightPanelTabForSession,
   type RightPanelTab,
 } from "../lib/rightPanel";
+import {
+  hibernatableTerminalCount,
+  hibernateTerminalPanes,
+} from "../hooks/useTerminalSession";
 import { recentMentions } from "../lib/mentions";
 import { BrowserPane } from "./BrowserPane";
 import { ChangesPane } from "./ChangesPane";
@@ -376,6 +391,70 @@ function DetailsTab({
   );
 }
 
+// ---------------------------------------------------------------------------
+// Dormant sweep (lib/dormant.ts): hibernate sleeping panes / terminal xterms
+// ---------------------------------------------------------------------------
+
+/** How often the background sweep checks for sleeping surfaces. */
+const DORMANT_SWEEP_TICK_MS = 60_000;
+
+/**
+ * Decide which candidates may be swept now. `buildCandidates` must read
+ * live state on every call: it is invoked once to see whether anything
+ * could be swept, and again after the approval fetch so visible /
+ * focused / busy / audio / idle state is revalidated immediately before
+ * the caller applies the result (no await between revalidation and
+ * applying). The approval check — pending permissions and pending
+ * question forms (`GET /api/form`, the global pending-form list; both
+ * endpoints are location-scoped like the rest of the GUI) — is
+ * fail-closed: if either fetch fails, nothing is swept, since "could
+ * not check" must never read as "nothing is waiting on the user".
+ */
+async function planSweep(
+  buildCandidates: () => DormantCandidate[],
+  force: boolean,
+): Promise<string[]> {
+  const prefs = getDormantPrefs();
+  if (!force && !prefs.enabled) return [];
+  const context = (now: number) => ({
+    enabled: prefs.enabled,
+    idleMinutes: prefs.idleMinutes,
+    now,
+    force,
+  });
+  if (planDormantSweep(buildCandidates(), context(Date.now())).length === 0) {
+    return [];
+  }
+  let pendingApproval: boolean;
+  try {
+    const [permissions, questions] = await Promise.all([
+      listPermissionsStrict(),
+      pendingQuestionCount(),
+    ]);
+    pendingApproval = permissions.length > 0 || questions > 0;
+  } catch {
+    return [];
+  }
+  return planDormantSweep(
+    buildCandidates().map((candidate) => ({ ...candidate, pendingApproval })),
+    context(Date.now()),
+  );
+}
+
+/** Record a finished sweep, with host JS heap around it when measurable. */
+function recordSweep(freed: string[], heapBeforeBytes: number | undefined) {
+  recordDormantSweep({ at: Date.now(), freed, heapBeforeBytes });
+  // Let React unmount and the GC settle before the "after" reading; the
+  // merge window in lib/dormant.ts folds this into the same record.
+  window.setTimeout(() => {
+    recordDormantSweep({
+      at: Date.now(),
+      freed: [],
+      heapAfterBytes: jsHeapBytes(),
+    });
+  }, 600);
+}
+
 /**
  * The single right-hand column: one tab strip, one active content, a resize
  * handle on its left edge. It sits left of the dock strip so the dock stays
@@ -386,11 +465,14 @@ function RightPanel({
   session,
   leaving = false,
   hidden = false,
+  agentBrowserActive = false,
   onSelect,
   onClose,
 }: {
   active: PanelTab;
   session?: SessionInfo;
+  /** An agent page is open in the browser pane's isolated guest. */
+  agentBrowserActive?: boolean;
   /**
    * Panel closed but kept mounted (display:none) so every visited tab's
    * state survives reopening: the browser guest/page, Changes selection/
@@ -426,6 +508,113 @@ function RightPanel({
     setVisited((current) => (current.has(active) ? current : new Set(current).add(active)));
   }, [active, hidden]);
   const paneMounted = (tab: PanelTab) => visited.has(tab) || (!hidden && active === tab);
+  /**
+   * Dormant sweep: tabs unmounted after sleeping past the idle threshold
+   * (lib/dormant.ts). The browser pane is manual-only (guest audio/state
+   * is unobservable from the host, so the automatic sweep never closes
+   * it); a manual sweep unmounting it destroys the browser guests (the
+   * active page restores from BrowserPane's module-level savedPane on
+   * wake; inactive user tabs and unsaved form state do not survive).
+   * Sweeping other panes stops hidden Changes/Team polling. Clicking a
+   * swept tab wakes it via the visited effect above; a busy session wakes
+   * the browser pane hidden so the agent attach gate is restored before
+   * the agent needs it.
+   */
+  const [swept, setSwept] = useState<ReadonlySet<PanelTab>>(() => new Set());
+  const mountedAtRef = useRef(Date.now());
+  const lastActiveRef = useRef(new Map<PanelTab, number>());
+  const sessionBusy = isTurnRunning(session?.time);
+  // A tab's idle clock starts when it stops being shown: selecting it,
+  // switching away, or closing the panel all stamp it.
+  useEffect(() => {
+    if (!hidden) lastActiveRef.current.set(active, Date.now());
+  }, [active, hidden]);
+  useEffect(() => {
+    if (hidden) lastActiveRef.current.set(active, Date.now());
+    // Only the open/close transition stamps; tab adoption while closed
+    // must not refresh a sleeping tab's clock.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hidden]);
+  // Wake a swept tab the user selects, and the browser pane when a turn
+  // starts (agent attach must exist before the agent reaches for it).
+  useEffect(() => {
+    const wake = !hidden && swept.has(active) ? active : null;
+    const wakeBrowser = sessionBusy && swept.has("browser") ? "browser" : null;
+    const tab = wake ?? wakeBrowser;
+    if (!tab) return;
+    // Waking restarts the idle clock — including the hidden agent wake,
+    // so the browser pane is not re-swept the moment the turn ends.
+    lastActiveRef.current.set(tab, Date.now());
+    setVisited((current) =>
+      current.has(tab) ? current : new Set(current).add(tab),
+    );
+    setSwept((current) => {
+      const next = new Set(current);
+      next.delete(tab);
+      return next;
+    });
+  }, [active, hidden, sessionBusy, swept]);
+  const sweepStateRef = useRef({ visited, active, hidden, sessionBusy, agentBrowserActive });
+  sweepStateRef.current = { visited, active, hidden, sessionBusy, agentBrowserActive };
+  const runPaneSweep = useCallback(async (force: boolean) => {
+    // Reads live state on every call; planSweep re-invokes it after the
+    // approval fetch so the applied set is revalidated, not a snapshot.
+    let firstBuild = true;
+    const buildCandidates = (): DormantCandidate[] => {
+      const state = sweepStateRef.current;
+      // Stamp the shown tab's idle clock once, up front; revalidation
+      // must not refresh it (a panel closed mid-fetch would otherwise
+      // look freshly used, and a shown tab is excluded as visible).
+      if (firstBuild && !state.hidden) {
+        lastActiveRef.current.set(state.active, Date.now());
+      }
+      firstBuild = false;
+      const focusedTab = document.activeElement
+        ?.closest("[data-dormant-pane]")
+        ?.getAttribute("data-dormant-pane");
+      const audioPlaying = hostAudioPlaying();
+      return [...state.visited].map((tab) => ({
+        id: tab,
+        lastActiveAt: lastActiveRef.current.get(tab) ?? mountedAtRef.current,
+        visible: !state.hidden && state.active === tab && !document.hidden,
+        focused: focusedTab === tab,
+        busy:
+          state.sessionBusy || (tab === "browser" && state.agentBrowserActive),
+        pendingApproval: false,
+        audioPlaying,
+        // Guest audio/state is unobservable: automatic sweep never
+        // closes the browser pane; manual Sweep now may.
+        manualOnly: tab === "browser",
+      }));
+    };
+    const freed = (await planSweep(buildCandidates, force)) as PanelTab[];
+    if (freed.length === 0) {
+      // Manual sweep feedback: record that nothing was freed (merges
+      // with the terminal owner's record from the same click).
+      if (force) recordDormantSweep({ at: Date.now(), freed: [] });
+      return;
+    }
+    const heapBeforeBytes = jsHeapBytes();
+    setVisited((current) => {
+      const next = new Set(current);
+      for (const tab of freed) next.delete(tab);
+      return next;
+    });
+    setSwept((current) => new Set([...current, ...freed]));
+    recordSweep(freed, heapBeforeBytes);
+  }, []);
+  useEffect(() => {
+    const timer = window.setInterval(
+      () => void runPaneSweep(false),
+      DORMANT_SWEEP_TICK_MS,
+    );
+    const onSweepNow = () => void runPaneSweep(true);
+    window.addEventListener(DORMANT_SWEEP_NOW_EVENT, onSweepNow);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener(DORMANT_SWEEP_NOW_EVENT, onSweepNow);
+    };
+  }, [runPaneSweep]);
   // Below 650 px there is no room beside the panel: it becomes a sheet. Above
   // that it overlays the conversation at its own width, like the reference.
   const sheet = viewport < 650;
@@ -509,6 +698,8 @@ function RightPanel({
     <aside
       aria-label="Right panel"
       aria-hidden={hidden || leaving || undefined}
+      onPointerDown={() => lastActiveRef.current.set(active, Date.now())}
+      onKeyDownCapture={() => lastActiveRef.current.set(active, Date.now())}
       className={`fixed z-40 ${hidden ? "hidden" : "flex"} flex-col overflow-hidden border border-border bg-surface shadow-2xl ${
         sheet ? "inset-2 rounded-2xl" : "right-2 top-2 bottom-2 rounded-2xl"
       } ${
@@ -592,32 +783,32 @@ function RightPanel({
             selection/expanded/comments, Files selection and scroll
             positions all survive. Only the active pane is displayed. */}
         {paneMounted("details") && (
-          <div className={active === "details" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+          <div data-dormant-pane="details" className={active === "details" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
             <DetailsTab session={session} onOpenFiles={() => onSelect("files")} onSelect={onSelect} />
           </div>
         )}
         {paneMounted("browser") && (
-          <div className={active === "browser" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+          <div data-dormant-pane="browser" className={active === "browser" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
             <BrowserPane visible={!hidden && active === "browser"} />
           </div>
         )}
         {paneMounted("team") && (
-          <div className={active === "team" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+          <div data-dormant-pane="team" className={active === "team" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
             <TeamBoard session={session} />
           </div>
         )}
         {paneMounted("files") && (
-          <div className={active === "files" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+          <div data-dormant-pane="files" className={active === "files" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
             <FilesPane directory={session?.location?.directory} />
           </div>
         )}
         {paneMounted("changes") && (
-          <div className={active === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+          <div data-dormant-pane="changes" className={active === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
             <ChangesPane directory={session?.location?.directory} />
           </div>
         )}
         {paneMounted("github") && (
-          <div className={active === "github" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+          <div data-dormant-pane="github" className={active === "github" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
             <GitHubPane directory={session?.location?.directory} />
           </div>
         )}
@@ -904,6 +1095,65 @@ export function ActionDock() {
     return () => window.removeEventListener("rally:agent-browser-active", onAgent);
   }, []);
 
+  // Dormant sweep for the terminal drawer: after the idle threshold with
+  // the drawer closed, drop the xterm surfaces + sockets. The PTYs are
+  // server-owned and replay on reattach (hooks/useTerminalSession.ts);
+  // ephemeral panes are excluded there. The right panel sweeps its own
+  // panes on the same tick/event.
+  const terminalLastActiveRef = useRef(Date.now());
+  useEffect(() => {
+    terminalLastActiveRef.current = Date.now();
+  }, [terminalOpen]);
+  const terminalSweepStateRef = useRef({ terminalOpen, session });
+  terminalSweepStateRef.current = { terminalOpen, session };
+  const runTerminalSweep = useCallback(async (force: boolean) => {
+    // Live-state builder, re-invoked by planSweep after the approval
+    // fetch so the hibernation below acts on revalidated state.
+    let firstBuild = true;
+    const buildCandidates = (): DormantCandidate[] => {
+      if (hibernatableTerminalCount() === 0) return [];
+      const state = terminalSweepStateRef.current;
+      const visible = state.terminalOpen && !document.hidden;
+      if (firstBuild && visible) terminalLastActiveRef.current = Date.now();
+      firstBuild = false;
+      const drawer = document.querySelector("[data-thread-terminal-drawer]");
+      return [
+        {
+          id: "terminal",
+          lastActiveAt: terminalLastActiveRef.current,
+          visible,
+          focused: Boolean(drawer?.contains(document.activeElement)),
+          busy: isTurnRunning(state.session?.time),
+          pendingApproval: false,
+          audioPlaying: hostAudioPlaying(),
+        },
+      ];
+    };
+    const freed = await planSweep(buildCandidates, force);
+    if (freed.length === 0) {
+      if (force) recordDormantSweep({ at: Date.now(), freed: [] });
+      return;
+    }
+    const heapBeforeBytes = jsHeapBytes();
+    if (hibernateTerminalPanes() === 0) {
+      if (force) recordDormantSweep({ at: Date.now(), freed: [] });
+      return;
+    }
+    recordSweep(freed, heapBeforeBytes);
+  }, []);
+  useEffect(() => {
+    const timer = window.setInterval(
+      () => void runTerminalSweep(false),
+      DORMANT_SWEEP_TICK_MS,
+    );
+    const onSweepNow = () => void runTerminalSweep(true);
+    window.addEventListener(DORMANT_SWEEP_NOW_EVENT, onSweepNow);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener(DORMANT_SWEEP_NOW_EVENT, onSweepNow);
+    };
+  }, [runTerminalSweep]);
+
   const leave = () => {
     pointAt(null);
     showTip(null);
@@ -1045,6 +1295,7 @@ export function ActionDock() {
         <RightPanel
           active={panelTab}
           hidden={!panelOpen || settingsOpen}
+          agentBrowserActive={agentBrowserActive}
           session={session}
           leaving={panelLeaving}
           onSelect={selectTab}
