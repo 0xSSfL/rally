@@ -940,3 +940,51 @@ describe("browserGuestVisibility (agent isolation)", () => {
     ).toEqual({ userVisible: true, agentVisible: false });
   });
 });
+
+describe("BrowserAgentAttach ledger observer", () => {
+  it("emits a whitelisted observation; fill text never reaches it", async () => {
+    const observations: unknown[] = [];
+    const h = makeClient({
+      rpc: (method: string) => {
+        if (method === "attach") return new Promise(() => {});
+        if (method === "command") {
+          return Promise.resolve({
+            output: {
+              action: { type: "fill", tabID: "tab_1", ref: "e6", text: "hunter2-secret" },
+              generation: 3,
+              files: [],
+            },
+          });
+        }
+        return Promise.resolve({ output: null });
+      },
+      execute: async () => ({ value: { changed: ['[ref=e6] textbox "Name" (filled)'], removed: 0 } }),
+      onLedgerEntry: (observation) => observations.push(observation),
+    });
+    await h.attach();
+    h.emit(control({ type: "command", connectionID: CONNECTION, requestID: "r1" }));
+    await flush();
+    expect(observations).toHaveLength(1);
+    expect(observations[0]).toMatchObject({
+      op: "fill",
+      source: "codemode",
+      ref: "e6",
+      beforeUrl: "https://example.com/",
+      outcome: { type: "success" },
+    });
+    expect(JSON.stringify(observations[0])).not.toContain("hunter2-secret");
+    expect(h.callsFor("result")).toHaveLength(0); // rpc override does not record
+  });
+
+  it("a throwing observer does not break the round trip", async () => {
+    const h = makeClient({
+      onLedgerEntry: () => {
+        throw new Error("observer boom");
+      },
+    });
+    await h.attach();
+    h.emit(control({ type: "command", connectionID: CONNECTION, requestID: "r1" }));
+    await flush();
+    expect(h.callsFor("result")).toHaveLength(1);
+  });
+});

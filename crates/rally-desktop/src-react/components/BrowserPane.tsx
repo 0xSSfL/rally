@@ -107,7 +107,12 @@ import {
   extractElementText,
   selectorForElement,
 } from "../lib/contextChips";
+import {
+  BrowserLedger,
+  type BrowserLedgerEntry,
+} from "../lib/browserLedger";
 import { log } from "../lib/log";
+import { BrowserActivityPanel } from "./BrowserActivityPanel";
 import { Icon, type IconName } from "./icons";
 import "./browser.css";
 
@@ -131,6 +136,7 @@ type BrowserPanel =
   | "find"
   | "scripts"
   | "clear"
+  | "activity"
   | null;
 
 /** localStorage read that never throws (privacy mode, quota, bad JSON). */
@@ -574,6 +580,18 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   const [stoppedSessionIds, setStoppedSessionIds] = useState<ReadonlySet<string>>(() => new Set());
   const stoppedSessionId = sessionID && stoppedSessionIds.has(sessionID) ? sessionID : null;
   const [agentStatus, setAgentStatus] = useState("detached");
+  // Activity ledger: in-memory, capped, scrubbed (lib/browserLedger).
+  // The ref is the store; state mirrors entries for rendering.
+  const ledgerRef = useRef<BrowserLedger | null>(null);
+  if (ledgerRef.current === null) ledgerRef.current = new BrowserLedger();
+  const [ledgerEntries, setLedgerEntries] = useState<readonly BrowserLedgerEntry[]>([]);
+  useEffect(
+    () =>
+      ledgerRef.current!.subscribe(() =>
+        setLedgerEntries([...ledgerRef.current!.entries()]),
+      ),
+    [],
+  );
   const [agentDetail, setAgentDetail] = useState("");
   const [agentTabId, setAgentTabId] = useState(newAgentTabId);
   const agentTabRef = useRef<AgentTab>({
@@ -1738,6 +1756,7 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
       },
       execute: executeAgentCommand,
       getState: getAgentState,
+      onLedgerEntry: (observation) => ledgerRef.current?.record(observation),
       onStatus: (next: string, detail?: unknown) => {
         setAgentStatus(String(next));
         setAgentDetail(detail === undefined || detail === null ? "" : String(detail));
@@ -3231,6 +3250,16 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
             disabled
           />
           <MenuRow
+            icon="clock"
+            label="Agent activity"
+            hint={
+              ledgerEntries.length
+                ? `${ledgerEntries.length} recorded action${ledgerEntries.length === 1 ? "" : "s"}`
+                : "No agent actions yet"
+            }
+            onClick={() => openPanel("activity")}
+          />
+          <MenuRow
             icon="wrench"
             label="DevTools"
             hint={NATIVE ? "WebKit inspector" : "Desktop app only"}
@@ -3240,6 +3269,23 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
           <MenuRow icon="trash" label="Clear browsing data…" onClick={() => openPanel("clear")} />
         </nav>
         </>
+      )}
+      {panel === "activity" && (
+        <BrowserActivityPanel
+          entries={ledgerEntries}
+          onBack={() => openPanel("menu")}
+          onClear={() => ledgerRef.current?.clear()}
+          onExport={() => {
+            const blob = new Blob([ledgerRef.current!.exportJson()], {
+              type: "application/json",
+            });
+            const link = document.createElement("a");
+            link.href = URL.createObjectURL(blob);
+            link.download = "rally-browser-ledger.json";
+            link.click();
+            URL.revokeObjectURL(link.href);
+          }}
+        />
       )}
       {panel === "profiles" && (
         <section aria-label="Browser profiles" className="flex max-h-[75%] shrink-0 flex-col overflow-y-auto border-b border-border bg-surface px-3 py-2">

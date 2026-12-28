@@ -78,6 +78,35 @@ export type BrowserExecutor = (
   files?: Array<{ id: string; name: string; mime: string; data: string }>;
 }>;
 
+/**
+ * Whitelisted observation of one executed command for the activity
+ * ledger (`browserLedger.ts`). Built by the attach layer — the one place
+ * that sees every Code Mode op with its outcome, serialized — from named
+ * fields only: op, ref, navigation URL, tab URL/title/generation before
+ * and after, duration, and the outcome. Raw action input (fill/find
+ * text, file data, selectors, evaluate code) is never copied here.
+ * `outcome.value` is passed by reference for size/diff measurement only;
+ * the ledger must not retain its content.
+ */
+export interface BrowserCommandObservation {
+  time: number;
+  op: string;
+  source: "codemode" | "mcp" | "unknown";
+  durationMs: number;
+  ref?: string;
+  actionUrl?: string;
+  beforeUrl?: string;
+  beforeTitle?: string;
+  beforeGeneration?: number;
+  afterUrl?: string;
+  afterTitle?: string;
+  commandGeneration?: number;
+  resultSuppressed?: boolean;
+  outcome:
+    | { type: "success"; value: unknown }
+    | { type: "failure"; code: string };
+}
+
 export interface BrowserAgentDeps {
   /**
    * One `experimental.browser` RPC call by method name (`attach`, `state`,
@@ -93,6 +122,12 @@ export interface BrowserAgentDeps {
   execute: BrowserExecutor;
   getState(): { tabs: BrowserTabState[]; focusedTabID: string | null };
   onStatus?(status: BrowserAgentStatus, detail?: string): void;
+  /**
+   * Ledger/observer hook: one whitelisted observation per executed
+   * command (see `BrowserCommandObservation`). Fire-and-forget; a
+   * throwing observer must never break the command round trip.
+   */
+  onLedgerEntry?(observation: BrowserCommandObservation): void;
   /** Stable identity for this attachment; generated when not supplied. */
   connectionID?: string;
   /**
@@ -904,6 +939,11 @@ export class BrowserAgentAttach {
     if (!this.isCurrent(generation) || this.cancelled.has(requestID)) return;
 
     const command = parseCommand(unwrapOutput(raw));
+    const startedAt = Date.now();
+    const beforeState = this.deps.getState();
+    const beforeTab =
+      beforeState.tabs.find((tab) => tab.id === beforeState.focusedTabID) ??
+      beforeState.tabs[0];
     let outcome: BrowserOutcomeSuccess | BrowserOutcomeFailure;
     if (command === null) {
       outcome = {
@@ -926,6 +966,50 @@ export class BrowserAgentAttach {
         if (this.activeCommand?.requestID === requestID) {
           this.activeCommand = null;
         }
+      }
+    }
+
+    // Ledger/observer: record every executed command, including one
+    // whose result is about to be suppressed (cancel/stop) — that is
+    // exactly the kind of thing the history should show. Whitelisted
+    // fields only; never raw action input. Observer errors are inert.
+    if (this.deps.onLedgerEntry) {
+      const afterState = this.deps.getState();
+      const afterTab =
+        afterState.tabs.find((tab) => tab.id === afterState.focusedTabID) ??
+        afterState.tabs[0];
+      const action = command?.action;
+      try {
+        this.deps.onLedgerEntry({
+          time: Date.now(),
+          op: typeof action?.type === "string" ? action.type : "unknown",
+          source: "codemode",
+          durationMs: Date.now() - startedAt,
+          ...(typeof action?.ref === "string" ? { ref: action.ref } : {}),
+          ...(typeof action?.url === "string" ? { actionUrl: action.url } : {}),
+          ...(beforeTab
+            ? {
+                beforeUrl: beforeTab.url,
+                beforeTitle: beforeTab.title,
+                beforeGeneration: beforeTab.generation,
+              }
+            : {}),
+          ...(afterTab
+            ? { afterUrl: afterTab.url, afterTitle: afterTab.title }
+            : {}),
+          ...(typeof command?.generation === "number"
+            ? { commandGeneration: command.generation }
+            : {}),
+          ...(!this.isCurrent(generation) || this.cancelled.has(requestID)
+            ? { resultSuppressed: true }
+            : {}),
+          outcome:
+            outcome.type === "success"
+              ? { type: "success", value: outcome.result.value }
+              : { type: "failure", code: outcome.code },
+        });
+      } catch {
+        // Observer must never break the round trip.
       }
     }
 
