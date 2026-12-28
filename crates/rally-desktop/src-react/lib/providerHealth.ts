@@ -209,6 +209,8 @@ export function reasonLabel(reason: string): string {
   switch (reason) {
     case "rate_limit":
       return "rate limit";
+    case "quota":
+      return "quota exhausted";
     case "auth":
       return "auth failed";
     case "overloaded":
@@ -222,12 +224,23 @@ export function reasonLabel(reason: string): string {
   }
 }
 
-/** `retry 00:16 · in 42m` from an epoch-ms retry instant; empty when unknown/past. */
+/**
+ * `retry 00:16 · in 42m` from an epoch-ms retry instant; empty when
+ * unknown/past. Under ten minutes it counts seconds (`in 3m 05s`, `in 42s`)
+ * so a 1s UI tick visibly counts down to the reset.
+ */
 export function retryLabel(retryAt: number | undefined, now: number): string {
   if (!retryAt || retryAt <= now) return "";
   const clock = new Date(retryAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const minutes = Math.ceil((retryAt - now) / 60_000);
-  const wait = minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
+  const seconds = Math.ceil((retryAt - now) / 1000);
+  const wait =
+    seconds < 60
+      ? `${seconds}s`
+      : seconds < 600
+        ? `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`
+        : Math.ceil(seconds / 60) >= 60
+          ? `${Math.floor(Math.ceil(seconds / 60) / 60)}h ${Math.ceil(seconds / 60) % 60}m`
+          : `${Math.ceil(seconds / 60)}m`;
   return `retry ${clock} · in ${wait}`;
 }
 

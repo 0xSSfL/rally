@@ -283,7 +283,7 @@ html[data-theme="light"] {
     opacity: 0.5;
   }
 
-  :focus-visible {
+  :focus-visible:not([data-transcript-scroller]) {
     outline: 2px solid var(--color-accent);
     outline-offset: 2px;
   }
@@ -334,14 +334,25 @@ html[data-theme="light"] {
    clicks stay ring-free. Elements that draw their own focus ring opt out via
    their ring utility; text fields opt out because they signal focus with
    border colour / a focus-within ring on their container instead (and
-   browsers treat even a mouse click into a field as :focus-visible). */
+   browsers treat even a mouse click into a field as :focus-visible).
+   The transcript scroller opts out of the accent outline too: it is a
+   full-width scroll region (tabIndex -1, focused by click / find-close
+   for keyboard scrolling), not a control, and its outline painted as
+   stray blue lines across the chat column under the header and above
+   the composer. It gets a quiet inset border-colour indicator below
+   instead, so keyboard focus is still visible. */
 :focus-visible:not(input):not(textarea):not(select):not([contenteditable]):not(
-    .focus-visible\:ring
-  ):not(.focus-visible\:ring-1):not(.focus-visible\:ring-2):not(
-    .focus-visible\:ring-4
-  ):not(.focus-visible\:ring-8) {
+    [data-transcript-scroller]
+  ):not(.focus-visible\:ring):not(.focus-visible\:ring-1):not(
+    .focus-visible\:ring-2
+  ):not(.focus-visible\:ring-4):not(.focus-visible\:ring-8) {
   outline: 2px solid var(--color-accent);
   outline-offset: 2px;
+}
+
+[data-transcript-scroller]:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--color-border);
 }
 
 /* A mouse/programmatic focus that is not :focus-visible gets no outline,

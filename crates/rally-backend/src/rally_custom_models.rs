@@ -1827,6 +1827,33 @@ impl rally_server::RallyApi for CustomModelsApi {
     ) -> Result<rally_server::ProviderHealthActionOutcome, ApiError> {
         rally_server::RallyApi::provider_health_action(&*self.engine, request).await
     }
+    async fn local_presets(&self) -> Result<rally_server::rally_api::LocalPresetsState, ApiError> {
+        rally_server::RallyApi::local_presets(&*self.engine).await
+    }
+    async fn local_preset_save(
+        &self,
+        request: rally_server::rally_api::LocalPresetSaveRequest,
+    ) -> Result<rally_server::rally_api::LocalPresetsState, ApiError> {
+        rally_server::RallyApi::local_preset_save(&*self.engine, request).await
+    }
+    async fn local_preset_delete(&self, id: &str) -> Result<rally_server::rally_api::LocalPresetsState, ApiError> {
+        rally_server::RallyApi::local_preset_delete(&*self.engine, id).await
+    }
+    async fn local_preset_apply(
+        &self,
+        request: rally_server::rally_api::LocalPresetApplyRequest,
+    ) -> Result<rally_server::rally_api::LocalPresetsState, ApiError> {
+        rally_server::RallyApi::local_preset_apply(&*self.engine, request).await
+    }
+    async fn local_preset_revert(&self) -> Result<rally_server::rally_api::LocalPresetsState, ApiError> {
+        rally_server::RallyApi::local_preset_revert(&*self.engine).await
+    }
+    async fn local_preset_probe(
+        &self,
+        request: rally_server::rally_api::LocalPresetProbeRequest,
+    ) -> Result<rally_server::rally_api::LocalPresetProbeResult, ApiError> {
+        rally_server::RallyApi::local_preset_probe(&*self.engine, request).await
+    }
     async fn factory_snapshot(&self) -> Result<rally_server::rally_api::FactorySnapshot, String> {
         rally_server::RallyApi::factory_snapshot(&*self.engine).await
     }

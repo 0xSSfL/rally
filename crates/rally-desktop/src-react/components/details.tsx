@@ -881,12 +881,12 @@ const TOGGLE_TERMINAL_EVENT = "rally:toggle-terminal";
 
 export function ActionDock() {
   const navigate = useNavigate();
-  // Settings is a full overlay dialog: the dock, right panel and terminal
-  // hide while it is open so nothing covers or clips settings text. Their
-  // open/tab state is untouched, so returning to the threads restores the
-  // panel exactly as it was.
+  // Settings and Usage are full overlay dialogs: the dock, right panel and
+  // terminal hide while either is open so nothing covers or clips their
+  // text. Their open/tab state is untouched, so returning to the threads
+  // restores the panel exactly as it was.
   const pathname = useLocation({ select: (location) => location.pathname });
-  const settingsOpen = pathname.startsWith("/settings");
+  const overlayOpen = pathname.startsWith("/settings") || pathname === "/usage";
   const [terminalOpen, setTerminalOpen] = useState(false);
   /**
    * Selected tab and open/closed are separate state: closing never clears
@@ -997,7 +997,7 @@ export function ActionDock() {
   // preserving the selected tab for reopening.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (settingsOpen) return;
+      if (overlayOpen) return;
       if (!matchesCommand(event, "toggle-right-panel")) return;
       event.preventDefault();
       if (panelOpen && !panelLeaving) closePanel();
@@ -1005,7 +1005,7 @@ export function ActionDock() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [panelOpen, panelLeaving, closePanel, openPanel, settingsOpen]);
+  }, [panelOpen, panelLeaving, closePanel, openPanel, overlayOpen]);
 
   // Ctrl/Cmd+J is the chat <-> terminal focus switch (multiplexer style):
   // closed drawer opens and focuses the terminal; focus in the chat moves
@@ -1014,8 +1014,8 @@ export function ActionDock() {
   // composer's `/terminal` slash command dispatches the same event.
   const terminalOpenRef = useRef(false);
   terminalOpenRef.current = terminalOpen;
-  const settingsOpenRef = useRef(false);
-  settingsOpenRef.current = settingsOpen;
+  const overlayOpenRef = useRef(false);
+  overlayOpenRef.current = overlayOpen;
   useEffect(() => {
     const focusComposer = () => {
       const textarea = document.querySelector<HTMLTextAreaElement>(
@@ -1052,7 +1052,7 @@ export function ActionDock() {
       else switchFocus();
     };
     const onKey = (event: KeyboardEvent) => {
-      if (settingsOpenRef.current) return;
+      if (overlayOpenRef.current) return;
       const mod = event.ctrlKey !== event.metaKey;
       if (mod && event.shiftKey && !event.altKey && terminalOpenRef.current && event.key.toLowerCase() === "j") {
         event.preventDefault();
@@ -1225,7 +1225,7 @@ export function ActionDock() {
   return (
     <>
       <div
-        className={`fixed top-1/2 z-30 -translate-y-1/2 transition-[right] duration-150 ease-out motion-reduce:transition-none ${settingsOpen ? "hidden" : ""}`}
+        className={`fixed top-1/2 z-30 -translate-y-1/2 transition-[right] duration-150 ease-out motion-reduce:transition-none ${overlayOpen ? "hidden" : ""}`}
         style={{ right: panelOpen ? "var(--rally-panel-reserve, 10px)" : 10 }}
         onPointerLeave={leave}
         onBlur={(event) => {
@@ -1329,7 +1329,7 @@ export function ActionDock() {
       {panelMounted && (
         <RightPanel
           active={panelTab}
-          hidden={!panelOpen || settingsOpen}
+          hidden={!panelOpen || overlayOpen}
           agentBrowserActive={agentBrowserActive}
           session={session}
           leaving={panelLeaving}
@@ -1337,7 +1337,7 @@ export function ActionDock() {
           onClose={closePanel}
         />
       )}
-      <TerminalDrawer open={terminalOpen && !settingsOpen} onClose={() => setTerminalOpen(false)} />
+      <TerminalDrawer open={terminalOpen && !overlayOpen} onClose={() => setTerminalOpen(false)} />
     </>
   );
 }

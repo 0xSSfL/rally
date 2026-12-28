@@ -1,8 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { MessageInfo } from "../lib/api";
 import { normalizeToolPart, planTurnBlocks } from "../lib/toolpart";
-import { rawToolPayload, segmentTurnBlocks, storedFileHref, workedForLabel } from "./chat";
+import { deriveTurnMetrics } from "../lib/turnMetrics";
+import {
+  rawToolPayload,
+  segmentTurnBlocks,
+  storedFileHref,
+  turnActivityLabel,
+  workedForLabel,
+} from "./chat";
 
 function assistant(id: string, content: MessageInfo["content"], completed?: number): MessageInfo {
   return {
@@ -108,6 +115,119 @@ describe("workedForLabel", () => {
     expect(workedForLabel(65_000, true)).toBe("Working for 1m 5s");
     expect(workedForLabel(undefined, true)).toBe("Working…");
     expect(workedForLabel(undefined, false)).toBe("Worked");
+  });
+
+  it("live label counts whole seconds; settled keeps exact tenths", () => {
+    // The header ticks once a second, so 9.5s → 10.5s would look fake.
+    expect(workedForLabel(400, true)).toBe("Working for 0s");
+    expect(workedForLabel(9_500, true)).toBe("Working for 9s");
+    expect(workedForLabel(9_999, true)).toBe("Working for 9s");
+    expect(workedForLabel(10_000, true)).toBe("Working for 10s");
+    expect(workedForLabel(9_500, false)).toBe("Worked for 9.5s");
+  });
+
+  it("displayed seconds track elapsed time from the turn anchor", () => {
+    vi.useFakeTimers();
+    try {
+      const startedAt = 1_700_000_000_000;
+      vi.setSystemTime(startedAt);
+      const labelAt = () => workedForLabel(Date.now() - startedAt, true);
+      expect(labelAt()).toBe("Working for 0s");
+      vi.advanceTimersByTime(1_000);
+      expect(labelAt()).toBe("Working for 1s");
+      vi.advanceTimersByTime(64_000);
+      expect(labelAt()).toBe("Working for 1m 5s");
+      // Settled: duration comes from the recorded completion, so the
+      // label is frozen no matter how far the clock moves afterwards.
+      const settled = workedForLabel(65_400, false);
+      vi.advanceTimersByTime(600_000);
+      expect(workedForLabel(65_400, false)).toBe(settled);
+      expect(settled).toBe("Worked for 1m 5s");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("matches a real measured wait", async () => {
+    const startedAt = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    const elapsedMs = Date.now() - startedAt;
+    expect(elapsedMs).toBeGreaterThanOrEqual(1_100);
+    expect(elapsedMs).toBeLessThan(2_000);
+    expect(workedForLabel(elapsedMs, true)).toBe("Working for 1s");
+  });
+
+  it("anchor and elapsed come from user input to terminal completion", () => {
+    const messages: MessageInfo[] = [
+      { id: "u1", type: "user", text: "go", time: { created: 10_000 } },
+      assistant("a1", [{ type: "text", text: "Done." }], 75_400),
+    ];
+    // assistant() stamps created=1_000; the turn clock must still start
+    // at the user input (10_000), not the first step.
+    const { byMessageId } = deriveTurnMetrics(messages);
+    const metrics = byMessageId.get("a1")!;
+    expect(metrics.startedAt).toBe(10_000);
+    expect(metrics.elapsedMs).toBe(65_400);
+    expect(workedForLabel(metrics.elapsedMs, false)).toBe("Worked for 1m 5s");
+    const live = deriveTurnMetrics(messages.slice(0, 1), { busy: true }).live;
+    expect(live?.startedAt).toBe(10_000);
+  });
+});
+
+describe("turnActivityLabel", () => {
+  it("names the active tool, else streaming writing/thinking", () => {
+    const toolBlocks = planTurnBlocks([
+      assistant("a1", [
+        { type: "text", text: "Checking." },
+        {
+          type: "tool",
+          id: "t1",
+          name: "websearch",
+          state: { status: "running", input: { query: "rally" } },
+        } as never,
+      ]),
+    ]);
+    expect(turnActivityLabel(toolBlocks)).toBe("Searching the web");
+
+    const writing = planTurnBlocks([assistant("a1", [{ type: "text", text: "Partial" }])]);
+    expect(turnActivityLabel(writing)).toBe("Writing…");
+
+    const thinking = planTurnBlocks([assistant("a1", [])]);
+    expect(turnActivityLabel(thinking)).toBe("Thinking…");
+
+    const done = planTurnBlocks([assistant("a1", [{ type: "text", text: "Done." }], 2_000)]);
+    expect(turnActivityLabel(done)).toBeUndefined();
+  });
+
+  it("latest part wins over an earlier still-active part", () => {
+    // Streaming narration after a running tool: writing, not the tool.
+    const writingAfterTool = planTurnBlocks([
+      assistant("a1", [
+        {
+          type: "tool",
+          id: "t1",
+          name: "websearch",
+          state: { status: "running", input: { query: "rally" } },
+        } as never,
+      ]),
+      assistant("a2", [{ type: "text", text: "Found it —" }]),
+    ]);
+    expect(turnActivityLabel(writingAfterTool)).toBe("Writing…");
+
+    // A finished tool after streaming reasoning: no stale "Thinking…"
+    // or tool claim from earlier parts.
+    const finishedTool = planTurnBlocks([
+      assistant("a1", [{ type: "reasoning", text: "hmm" } as never]),
+      assistant("a2", [
+        {
+          type: "tool",
+          id: "t1",
+          name: "read",
+          state: { status: "completed", input: { filePath: "a.ts" }, content: [] },
+        } as never,
+      ]),
+    ]);
+    expect(turnActivityLabel(finishedTool)).toBeUndefined();
   });
 });
 

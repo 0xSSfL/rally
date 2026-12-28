@@ -17,6 +17,7 @@ pub mod rally_environments;
 pub mod rally_extensions;
 pub mod rally_factory;
 pub mod rally_import;
+pub mod rally_local_presets;
 pub mod rally_memory;
 pub mod rally_memory_loop;
 pub mod rally_project;

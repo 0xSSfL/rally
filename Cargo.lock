@@ -3293,6 +3293,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+ "url",
  "which",
 ]
 

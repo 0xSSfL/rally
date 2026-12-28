@@ -13,6 +13,7 @@ import AddModelDialog, { AccountRow } from "../components/settings/AddModelDialo
 import ModelsPage from "./ModelsPage";
 import SchedulerPage from "./SchedulerPage";
 import { KeybindingsSettings } from "../components/settings/KeybindingsSettings";
+import { LocalPresetsSettings } from "../components/settings/LocalPresetsSettings";
 import { AppearanceSettings } from "../components/settings/AppearanceSettings";
 import { DormantSettings } from "../components/settings/DormantSettings";
 import { NotificationsSettings } from "../components/settings/NotificationsSettings";
@@ -54,8 +55,13 @@ import { useRemote } from "../lib/hooks";
 import { isOpenAiProvider } from "../lib/imageGeneration";
 import { formatChord } from "../lib/keymap";
 import {
+  decodeModelSelection,
+  encodeModelSelection,
+} from "../lib/modelSelection";
+import {
   setPref,
   setSubmitMode,
+  updatePrefs,
   usePrefs,
   useSubmitMode,
   type SubmitMode,
@@ -229,18 +235,54 @@ export default function SettingsSectionPage() {
               />
             </Row>
             <Row label="Default model" hint="Used for new threads on this device.">
+              {/* Provider+model persist together: ids repeat across
+                  providers, so each option encodes the pair. */}
               <Select
-                value={prefs.defaultModel}
-                onChange={(event) => setPref("defaultModel", event.currentTarget.value)}
+                value={encodeModelSelection({
+                  modelId: prefs.defaultModel,
+                  providerId: prefs.defaultModelProvider,
+                })}
+                onChange={(event) => {
+                  const selection = decodeModelSelection(event.currentTarget.value);
+                  updatePrefs({
+                    defaultModel: selection.modelId,
+                    defaultModelProvider: selection.providerId,
+                  });
+                }}
                 aria-label="Default model"
               >
-                <option value="">Server default</option>
+                <option value={encodeModelSelection({ modelId: "", providerId: "" })}>
+                  Server default
+                </option>
                 {prefs.defaultModel &&
-                  !models.some((model) => model.id === prefs.defaultModel) && (
-                    <option value={prefs.defaultModel}>{prefs.defaultModel}</option>
+                  !models.some(
+                    (model) =>
+                      model.id === prefs.defaultModel &&
+                      (model.providerID ?? "") === prefs.defaultModelProvider,
+                  ) && (
+                    <option
+                      value={encodeModelSelection({
+                        modelId: prefs.defaultModel,
+                        providerId: prefs.defaultModelProvider,
+                      })}
+                    >
+                      {prefs.defaultModel}
+                      {prefs.defaultModelProvider
+                        ? ` (${prefs.defaultModelProvider})`
+                        : ""}
+                    </option>
                   )}
                 {models.map((model) => (
-                  <option key={model.id} value={model.id}>{model.name ?? model.id}</option>
+                  <option
+                    key={`${model.providerID ?? ""}\0${model.id}`}
+                    value={encodeModelSelection({
+                      modelId: model.id,
+                      providerId: model.providerID ?? "",
+                    })}
+                  >
+                    {model.name ?? model.id}
+                    {model.providerID ? ` (${model.providerID})` : ""}
+                  </option>
                 ))}
               </Select>
             </Row>
@@ -269,6 +311,7 @@ export default function SettingsSectionPage() {
           >
             <ModelsPage embedded />
           </Card>,
+          <LocalPresetsSettings key="local-presets" />,
         );
         break;
 

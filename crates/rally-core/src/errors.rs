@@ -61,6 +61,21 @@ pub fn from_ai(e: &AIError) -> SessionError {
     if body.contains("subscription_sharing_usage_limit_exceeded") {
         return SessionError { kind: "provider.chatgpt-limit".into(), ..error };
     }
+    // Auth is a hard stop, never a retry loop: say what the owner must do, not just that the
+    // provider refused. Token-sharing messages already carry their own instruction.
+    if matches!(e.kind, ErrorKind::Authentication)
+        && !error.message.to_lowercase().contains("reconnect")
+        && !error.message.to_lowercase().contains("switch")
+        && !error.message.to_lowercase().contains("api key or choose")
+    {
+        return SessionError {
+            message: format!(
+                "{}. Check or reconnect this provider's credentials in Settings, or switch to a configured model/provider.",
+                error.message.trim_end_matches(['.', ' '])
+            ),
+            ..error
+        };
+    }
     // Names the network as the problem, so a DNS outage doesn't read like a broken model or provider.
     if let ErrorKind::Transport { url, .. } = &e.kind
         && crate::retry::is_unreachable(e)
@@ -169,7 +184,11 @@ mod tests {
             json(from_ai(&ai(ErrorKind::ProviderInternal { retry_after_ms: Some(789.0) }, "internal"))),
             json!({"type": "provider.internal", "message": "internal", "retryAfterMs": 789})
         );
-        assert_eq!(json(from_ai(&ai(ErrorKind::Authentication, "auth"))), json!({"type": "provider.auth", "message": "auth"}));
+        // Auth carries the manual action, not just the refusal.
+        assert_eq!(
+            json(from_ai(&ai(ErrorKind::Authentication, "auth"))),
+            json!({"type": "provider.auth", "message": "auth. Check or reconnect this provider's credentials in Settings, or switch to a configured model/provider."})
+        );
     }
 
     // "separates the free usage limit from paid rate limits, Go quota, and other providers' 429s"

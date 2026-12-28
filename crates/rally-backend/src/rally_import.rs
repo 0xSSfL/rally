@@ -66,6 +66,46 @@ impl rally_server::RallyApi for Engine {
 
     /// The read-only factory floor of this machine's database: task worktrees and live path claims
     /// (see [`crate::rally_factory`]).
+    /// Local-model presets (see [`crate::rally_local_presets`]): stored beside
+    /// the owner's config; local providers only, never cloud/paid routing.
+    async fn local_presets(&self) -> Result<rally_server::rally_api::LocalPresetsState, rally_server::ApiError> {
+        crate::rally_local_presets::list(&crate::rally_local_presets::config_dir())
+    }
+
+    async fn local_preset_save(
+        &self,
+        request: rally_server::rally_api::LocalPresetSaveRequest,
+    ) -> Result<rally_server::rally_api::LocalPresetsState, rally_server::ApiError> {
+        crate::rally_local_presets::save(&crate::rally_local_presets::config_dir(), request)
+    }
+
+    async fn local_preset_delete(
+        &self,
+        id: &str,
+    ) -> Result<rally_server::rally_api::LocalPresetsState, rally_server::ApiError> {
+        crate::rally_local_presets::delete(&crate::rally_local_presets::config_dir(), id)
+    }
+
+    async fn local_preset_apply(
+        &self,
+        request: rally_server::rally_api::LocalPresetApplyRequest,
+    ) -> Result<rally_server::rally_api::LocalPresetsState, rally_server::ApiError> {
+        crate::rally_local_presets::apply(&crate::rally_local_presets::config_dir(), request)
+    }
+
+    async fn local_preset_revert(
+        &self,
+    ) -> Result<rally_server::rally_api::LocalPresetsState, rally_server::ApiError> {
+        crate::rally_local_presets::revert(&crate::rally_local_presets::config_dir())
+    }
+
+    async fn local_preset_probe(
+        &self,
+        request: rally_server::rally_api::LocalPresetProbeRequest,
+    ) -> Result<rally_server::rally_api::LocalPresetProbeResult, rally_server::ApiError> {
+        crate::rally_local_presets::probe(&crate::rally_local_presets::config_dir(), request).await
+    }
+
     async fn factory_snapshot(&self) -> Result<rally_server::rally_api::FactorySnapshot, String> {
         crate::rally_factory::read(self).await
     }

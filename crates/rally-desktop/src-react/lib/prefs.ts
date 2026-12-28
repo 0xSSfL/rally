@@ -81,8 +81,21 @@ export interface Prefs {
   sendWithEnter: boolean;
   /** Show the collapsed "Thinking" reasoning fold in transcripts. */
   showReasoning: boolean;
-  /** Preferred model id for new threads; "" means the server default. */
+  /**
+   * Preferred model for new threads, as a catalog model id (`ModelInfo.id`,
+   * the composer's convention — never the provider-side `modelID`); ""
+   * means the server default. Always persisted together with
+   * {@link Prefs.defaultModelProvider}: a bare id is ambiguous when two
+   * providers offer the same id (a local preset must never resolve to a
+   * same-named cloud model).
+   */
   defaultModel: string;
+  /**
+   * Provider of {@link Prefs.defaultModel}; "" only for a legacy stored
+   * pref that predates the pair (resolved only when unambiguous — see
+   * lib/modelSelection.ts) or when no default model is set.
+   */
+  defaultModelProvider: string;
   /**
    * Text-to-speech read-aloud on replies. On by default (voice is
    * enabled by default); turning it off hides the read-aloud button.
@@ -108,6 +121,7 @@ export const DEFAULT_PREFS: Readonly<Prefs> = {
   // Reasoning folds are shown today, so the honest default is on.
   showReasoning: true,
   defaultModel: "",
+  defaultModelProvider: "",
   readAloud: true,
 };
 
@@ -172,6 +186,11 @@ export function parsePrefs(raw: unknown): Prefs {
       typeof source.defaultModel === "string"
         ? source.defaultModel
         : DEFAULT_PREFS.defaultModel,
+    // Legacy blobs have no provider: "" (unambiguous-only resolution).
+    defaultModelProvider:
+      typeof source.defaultModelProvider === "string"
+        ? source.defaultModelProvider
+        : DEFAULT_PREFS.defaultModelProvider,
     readAloud: bool(source.readAloud, DEFAULT_PREFS.readAloud),
   };
 }

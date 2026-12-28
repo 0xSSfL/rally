@@ -56,9 +56,20 @@ export function ProviderHealthSettings() {
 
   useEffect(() => {
     void reload();
-    const tick = window.setInterval(() => setNow(Date.now()), 30_000);
-    return () => window.clearInterval(tick);
   }, []);
+
+  // 1s tick only while a retry countdown is actually pending: retry
+  // labels count seconds under ten minutes, so the countdown visibly
+  // moves instead of jumping every 30s — but an idle settings page
+  // should not re-render every second forever.
+  const pendingRetry =
+    health?.records.some((row) => row.retryAt !== undefined && row.retryAt > now) ||
+    (health?.lastFailover?.retryAt !== undefined && health.lastFailover.retryAt > now);
+  useEffect(() => {
+    if (!pendingRetry) return;
+    const tick = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(tick);
+  }, [pendingRetry]);
 
   const act = async (action: ProviderHealthAction, row: ProviderHealthRow) => {
     const key = `${action}:${rowLabel(row)}`;
