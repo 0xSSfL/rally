@@ -306,8 +306,8 @@ export default function SettingsSectionPage() {
         cards.push(
           <Card
             key="models"
-            title="Model catalog"
-            description="Every model your configured providers offer — search, sort, pin, or add a custom model. Accounts and keys live in Providers."
+            title="Models"
+            description="Search your models, pin favourites, add a custom provider."
           >
             <ModelsPage embedded />
           </Card>,
