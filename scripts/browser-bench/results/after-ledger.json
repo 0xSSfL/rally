@@ -5,41 +5,42 @@
   "rounds": 200,
   "tasksPerRound": 8,
   "ledger": {
+    "mode": "on",
     "requested": true,
     "available": true,
     "enabled": true,
     "entriesPerRound": 8
   },
-  "wallMs": 72.9,
+  "wallMs": 80.5,
   "successRate": 1,
   "ops": {
     "tabs.open": {
       "n": 200,
       "medianMs": 0.011,
-      "meanMs": 0.015,
+      "meanMs": 0.013,
       "medianBytes": 190,
       "approxTokens": 48,
       "successRate": 1
     },
     "snapshot": {
       "n": 400,
-      "medianMs": 0.035,
-      "meanMs": 0.07,
+      "medianMs": 0.024,
+      "meanMs": 0.04,
       "medianBytes": 6498,
       "approxTokens": 1625,
       "successRate": 1
     },
     "find": {
       "n": 200,
-      "medianMs": 0.025,
-      "meanMs": 0.03,
+      "medianMs": 0.023,
+      "meanMs": 0.036,
       "medianBytes": 296,
       "approxTokens": 74,
       "successRate": 1
     },
     "click": {
       "n": 200,
-      "medianMs": 0.013,
+      "medianMs": 0.012,
       "meanMs": 0.016,
       "medianBytes": 359,
       "approxTokens": 90,
@@ -47,7 +48,7 @@
     },
     "fill": {
       "n": 200,
-      "medianMs": 0.013,
+      "medianMs": 0.012,
       "meanMs": 0.016,
       "medianBytes": 251,
       "approxTokens": 63,
@@ -56,7 +57,7 @@
     "wait": {
       "n": 200,
       "medianMs": 0.011,
-      "meanMs": 0.014,
+      "meanMs": 0.012,
       "medianBytes": 205,
       "approxTokens": 51,
       "successRate": 1
@@ -64,7 +65,7 @@
     "navigate": {
       "n": 200,
       "medianMs": 0.011,
-      "meanMs": 0.018,
+      "meanMs": 0.012,
       "medianBytes": 190,
       "approxTokens": 48,
       "successRate": 1

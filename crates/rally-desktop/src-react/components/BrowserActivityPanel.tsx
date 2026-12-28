@@ -53,14 +53,17 @@ export function BrowserActivityPanel({
         </button>
       </div>
       <p className="px-3 pb-2 text-11 text-muted">
-        Code Mode browser actions in this pane, newest first. URLs are scrubbed;
-        typed text and page content are never recorded. MCP actions are not
-        recorded yet.
+        Code Mode browser actions for the current profile and session, newest
+        first; cleared when either changes. Scrubbed page URL (query and
+        fragment removed) and title are recorded; typed text and page content
+        are not stored. MCP actions are not recorded yet.
       </p>
       <div className="flex flex-col gap-2 overflow-y-auto px-3 pb-3">
         {entries.length === 0 && (
           <p className="rounded-xl border border-border bg-raised/50 px-3 py-4 text-center text-12 text-muted">
-            No agent browser actions yet.
+            No Code Mode agent actions recorded for this profile and session
+            yet. MCP actions are not recorded, so this can be empty even if
+            the agent used the browser through MCP.
           </p>
         )}
         {[...entries].reverse().map((entry) => (

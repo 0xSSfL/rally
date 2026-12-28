@@ -7,15 +7,23 @@
  * result RPC, serialized) with a deterministic in-memory fixture page as
  * the executor, shaped like the desktop pane's outputs (tab state,
  * snapshot content capped ~6k chars, action diffs `changed`/`removed`).
- * It measures attach-layer + ledger overhead and result payload bytes,
- * not page-load or guest-script time. Real-host proof still needs the
- * desktop app.
+ * It measures attach-layer + ledger-record overhead and result payload
+ * bytes only — not page-load/guest-script time, and not React rendering
+ * of the activity panel. `--ledger steady` additionally keeps one
+ * ledger at its cap across rounds with a subscriber that copies the
+ * entries array on every record (what the pane's state mirror does,
+ * minus the render), so cap eviction + copy are measured too; plain
+ * `--ledger on` uses a fresh empty ledger per round, no subscriber.
+ * Real-host proof still needs the desktop app.
  *
- * Usage: node scripts/browser-bench/run.mjs [--rounds N] [--ledger on|off]
- *        [--out results/name.json] [--label baseline]
+ * Usage: node scripts/browser-bench/run.mjs [--rounds N]
+ *        [--ledger on|off|steady] [--out results/name.json]
+ *        [--label baseline]
  * Requires Node >= 22.6 (imports the TypeScript source directly).
- * `--ledger on` only takes effect when the ledger module exists; on
- * pre-ledger code it is reported as unavailable, never faked.
+ * `--ledger on|steady` only takes effect when the ledger module exists;
+ * on pre-ledger code it is reported as unavailable, never faked. (This
+ * script was added in the ledger branch; the baseline result is this
+ * script run against pre-ledger main, not a script that existed there.)
  */
 import { writeFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -32,7 +40,9 @@ const args = Object.fromEntries(
   }, []),
 );
 const ROUNDS = Number(args.rounds ?? 40);
-const WANT_LEDGER = (args.ledger ?? "on") !== "off";
+const LEDGER_MODE = args.ledger ?? "on"; // on | off | steady
+const WANT_LEDGER = LEDGER_MODE !== "off";
+const STEADY = LEDGER_MODE === "steady";
 const LABEL = args.label ?? "run";
 
 // The desktop sources use bundler-style extensionless imports; teach
@@ -56,6 +66,30 @@ if (existsSync(join(lib, "browserLedger.ts"))) {
 }
 const ledgerAvailable = Boolean(ledgerModule?.BrowserLedger);
 const ledgerEnabled = WANT_LEDGER && ledgerAvailable;
+
+// Steady-state variant: one ledger shared across rounds, prefilled to
+// its cap, with a subscriber copying the entries array per record —
+// the pane's mirror cost (cap eviction + copy), excluding React render.
+let steadyLedger = null;
+let steadyCopy = [];
+if (STEADY && ledgerEnabled) {
+  steadyLedger = new ledgerModule.BrowserLedger();
+  const cap = ledgerModule.BROWSER_LEDGER_CAP ?? 200;
+  for (let i = 0; i < cap; i++) {
+    steadyLedger.record({
+      time: i,
+      op: "snapshot",
+      source: "codemode",
+      durationMs: 1,
+      afterUrl: "https://fixture.test/home",
+      afterTitle: "Fixture Home",
+      outcome: { type: "success", value: { ok: true } },
+    });
+  }
+  steadyLedger.subscribe(() => {
+    steadyCopy = [...steadyLedger.entries()];
+  });
+}
 
 /* ---------------- deterministic fixture page ---------------- */
 // A fixed page model: 140 elements, a button that reveals a status line,
@@ -178,7 +212,7 @@ async function runRound() {
     getState: fixture.getState,
   };
   if (ledgerEnabled) {
-    ledger = new ledgerModule.BrowserLedger();
+    ledger = steadyLedger ?? new ledgerModule.BrowserLedger();
     deps.onLedgerEntry = (entry) => ledger.record(entry);
   }
   const attach = new BrowserAgentAttach(deps);
@@ -249,7 +283,18 @@ const report = {
   node: process.version,
   rounds: ROUNDS,
   tasksPerRound: TASKS.length,
-  ledger: { requested: WANT_LEDGER, available: ledgerAvailable, enabled: ledgerEnabled, entriesPerRound: ledgerEntries },
+  ledger: {
+    mode: LEDGER_MODE,
+    requested: WANT_LEDGER,
+    available: ledgerAvailable,
+    enabled: ledgerEnabled,
+    // Steady mode: entries recorded per round (ledger stays at cap);
+    // otherwise the fresh per-round ledger's final size.
+    entriesPerRound: STEADY && ledgerEnabled ? TASKS.length : ledgerEntries,
+    ...(STEADY && ledgerEnabled
+      ? { steadySize: steadyLedger.entries().length, copiedEntries: steadyCopy.length }
+      : {}),
+  },
   wallMs: Number(wallMs.toFixed(1)),
   successRate: totalOk / total,
   ops,

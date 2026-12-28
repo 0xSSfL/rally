@@ -5,6 +5,7 @@ import {
   BrowserLedger,
   buildLedgerEntry,
   estimateResultBytes,
+  ledgerUrl,
 } from "./browserLedger";
 
 function observation(
@@ -49,11 +50,11 @@ describe("buildLedgerEntry", () => {
     expect(JSON.stringify(entry)).not.toContain("Saved");
   });
 
-  it("scrubs secrets from url/title and caps them", () => {
+  it("strips query/fragment/userinfo from the url and scrubs the title", () => {
     const entry = buildLedgerEntry(
       observation({
         afterUrl:
-          "https://user:hunter2@example.com/cb?token=abc123secret&next=/home",
+          "https://user:hunter2@example.com/cb?token=abc123secret&next=/home#frag-secret",
         afterTitle: "Bearer abcdefghijklmnop session page",
       }),
       1,
@@ -62,16 +63,55 @@ describe("buildLedgerEntry", () => {
     expect(serialized).not.toContain("hunter2");
     expect(serialized).not.toContain("abc123secret");
     expect(serialized).not.toContain("abcdefghijklmnop");
-    expect(entry.url).toContain("next=/home");
+    expect(serialized).not.toContain("frag-secret");
+    // Origin+path only: even benign query params are not recorded.
+    expect(entry.url).toBe("https://example.com/cb");
   });
 
-  it("drops a ref that is not ref-shaped (never stores raw input)", () => {
+  it("ledgerUrl keeps origin+path, drops content-bearing schemes", () => {
+    expect(ledgerUrl("https://example.com/a/b?x=1#y")).toBe(
+      "https://example.com/a/b",
+    );
+    expect(ledgerUrl("about:blank")).toBe("about:blank");
+    expect(ledgerUrl("data:text/html,secret-page")).toBeUndefined();
+    expect(ledgerUrl("file:///home/user/secret.txt")).toBeUndefined();
+    expect(ledgerUrl("not a url with secret")).toBeUndefined();
+    expect(ledgerUrl(undefined)).toBeUndefined();
+  });
+
+  it("records only allowlisted ops; anything else becomes unknown", () => {
+    for (const op of ["fill hunter2", "evil.op", "snapshot ", ""]) {
+      const entry = buildLedgerEntry(observation({ op }), 1);
+      expect(entry.op).toBe("unknown");
+      expect(JSON.stringify(entry)).not.toContain("hunter2");
+    }
+    expect(buildLedgerEntry(observation({ op: "tabs.list" }), 1).op).toBe(
+      "tabs.list",
+    );
+  });
+
+  it("drops a ref that is not e<digits> (never stores raw input)", () => {
+    for (const ref of ["my password is hunter2", "e", "e7x", "E7", "ref_e7"]) {
+      const entry = buildLedgerEntry(observation({ op: "fill", ref }), 1);
+      expect(entry.ref).toBeUndefined();
+      expect(JSON.stringify(entry)).not.toContain("hunter2");
+    }
+    expect(buildLedgerEntry(observation({ ref: "e141" }), 1).ref).toBe("e141");
+  });
+
+  it("counts inline result file bytes in resultBytes, capped", () => {
     const entry = buildLedgerEntry(
-      observation({ op: "fill", ref: "my password is hunter2" }),
+      observation({ resultFileBytes: 1_000 }),
       1,
     );
-    expect(entry.ref).toBeUndefined();
-    expect(JSON.stringify(entry)).not.toContain("hunter2");
+    const withoutFiles = buildLedgerEntry(observation(), 2);
+    expect(entry.resultBytes).toBe(withoutFiles.resultBytes + 1_000);
+    const huge = buildLedgerEntry(
+      observation({ resultFileBytes: 5_000_000 }),
+      3,
+    );
+    expect(huge.resultBytes).toBe(262_144);
+    expect(huge.resultBytesCapped).toBe(true);
   });
 
   it("flags failure + stale generation with retry guidance", () => {
@@ -121,6 +161,64 @@ describe("buildLedgerEntry", () => {
     ledger.record(observation({ ref: "e7" }));
     const next = ledger.record(observation({ ref: "e9", time: 1_001_000 }));
     expect(next.flags).not.toContain("repeated_action");
+  });
+
+  it("flags repeated tabs.list but never click/fill/find repeats", () => {
+    const tabs = new BrowserLedger();
+    tabs.record(observation({ op: "tabs.list", ref: undefined }));
+    const tabsRepeat = tabs.record(
+      observation({ op: "tabs.list", ref: undefined, time: 1_001_000 }),
+    );
+    expect(tabsRepeat.flags).toContain("repeated_action");
+
+    for (const op of ["click", "fill", "find"]) {
+      const ledger = new BrowserLedger();
+      ledger.record(observation({ op }));
+      const repeat = ledger.record(observation({ op, time: 1_001_000 }));
+      expect(repeat.flags).not.toContain("repeated_action");
+      expect(repeat.guidance).toBeUndefined();
+    }
+  });
+
+  it("does not flag a repeat after a failed or suppressed previous", () => {
+    const failed = new BrowserLedger();
+    failed.record(
+      observation({
+        op: "snapshot",
+        ref: undefined,
+        outcome: { type: "failure", code: "timeout" },
+      }),
+    );
+    const afterFailure = failed.record(
+      observation({ op: "snapshot", ref: undefined, time: 1_001_000 }),
+    );
+    expect(afterFailure.flags).not.toContain("repeated_action");
+
+    const suppressed = new BrowserLedger();
+    suppressed.record(
+      observation({ op: "snapshot", ref: undefined, resultSuppressed: true }),
+    );
+    const afterSuppressed = suppressed.record(
+      observation({ op: "snapshot", ref: undefined, time: 1_001_000 }),
+    );
+    expect(afterSuppressed.flags).not.toContain("repeated_action");
+  });
+
+  it("failure/stale guidance outranks the repeat hint", () => {
+    const ledger = new BrowserLedger();
+    ledger.record(observation({ op: "snapshot", ref: undefined }));
+    const stale = ledger.record(
+      observation({
+        op: "snapshot",
+        ref: undefined,
+        time: 1_001_000,
+        outcome: { type: "failure", code: "stale_generation" },
+        commandGeneration: 2,
+      }),
+    );
+    expect(stale.flags).not.toContain("repeated_action");
+    expect(stale.guidance).toMatch(/fresh snapshot/i);
+    expect(stale.guidance).not.toMatch(/reuse the previous/i);
   });
 
   it("marks suppressed results and unknown error codes safely", () => {

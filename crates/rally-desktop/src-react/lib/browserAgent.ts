@@ -86,7 +86,8 @@ export type BrowserExecutor = (
  * and after, duration, and the outcome. Raw action input (fill/find
  * text, file data, selectors, evaluate code) is never copied here.
  * `outcome.value` is passed by reference for size/diff measurement only;
- * the ledger must not retain its content.
+ * the ledger must not retain its content. Inline result files are
+ * represented only by `resultFileBytes` (total data length).
  */
 export interface BrowserCommandObservation {
   time: number;
@@ -102,6 +103,8 @@ export interface BrowserCommandObservation {
   afterTitle?: string;
   commandGeneration?: number;
   resultSuppressed?: boolean;
+  /** Total inline result-file data length (success only); data not passed. */
+  resultFileBytes?: number;
   outcome:
     | { type: "success"; value: unknown }
     | { type: "failure"; code: string };
@@ -940,10 +943,27 @@ export class BrowserAgentAttach {
 
     const command = parseCommand(unwrapOutput(raw));
     const startedAt = Date.now();
-    const beforeState = this.deps.getState();
-    const beforeTab =
-      beforeState.tabs.find((tab) => tab.id === beforeState.focusedTabID) ??
-      beforeState.tabs[0];
+    // Ledger observation is strictly opt-in and inert: without a hook we
+    // do not even read tab state for it, and a throwing/malformed
+    // `getState` (or hook) must never break the command round trip.
+    let ledgerHook: BrowserAgentDeps["onLedgerEntry"];
+    try {
+      ledgerHook = this.deps.onLedgerEntry;
+    } catch {
+      ledgerHook = undefined;
+    }
+    const focusedTab = (): BrowserTabState | undefined => {
+      try {
+        const state = this.deps.getState();
+        return (
+          state.tabs.find((tab) => tab.id === state.focusedTabID) ??
+          state.tabs[0]
+        );
+      } catch {
+        return undefined;
+      }
+    };
+    const beforeTab = ledgerHook ? focusedTab() : undefined;
     let outcome: BrowserOutcomeSuccess | BrowserOutcomeFailure;
     if (command === null) {
       outcome = {
@@ -973,14 +993,11 @@ export class BrowserAgentAttach {
     // whose result is about to be suppressed (cancel/stop) — that is
     // exactly the kind of thing the history should show. Whitelisted
     // fields only; never raw action input. Observer errors are inert.
-    if (this.deps.onLedgerEntry) {
-      const afterState = this.deps.getState();
-      const afterTab =
-        afterState.tabs.find((tab) => tab.id === afterState.focusedTabID) ??
-        afterState.tabs[0];
-      const action = command?.action;
+    if (ledgerHook) {
       try {
-        this.deps.onLedgerEntry({
+        const afterTab = focusedTab();
+        const action = command?.action;
+        ledgerHook({
           time: Date.now(),
           op: typeof action?.type === "string" ? action.type : "unknown",
           source: "codemode",
@@ -1002,6 +1019,15 @@ export class BrowserAgentAttach {
             : {}),
           ...(!this.isCurrent(generation) || this.cancelled.has(requestID)
             ? { resultSuppressed: true }
+            : {}),
+          ...(outcome.type === "success" && outcome.result.files.length > 0
+            ? {
+                resultFileBytes: outcome.result.files.reduce(
+                  (sum, file) =>
+                    sum + (typeof file.data === "string" ? file.data.length : 0),
+                  0,
+                ),
+              }
             : {}),
           outcome:
             outcome.type === "success"

@@ -987,4 +987,81 @@ describe("BrowserAgentAttach ledger observer", () => {
     await flush();
     expect(h.callsFor("result")).toHaveLength(1);
   });
+
+  it("a throwing getState does not break the round trip or the observation", async () => {
+    const observations: unknown[] = [];
+    let failState = false;
+    const h = makeClient({
+      getState: () => {
+        if (failState) throw new Error("state boom");
+        return {
+          tabs: [
+            {
+              id: "tab_1",
+              url: "https://example.com/",
+              title: "Example",
+              loading: false,
+              canGoBack: true,
+              canGoForward: false,
+              generation: 3,
+              loadError: null,
+            },
+          ],
+          focusedTabID: "tab_1",
+        };
+      },
+      onLedgerEntry: (observation) => observations.push(observation),
+    });
+    await h.attach();
+    failState = true; // attach-time state sync already succeeded
+    h.emit(control({ type: "command", connectionID: CONNECTION, requestID: "r1" }));
+    await flush();
+    expect(h.callsFor("result")).toHaveLength(1);
+    expect(observations).toHaveLength(1);
+    expect(observations[0]).toMatchObject({ op: "snapshot" });
+    expect(observations[0]).not.toHaveProperty("beforeUrl");
+    expect(observations[0]).not.toHaveProperty("afterUrl");
+  });
+
+  it("without a ledger hook, commands never read getState for the ledger", async () => {
+    let stateCalls = 0;
+    const h = makeClient({
+      getState: () => {
+        stateCalls++;
+        return { tabs: [], focusedTabID: null };
+      },
+    });
+    await h.attach();
+    stateCalls = 0; // ignore the attach-time state sync
+    h.emit(control({ type: "command", connectionID: CONNECTION, requestID: "r1" }));
+    await flush();
+    expect(h.callsFor("result")).toHaveLength(1);
+    expect(stateCalls).toBe(0);
+  });
+
+  it("passes inline result files as a byte count only, never the data", async () => {
+    const observations: unknown[] = [];
+    const h = makeClient({
+      execute: async () => ({
+        value: { ok: true },
+        files: [
+          {
+            id: "f1",
+            name: "shot.png",
+            mime: "image/png",
+            data: "file-data-secret",
+          },
+        ],
+      }),
+      onLedgerEntry: (observation) => observations.push(observation),
+    });
+    await h.attach();
+    h.emit(control({ type: "command", connectionID: CONNECTION, requestID: "r1" }));
+    await flush();
+    expect(observations).toHaveLength(1);
+    expect(observations[0]).toMatchObject({
+      resultFileBytes: "file-data-secret".length,
+    });
+    expect(JSON.stringify(observations[0])).not.toContain("file-data-secret");
+  });
 });

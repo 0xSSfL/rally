@@ -581,17 +581,39 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   const stoppedSessionId = sessionID && stoppedSessionIds.has(sessionID) ? sessionID : null;
   const [agentStatus, setAgentStatus] = useState("detached");
   // Activity ledger: in-memory, capped, scrubbed (lib/browserLedger).
-  // The ref is the store; state mirrors entries for rendering.
+  // The ref is the store; state mirrors entries for rendering. Entries
+  // belong to one profile+session scope: a profile switch (incognito
+  // included) or a session change clears them, and the scoped mirror
+  // below hides the previous scope's entries in the very render that
+  // switches — incognito must never show another profile's activity.
   const ledgerRef = useRef<BrowserLedger | null>(null);
   if (ledgerRef.current === null) ledgerRef.current = new BrowserLedger();
-  const [ledgerEntries, setLedgerEntries] = useState<readonly BrowserLedgerEntry[]>([]);
+  const ledgerScope = `${activeProfileId}\0${sessionID ?? ""}`;
+  const ledgerScopeRef = useRef(ledgerScope);
+  ledgerScopeRef.current = ledgerScope;
+  const [ledgerState, setLedgerState] = useState<{
+    scope: string;
+    entries: readonly BrowserLedgerEntry[];
+  }>({ scope: ledgerScope, entries: [] });
+  const ledgerEntries =
+    ledgerState.scope === ledgerScope ? ledgerState.entries : [];
   useEffect(
     () =>
       ledgerRef.current!.subscribe(() =>
-        setLedgerEntries([...ledgerRef.current!.entries()]),
+        setLedgerState({
+          scope: ledgerScopeRef.current,
+          entries: [...ledgerRef.current!.entries()],
+        }),
       ),
     [],
   );
+  const previousLedgerScopeRef = useRef(ledgerScope);
+  useEffect(() => {
+    if (previousLedgerScopeRef.current === ledgerScope) return;
+    previousLedgerScopeRef.current = ledgerScope;
+    ledgerRef.current?.clear();
+    setLedgerState({ scope: ledgerScope, entries: [] });
+  }, [ledgerScope]);
   const [agentDetail, setAgentDetail] = useState("");
   const [agentTabId, setAgentTabId] = useState(newAgentTabId);
   const agentTabRef = useRef<AgentTab>({
@@ -1756,7 +1778,18 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
       },
       execute: executeAgentCommand,
       getState: getAgentState,
-      onLedgerEntry: (observation) => ledgerRef.current?.record(observation),
+      onLedgerEntry: (observation) => {
+        // A command still in flight across a profile/session switch
+        // belongs to the old scope (already cleared); recording it now
+        // would leak it into the new profile/session — or incognito.
+        if (
+          activeProfileRef.current !== profileId ||
+          sessionRef.current !== sessionID
+        ) {
+          return;
+        }
+        ledgerRef.current?.record(observation);
+      },
       onStatus: (next: string, detail?: unknown) => {
         setAgentStatus(String(next));
         setAgentDetail(detail === undefined || detail === null ? "" : String(detail));

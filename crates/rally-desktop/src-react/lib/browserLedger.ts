@@ -9,13 +9,18 @@
  * it back to decide whether an action may run.
  *
  * Privacy boundary (fail-closed, whitelist-only): an entry is built from
- * named fields only. Raw fill/find text, file data, snapshot content,
- * evaluate code, selectors, passwords and tokens are never copied in —
- * the attach layer already whitelists what it hands over, and this module
- * whitelists again, scrubs URL/title with `scrubBrowserAgentText`, and
- * caps every string. Result size is a bounded byte estimate; content is
- * never retained. Entries live in memory only (never persisted), are
- * capped, and export is the same scrubbed entries as JSON.
+ * named fields only. Raw fill/find text, file data, snapshot/page-body
+ * content, evaluate code, selectors, passwords and tokens are never
+ * copied in — the attach layer already whitelists what it hands over,
+ * and this module whitelists again: op must be a known `BROWSER_OPS`
+ * entry (anything else records as `unknown`), ref must be `e<digits>`,
+ * the recorded URL is origin+path only (query and fragment stripped,
+ * then scrubbed with `scrubBrowserAgentText` and capped), and the page
+ * title is recorded scrubbed and capped. Result size is a bounded byte
+ * estimate (value + inline file data lengths); content is never
+ * retained. Entries live in memory only (never persisted), are capped,
+ * are cleared by the pane on profile/session switch, and export is the
+ * same scrubbed entries as JSON.
  *
  * Coverage: the Code Mode attach path (`source: "codemode"`). The
  * loopback MCP path runs in the Rust shell and bypasses this hook, so
@@ -24,10 +29,15 @@
  *
  * No snapshot/find result caching: a page can mutate (SPA DOM changes)
  * without a generation bump, so serving a cached snapshot could hand the
- * agent stale refs. Instead the observer flags repeated identical
- * actions and tells the agent/user to reuse the previous diff.
+ * agent stale refs. Instead the observer flags a repeated identical
+ * read-only action (`snapshot`/`tabs.list` only, after a successful
+ * previous one) and tells the agent/user to reuse the previous result.
+ * Mutating or text-carrying ops (click/fill/find/…) are never flagged
+ * as repeats: re-issuing them can be legitimate, and their identity
+ * cannot be compared without recording the text they carry.
  */
 import {
+  BROWSER_OPS,
   scrubBrowserAgentText,
   type BrowserCommandObservation,
 } from "./browserAgent";
@@ -48,8 +58,9 @@ export interface BrowserLedgerEntry {
   status: "success" | "failure";
   errorCode?: string;
   durationMs: number;
-  /** Scrubbed + capped; absent when the tab had no URL. */
+  /** Origin+path only (query/fragment stripped), scrubbed + capped. */
   url?: string;
+  /** Page title, scrubbed + capped. */
   title?: string;
   ref?: string;
   /** Page-diff shape when the result carried one. */
@@ -65,12 +76,24 @@ export interface BrowserLedgerEntry {
 }
 
 export const BROWSER_LEDGER_CAP = 200;
-/** Identical consecutive actions inside this window are flagged. */
+/** Identical consecutive read-only actions inside this window are flagged. */
 export const REPEATED_ACTION_WINDOW_MS = 5_000;
+/**
+ * Ops eligible for `repeated_action`: pure reads whose result can be
+ * reused verbatim. Everything else (click/fill/find/navigate/…) is
+ * excluded — a repeat may be intentional, and comparing find/fill
+ * identity would require recording their text.
+ */
+export const REPEATED_ACTION_OPS: ReadonlySet<string> = new Set([
+  "snapshot",
+  "tabs.list",
+]);
 const MAX_URL_LENGTH = 300;
 const MAX_TITLE_LENGTH = 120;
-const MAX_OP_LENGTH = 40;
-const REF_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+/** Known ops only; an unrecognised op string is never recorded verbatim. */
+const KNOWN_OPS: ReadonlySet<string> = new Set(BROWSER_OPS);
+/** Snapshot refs are `e<digits>`; anything else is not a ref. */
+const REF_PATTERN = /^e\d+$/;
 const ERROR_CODE_PATTERN = /^[a-z_]{1,64}$/;
 /** Stop counting result bytes past this; mark the entry capped. */
 const RESULT_BYTES_CAP = 262_144;
@@ -88,6 +111,37 @@ function safeRef(value: unknown): string | undefined {
   return typeof value === "string" && REF_PATTERN.test(value)
     ? value
     : undefined;
+}
+
+function safeOp(value: unknown): string {
+  return typeof value === "string" && KNOWN_OPS.has(value) ? value : "unknown";
+}
+
+/**
+ * Ledger form of a URL: origin+path only. Query and fragment are
+ * stripped wholesale (they routinely carry tokens, search terms and
+ * other typed text, and scrubbing only known-sensitive keys misses
+ * the rest), userinfo never survives `origin`, and the path is still
+ * scrubbed for token-like segments. Non-http(s)/ws(s) URLs are dropped
+ * except `about:blank` — a `data:`/`file:` URL is content or a local
+ * path, not a page identity worth recording.
+ */
+export function ledgerUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || value === "") return undefined;
+  if (value === "about:blank") return value;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if (!["http:", "https:", "ws:", "wss:"].includes(parsed.protocol)) {
+    return undefined;
+  }
+  return scrubBrowserAgentText(`${parsed.origin}${parsed.pathname}`).slice(
+    0,
+    MAX_URL_LENGTH,
+  );
 }
 
 /**
@@ -144,15 +198,17 @@ function guidanceFor(entry: {
   errorCode?: string;
   flags: BrowserLedgerFlag[];
 }): string | undefined {
-  if (entry.flags.includes("repeated_action")) {
-    return "Same action as the previous one moments ago. Reuse the previous result/diff instead of re-issuing; snapshot only if the page may have changed.";
-  }
+  // Failure/stale guidance outranks the repeat hint: telling the agent
+  // to reuse a previous result is wrong when this attempt just failed.
   if (entry.errorCode && GUIDANCE[entry.errorCode])
     return GUIDANCE[entry.errorCode];
   if (entry.flags.includes("stale_generation"))
     return GUIDANCE.stale_generation;
   if (entry.status === "failure") {
     return "Action failed. Snapshot the page to see its current state before retrying.";
+  }
+  if (entry.flags.includes("repeated_action")) {
+    return "Same read-only action as the previous one moments ago. Reuse the previous result instead of re-issuing; snapshot again only if the page may have changed.";
   }
   return undefined;
 }
@@ -193,11 +249,12 @@ export function buildLedgerEntry(
   if (observation.resultSuppressed) flags.push("result_suppressed");
 
   // URL/title: prefer the tab state after the command, fall back to the
-  // navigation target the agent asked for. Both scrubbed + capped.
+  // navigation target the agent asked for. URL is origin+path only
+  // (query/fragment stripped); title is scrubbed + capped.
   const url =
-    scrubbed(observation.afterUrl, MAX_URL_LENGTH) ??
-    scrubbed(observation.actionUrl, MAX_URL_LENGTH) ??
-    scrubbed(observation.beforeUrl, MAX_URL_LENGTH);
+    ledgerUrl(observation.afterUrl) ??
+    ledgerUrl(observation.actionUrl) ??
+    ledgerUrl(observation.beforeUrl);
   const title = scrubbed(observation.afterTitle, MAX_TITLE_LENGTH);
   if (
     observation.beforeUrl &&
@@ -224,8 +281,17 @@ export function buildLedgerEntry(
   if (observation.outcome.type === "success") {
     const value = observation.outcome.value;
     const estimate = estimateResultBytes(value);
-    resultBytes = estimate.bytes;
-    resultBytesCapped = estimate.capped;
+    // Inline result files (screenshots/downloads) are part of the
+    // payload the agent receives; the attach layer passes only their
+    // total data length, never the data itself.
+    const fileBytes =
+      typeof observation.resultFileBytes === "number" &&
+      Number.isFinite(observation.resultFileBytes)
+        ? Math.max(0, Math.round(observation.resultFileBytes))
+        : 0;
+    resultBytes = estimate.bytes + fileBytes;
+    resultBytesCapped = estimate.capped || resultBytes > RESULT_BYTES_CAP;
+    if (resultBytesCapped) resultBytes = RESULT_BYTES_CAP;
     if (isRecord(value) && Array.isArray(value.changed)) {
       const lines = value.changed.filter(
         (line): line is string => typeof line === "string",
@@ -239,7 +305,7 @@ export function buildLedgerEntry(
   const entry: BrowserLedgerEntry = {
     id,
     time: observation.time,
-    op: (observation.op || "unknown").slice(0, MAX_OP_LENGTH),
+    op: safeOp(observation.op),
     source: observation.source,
     status,
     ...(errorCode ? { errorCode } : {}),
@@ -257,6 +323,12 @@ export function buildLedgerEntry(
 
   if (
     previous &&
+    REPEATED_ACTION_OPS.has(entry.op) &&
+    // Only a successful, actually-delivered previous result is reusable;
+    // a failed or suppressed one must not attract "reuse it" guidance.
+    previous.status === "success" &&
+    !previous.flags.includes("result_suppressed") &&
+    entry.status === "success" &&
     signature(previous) === signature(entry) &&
     entry.time - previous.time <= REPEATED_ACTION_WINDOW_MS &&
     entry.time >= previous.time
@@ -323,7 +395,7 @@ export class BrowserLedger {
         kind: "rally-browser-ledger",
         exportedAt: exportedAt.toISOString(),
         coverage:
-          "Code Mode browser actions in this pane session; MCP actions are not recorded",
+          "Code Mode browser actions for the current profile and session (cleared on profile/session switch); MCP actions are not recorded. URLs are origin+path only, titles scrubbed; typed text and page content are not stored.",
         count: this.list.length,
         entries: this.list,
       },
