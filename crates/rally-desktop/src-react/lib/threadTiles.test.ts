@@ -6,7 +6,9 @@ import {
   maxTilesForWidth,
   parseTileLayout,
   pruneLayout,
+  renderedTileSessionIds,
   removeTile,
+  sessionIsWatched,
   tileGrid,
   visibleTiles,
   widthForTiles,
@@ -133,5 +135,46 @@ describe("parseTileLayout", () => {
     expect(parseTileLayout(null)).toEqual({ tiles: [], focused: null });
     expect(parseTileLayout("{nope")).toEqual({ tiles: [], focused: null });
     expect(parseTileLayout('{"tiles":[1,"b",null]}')).toEqual({ tiles: ["b"], focused: null });
+  });
+});
+
+describe("renderedTileSessionIds / sessionIsWatched", () => {
+  const tile = (id: string | null, rects = 1) => ({
+    getAttribute: (name: string) => (name === "data-tile-id" ? id : null),
+    getClientRects: () => ({ length: rects }),
+  });
+  const doc = (elements: ReturnType<typeof tile>[]) =>
+    ({
+      querySelectorAll: (selector: string) => {
+        expect(selector).toBe("[data-tile-id]");
+        return elements;
+      },
+    }) as never;
+
+  it("returns rendered tile ids, skipping hidden, empty and duplicate tiles", () => {
+    const ids = renderedTileSessionIds(
+      doc([
+        tile("primary"),
+        tile("visible-tile"),
+        tile("hidden-tile", 0), // display:none / not laid out
+        tile(""),
+        tile(null),
+        tile("visible-tile"), // duplicate collapses
+      ]),
+    );
+    expect(ids).toEqual(["primary", "visible-tile"]);
+  });
+
+  it("a session visible in a tile counts as watched, like the primary", () => {
+    const rendered = ["primary", "tile-b"];
+    expect(sessionIsWatched("primary", "primary", rendered)).toBe(true);
+    // The background done-tone rule: watching tile-b finish is watched.
+    expect(sessionIsWatched("tile-b", "primary", rendered)).toBe(true);
+    // Width-hidden overflow tile (not rendered) is not watched.
+    expect(sessionIsWatched("tile-c", "primary", rendered)).toBe(false);
+    expect(sessionIsWatched("other", "primary", rendered)).toBe(false);
+    expect(sessionIsWatched(undefined, "primary", rendered)).toBe(false);
+    // No primary (home/settings): nothing rendered, nothing watched.
+    expect(sessionIsWatched("tile-b", undefined, [])).toBe(false);
   });
 });

@@ -125,6 +125,17 @@ export function browserHistoryTarget(
 /** Zoom levels offered by the pane menu, as scale factors. */
 export const BROWSER_ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3] as const;
 
+/**
+ * One-time migration for the pre-fix zoom bug: an old build persisted
+ * 0.5 as the effective default, so a stored 0.5 with no migration
+ * marker is that bug value, not a user choice, and resets to 100%.
+ * Once migrated (marker present), a user-chosen 50% is respected.
+ */
+export function migrateStoredBrowserZoom(stored: number, migrated: boolean): number {
+  if (!migrated && stored === 0.5) return 1;
+  return clampBrowserZoom(stored);
+}
+
 export function clampBrowserZoom(value: number): number {
   // No stored zoom reads as Number(null) === 0: that is "unset", not 50%.
   if (!Number.isFinite(value) || value <= 0) return 1;

@@ -9,6 +9,7 @@ import {
   browserListenerUrl,
   browserZoomAction,
   clampBrowserZoom,
+  migrateStoredBrowserZoom,
   EMPTY_BROWSER_HISTORY,
   isLoopbackListenerAddress,
   normalizeBrowserListeners,
@@ -112,6 +113,13 @@ describe("zoom and shell actions", () => {
     // Unset storage (Number(null) === 0) defaults to 100%, never 50%.
     expect(clampBrowserZoom(0)).toBe(1);
     expect(clampBrowserZoom(99)).toBe(3);
+  });
+
+  it("migrates the pre-fix stored 50% zoom to 100% once, then respects user choice", () => {
+    expect(migrateStoredBrowserZoom(0.5, false)).toBe(1);
+    expect(migrateStoredBrowserZoom(0.5, true)).toBe(0.5);
+    expect(migrateStoredBrowserZoom(1.25, false)).toBe(1.25);
+    expect(migrateStoredBrowserZoom(0, false)).toBe(1);
   });
 
   it("builds validated action strings for the shell", () => {

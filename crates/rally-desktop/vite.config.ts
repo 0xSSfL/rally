@@ -45,5 +45,15 @@ export default defineConfig({
     host: "127.0.0.1",
     watch: { ignored: ["**/src-tauri/**"] },
   },
-  build: { target: "es2022", outDir: "dist", emptyOutDir: true },
+  build: {
+    target: "es2022",
+    outDir: "dist",
+    emptyOutDir: true,
+    // Skip the gzip-size report: it only feeds the build log, and computing it
+    // costs a few hundred ms per build. Minify/sourcemap stay at Vite defaults
+    // (esbuild, no sourcemaps). Measured 2026-12-28: dist is ~2.07 MB either
+    // way; manualChunks and assetsInlineLimit: 0 both made it slightly larger
+    // (embedded Tauri assets get no HTTP-cache benefit from chunk splitting).
+    reportCompressedSize: false,
+  },
 });

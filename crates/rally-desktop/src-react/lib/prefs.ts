@@ -23,6 +23,15 @@ import { useSyncExternalStore } from "react";
 
 export type ThreadSort = "recent" | "name" | "status";
 
+/**
+ * When event sounds may play (lib/sounds.ts owns the exact rule):
+ * `"never"` silences every event sound, `"background"` (default) plays
+ * turn-finished only when Rally is unfocused or another thread is open
+ * while error/approval always play, and `"always"` plays every enabled
+ * event even while watching that thread. Settings Preview ignores this.
+ */
+export type SoundWhen = "never" | "background" | "always";
+
 export interface Prefs {
   /**
    * Legacy mirror of appearance `mode === "system"` (lib/appearance.ts
@@ -36,6 +45,29 @@ export interface Prefs {
   notifications: boolean;
   /** Notify when a thread finishes a turn (`session.idle`). Needs `notifications`. */
   completionAlerts: boolean;
+  /**
+   * Master switch for generated notification sounds (lib/sounds.ts).
+   * Independent of `notifications`: sound-only (no toasts) is a valid setup.
+   */
+  sounds: boolean;
+  /** When event sounds may play; see {@link SoundWhen}. Needs `sounds`. */
+  soundWhen: SoundWhen;
+  /** Sound when a turn finishes (`session.idle`). Needs `sounds`. */
+  soundDone: boolean;
+  /** Sound when a turn fails (`session.execution.failed`). Needs `sounds`. */
+  soundError: boolean;
+  /**
+   * Sound when work blocks on an answer (`permission.asked` /
+   * `form.created`). Needs `sounds`.
+   */
+  soundApproval: boolean;
+  /**
+   * Reserved for incoming messages: no such event exists yet, so there is
+   * deliberately no settings row for it. Kept so stored prefs round-trip.
+   */
+  soundMessage: boolean;
+  /** Sound volume, 0–1. */
+  soundVolume: number;
   /** Whether the left thread sidebar starts expanded. */
   showSidebar: boolean;
   /** Sidebar thread ordering. */
@@ -63,6 +95,13 @@ export const DEFAULT_PREFS: Readonly<Prefs> = {
   reduceMotion: false,
   notifications: true,
   completionAlerts: true,
+  sounds: true,
+  soundWhen: "background",
+  soundDone: true,
+  soundError: true,
+  soundApproval: true,
+  soundMessage: true,
+  soundVolume: 0.5,
   showSidebar: true,
   threadSort: "recent",
   sendWithEnter: true,
@@ -88,9 +127,17 @@ export const NOTIFICATION_PRIVACY_STORAGE_KEY = "rally.notificationPrivacy";
 export const PREFS_CHANGED_EVENT = "rally:prefs-changed";
 
 const THREAD_SORTS: readonly ThreadSort[] = ["recent", "name", "status"];
+const SOUND_WHENS: readonly SoundWhen[] = ["never", "background", "always"];
 
 function bool(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
+}
+
+/** A finite number clamped into 0–1, else the fallback. */
+function unitInterval(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.min(1, Math.max(0, value))
+    : fallback;
 }
 
 /**
@@ -106,6 +153,15 @@ export function parsePrefs(raw: unknown): Prefs {
     reduceMotion: bool(source.reduceMotion, DEFAULT_PREFS.reduceMotion),
     notifications: bool(source.notifications, DEFAULT_PREFS.notifications),
     completionAlerts: bool(source.completionAlerts, DEFAULT_PREFS.completionAlerts),
+    sounds: bool(source.sounds, DEFAULT_PREFS.sounds),
+    soundWhen: SOUND_WHENS.includes(source.soundWhen as SoundWhen)
+      ? (source.soundWhen as SoundWhen)
+      : DEFAULT_PREFS.soundWhen,
+    soundDone: bool(source.soundDone, DEFAULT_PREFS.soundDone),
+    soundError: bool(source.soundError, DEFAULT_PREFS.soundError),
+    soundApproval: bool(source.soundApproval, DEFAULT_PREFS.soundApproval),
+    soundMessage: bool(source.soundMessage, DEFAULT_PREFS.soundMessage),
+    soundVolume: unitInterval(source.soundVolume, DEFAULT_PREFS.soundVolume),
     showSidebar: bool(source.showSidebar, DEFAULT_PREFS.showSidebar),
     threadSort: THREAD_SORTS.includes(source.threadSort as ThreadSort)
       ? (source.threadSort as ThreadSort)

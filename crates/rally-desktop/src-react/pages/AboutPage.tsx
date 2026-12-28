@@ -12,7 +12,7 @@ export default function AboutPage() {
 
   return (
     <Page eyebrow="Rally" title="About" description="Build and connection information.">
-      <div className="mx-auto max-w-2xl space-y-5">
+      <div className="mx-auto flex max-w-2xl flex-col gap-6">
         <div className="rounded-xl border border-border bg-surface p-6 text-center">
           <RallyLogo className="mx-auto size-12" />
           <h2 className="mt-3 text-lg font-semibold tracking-tight text-foreground">rally.</h2>

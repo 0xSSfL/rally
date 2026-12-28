@@ -78,6 +78,38 @@ export type BrowserExecutor = (
   files?: Array<{ id: string; name: string; mime: string; data: string }>;
 }>;
 
+/**
+ * Whitelisted observation of one executed command for the activity
+ * ledger (`browserLedger.ts`). Built by the attach layer — the one place
+ * that sees every Code Mode op with its outcome, serialized — from named
+ * fields only: op, ref, navigation URL, tab URL/title/generation before
+ * and after, duration, and the outcome. Raw action input (fill/find
+ * text, file data, selectors, evaluate code) is never copied here.
+ * `outcome.value` is passed by reference for size/diff measurement only;
+ * the ledger must not retain its content. Inline result files are
+ * represented only by `resultFileBytes` (total data length).
+ */
+export interface BrowserCommandObservation {
+  time: number;
+  op: string;
+  source: "codemode" | "mcp" | "unknown";
+  durationMs: number;
+  ref?: string;
+  actionUrl?: string;
+  beforeUrl?: string;
+  beforeTitle?: string;
+  beforeGeneration?: number;
+  afterUrl?: string;
+  afterTitle?: string;
+  commandGeneration?: number;
+  resultSuppressed?: boolean;
+  /** Total inline result-file data length (success only); data not passed. */
+  resultFileBytes?: number;
+  outcome:
+    | { type: "success"; value: unknown }
+    | { type: "failure"; code: string };
+}
+
 export interface BrowserAgentDeps {
   /**
    * One `experimental.browser` RPC call by method name (`attach`, `state`,
@@ -93,6 +125,12 @@ export interface BrowserAgentDeps {
   execute: BrowserExecutor;
   getState(): { tabs: BrowserTabState[]; focusedTabID: string | null };
   onStatus?(status: BrowserAgentStatus, detail?: string): void;
+  /**
+   * Ledger/observer hook: one whitelisted observation per executed
+   * command (see `BrowserCommandObservation`). Fire-and-forget; a
+   * throwing observer must never break the command round trip.
+   */
+  onLedgerEntry?(observation: BrowserCommandObservation): void;
   /** Stable identity for this attachment; generated when not supplied. */
   connectionID?: string;
   /**
@@ -904,6 +942,28 @@ export class BrowserAgentAttach {
     if (!this.isCurrent(generation) || this.cancelled.has(requestID)) return;
 
     const command = parseCommand(unwrapOutput(raw));
+    const startedAt = Date.now();
+    // Ledger observation is strictly opt-in and inert: without a hook we
+    // do not even read tab state for it, and a throwing/malformed
+    // `getState` (or hook) must never break the command round trip.
+    let ledgerHook: BrowserAgentDeps["onLedgerEntry"];
+    try {
+      ledgerHook = this.deps.onLedgerEntry;
+    } catch {
+      ledgerHook = undefined;
+    }
+    const focusedTab = (): BrowserTabState | undefined => {
+      try {
+        const state = this.deps.getState();
+        return (
+          state.tabs.find((tab) => tab.id === state.focusedTabID) ??
+          state.tabs[0]
+        );
+      } catch {
+        return undefined;
+      }
+    };
+    const beforeTab = ledgerHook ? focusedTab() : undefined;
     let outcome: BrowserOutcomeSuccess | BrowserOutcomeFailure;
     if (command === null) {
       outcome = {
@@ -926,6 +986,56 @@ export class BrowserAgentAttach {
         if (this.activeCommand?.requestID === requestID) {
           this.activeCommand = null;
         }
+      }
+    }
+
+    // Ledger/observer: record every executed command, including one
+    // whose result is about to be suppressed (cancel/stop) — that is
+    // exactly the kind of thing the history should show. Whitelisted
+    // fields only; never raw action input. Observer errors are inert.
+    if (ledgerHook) {
+      try {
+        const afterTab = focusedTab();
+        const action = command?.action;
+        ledgerHook({
+          time: Date.now(),
+          op: typeof action?.type === "string" ? action.type : "unknown",
+          source: "codemode",
+          durationMs: Date.now() - startedAt,
+          ...(typeof action?.ref === "string" ? { ref: action.ref } : {}),
+          ...(typeof action?.url === "string" ? { actionUrl: action.url } : {}),
+          ...(beforeTab
+            ? {
+                beforeUrl: beforeTab.url,
+                beforeTitle: beforeTab.title,
+                beforeGeneration: beforeTab.generation,
+              }
+            : {}),
+          ...(afterTab
+            ? { afterUrl: afterTab.url, afterTitle: afterTab.title }
+            : {}),
+          ...(typeof command?.generation === "number"
+            ? { commandGeneration: command.generation }
+            : {}),
+          ...(!this.isCurrent(generation) || this.cancelled.has(requestID)
+            ? { resultSuppressed: true }
+            : {}),
+          ...(outcome.type === "success" && outcome.result.files.length > 0
+            ? {
+                resultFileBytes: outcome.result.files.reduce(
+                  (sum, file) =>
+                    sum + (typeof file.data === "string" ? file.data.length : 0),
+                  0,
+                ),
+              }
+            : {}),
+          outcome:
+            outcome.type === "success"
+              ? { type: "success", value: outcome.result.value }
+              : { type: "failure", code: outcome.code },
+        });
+      } catch {
+        // Observer must never break the round trip.
       }
     }
 

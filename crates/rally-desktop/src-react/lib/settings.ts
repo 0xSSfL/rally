@@ -19,6 +19,7 @@ export interface SettingsSection {
 
 export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   { slug: "general", label: "General", icon: "settings", group: "Workspace" },
+  { slug: "notifications", label: "Notifications", icon: "bell", group: "Workspace" },
   { slug: "appearance", label: "Appearance", icon: "sun", group: "Workspace" },
   { slug: "chat", label: "Chat", icon: "chat", group: "Workspace" },
   { slug: "voice", label: "Voice", icon: "mic", group: "Workspace" },

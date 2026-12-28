@@ -59,6 +59,7 @@ import {
   browserListenerUrl,
   browserZoomAction,
   clampBrowserZoom,
+  migrateStoredBrowserZoom,
   EMPTY_BROWSER_HISTORY,
   isLoopbackListenerAddress,
   normalizeBrowserListeners,
@@ -107,7 +108,12 @@ import {
   extractElementText,
   selectorForElement,
 } from "../lib/contextChips";
+import {
+  BrowserLedger,
+  type BrowserLedgerEntry,
+} from "../lib/browserLedger";
 import { log } from "../lib/log";
+import { BrowserActivityPanel } from "./BrowserActivityPanel";
 import { Icon, type IconName } from "./icons";
 import "./browser.css";
 
@@ -131,6 +137,7 @@ type BrowserPanel =
   | "find"
   | "scripts"
   | "clear"
+  | "activity"
   | null;
 
 /** localStorage read that never throws (privacy mode, quota, bad JSON). */
@@ -153,7 +160,16 @@ function persist(key: string, value: unknown) {
 
 function storedZoom(): number {
   try {
-    return clampBrowserZoom(Number(window.localStorage.getItem(BROWSER_STORAGE_KEYS.zoom)));
+    const migrated = window.localStorage.getItem(BROWSER_STORAGE_KEYS.zoomMigrated) === "1";
+    const zoom = migrateStoredBrowserZoom(
+      Number(window.localStorage.getItem(BROWSER_STORAGE_KEYS.zoom)),
+      migrated,
+    );
+    if (!migrated) {
+      window.localStorage.setItem(BROWSER_STORAGE_KEYS.zoomMigrated, "1");
+      window.localStorage.setItem(BROWSER_STORAGE_KEYS.zoom, String(zoom));
+    }
+    return zoom;
   } catch {
     return 1;
   }
@@ -574,6 +590,40 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
   const [stoppedSessionIds, setStoppedSessionIds] = useState<ReadonlySet<string>>(() => new Set());
   const stoppedSessionId = sessionID && stoppedSessionIds.has(sessionID) ? sessionID : null;
   const [agentStatus, setAgentStatus] = useState("detached");
+  // Activity ledger: in-memory, capped, scrubbed (lib/browserLedger).
+  // The ref is the store; state mirrors entries for rendering. Entries
+  // belong to one profile+session scope: a profile switch (incognito
+  // included) or a session change clears them, and the scoped mirror
+  // below hides the previous scope's entries in the very render that
+  // switches — incognito must never show another profile's activity.
+  const ledgerRef = useRef<BrowserLedger | null>(null);
+  if (ledgerRef.current === null) ledgerRef.current = new BrowserLedger();
+  const ledgerScope = `${activeProfileId}\0${sessionID ?? ""}`;
+  const ledgerScopeRef = useRef(ledgerScope);
+  ledgerScopeRef.current = ledgerScope;
+  const [ledgerState, setLedgerState] = useState<{
+    scope: string;
+    entries: readonly BrowserLedgerEntry[];
+  }>({ scope: ledgerScope, entries: [] });
+  const ledgerEntries =
+    ledgerState.scope === ledgerScope ? ledgerState.entries : [];
+  useEffect(
+    () =>
+      ledgerRef.current!.subscribe(() =>
+        setLedgerState({
+          scope: ledgerScopeRef.current,
+          entries: [...ledgerRef.current!.entries()],
+        }),
+      ),
+    [],
+  );
+  const previousLedgerScopeRef = useRef(ledgerScope);
+  useEffect(() => {
+    if (previousLedgerScopeRef.current === ledgerScope) return;
+    previousLedgerScopeRef.current = ledgerScope;
+    ledgerRef.current?.clear();
+    setLedgerState({ scope: ledgerScope, entries: [] });
+  }, [ledgerScope]);
   const [agentDetail, setAgentDetail] = useState("");
   const [agentTabId, setAgentTabId] = useState(newAgentTabId);
   const agentTabRef = useRef<AgentTab>({
@@ -1738,6 +1788,18 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
       },
       execute: executeAgentCommand,
       getState: getAgentState,
+      onLedgerEntry: (observation) => {
+        // A command still in flight across a profile/session switch
+        // belongs to the old scope (already cleared); recording it now
+        // would leak it into the new profile/session — or incognito.
+        if (
+          activeProfileRef.current !== profileId ||
+          sessionRef.current !== sessionID
+        ) {
+          return;
+        }
+        ledgerRef.current?.record(observation);
+      },
       onStatus: (next: string, detail?: unknown) => {
         setAgentStatus(String(next));
         setAgentDetail(detail === undefined || detail === null ? "" : String(detail));
@@ -3231,6 +3293,16 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
             disabled
           />
           <MenuRow
+            icon="clock"
+            label="Agent activity"
+            hint={
+              ledgerEntries.length
+                ? `${ledgerEntries.length} recorded action${ledgerEntries.length === 1 ? "" : "s"}`
+                : "No agent actions yet"
+            }
+            onClick={() => openPanel("activity")}
+          />
+          <MenuRow
             icon="wrench"
             label="DevTools"
             hint={NATIVE ? "WebKit inspector" : "Desktop app only"}
@@ -3240,6 +3312,23 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
           <MenuRow icon="trash" label="Clear browsing data…" onClick={() => openPanel("clear")} />
         </nav>
         </>
+      )}
+      {panel === "activity" && (
+        <BrowserActivityPanel
+          entries={ledgerEntries}
+          onBack={() => openPanel("menu")}
+          onClear={() => ledgerRef.current?.clear()}
+          onExport={() => {
+            const blob = new Blob([ledgerRef.current!.exportJson()], {
+              type: "application/json",
+            });
+            const link = document.createElement("a");
+            link.href = URL.createObjectURL(blob);
+            link.download = "rally-browser-ledger.json";
+            link.click();
+            URL.revokeObjectURL(link.href);
+          }}
+        />
       )}
       {panel === "profiles" && (
         <section aria-label="Browser profiles" className="flex max-h-[75%] shrink-0 flex-col overflow-y-auto border-b border-border bg-surface px-3 py-2">
