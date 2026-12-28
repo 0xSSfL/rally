@@ -15,6 +15,7 @@ import SchedulerPage from "./SchedulerPage";
 import { KeybindingsSettings } from "../components/settings/KeybindingsSettings";
 import { AppearanceSettings } from "../components/settings/AppearanceSettings";
 import { DormantSettings } from "../components/settings/DormantSettings";
+import { NotificationsSettings } from "../components/settings/NotificationsSettings";
 import { ThemeImportSettings } from "../components/settings/ThemeImportSettings";
 import { Badge, Button, Card, Row, Select, TextInput, Toggle } from "../components/ui";
 import {
@@ -53,17 +54,14 @@ import { useRemote } from "../lib/hooks";
 import { isOpenAiProvider } from "../lib/imageGeneration";
 import { formatChord } from "../lib/keymap";
 import {
-  setNotificationPrivacy,
   setPref,
   setSubmitMode,
-  useNotificationPrivacy,
   usePrefs,
   useSubmitMode,
   type SubmitMode,
   type ThreadSort,
 } from "../lib/prefs";
 import { isSettingsSection, sectionLabel } from "../lib/settings";
-import { previewSound } from "../lib/sounds";
 import {
   cancelVoiceModelDownload,
   DARIJA_CATALOG_NOTE,
@@ -104,7 +102,6 @@ export default function SettingsSectionPage() {
   const label = sectionLabel(section);
   const prefs = usePrefs();
   const submitMode = useSubmitMode();
-  const notificationPrivacy = useNotificationPrivacy();
   const { data: providers, reload: reloadProviders } = useRemote(listProviders, [], [section]);
   const { data: sessions } = useRemote(listSessions, [], [section]);
   const { data: models, reload: reloadModels } = useRemote(listModels, [], [section]);
@@ -164,107 +161,6 @@ export default function SettingsSectionPage() {
     switch (section) {
       case "general":
         cards.push(
-          <Card title="Notifications" description="Choose what rally tells you about.">
-            <Row
-              label="In-app notifications"
-              hint="Toast (and desktop notice when unfocused) when an agent needs input."
-            >
-              <Toggle
-                label="In-app notifications"
-                checked={prefs.notifications}
-                onChange={(value) => setPref("notifications", value)}
-              />
-            </Row>
-            <Row
-              label="Completion alerts"
-              hint={
-                prefs.notifications
-                  ? "Notify when a thread finishes work."
-                  : "Needs in-app notifications to be on."
-              }
-            >
-              <Toggle
-                label="Completion alerts"
-                checked={prefs.completionAlerts}
-                onChange={(value) => setPref("completionAlerts", value)}
-              />
-            </Row>
-            <Row
-              label="Hide message previews in notifications"
-              hint={
-                prefs.notifications
-                  ? "Notifications still say a reply arrived, but without showing its text — so message text stays off your lock screen and out of pop-ups other people might see."
-                  : "Needs in-app notifications to be on. When they are, notifications say a reply arrived without showing its text."
-              }
-            >
-              <Toggle
-                label="Hide message previews in notifications"
-                checked={notificationPrivacy}
-                onChange={(value) => setNotificationPrivacy(value)}
-              />
-            </Row>
-          </Card>,
-          <Card
-            title="Sounds"
-            description="Short generated tones for agent events. Independent of notifications above — sounds can play with toasts off."
-          >
-            <Row label="Sounds" hint="Master switch for all notification sounds.">
-              <Toggle
-                label="Sounds"
-                checked={prefs.sounds}
-                onChange={(value) => setPref("sounds", value)}
-              />
-            </Row>
-            <Row
-              label="Volume"
-              hint="Preview plays even when a sound is toggled off, at this volume."
-            >
-              <input
-                type="range"
-                min={0}
-                max={100}
-                step={5}
-                value={Math.round(prefs.soundVolume * 100)}
-                aria-label="Sound volume"
-                className="w-36 accent-[var(--color-accent)]"
-                onChange={(event) =>
-                  setPref("soundVolume", Number(event.currentTarget.value) / 100)
-                }
-              />
-              <span className="w-10 text-right text-sm text-muted">
-                {Math.round(prefs.soundVolume * 100)}%
-              </span>
-            </Row>
-            {(
-              [
-                ["done", "soundDone", "Turn finished", "When a thread finishes work."],
-                ["error", "soundError", "Error", "When a turn fails."],
-                [
-                  "approval",
-                  "soundApproval",
-                  "Approval needed",
-                  "When a permission request or a question blocks work waiting for your answer.",
-                ],
-                // No Message row: there is no incoming-message event to
-                // wire it to yet. The soundMessage pref stays for compat.
-              ] as const
-            ).map(([kind, pref, label, hint]) => (
-              <Row key={kind} label={label} hint={prefs.sounds ? hint : "Needs sounds to be on."}>
-                <Button
-                  variant="ghost"
-                  aria-label={`Preview ${label.toLowerCase()} sound`}
-                  onClick={() => void previewSound(kind, prefs)}
-                >
-                  Preview
-                </Button>
-                <Toggle
-                  label={`${label} sound`}
-                  checked={prefs[pref]}
-                  onChange={(value) => setPref(pref, value)}
-                />
-              </Row>
-            ))}
-          </Card>,
           <DormantSettings key="dormant" />,
           <Card title="Sidebar" description="How the thread list looks and sorts.">
             <Row label="Show sidebar" hint="Start with the thread sidebar expanded.">
@@ -290,6 +186,10 @@ export default function SettingsSectionPage() {
           </Card>,
           connectionCard,
         );
+        break;
+
+      case "notifications":
+        cards.push(<NotificationsSettings key="notifications" />);
         break;
 
       case "appearance":
@@ -483,7 +383,9 @@ export default function SettingsSectionPage() {
         <p className="mt-1 text-sm text-muted">
           {section === "skills"
             ? "Skills are instruction packs agents can load. Changes save to rally's config and apply after a restart."
-            : section === "plugins"
+            : section === "notifications"
+              ? "Everything rally tells you about — toasts, desktop notices and sounds — in one place."
+              : section === "plugins"
               ? "Plugins are code extensions loaded by the server. Config changes apply after a restart; updating a package plugin reloads it immediately."
               : "Manage how rally behaves on this device. Preferences are saved here, not on the server."}
         </p>
