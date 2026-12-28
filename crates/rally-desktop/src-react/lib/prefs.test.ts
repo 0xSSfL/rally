@@ -56,6 +56,39 @@ describe("parsePrefs", () => {
     expect(parsed.notifications).toBe(DEFAULT_PREFS.notifications);
   });
 
+  it("parses sound prefs, clamping volume into 0–1", () => {
+    const parsed = parsePrefs({
+      sounds: false,
+      soundDone: false,
+      soundError: true,
+      soundApproval: "yes",
+      soundVolume: 1.7,
+    });
+    expect(parsed.sounds).toBe(false);
+    expect(parsed.soundDone).toBe(false);
+    expect(parsed.soundError).toBe(true);
+    expect(parsed.soundApproval).toBe(DEFAULT_PREFS.soundApproval);
+    expect(parsed.soundMessage).toBe(DEFAULT_PREFS.soundMessage);
+    expect(parsed.soundVolume).toBe(1);
+    expect(parsePrefs({ soundVolume: -0.5 }).soundVolume).toBe(0);
+    expect(parsePrefs({ soundVolume: 0.25 }).soundVolume).toBe(0.25);
+    expect(parsePrefs({ soundVolume: "loud" }).soundVolume).toBe(
+      DEFAULT_PREFS.soundVolume,
+    );
+    expect(parsePrefs({ soundVolume: Number.NaN }).soundVolume).toBe(
+      DEFAULT_PREFS.soundVolume,
+    );
+    // Older stored blobs without sound fields get the defaults.
+    expect(parsePrefs({ notifications: false }).sounds).toBe(true);
+    expect(parsePrefs({}).soundVolume).toBe(0.5);
+    // soundWhen: valid values round-trip, anything else is background.
+    expect(DEFAULT_PREFS.soundWhen).toBe("background");
+    expect(parsePrefs({ soundWhen: "never" }).soundWhen).toBe("never");
+    expect(parsePrefs({ soundWhen: "always" }).soundWhen).toBe("always");
+    expect(parsePrefs({ soundWhen: "sometimes" }).soundWhen).toBe("background");
+    expect(parsePrefs({}).soundWhen).toBe("background");
+  });
+
   it("falls back per-field on wrong types instead of failing whole", () => {
     const parsed = parsePrefs({
       notifications: "yes",

@@ -2082,6 +2082,21 @@ export function listPermissions(): Promise<PermissionInfo[]> {
   return safe<unknown>("/permission/request", []).then(asArray<PermissionInfo>);
 }
 
+/**
+ * `GET /api/permission/request`, fail-closed variant: throws on transport
+ * failure, HTTP error, or a malformed (non-array) payload instead of
+ * degrading to `[]`. Callers that must distinguish "no pending permission"
+ * from "could not check" (the dormant sweep) use this; display callers keep
+ * {@link listPermissions}.
+ */
+export async function listPermissionsStrict(): Promise<PermissionInfo[]> {
+  const value = await api<unknown>("/permission/request");
+  if (!Array.isArray(value)) {
+    throw new ApiError("Malformed permission list response", 502);
+  }
+  return value as PermissionInfo[];
+}
+
 /** `GET /api/experimental/usage/limits`
  *
  * The server answers `{ data: null }` when no provider reports limits, so a

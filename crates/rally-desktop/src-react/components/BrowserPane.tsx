@@ -59,6 +59,7 @@ import {
   browserListenerUrl,
   browserZoomAction,
   clampBrowserZoom,
+  migrateStoredBrowserZoom,
   EMPTY_BROWSER_HISTORY,
   isLoopbackListenerAddress,
   normalizeBrowserListeners,
@@ -159,7 +160,16 @@ function persist(key: string, value: unknown) {
 
 function storedZoom(): number {
   try {
-    return clampBrowserZoom(Number(window.localStorage.getItem(BROWSER_STORAGE_KEYS.zoom)));
+    const migrated = window.localStorage.getItem(BROWSER_STORAGE_KEYS.zoomMigrated) === "1";
+    const zoom = migrateStoredBrowserZoom(
+      Number(window.localStorage.getItem(BROWSER_STORAGE_KEYS.zoom)),
+      migrated,
+    );
+    if (!migrated) {
+      window.localStorage.setItem(BROWSER_STORAGE_KEYS.zoomMigrated, "1");
+      window.localStorage.setItem(BROWSER_STORAGE_KEYS.zoom, String(zoom));
+    }
+    return zoom;
   } catch {
     return 1;
   }

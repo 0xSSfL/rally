@@ -780,7 +780,7 @@ export function SkillsPluginsSettings({ kind }: { kind: SkillsPluginsKind }) {
   const extraCount = unloadedEntries.length + disabledRows.length;
 
   return (
-    <div className="space-y-5">
+    <div className="flex flex-col gap-6">
       <Card
         title={isSkills ? "Installed skills" : "Installed plugins"}
         description={
