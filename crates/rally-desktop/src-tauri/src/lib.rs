@@ -17,6 +17,7 @@ mod browser_mcp;
 #[cfg(target_os = "linux")]
 mod fontconfig;
 mod logging;
+mod updates;
 mod voice;
 
 /// Hide COLRv1 emoji fonts from the bundled WebKitGTK/Skia, which aborts
@@ -522,6 +523,7 @@ pub fn run() {
             app.manage(ServerState { url });
             app.manage(browser::BrowserState::default());
             app.manage(voice::VoiceState::default());
+            app.manage(updates::UpdateState::default());
             // Let agents drive the visible browser through a loopback MCP
             // server; the entry is added to rally's own config once.
             browser_mcp::register();
@@ -557,6 +559,9 @@ pub fn run() {
             voice::voice_dictation_start,
             voice::voice_dictation_finish,
             voice::voice_dictation_cancel,
+            updates::update_check,
+            updates::update_install,
+            updates::update_restart,
         ])
         .run(tauri::generate_context!())
         .expect("error while running rally desktop");

@@ -17,6 +17,7 @@ import { LocalPresetsSettings } from "../components/settings/LocalPresetsSetting
 import { AppearanceSettings } from "../components/settings/AppearanceSettings";
 import { DormantSettings } from "../components/settings/DormantSettings";
 import { NotificationsSettings } from "../components/settings/NotificationsSettings";
+import { UpdatesSettings } from "../components/settings/UpdatesSettings";
 import { ThemeImportSettings } from "../components/settings/ThemeImportSettings";
 import { Badge, Button, Card, Row, Select, TextInput, Toggle } from "../components/ui";
 import {
@@ -135,10 +136,17 @@ export default function SettingsSectionPage() {
         <Badge tone="muted">{info.version ?? "unknown"}</Badge>
       </Row>
       <Row
-        label="Automatic updates"
-        hint="Not available yet — needs updater support in the desktop shell."
+        label="Desktop updates"
+        hint="Checked against GitHub releases; downloads verified against SHA256SUMS."
       >
-        <Badge tone="muted">Not available yet</Badge>
+        <Link
+          to="/settings/$section"
+          params={{ section: "updates" }}
+          replace
+          className="text-sm text-accent hover:underline"
+        >
+          Check for updates
+        </Link>
       </Row>
     </Card>
   );
@@ -394,6 +402,10 @@ export default function SettingsSectionPage() {
         );
         break;
 
+      case "updates":
+        cards.push(<UpdatesSettings key="updates" />);
+        break;
+
       case "about":
         cards.push(
           connectionCard,
@@ -430,7 +442,9 @@ export default function SettingsSectionPage() {
               ? "Everything rally tells you about — toasts, desktop notices and sounds — in one place."
               : section === "plugins"
               ? "Plugins are code extensions loaded by the server. Config changes apply after a restart; updating a package plugin reloads it immediately."
-              : "Manage how rally behaves on this device. Preferences are saved here, not on the server."}
+              : section === "updates"
+                ? "Desktop updates from rally's GitHub releases, verified against the release SHA256SUMS. Nothing installs without your confirmation."
+                : "Manage how rally behaves on this device. Preferences are saved here, not on the server."}
         </p>
       </div>
       {cards.map((card, index) => (

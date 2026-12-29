@@ -37,6 +37,11 @@ tauri-plugin-dialog = "2"
 # rally server. rally-util only resolves the shared config/data paths.
 rally-voice = { path = "../../rally-voice", default-features = false }
 rally-util = { path = "../../rally-util" }
+# Desktop updates (src/updates.rs): GitHub release check + AppImage download
+# verified against the release SHA256SUMS. Same versions/features the voice
+# model downloader already pulls into this crate's graph.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+sha2 = "0.10"
 
 # The embedded browser guest reads and drives the native webview on Linux.
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -70,14 +70,15 @@ The glibc 2.17 files are the same code linked against an older glibc. Musl-based
 ## Upgrading
 
 ```sh
-rally upgrade            # the latest release
+rally upgrade            # the latest release (alias: rally update)
 rally upgrade 0.2.0      # a given release, also an older one
 ```
 
 `rally upgrade` works however rally was installed:
 
 - **It verifies before replacing.** It downloads the release file for this build's platform, checks it against
-  `SHA256SUMS` and runs the new binary once. Then it replaces its own executable.
+  `SHA256SUMS` and runs the new binary once. Then it replaces its own executable, keeping the outgoing binary
+  next to it as `rally.old` until the next upgrade — rename it back if the new build misbehaves.
 - **It needs write access to its folder.** The new file is written next to the old one, so for `/usr/local/bin`,
   run it with `sudo`.
 - **It handles the background service.** A running service is restarted on the new version; a stopped one stays
@@ -88,6 +89,19 @@ rally upgrade 0.2.0      # a given release, also an older one
 - **`--method` is ignored.** It's accepted for upstream compatibility, but rally always installs from its own
   releases.
 - **Rate limits:** set `GITHUB_TOKEN` (or `GH_TOKEN`) if GitHub's limit of 60 API requests an hour gets in the way.
+
+### Desktop app updates
+
+The desktop GUI checks the same GitHub releases on launch and shows a banner when a newer version exists;
+**Settings → Updates** shows the current and latest versions, release notes, and a **Check now** button.
+Nothing installs without your confirmation there.
+
+- **AppImage:** the app downloads the new AppImage next to the running one, verifies it against the release
+  `SHA256SUMS`, keeps your current file as a rollback copy (`<name>.rollback-<version>`), replaces it, and
+  asks before restarting. Delete the rollback copy yourself once the new version has run well.
+- **.deb / .rpm:** rally never runs `sudo` itself. Settings → Updates shows a command to run in your terminal
+  that downloads the package, verifies it against `SHA256SUMS`, then installs it with `apt`/`dnf`.
+- The CLI and background service update separately with `rally upgrade` above.
 
 ## Uninstalling
 
