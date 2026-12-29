@@ -324,38 +324,135 @@ fn fetch_latest(client: &reqwest::blocking::Client) -> Result<Release, String> {
         .timeout(Duration::from_secs(30));
     // Same opt-in as `rally upgrade`: a token only ever goes to the fixed
     // api.github.com URL above, and lifts the anonymous rate limit.
-    if let Some(token) = ["GITHUB_TOKEN", "GH_TOKEN"]
+    let token = ["GITHUB_TOKEN", "GH_TOKEN"]
         .iter()
-        .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()))
-    {
+        .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()));
+    let has_token = token.is_some();
+    if let Some(token) = token {
         request = request.header("authorization", format!("Bearer {token}"));
     }
     let response = request
         .send()
         .map_err(|e| format!("Could not check for updates ({}). Check your network and try again.", e.without_url()))?;
     let status = response.status();
-    if status.as_u16() == 404 {
-        return Err(format!(
-            "No rally release is published yet. See {RELEASES_PAGE}."
-        ));
-    }
-    if status.as_u16() == 403 || status.as_u16() == 429 {
-        return Err(
-            "GitHub's API rate limit is reached for this address. Wait a few minutes, \
-             or set GITHUB_TOKEN, then check again."
-                .to_string(),
-        );
-    }
     if !status.is_success() {
-        return Err(format!(
-            "Could not check for updates: GitHub returned HTTP {}. Try again in a few minutes.",
-            status.as_u16()
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.trim().to_string())
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        return Err(github_error(
+            status.as_u16(),
+            header("x-ratelimit-remaining").as_deref(),
+            header("x-ratelimit-reset").as_deref(),
+            header("retry-after").as_deref(),
+            has_token,
+            now,
         ));
     }
     let body: serde_json::Value = response
         .json()
         .map_err(|e| format!("Could not read the release information: {}", e.without_url()))?;
     parse_release(&body)
+}
+
+/// Format a Unix epoch as `YYYY-MM-DD HH:MM UTC` (civil-date algorithm,
+/// no date crate in this shell). `None` for implausible values.
+fn format_epoch_utc(epoch: i64) -> Option<String> {
+    if !(0..=4_102_444_800).contains(&epoch) {
+        return None;
+    }
+    let days = epoch.div_euclid(86_400);
+    let secs = epoch.rem_euclid(86_400);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    Some(format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        secs / 3600,
+        (secs % 3600) / 60
+    ))
+}
+
+/// Error text for a non-success GitHub response. A rate limit is only
+/// claimed when the response evidences one (HTTP 429, or 403 with
+/// `x-ratelimit-remaining: 0` / a `retry-after`); the reset time quoted
+/// is GitHub's own header, never a guessed wait. 401 is a token problem,
+/// not a rate limit, and setting a token is only suggested when the
+/// request went out without one.
+fn github_error(
+    status: u16,
+    remaining: Option<&str>,
+    reset: Option<&str>,
+    retry_after: Option<&str>,
+    has_token: bool,
+    now_epoch: i64,
+) -> String {
+    if status == 404 {
+        return format!("No rally release is published yet. See {RELEASES_PAGE}.");
+    }
+    if status == 401 {
+        return if has_token {
+            "GitHub rejected the token in GITHUB_TOKEN/GH_TOKEN (HTTP 401). Check that              token, or unset it to check anonymously."
+                .to_string()
+        } else {
+            "GitHub returned HTTP 401 (unauthorized) for the update check. Try again              later, or set GITHUB_TOKEN."
+                .to_string()
+        };
+    }
+    let evidenced = status == 429
+        || (status == 403 && (remaining == Some("0") || retry_after.is_some()));
+    if evidenced {
+        let mut message =
+            "GitHub's API rate limit is reached for this address.".to_string();
+        if let Some(when) = reset
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|epoch| *epoch > now_epoch)
+            .and_then(format_epoch_utc)
+        {
+            message.push_str(&format!(" It resets at {when}; check again after that."));
+        } else if let Some(secs) = retry_after.and_then(|v| v.parse::<u64>().ok()) {
+            message.push_str(&format!(
+                " GitHub asked to retry after {secs} seconds."
+            ));
+        } else if let Some(raw) = retry_after {
+            message.push_str(&format!(" GitHub asked to retry after {raw}."));
+        } else {
+            message.push_str(" Wait, then check again.");
+        }
+        if !has_token {
+            message.push_str(
+                " Setting GITHUB_TOKEN raises the limit for future checks.",
+            );
+        }
+        return message;
+    }
+    if status == 403 {
+        return if has_token {
+            "GitHub returned HTTP 403 for the update check, without rate-limit              headers. The token in GITHUB_TOKEN/GH_TOKEN may lack access, or GitHub              is refusing this address; try again later."
+                .to_string()
+        } else {
+            "GitHub returned HTTP 403 for the update check, without rate-limit              headers, so this does not look like the API rate limit. Try again later."
+                .to_string()
+        };
+    }
+    format!(
+        "Could not check for updates: GitHub returned HTTP {status}. Try again in a few minutes."
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -379,6 +476,8 @@ pub struct UpdateStatus {
     /// Copyable user-run install command for deb/rpm/manual; `None` for an
     /// in-app AppImage update.
     install_command: Option<String>,
+    /// The release carries a `SHA256SUMS` at the exact expected URL.
+    has_checksums: bool,
     can_install_in_app: bool,
     /// Honest explanation when in-app install is not possible.
     message: Option<String>,
@@ -397,8 +496,17 @@ fn install_command(kind: InstallKind, release: &Release) -> Option<String> {
     {
         return None;
     }
+    // Verify exactly this package's entry: `sha256sum -c SHA256SUMS
+    // --ignore-missing` can pass on other files' entries alone when this
+    // package's line is absent, so extract the one line whose filename
+    // field is exactly the asset (plain or `*`-prefixed binary mode) and
+    // check only that — no matching line means sha256sum fails on empty
+    // input, and `curl --fail` means an HTTP error page is never saved
+    // as the package. The asset name is built by us from a validated
+    // version tag, so it carries no shell or awk metacharacters.
     let download = format!(
-        "curl -LO '{}' && curl -LO '{}' && sha256sum -c SHA256SUMS --ignore-missing",
+        "curl --fail -LO '{}' && curl --fail -LO '{}' && \
+         awk '$2 == \"{name}\" || $2 == \"*{name}\"' SHA256SUMS | sha256sum -c -",
         asset.url, sums.url
     );
     Some(match kind {
@@ -416,7 +524,15 @@ fn status_for(release: &Release, kind: InstallKind, path: Option<PathBuf>) -> Up
     let name = kind.asset_name(&release.tag);
     let asset = release.asset(&name);
     let asset_ok = asset.is_some_and(|a| a.url == expected_asset_url(&release.tag, &name));
-    let can_install_in_app = update_available && kind == InstallKind::AppImage && asset_ok;
+    let has_checksums = release
+        .asset("SHA256SUMS")
+        .is_some_and(|a| a.url == expected_asset_url(&release.tag, "SHA256SUMS"));
+    let size_sane = asset.is_some_and(|a| a.size > 0 && a.size <= MAX_ASSET_BYTES);
+    let can_install_in_app = update_available
+        && kind == InstallKind::AppImage
+        && asset_ok
+        && has_checksums
+        && size_sane;
     let message = if !update_available {
         None
     } else if asset.is_none() {
@@ -431,6 +547,19 @@ fn status_for(release: &Release, kind: InstallKind, path: Option<PathBuf>) -> Up
              check it against SHA256SUMS yourself."
                 .to_string(),
         )
+    } else if !has_checksums {
+        Some(format!(
+            "Release {} has no SHA256SUMS at the expected URL, so rally cannot verify \
+             a download and will not install it automatically. Get it from the \
+             release page instead.",
+            release.tag
+        ))
+    } else if !size_sane {
+        Some(format!(
+            "Release {} reports an implausible size for {name}, so rally will not \
+             install it automatically. Get it from the release page instead.",
+            release.tag
+        ))
     } else {
         match kind {
             InstallKind::AppImage => None,
@@ -465,6 +594,7 @@ fn status_for(release: &Release, kind: InstallKind, path: Option<PathBuf>) -> Up
         } else {
             None
         },
+        has_checksums,
         can_install_in_app,
         message,
     }
@@ -789,13 +919,32 @@ fn install_appimage(app: &AppHandle) -> Result<InstallOutcome, String> {
         }
     };
     emit("verifying", bytes, asset.size);
-    let verified = bytes == asset.size && actual == expected && looks_like_appimage(&head);
-    if !verified {
-        let _ = std::fs::remove_file(&staged);
-        return Err(format!(
+    // Name the actual failure: a size or format problem is not a checksum
+    // mismatch, and telling the user it is sends them debugging wrongly.
+    let failure = if bytes != asset.size {
+        Some(format!(
+            "Download size mismatch for {name}: the release says {} bytes, the \
+             download has {bytes}. Nothing was installed; your current version is \
+             untouched.",
+            asset.size
+        ))
+    } else if actual != expected {
+        Some(format!(
             "Checksum mismatch for {name}: SHA256SUMS says {expected}, the download \
              has {actual}. Nothing was installed; your current version is untouched."
-        ));
+        ))
+    } else if !looks_like_appimage(&head) {
+        Some(format!(
+            "The download of {name} matches its checksum but is not an AppImage \
+             (no ELF/AppImage header), so rally will not install it. Nothing was \
+             installed; your current version is untouched."
+        ))
+    } else {
+        None
+    };
+    if let Some(failure) = failure {
+        let _ = std::fs::remove_file(&staged);
+        return Err(failure);
     }
     #[cfg(unix)]
     {
@@ -845,22 +994,72 @@ pub async fn update_check() -> Result<UpdateStatus, String> {
 /// Download, verify and install the latest AppImage over the running one,
 /// keeping a rollback copy. Only ever called after the user confirms in the
 /// UI; takes no arguments so the webview cannot choose the file.
+const ALREADY_INSTALLED: &str = "An update was already installed this session. Restart \
+    rally to run it; installing again before restarting would replace the new version \
+    and lose the rollback copy of the one you are running.";
+
+/// Claim the one install slot. Refuses when an install is running, and —
+/// crucially — when one already succeeded this session: the running
+/// process is still the old version, so a second install would treat the
+/// just-installed file as the "current" one and its rollback would no
+/// longer be the version actually running.
+fn claim_install(state: &UpdateState) -> Result<(), String> {
+    if state.installed.lock().is_ok_and(|installed| installed.is_some()) {
+        return Err(ALREADY_INSTALLED.into());
+    }
+    if state.busy.swap(true, AtomicOrdering::SeqCst) {
+        return Err("An update is already being installed.".into());
+    }
+    // Re-check under the busy flag: a previous install records itself
+    // before clearing busy (see `finish_install`), so if it finished
+    // between the check above and claiming busy, it is visible now.
+    if state.installed.lock().is_ok_and(|installed| installed.is_some()) {
+        state.busy.store(false, AtomicOrdering::SeqCst);
+        return Err(ALREADY_INSTALLED.into());
+    }
+    Ok(())
+}
+
+/// Record a finished install and release the slot, in that order: the
+/// installed marker must be visible before another caller can claim.
+fn finish_install(state: &UpdateState, result: &Result<InstallOutcome, String>) {
+    if let Ok(outcome) = result {
+        if let Ok(mut installed) = state.installed.lock() {
+            *installed = Some(PathBuf::from(&outcome.path));
+        }
+    }
+    state.busy.store(false, AtomicOrdering::SeqCst);
+}
+
 #[tauri::command]
 pub async fn update_install(
     app: AppHandle,
     state: State<'_, UpdateState>,
 ) -> Result<InstallOutcome, String> {
-    if state.busy.swap(true, AtomicOrdering::SeqCst) {
-        return Err("An update is already being installed.".into());
-    }
+    claim_install(&state)?;
     let result = run_blocking(move || install_appimage(&app)).await;
-    state.busy.store(false, AtomicOrdering::SeqCst);
-    if let Ok(outcome) = &result {
-        if let Ok(mut installed) = state.installed.lock() {
-            *installed = Some(PathBuf::from(&outcome.path));
-        }
-    }
+    finish_install(&state, &result);
     result
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallInfo {
+    install_kind: String,
+    install_path: Option<String>,
+}
+
+/// How this copy is installed, without touching the network. The frontend
+/// uses it to validate a cached update check: if the kind or path changed
+/// since the check was cached (AppImage moved, package installed), the
+/// cached status is stale and a fresh check runs instead.
+#[tauri::command]
+pub fn update_install_info() -> InstallInfo {
+    let (kind, path) = detect_install();
+    InstallInfo {
+        install_kind: kind.as_str().to_string(),
+        install_path: path.map(|p| p.display().to_string()),
+    }
 }
 
 /// Restart into the AppImage installed this session. Spawns the new file
@@ -964,7 +1163,18 @@ mod tests {
             ],
         );
         let deb = install_command(InstallKind::Deb, &rel).unwrap();
-        assert!(deb.contains("sha256sum -c SHA256SUMS --ignore-missing"), "{deb}");
+        // Exactly this package's entry is verified, never the whole file
+        // with --ignore-missing (which passes when the package's own line
+        // is absent), and HTTP errors are not saved as the package.
+        assert!(!deb.contains("--ignore-missing"), "{deb}");
+        assert!(deb.contains("curl --fail -LO"), "{deb}");
+        assert!(
+            deb.contains(
+                "awk '$2 == \"rally-desktop-v0.4.0-linux-x64.deb\" || \
+                 $2 == \"*rally-desktop-v0.4.0-linux-x64.deb\"' SHA256SUMS | sha256sum -c -"
+            ),
+            "{deb}"
+        );
         assert!(deb.ends_with("sudo apt install './rally-desktop-v0.4.0-linux-x64.deb'"), "{deb}");
         assert!(deb.find("sha256sum").unwrap() < deb.find("sudo").unwrap(), "{deb}");
         let rpm = install_command(InstallKind::Rpm, &rel).unwrap();
@@ -1053,6 +1263,155 @@ mod tests {
         assert_eq!(std::fs::read(&rollback2).unwrap(), b"new-version");
         assert_eq!(std::fs::read(&target).unwrap(), b"newer-version");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_command_verification_fails_without_the_package_entry() {
+        // Regression: with --ignore-missing this SHA256SUMS (a valid entry
+        // for a *different* file, no entry for the .deb) verified fine and
+        // the unverified package was installed. Run the exact verify
+        // segment of the generated command in a shell.
+        let tag = "v0.4.0";
+        let name = "rally-desktop-v0.4.0-linux-x64.deb";
+        let rel = release(tag, vec![asset(tag, name), asset(tag, "SHA256SUMS")]);
+        let command = install_command(InstallKind::Deb, &rel).unwrap();
+        let verify = command
+            .split(" && ")
+            .find(|part| part.starts_with("awk "))
+            .expect("verify segment")
+            .to_string();
+        let dir = temp_dir("verify");
+        std::fs::write(dir.join(name), b"package-bytes").unwrap();
+        std::fs::write(dir.join("other.txt"), b"other").unwrap();
+        let hash = |bytes: &[u8]| format!("{:x}", sha2::Sha256::digest(bytes));
+        let run = || {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&verify)
+                .current_dir(&dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        // No entry for the package: must fail even though another entry passes.
+        std::fs::write(
+            dir.join("SHA256SUMS"),
+            format!("{}  other.txt\n", hash(b"other")),
+        )
+        .unwrap();
+        assert!(!run(), "missing package entry must not verify");
+        // Wrong hash for the package: must fail.
+        std::fs::write(
+            dir.join("SHA256SUMS"),
+            format!("{}  {name}\n{}  other.txt\n", hash(b"tampered"), hash(b"other")),
+        )
+        .unwrap();
+        assert!(!run(), "mismatched package hash must not verify");
+        // Correct entry (binary-mode marker included): passes.
+        std::fs::write(
+            dir.join("SHA256SUMS"),
+            format!("{} *{name}\n{}  other.txt\n", hash(b"package-bytes"), hash(b"other")),
+        )
+        .unwrap();
+        assert!(run(), "correct package entry must verify");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_install_in_a_session_is_refused() {
+        let state = UpdateState::default();
+        claim_install(&state).unwrap();
+        // While one runs, another is refused as busy.
+        assert!(claim_install(&state).unwrap_err().contains("already being installed"));
+        finish_install(
+            &state,
+            &Ok(InstallOutcome {
+                version: "0.4.0".into(),
+                path: "/tmp/rally.AppImage".into(),
+                rollback_path: "/tmp/rally.AppImage.rollback-0.3.0".into(),
+            }),
+        );
+        // After success the slot is free but the session is done installing.
+        let err = claim_install(&state).unwrap_err();
+        assert!(err.contains("already installed this session"), "{err}");
+        // A failed install leaves the session able to retry.
+        let state = UpdateState::default();
+        claim_install(&state).unwrap();
+        finish_install(&state, &Err("boom".into()));
+        claim_install(&state).unwrap();
+    }
+
+    #[test]
+    fn github_errors_only_claim_evidenced_rate_limits() {
+        let now = 1_800_000_000;
+        // 403 with quota remaining is not claimed as a rate limit.
+        let msg = github_error(403, Some("42"), Some("1800003600"), None, false, now);
+        assert!(msg.contains("does not look like the API rate limit"), "{msg}");
+        assert!(!msg.contains("GITHUB_TOKEN"), "{msg}");
+        // 403 with remaining 0: real reset time from the header, token
+        // suggested only when the request had none.
+        let msg = github_error(403, Some("0"), Some("1800003600"), None, false, now);
+        assert!(msg.contains("rate limit is reached"), "{msg}");
+        assert!(msg.contains("resets at 2027-01-15 09:00 UTC"), "{msg}");
+        assert!(msg.contains("Setting GITHUB_TOKEN"), "{msg}");
+        let msg = github_error(403, Some("0"), Some("1800003600"), None, true, now);
+        assert!(!msg.contains("Setting GITHUB_TOKEN"), "{msg}");
+        // Secondary limit: retry-after is quoted as given.
+        let msg = github_error(403, Some("42"), None, Some("120"), true, now);
+        assert!(msg.contains("retry after 120 seconds"), "{msg}");
+        // 429 evidences a rate limit even without headers, but no reset
+        // time is invented.
+        let msg = github_error(429, None, None, None, true, now);
+        assert!(msg.contains("rate limit is reached"), "{msg}");
+        assert!(!msg.contains("resets at"), "{msg}");
+        // A reset in the past is not quoted as a future wait.
+        let msg = github_error(429, Some("0"), Some("1700000000"), None, true, now);
+        assert!(!msg.contains("resets at"), "{msg}");
+        // 401 is a token problem, never a rate limit.
+        let msg = github_error(401, Some("0"), None, None, true, now);
+        assert!(msg.contains("rejected the token"), "{msg}");
+        assert!(!msg.contains("rate limit is reached"), "{msg}");
+        assert_eq!(format_epoch_utc(0).as_deref(), Some("1970-01-01 00:00 UTC"));
+        assert_eq!(format_epoch_utc(-1), None);
+    }
+
+    #[test]
+    fn can_install_requires_checksums_and_sane_size() {
+        // A newer tag than any plausible current version.
+        let tag = "v999.0.0";
+        let name = InstallKind::AppImage.asset_name(tag);
+        let path = || Some(PathBuf::from("/tmp/rally.AppImage"));
+        let ok = status_for(
+            &release(tag, vec![asset(tag, &name), asset(tag, "SHA256SUMS")]),
+            InstallKind::AppImage,
+            path(),
+        );
+        assert!(ok.can_install_in_app && ok.has_checksums);
+        let no_sums = status_for(
+            &release(tag, vec![asset(tag, &name)]),
+            InstallKind::AppImage,
+            path(),
+        );
+        assert!(!no_sums.can_install_in_app && !no_sums.has_checksums);
+        assert!(no_sums.message.unwrap().contains("no SHA256SUMS"));
+        let mut huge = asset(tag, &name);
+        huge.size = MAX_ASSET_BYTES + 1;
+        let huge = status_for(
+            &release(tag, vec![huge, asset(tag, "SHA256SUMS")]),
+            InstallKind::AppImage,
+            path(),
+        );
+        assert!(!huge.can_install_in_app);
+        assert!(huge.message.unwrap().contains("implausible size"));
+        let mut zero = asset(tag, &name);
+        zero.size = 0;
+        let zero = status_for(
+            &release(tag, vec![zero, asset(tag, "SHA256SUMS")]),
+            InstallKind::AppImage,
+            path(),
+        );
+        assert!(!zero.can_install_in_app);
     }
 
     #[test]

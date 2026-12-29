@@ -560,6 +560,7 @@ pub fn run() {
             voice::voice_dictation_finish,
             voice::voice_dictation_cancel,
             updates::update_check,
+            updates::update_install_info,
             updates::update_install,
             updates::update_restart,
         ])

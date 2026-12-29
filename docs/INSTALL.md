@@ -77,8 +77,11 @@ rally upgrade 0.2.0      # a given release, also an older one
 `rally upgrade` works however rally was installed:
 
 - **It verifies before replacing.** It downloads the release file for this build's platform, checks it against
-  `SHA256SUMS` and runs the new binary once. Then it replaces its own executable, keeping the outgoing binary
-  next to it as `rally.old` until the next upgrade — rename it back if the new build misbehaves.
+  `SHA256SUMS` and runs the new binary once. Then it replaces its own executable. On Linux/macOS it also keeps
+  the outgoing binary next to it as `rally.old` until the next upgrade — rename it back if the new build
+  misbehaves. That copy is best-effort (a hardlink; a filesystem that refuses it does not block the upgrade),
+  so check it exists before relying on it. On Windows the outgoing `rally.exe.old` is removed on the next
+  start, so it is not a durable rollback there.
 - **It needs write access to its folder.** The new file is written next to the old one, so for `/usr/local/bin`,
   run it with `sudo`.
 - **It handles the background service.** A running service is restarted on the new version; a stopped one stays

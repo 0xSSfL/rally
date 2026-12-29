@@ -47,6 +47,8 @@ export interface UpdateStatus {
   assetSize: number | null;
   assetUrl: string | null;
   installCommand: string | null;
+  /** The release carries a `SHA256SUMS` at the exact expected URL. */
+  hasChecksums: boolean;
   canInstallInApp: boolean;
   message: string | null;
 }
@@ -141,6 +143,52 @@ export function installKindLabel(kind: InstallKind): string {
   }
 }
 
+/** The release asset for a kind (mirrors the Rust naming contract). */
+export function assetNameFor(kind: InstallKind, tag: string): string {
+  const ext = kind === "deb" ? "deb" : kind === "rpm" ? "rpm" : "AppImage";
+  return `rally-desktop-${tag}-linux-x64.${ext}`;
+}
+
+export function expectedAssetUrl(tag: string, name: string): string {
+  return `${DOWNLOAD_PREFIX}/${tag}/${name}`;
+}
+
+/**
+ * The copyable user-run command for kinds the app must not install
+ * itself, rebuilt from tag + kind only (never taken from a payload or
+ * the cache). It verifies exactly this package's `SHA256SUMS` entry:
+ * `sha256sum -c SHA256SUMS --ignore-missing` can pass on other files'
+ * entries alone when the package's line is absent, so the one line
+ * whose filename field is exactly the asset is extracted and checked —
+ * no matching line makes sha256sum fail, and `curl --fail` keeps an
+ * HTTP error page from being saved as the package.
+ */
+export function installCommandFor(kind: InstallKind, tag: string): string | null {
+  if (kind === "appimage") return null;
+  const name = assetNameFor(kind, tag);
+  const download =
+    `curl --fail -LO '${expectedAssetUrl(tag, name)}' && ` +
+    `curl --fail -LO '${expectedAssetUrl(tag, "SHA256SUMS")}' && ` +
+    `awk '$2 == "${name}" || $2 == "*${name}"' SHA256SUMS | sha256sum -c -`;
+  switch (kind) {
+    case "deb":
+      return `${download} && sudo apt install './${name}'`;
+    case "rpm":
+      return `${download} && sudo dnf install './${name}'`;
+    case "manual":
+      return `${download} && chmod +x '${name}'`;
+  }
+}
+
+/** Asset sizes beyond this are not plausible rally downloads (mirrors Rust). */
+export const MAX_ASSET_BYTES = 2 * 1024 * 1024 * 1024;
+
+export function saneAssetSize(size: unknown): number | null {
+  return typeof size === "number" && Number.isFinite(size) && size > 0 && size <= MAX_ASSET_BYTES
+    ? size
+    : null;
+}
+
 // ---------------------------------------------------------------------------
 // browser-preview check (real GitHub data, no shell to install with)
 
@@ -176,14 +224,13 @@ export function statusFromGitHubRelease(
     typeof record.body === "string" && record.body.trim().length > 0
       ? record.body.trim().slice(0, 4000)
       : null;
-  const assetName = `rally-desktop-${tag}-linux-x64.AppImage`;
+  const assetName = assetNameFor("manual", tag);
   const assets = Array.isArray(record.assets) ? (record.assets as GitHubAsset[]) : [];
   const asset = assets.find((item) => item.name === assetName);
   const sums = assets.find((item) => item.name === "SHA256SUMS");
-  const expectedAssetUrl = `${DOWNLOAD_PREFIX}/${tag}/${assetName}`;
-  const expectedSumsUrl = `${DOWNLOAD_PREFIX}/${tag}/SHA256SUMS`;
-  const assetOk = asset?.browser_download_url === expectedAssetUrl;
-  const sumsOk = sums?.browser_download_url === expectedSumsUrl;
+  const assetUrl = expectedAssetUrl(tag, assetName);
+  const assetOk = asset?.browser_download_url === assetUrl;
+  const sumsOk = sums?.browser_download_url === expectedAssetUrl(tag, "SHA256SUMS");
   return {
     currentVersion,
     latestVersion,
@@ -195,13 +242,11 @@ export function statusFromGitHubRelease(
     installKind: "manual",
     installPath: null,
     assetName,
-    assetSize: typeof asset?.size === "number" && asset.size > 0 ? asset.size : null,
-    assetUrl: assetOk ? expectedAssetUrl : null,
+    assetSize: saneAssetSize(asset?.size),
+    assetUrl: assetOk ? assetUrl : null,
     installCommand:
-      updateAvailable && assetOk && sumsOk
-        ? `curl -LO '${expectedAssetUrl}' && curl -LO '${expectedSumsUrl}' && ` +
-          `sha256sum -c SHA256SUMS --ignore-missing && chmod +x '${assetName}'`
-        : null,
+      updateAvailable && assetOk && sumsOk ? installCommandFor("manual", tag) : null,
+    hasChecksums: sumsOk,
     canInstallInApp: false,
     message: updateAvailable
       ? "Browser preview: this check is real, but installing needs the rally desktop " +
@@ -210,6 +255,49 @@ export function statusFromGitHubRelease(
         "Settings → Updates."
       : null,
   };
+}
+
+/**
+ * Error text for a non-success GitHub response. A rate limit is only
+ * claimed when the response evidences one (HTTP 429, or 403 with
+ * `x-ratelimit-remaining: 0` / a `retry-after`); the reset time quoted
+ * is GitHub's own header, never a guessed wait. 401 is a token problem,
+ * not a rate limit. Mirrors `github_error` in the Rust shell; the
+ * browser preview has no token to suggest setting here.
+ */
+export function githubCheckError(
+  status: number,
+  headers: Pick<Headers, "get">,
+  now: number = Date.now(),
+): string {
+  if (status === 404) return `No rally release is published yet. See ${RELEASES_PAGE}.`;
+  if (status === 401) {
+    return "GitHub returned HTTP 401 (unauthorized) for the update check. Try again later.";
+  }
+  const remaining = headers.get("x-ratelimit-remaining");
+  const retryAfter = headers.get("retry-after");
+  const evidenced = status === 429 || (status === 403 && (remaining === "0" || retryAfter));
+  if (evidenced) {
+    const resetSeconds = Number(headers.get("x-ratelimit-reset"));
+    if (Number.isFinite(resetSeconds) && resetSeconds * 1000 > now) {
+      const when = new Date(resetSeconds * 1000).toLocaleString();
+      return `GitHub's API rate limit is reached for this address. It resets at ${when}; check again after that.`;
+    }
+    if (retryAfter && /^\d+$/.test(retryAfter)) {
+      return `GitHub's API rate limit is reached for this address. GitHub asked to retry after ${retryAfter} seconds.`;
+    }
+    if (retryAfter) {
+      return `GitHub's API rate limit is reached for this address. GitHub asked to retry after ${retryAfter}.`;
+    }
+    return "GitHub's API rate limit is reached for this address. Wait, then check again.";
+  }
+  if (status === 403) {
+    return (
+      "GitHub returned HTTP 403 for the update check, without rate-limit headers, " +
+      "so this does not look like the API rate limit. Try again later."
+    );
+  }
+  return `Could not check for updates: GitHub returned HTTP ${status}. Try again in a few minutes.`;
 }
 
 async function checkInBrowser(): Promise<UpdateStatus> {
@@ -221,18 +309,8 @@ async function checkInBrowser(): Promise<UpdateStatus> {
   } catch {
     throw new Error("Could not check for updates. Check your network and try again.");
   }
-  if (response.status === 404) {
-    throw new Error(`No rally release is published yet. See ${RELEASES_PAGE}.`);
-  }
-  if (response.status === 403 || response.status === 429) {
-    throw new Error(
-      "GitHub's API rate limit is reached for this address. Wait a few minutes, then check again.",
-    );
-  }
   if (!response.ok) {
-    throw new Error(
-      `Could not check for updates: GitHub returned HTTP ${response.status}. Try again in a few minutes.`,
-    );
+    throw new Error(githubCheckError(response.status, response.headers));
   }
   return statusFromGitHubRelease(await response.json());
 }
@@ -252,9 +330,22 @@ export interface UpdateCheckState {
   checking: boolean;
   /** Epoch ms of the last completed check (success or failure). */
   checkedAt: number | null;
+  /**
+   * The update installed this session, if any. Shared so the banner
+   * hides and Settings keeps the restart path even after remounting;
+   * the running process is still the old version until restart, and a
+   * second install this session is refused (here and in the shell).
+   */
+  installed: InstallOutcome | null;
 }
 
-let state: UpdateCheckState = { status: null, error: null, checking: false, checkedAt: null };
+let state: UpdateCheckState = {
+  status: null,
+  error: null,
+  checking: false,
+  checkedAt: null,
+  installed: null,
+};
 let inflight: Promise<UpdateCheckState> | null = null;
 const listeners = new Set<() => void>();
 
@@ -282,7 +373,112 @@ interface CachedCheck {
   status: UpdateStatus;
 }
 
-/** A cached check is reusable only while fresh and for this exact build. */
+const INSTALL_KINDS: InstallKind[] = ["appimage", "deb", "rpm", "manual"];
+
+/**
+ * Rebuild a status from the only cached fields that may be trusted —
+ * the release tag and the install kind — or reject it. localStorage is
+ * writable by anything in the webview, so cached URLs and the cached
+ * install command are never used as stored: the asset name/URL, the
+ * release page, the command, and the install eligibility are all
+ * reconstructed exactly from tag + kind, and the message is rebuilt
+ * from the same facts. A cached download URL that is not the exact
+ * expected one drops the download (and the command / in-app install)
+ * instead of being "fixed up" into a trusted-looking one.
+ */
+export function sanitizeCachedStatus(
+  raw: unknown,
+  currentVersion: string = GUI_VERSION,
+): UpdateStatus | null {
+  if (!raw || typeof raw !== "object") return null;
+  const cached = raw as Record<string, unknown>;
+  const tag = typeof cached.tag === "string" ? cached.tag : null;
+  if (!tag || parseVersion(tag) === null) return null;
+  if (cached.currentVersion !== currentVersion) return null;
+  const kind = INSTALL_KINDS.find((k) => k === cached.installKind);
+  if (!kind || typeof cached.hasChecksums !== "boolean") return null;
+  const latestVersion = tag.replace(/^v/, "");
+  const updateAvailable = compareVersions(latestVersion, currentVersion) === 1;
+  const assetName = assetNameFor(kind, tag);
+  const assetUrl =
+    cached.assetUrl === expectedAssetUrl(tag, assetName)
+      ? expectedAssetUrl(tag, assetName)
+      : null;
+  const hasChecksums = cached.hasChecksums;
+  const assetSize = saneAssetSize(cached.assetSize);
+  const installPath =
+    typeof cached.installPath === "string" && cached.installPath.startsWith("/")
+      ? cached.installPath
+      : null;
+  const canInstallInApp = Boolean(
+    updateAvailable && kind === "appimage" && assetUrl && hasChecksums && assetSize,
+  );
+  const installCommand =
+    updateAvailable && kind !== "appimage" && assetUrl && hasChecksums
+      ? installCommandFor(kind, tag)
+      : null;
+  const notes =
+    typeof cached.releaseNotes === "string" && cached.releaseNotes.trim().length > 0
+      ? cached.releaseNotes.trim().slice(0, 4000)
+      : null;
+  const publishedAt =
+    typeof cached.publishedAt === "string" && !Number.isNaN(Date.parse(cached.publishedAt))
+      ? cached.publishedAt
+      : null;
+  let message: string | null = null;
+  if (updateAvailable) {
+    if (!assetUrl) {
+      message =
+        "The cached check did not carry a verified download URL. Use Check now " +
+        "for a fresh result.";
+    } else if (!hasChecksums) {
+      message =
+        `Release ${tag} has no SHA256SUMS at the expected URL, so rally cannot ` +
+        "verify a download and will not install it automatically. Get it from " +
+        "the release page instead.";
+    } else if (kind === "appimage" && !assetSize) {
+      message =
+        `Release ${tag} reports an implausible size for ${assetName}, so rally ` +
+        "will not install it automatically. Get it from the release page instead.";
+    } else if (kind === "deb" || kind === "rpm") {
+      message =
+        "rally never runs sudo itself. Run this command in your terminal; it " +
+        "downloads the package, verifies it against SHA256SUMS, then installs it.";
+    } else if (kind === "manual" && installPath) {
+      message =
+        "This copy was not installed as an AppImage or system package (a dev " +
+        "build, for example), so rally cannot replace it in place. Download " +
+        "the AppImage, verify it, and run that instead.";
+    } else if (kind === "manual") {
+      message =
+        "Browser preview: this check is real, but installing needs the rally " +
+        "desktop app (AppImage installs update in place; .deb/.rpm get a " +
+        "verified install command). Download the AppImage below, or open " +
+        "rally desktop and use Settings → Updates.";
+    }
+  }
+  return {
+    currentVersion,
+    latestVersion,
+    tag,
+    releaseUrl: `${RELEASES_PAGE}/tag/${tag}`,
+    releaseNotes: notes,
+    publishedAt,
+    updateAvailable,
+    installKind: kind,
+    installPath,
+    assetName,
+    assetSize,
+    assetUrl,
+    installCommand,
+    hasChecksums,
+    canInstallInApp,
+    message,
+  };
+}
+
+/** A cached check is reusable only while fresh, for this exact build,
+ * and after {@link sanitizeCachedStatus} reconstruction. */
 export function freshCachedCheck(
   cached: CachedCheck | null,
   now: number,
@@ -290,8 +486,9 @@ export function freshCachedCheck(
 ): CachedCheck | null {
   if (!cached || typeof cached.checkedAt !== "number" || !cached.status) return null;
   if (now - cached.checkedAt > CHECK_CACHE_MS || cached.checkedAt > now) return null;
-  if (cached.status.currentVersion !== currentVersion) return null;
-  return cached;
+  const status = sanitizeCachedStatus(cached.status, currentVersion);
+  if (!status) return null;
+  return { checkedAt: cached.checkedAt, status };
 }
 
 function readCachedCheck(): CachedCheck | null {
@@ -318,33 +515,58 @@ function writeCachedCheck(status: UpdateStatus, checkedAt: number): void {
  * cached check from a previous launch is reused instead of hitting
  * GitHub on every start.
  */
+interface InstallInfo {
+  installKind: InstallKind;
+  installPath: string | null;
+}
+
+/**
+ * A cached status describes the install as it was when cached. In the
+ * shell, confirm the kind and path still match this copy (AppImage
+ * moved, package installed since) with a no-network probe; a mismatch
+ * or a failed probe means the cache is stale and a fresh check runs.
+ * The browser preview is always a manual install with no path.
+ */
+async function cachedStillApplies(status: UpdateStatus): Promise<boolean> {
+  if (!updatesNativeAvailable()) {
+    return status.installKind === "manual" && status.installPath === null;
+  }
+  try {
+    const info = await invoke<InstallInfo>("update_install_info");
+    return info.installKind === status.installKind && info.installPath === status.installPath;
+  } catch {
+    return false;
+  }
+}
+
 export function checkForUpdates(force = false): Promise<UpdateCheckState> {
   if (inflight) return inflight;
   if (!force && state.checkedAt !== null) return Promise.resolve(state);
-  if (!force) {
-    const cached = readCachedCheck();
-    if (cached) {
-      publish({
-        status: cached.status,
-        error: null,
-        checking: false,
-        checkedAt: cached.checkedAt,
-      });
-      return Promise.resolve(state);
-    }
-  }
   publish({ ...state, checking: true });
   inflight = (async () => {
     try {
+      if (!force) {
+        const cached = readCachedCheck();
+        if (cached && (await cachedStillApplies(cached.status))) {
+          publish({
+            ...state,
+            status: cached.status,
+            error: null,
+            checking: false,
+            checkedAt: cached.checkedAt,
+          });
+          return state;
+        }
+      }
       const status = updatesNativeAvailable()
         ? await invoke<UpdateStatus>("update_check")
         : await checkInBrowser();
       const checkedAt = Date.now();
       writeCachedCheck(status, checkedAt);
-      publish({ status, error: null, checking: false, checkedAt });
+      publish({ ...state, status, error: null, checking: false, checkedAt });
     } catch (error) {
       publish({
-        status: state.status,
+        ...state,
         error: errorText(error),
         checking: false,
         checkedAt: Date.now(),
@@ -389,14 +611,22 @@ function safeStorage(): Storage | undefined {
   }
 }
 
-/** Whether the banner should show for this status right now. */
+/**
+ * Whether the banner should show for this status right now. An update
+ * already installed this session never banners again (the restart path
+ * lives in Settings → Updates); a still-newer release does.
+ */
 export function bannerVisible(
   status: UpdateStatus | null,
   dismissed: string | null = dismissedVersion(),
+  installed: InstallOutcome | null = state.installed,
 ): boolean {
-  return Boolean(
-    status?.updateAvailable && status.latestVersion && status.latestVersion !== dismissed,
-  );
+  if (!status?.updateAvailable || !status.latestVersion) return false;
+  if (status.latestVersion === dismissed) return false;
+  if (installed && (compareVersions(installed.version, status.latestVersion) ?? -1) >= 0) {
+    return false;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -410,6 +640,12 @@ export async function installUpdate(
       "Installing an update needs the rally desktop app; the browser preview cannot replace it.",
     );
   }
+  if (state.installed) {
+    throw new Error(
+      `Rally ${state.installed.version} was already installed this session. ` +
+        "Restart rally to run it before installing anything else.",
+    );
+  }
   let unlisten: (() => void) | undefined;
   if (onProgress) {
     unlisten = await listen<UpdateProgress>("rally-update-progress", (event) => {
@@ -417,7 +653,9 @@ export async function installUpdate(
     }).catch(() => undefined);
   }
   try {
-    return await invoke<InstallOutcome>("update_install");
+    const outcome = await invoke<InstallOutcome>("update_install");
+    publish({ ...state, installed: outcome });
+    return outcome;
   } catch (error) {
     throw new Error(errorText(error));
   } finally {

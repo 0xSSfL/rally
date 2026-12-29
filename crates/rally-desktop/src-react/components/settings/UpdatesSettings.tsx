@@ -17,13 +17,12 @@ import {
   restartIntoUpdate,
   updatesNativeAvailable,
   useUpdateCheck,
-  type InstallOutcome,
   type UpdateProgress,
 } from "../../lib/updates";
 import { Icon } from "../icons";
 import { Badge, Button, Card, Row } from "../ui";
 
-type Phase = "idle" | "confirm" | "installing" | "installed";
+type Phase = "idle" | "confirm" | "installing";
 
 function phaseLabel(progress: UpdateProgress | null): string {
   switch (progress?.phase) {
@@ -42,10 +41,13 @@ function phaseLabel(progress: UpdateProgress | null): string {
 }
 
 export function UpdatesSettings() {
-  const { status, error, checking, checkedAt } = useUpdateCheck();
+  // `installed` lives in the shared store: it survives this page
+  // remounting, hides the banner, and blocks a second install this
+  // session while keeping the restart path here.
+  const { status, error, checking, checkedAt, installed: outcome } = useUpdateCheck();
   const [phase, setPhase] = useState<Phase>("idle");
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
-  const [outcome, setOutcome] = useState<InstallOutcome | null>(null);
+  const [restartLater, setRestartLater] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const native = updatesNativeAvailable();
@@ -60,9 +62,8 @@ export function UpdatesSettings() {
     setInstallError(null);
     setProgress(null);
     try {
-      const result = await installUpdate(setProgress);
-      setOutcome(result);
-      setPhase("installed");
+      await installUpdate(setProgress);
+      setPhase("idle");
     } catch (caught) {
       setInstallError(caught instanceof Error ? caught.message : String(caught));
       setPhase("idle");
@@ -105,7 +106,7 @@ export function UpdatesSettings() {
           label="Latest release"
           hint={
             checkedAt
-              ? `Last checked ${new Date(checkedAt).toLocaleTimeString()}.`
+              ? `Last checked ${new Date(checkedAt).toLocaleString()}.`
               : "Not checked yet."
           }
         >
@@ -130,7 +131,11 @@ export function UpdatesSettings() {
           )}
         </Row>
         <Row label="Status">
-          {status ? (
+          {outcome ? (
+            <span className="text-sm font-medium text-foreground">
+              Rally {outcome.version} installed — restart to run it.
+            </span>
+          ) : status ? (
             status.updateAvailable ? (
               <span className="text-sm font-medium text-foreground">
                 Update available: {status.currentVersion} → {status.latestVersion}
@@ -162,7 +167,7 @@ export function UpdatesSettings() {
         )}
       </Card>
 
-      {status?.updateAvailable && phase !== "installed" && !outcome && (
+      {status?.updateAvailable && !outcome && (
         <Card
           title={`Update to rally ${status.latestVersion}`}
           description={
@@ -286,7 +291,33 @@ export function UpdatesSettings() {
         </Card>
       )}
 
-      {phase === "installed" && outcome && (
+      {outcome && restartLater && (
+        <Card title={`Rally ${outcome.version} is installed`}>
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="text-sm text-muted">
+              This window still runs the old version until you restart.
+            </span>
+            <Button
+              variant="primary"
+              onClick={() => {
+                setInstallError(null);
+                void restartIntoUpdate().catch((caught: unknown) =>
+                  setInstallError(caught instanceof Error ? caught.message : String(caught)),
+                );
+              }}
+            >
+              Restart rally now
+            </Button>
+          </div>
+          {installError && (
+            <p role="alert" className="pt-3 text-sm text-danger">
+              {installError}
+            </p>
+          )}
+        </Card>
+      )}
+
+      {outcome && !restartLater && (
         <Card title={`Rally ${outcome.version} is installed`}>
           <p className="text-sm text-muted">
             The new version is at{" "}
@@ -317,7 +348,7 @@ export function UpdatesSettings() {
             >
               Restart rally now
             </Button>
-            <Button variant="ghost" onClick={() => setPhase("idle")}>
+            <Button variant="ghost" onClick={() => setRestartLater(true)}>
               Later — I&apos;ll restart myself
             </Button>
           </div>

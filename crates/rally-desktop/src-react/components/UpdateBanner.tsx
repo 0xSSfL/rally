@@ -20,14 +20,14 @@ import {
 import { Icon } from "./icons";
 
 export function UpdateBanner() {
-  const { status } = useUpdateCheck();
+  const { status, installed } = useUpdateCheck();
   const [dismissed, setDismissed] = useState(false);
 
   useEffect(() => {
     void checkForUpdates();
   }, []);
 
-  if (dismissed || !bannerVisible(status) || !status?.latestVersion) return null;
+  if (dismissed || !bannerVisible(status, undefined, installed) || !status?.latestVersion) return null;
 
   return (
     <div
