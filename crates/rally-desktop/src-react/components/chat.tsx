@@ -50,12 +50,14 @@ import {
   fileToAttachment,
   fileUriFor,
   formatAttachmentSize,
+  MAX_ATTACHMENT_BYTES,
   nextToken,
   storedFileImageSrc,
   validateAttachment,
   type ComposerAttachment,
   type PromptFileInput,
 } from "../lib/attachments";
+import { shouldAttachPastedText } from "../lib/pastedText";
 import { useActiveSession } from "../lib/activeSession";
 import { copyText } from "../lib/clipboard";
 import { maskSecrets } from "../lib/maskSecrets";
@@ -808,6 +810,7 @@ export function Composer({
   const [dragActive, setDragActive] = useState(false);
   const dragDepthRef = useRef(0);
   const attachmentSeqRef = useRef(0);
+  const pastedTextSeqRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
@@ -1648,9 +1651,42 @@ export function Composer({
 
   const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     const files = Array.from(event.clipboardData.files);
-    if (files.length === 0) return; // plain text paste: untouched
+    if (files.length > 0) {
+      event.preventDefault();
+      addFiles(files);
+      return;
+    }
+    // A huge plain-text paste would make the composer crawl; attach it
+    // as a text file instead. The agent still gets the full text, and
+    // the chip can be removed like any other attachment.
+    const pasted = event.clipboardData.getData("text/plain");
+    if (!shouldAttachPastedText(pasted)) return;
+    const pastedBytes = new Blob([pasted]).size;
+    // Never destroy a paste: one too large to attach (or binary-ish,
+    // which the server would refuse as text) stays inline instead.
+    if (pastedBytes > MAX_ATTACHMENT_BYTES || pasted.includes("\0")) {
+      showLocalToast({
+        title: "Large paste kept inline",
+        body:
+          pastedBytes > MAX_ATTACHMENT_BYTES
+            ? `It is ${formatAttachmentSize(pastedBytes)}, over the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} attachment limit, so it was pasted into the composer instead.`
+            : "It contains binary data, so it was pasted into the composer instead of attaching as text.",
+        tone: "warning",
+      });
+      return;
+    }
     event.preventDefault();
-    addFiles(files);
+    // Monotonic sequence, claimed synchronously, so rapid pastes and
+    // removed chips can never produce two identically named files.
+    pastedTextSeqRef.current += 1;
+    const seq = pastedTextSeqRef.current;
+    const name = seq === 1 ? "pasted-text.txt" : `pasted-text-${seq}.txt`;
+    addFiles([new File([pasted], name, { type: "text/plain" })]);
+    showLocalToast({
+      title: "Large paste attached as a file",
+      body: `${name} (${formatAttachmentSize(pastedBytes)}) — the composer stays fast and the agent still receives the full text.`,
+      tone: "info",
+    });
   };
 
   const dragHasFiles = (event: DragEvent) =>
