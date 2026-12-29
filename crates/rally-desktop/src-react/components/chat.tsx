@@ -58,6 +58,7 @@ import {
 } from "../lib/attachments";
 import { useActiveSession } from "../lib/activeSession";
 import { copyText } from "../lib/clipboard";
+import { maskSecrets } from "../lib/maskSecrets";
 import { downloadTextFile } from "../lib/exportSession";
 import {
   actionErrorMessage,
@@ -6206,11 +6207,15 @@ function permissionSentence(request: PermissionRequest): string {
   // Commands read best whole (truncated); paths read best as the file name,
   // with the full path one click away in Details.
   const isCommand = request.action === "shell" || request.action === "bash";
+  // Display-only masking: a command carrying a credential must not leak
+  // it into the card (or a screenshot of it); the reply still approves
+  // the original request.
+  const shown = maskSecrets(first);
   const target = isCommand
-    ? first.length > 80
-      ? `${first.slice(0, 80)}…`
-      : first
-    : (first.split(/[\\/]/).pop() ?? first);
+    ? shown.length > 80
+      ? `${shown.slice(0, 80)}…`
+      : shown
+    : (shown.split(/[\\/]/).pop() ?? shown);
   const more = rest.length > 0 ? ` and ${rest.length} more` : "";
   return `${verb}: ${target}${more}.`;
 }
@@ -6243,7 +6248,7 @@ function PermissionCard({
           </p>
           <p className="mt-0.5 text-xs text-muted">
             {fromSubagent ? "A subagent is waiting for your OK." : "The agent is waiting for your OK."}
-            {request.message ? ` ${request.message}` : ""}
+            {request.message ? ` ${maskSecrets(request.message)}` : ""}
           </p>
           <details className="mt-1.5 text-xs text-muted">
             <summary className="cursor-pointer select-none outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary">
@@ -6262,10 +6267,10 @@ function PermissionCard({
                       <span
                         key={resource}
                         dir="ltr"
-                        title={resource}
+                        title={maskSecrets(resource)}
                         className="bidi-isolate block truncate font-mono text-11"
                       >
-                        {resource}
+                        {maskSecrets(resource)}
                       </span>
                     ))}
                   </dd>
@@ -6278,7 +6283,7 @@ function PermissionCard({
                     remembers{" "}
                     {request.save?.map((pattern) => (
                       <span key={pattern} dir="ltr" className="bidi-isolate font-mono text-11">
-                        {pattern}{" "}
+                        {maskSecrets(pattern)}{" "}
                       </span>
                     ))}
                   </dd>
@@ -6302,7 +6307,7 @@ function PermissionCard({
             type="button"
             disabled={busy}
             onClick={() => onReply(request, "always")}
-            title={`Always allow: ${request.save?.join(", ")}`}
+            title={`Always allow: ${maskSecrets(request.save?.join(", ") ?? "")}`}
             className="h-7 rounded-md border border-border bg-canvas px-2.5 text-xs font-medium text-foreground outline-none hover:bg-raised focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40"
           >
             Always allow

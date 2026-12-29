@@ -29,6 +29,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useActiveSession } from "../lib/activeSession";
+import { maskSecretLines, maskSecrets } from "../lib/maskSecrets";
 import { activeProjectDirectory, errorMessage, listMessages } from "../lib/api";
 import {
   CHANGES_POLL_MS,
@@ -244,7 +245,7 @@ export function InlineCommentBox({
           dir="ltr"
           className="mt-1.5 max-h-28 overflow-auto rounded-md border border-border bg-canvas px-2 py-1.5 font-mono text-3xs leading-[1.5] whitespace-pre text-muted"
         >
-          {preview.text}
+          {maskSecrets(preview.text)}
           {preview.truncated ? "\n…" : ""}
         </pre>
       )}
@@ -422,6 +423,8 @@ function lineClass(kind: DiffLineKind): string {
 
 /** One run of diff lines with the sticky old/new line-number gutter. */
 function DiffLines({ lines }: { lines: readonly DiffLine[] }) {
+  // Masked as a run so PEM private-key bodies (not just the header) hide.
+  const masked = maskSecretLines(lines.map((line) => line.text));
   if (lines.length === 0) return null;
   return (
     <div className="min-h-0 overflow-x-auto">
@@ -432,7 +435,7 @@ function DiffLines({ lines }: { lines: readonly DiffLine[] }) {
               <span className="w-10 shrink-0 pr-2 pl-2 text-right">{line.oldLine ?? ""}</span>
               <span className="w-10 shrink-0 pr-2 text-right">{line.newLine ?? ""}</span>
             </span>
-            <span className="whitespace-pre pr-4 pl-2">{line.text}</span>
+            <span className="whitespace-pre pr-4 pl-2">{masked[index]}</span>
           </span>
         ))}
       </pre>
@@ -470,10 +473,10 @@ function HunkView({
       <div className="flex items-center gap-1 bg-raised/40 pr-1 pl-2">
         <span
           dir="ltr"
-          title={hunk.header.text}
+          title={maskSecrets(hunk.header.text)}
           className="min-w-0 flex-1 truncate py-1 font-mono text-11 text-muted"
         >
-          {hunk.header.text}
+          {maskSecrets(hunk.header.text)}
         </span>
         <CommentButton
           labelled
