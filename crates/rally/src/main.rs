@@ -107,7 +107,7 @@ fn main() {
         build = BUILD.unwrap_or(""),
         channel = rally_util::version::CHANNEL,
         local = rally_util::version::local(),
-        args = %serde_json::to_string(&argv).unwrap_or_default(),
+        args = %serde_json::to_string(&rally_util::redact::redact_argv(&argv)).unwrap_or_default(),
         "cli starting"
     );
 
@@ -149,7 +149,7 @@ fn main() {
         match dispatched {
             Ok(code) => code,
             Err(e) => {
-                tracing::error!(cause = %e, args = %serde_json::to_string(&argv).unwrap_or_default(), "cli process failed");
+                tracing::error!(cause = %rally_util::redact::redact_text(&e.to_string()), args = %serde_json::to_string(&rally_util::redact::redact_argv(&argv)).unwrap_or_default(), "cli process failed");
                 if e.downcast_ref::<remote_tunnel::Inspected>().is_some() {
                     term::write_stderr(&format!("{e}\n"));
                 } else {

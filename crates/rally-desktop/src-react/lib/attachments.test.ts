@@ -12,6 +12,11 @@ import {
   validateAttachment,
   type ComposerAttachment,
 } from "./attachments";
+import {
+  PASTE_ATTACHMENT_BYTES,
+  PASTE_ATTACHMENT_LINES,
+  shouldAttachPastedText,
+} from "./pastedText";
 
 function attachment(partial: Partial<ComposerAttachment>): ComposerAttachment {
   return {
@@ -260,5 +265,34 @@ describe("fileToAttachment", () => {
     expect(result.token).toBe("[PDF 1]");
     expect(result.dataUrl).toBe(`data:text/markdown;base64,${btoa("hello")}`);
     expect(result.id.length).toBeGreaterThan(0);
+  });
+});
+
+describe("shouldAttachPastedText", () => {
+  it("keeps ordinary pastes inline", () => {
+    expect(shouldAttachPastedText("")).toBe(false);
+    expect(shouldAttachPastedText("fix this bug please")).toBe(false);
+    expect(shouldAttachPastedText("a".repeat(PASTE_ATTACHMENT_BYTES))).toBe(false);
+    expect(
+      shouldAttachPastedText(
+        Array.from({ length: PASTE_ATTACHMENT_LINES }, () => "x = 1").join("\n"),
+      ),
+    ).toBe(false);
+  });
+
+  it("attaches pastes over the byte limit, counting UTF-8 bytes", () => {
+    expect(shouldAttachPastedText("a".repeat(PASTE_ATTACHMENT_BYTES + 1))).toBe(true);
+    // 6,000 Arabic chars are ~12,000 UTF-8 bytes: inline. 9,000 cross 16 KiB.
+    expect(shouldAttachPastedText("س".repeat(6000))).toBe(false);
+    expect(shouldAttachPastedText("س".repeat(9000))).toBe(true);
+  });
+
+  it("attaches pastes over the line limit", () => {
+    const lines = (count: number) =>
+      Array.from({ length: count }, () => "x = 1").join("\n");
+    expect(shouldAttachPastedText(lines(PASTE_ATTACHMENT_LINES + 1))).toBe(true);
+    // A trailing newline does not invent an extra line.
+    expect(shouldAttachPastedText(`${lines(PASTE_ATTACHMENT_LINES)}\n`)).toBe(false);
+    expect(shouldAttachPastedText(`${lines(PASTE_ATTACHMENT_LINES + 1)}\n`)).toBe(true);
   });
 });

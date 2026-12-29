@@ -13,6 +13,7 @@ pub mod log;
 pub mod panic;
 pub mod proxy;
 pub mod qr;
+pub mod redact;
 pub mod trace;
 pub mod variable;
 pub mod version;
