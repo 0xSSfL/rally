@@ -6,7 +6,7 @@
  * carries the tile controls (promote to main, close); focus is owned by
  * the root layout, which rings the focused tile.
  */
-import { useCallback, useState, useMemo } from "react";
+import { useCallback, useEffect, useRef, useState, useMemo } from "react";
 
 import { useSessionQueue } from "../hooks/useSessionQueue";
 import {
@@ -24,6 +24,7 @@ import {
 } from "../lib/api";
 import { isEventForSession, useLiveRefresh, useRemote } from "../lib/hooks";
 import { modelRefsDiffer } from "../lib/modelVariants";
+import { isTurnRunning, replyBaseline, replySettled, type ReplyBaseline } from "../lib/format";
 import { Composer, Transcript, type SendPayload } from "./chat";
 import { Icon } from "./icons";
 
@@ -43,7 +44,7 @@ export function ThreadTile({
   onClose: () => void;
   onPromote: () => void;
 }) {
-  const { data: session } = useRemote<SessionInfo | null>(
+  const { data: session, reload: reloadSession } = useRemote<SessionInfo | null>(
     () => getSession(sessionId),
     null,
     [sessionId],
@@ -57,18 +58,37 @@ export function ThreadTile({
   const queue = useSessionQueue(sessionId);
   const [error, setError] = useState("");
   const [awaitingReply, setAwaitingReply] = useState(false);
+  const replyBase = useRef<ReplyBaseline>({ completed: 0, idle: 0 });
 
-  useLiveRefresh(reload, true, {
+  // Session row reloads with the transcript (like ThreadPage) so
+  // busy/idle flips live; a frozen snapshot would stick Stop forever.
+  const reloadAll = useCallback(() => {
+    reload();
+    reloadSession();
+  }, [reload, reloadSession]);
+  useLiveRefresh(reloadAll, true, {
     filter: (event) => isEventForSession(event, sessionId),
   });
 
   const last = messages[messages.length - 1];
   const streaming = last?.type === "assistant" && last.time?.completed === undefined;
-  const busy = awaitingReply || queue.items.length > 0 || streaming;
+  const busy =
+    awaitingReply || queue.items.length > 0 || streaming || isTurnRunning(session?.time);
+
+  // Clear the optimistic flag when the awaited reply settles (or the
+  // inbox took the prompt) — without this the tile's Stop button stayed
+  // visible forever after a completed reply.
+  useEffect(() => {
+    if (!awaitingReply) return;
+    if (queue.items.length > 0 || replySettled(messages, replyBase.current, session?.time)) {
+      setAwaitingReply(false);
+    }
+  }, [awaitingReply, queue.items.length, messages, session?.time]);
 
   const onSend = useCallback(
     async ({ text, promptId, model, files, agents, skills, command }: SendPayload) => {
       setError("");
+      replyBase.current = replyBaseline(messages, session?.time);
       setAwaitingReply(true);
       // Apply a picked model/effort (variant-only changes included) to
       // this tile's session before prompting. A rejection is surfaced
@@ -117,7 +137,7 @@ export function ThreadTile({
       reload();
       return sent;
     },
-    [sessionId, reload, session?.model],
+    [sessionId, reload, session?.model, session?.time, messages],
   );
 
   const onStop = useCallback(async () => {

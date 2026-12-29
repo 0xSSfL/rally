@@ -31,7 +31,7 @@ import { selectedEnvironment } from "../lib/environments";
 import { isEventForSession, useLiveRefresh, useRemote } from "../lib/hooks";
 import { sidebarChildStatus, subagentBannerHint } from "../lib/subagentPanel";
 import { modelRefsDiffer } from "../lib/modelVariants";
-import { isTurnRunning } from "../lib/format";
+import { isTurnRunning, replyBaseline, replySettled, type ReplyBaseline } from "../lib/format";
 import { toggleHidden, togglePinned, useSessionPrefs } from "../lib/sessionPrefs";
 
 export default function ThreadPage() {
@@ -58,7 +58,7 @@ export default function ThreadPage() {
   const [error, setError] = useState("");
   // Optimistic "a reply is on its way" flag, cleared once the turn settles.
   const [awaitingReply, setAwaitingReply] = useState(false);
-  const replyBaseline = useRef(0);
+  const replyBase = useRef<ReplyBaseline>({ completed: 0, idle: 0 });
 
   // No polling: SSE events for this session (or a child spawned from it)
   // trigger a max-wait-debounced reload; a reconnect reloads too, since
@@ -88,27 +88,22 @@ export default function ThreadPage() {
       : session?.agent;
   const parentTitle = parent?.title?.trim();
 
-  // The optimistic flag clears when the inbox took the prompt (queued behind a
-  // running turn) or when a new assistant message has completed.
+  // The optimistic flag clears when the inbox took the prompt (queued
+  // behind a running turn) or when the awaited reply settles. Settled
+  // is timestamp-based (replySettled), never message-count-based: a
+  // capped transcript keeps its length across a turn, which left the
+  // composer Stop button visible after a completed reply.
   useEffect(() => {
     if (!awaitingReply) return;
-    if (queue.items.length > 0) {
-      setAwaitingReply(false);
-      return;
-    }
-    if (
-      messages.length > replyBaseline.current &&
-      last?.type === "assistant" &&
-      last.time?.completed !== undefined
-    ) {
+    if (queue.items.length > 0 || replySettled(messages, replyBase.current, session?.time)) {
       setAwaitingReply(false);
     }
-  }, [awaitingReply, queue.items.length, messages.length, last]);
+  }, [awaitingReply, queue.items.length, messages, session?.time]);
 
   const onSend = useCallback(
     async ({ text, promptId, model, files, agents, skills, command }: SendPayload) => {
       setError("");
-      replyBaseline.current = messages.length;
+      replyBase.current = replyBaseline(messages, session?.time);
       setAwaitingReply(true);
       // A model/effort picked in the composer must actually apply to the
       // session, not just display. A variant-only change counts. Apply it
@@ -154,7 +149,7 @@ export default function ThreadPage() {
       reload();
       return sent;
     },
-    [id, messages.length, reload, session?.model],
+    [id, messages, reload, session?.model, session?.time],
   );
 
   const onStop = useCallback(async () => {

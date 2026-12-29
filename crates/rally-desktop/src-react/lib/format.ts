@@ -142,3 +142,66 @@ export function isTurnRunning(
   if (!time || typeof time.busy !== "number" || time.busy <= 0) return false;
   return time.busy > (typeof time.idle === "number" ? time.idle : 0);
 }
+
+/** Server-time baselines captured at send, for replySettled. */
+export interface ReplyBaseline {
+  /** Latest assistant `time.completed` seen before the send (0 = none). */
+  completed: number;
+  /** Session `time.idle` seen before the send (0 = none). */
+  idle: number;
+}
+
+export function replyBaseline(
+  messages: readonly { type: string; time?: { completed?: number } }[],
+  sessionTime?: { idle?: number } | null,
+): ReplyBaseline {
+  let completed = 0;
+  for (const message of messages) {
+    if (message.type === "assistant" && typeof message.time?.completed === "number") {
+      completed = Math.max(completed, message.time.completed);
+    }
+  }
+  return {
+    completed,
+    idle: typeof sessionTime?.idle === "number" ? sessionTime.idle : 0,
+  };
+}
+
+/**
+ * Whether the reply awaited since `baseline` (captured at send) has
+ * settled, so the composer's optimistic busy flag — and its Stop
+ * button — can clear. Change-based in server time only, never
+ * message-count-based (a capped transcript keeps its length across a
+ * turn, which left Stop visible after a completed reply) and never
+ * client-clock-based (remote environments may skew). An intermediate
+ * `tool-calls` step completing is not settled; the server stamping a
+ * newer `idle` is.
+ */
+export function replySettled(
+  messages: readonly {
+    type: string;
+    finish?: string;
+    time?: { completed?: number };
+  }[],
+  baseline: ReplyBaseline,
+  sessionTime?: { busy?: number; idle?: number } | null,
+): boolean {
+  if (
+    sessionTime &&
+    typeof sessionTime.idle === "number" &&
+    sessionTime.idle > baseline.idle &&
+    !isTurnRunning(sessionTime)
+  ) {
+    return true;
+  }
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]!;
+    if (message.type === "user") return false;
+    if (message.type !== "assistant") continue;
+    const completed = message.time?.completed;
+    if (typeof completed !== "number") return false;
+    if (completed <= baseline.completed) return false;
+    return message.finish !== "tool-calls";
+  }
+  return false;
+}
