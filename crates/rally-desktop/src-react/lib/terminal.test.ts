@@ -96,6 +96,8 @@ describe("terminalKeyAction", () => {
   it("ignores keyup, alt chords, and unmodified keys", () => {
     expect(terminalKeyAction(key({ ctrlKey: true, type: "keyup" }))).toBeNull();
     expect(terminalKeyAction(key({ ctrlKey: true, altKey: true }))).toBeNull(); // Ctrl+Alt+J unbound
+    // Plain Ctrl+W stays shell word-delete; only Ctrl+Shift+W closes a pane.
+    expect(terminalKeyAction(key({ key: "w", ctrlKey: true }))).toBeNull();
     expect(terminalKeyAction(key({}))).toBeNull();
   });
 
