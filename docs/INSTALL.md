@@ -11,9 +11,9 @@
 
 ## Install script
 
-> **Pre-release:** no packaged release is published yet. The installer and
-> `rally upgrade` start working with the first release (v0.3.0, Linux).
-> Until then, build from source (see the README).
+> **Pre-release, Linux only.** Packaged releases are published on GitHub;
+> the installer and `rally upgrade` fetch the latest one. Building from
+> source also works (see the README).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/0xSSfL/rally/main/scripts/install.sh | bash
@@ -34,7 +34,7 @@ wget -qO- https://raw.githubusercontent.com/0xSSfL/rally/main/scripts/install.sh
 Options go after `bash -s --`, or set the environment variable instead:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/0xSSfL/rally/main/scripts/install.sh | bash -s -- --version v0.3.0
+curl -fsSL https://raw.githubusercontent.com/0xSSfL/rally/main/scripts/install.sh | bash -s -- --version v0.4.0
 ```
 
 | Option | Variable | Effect |
