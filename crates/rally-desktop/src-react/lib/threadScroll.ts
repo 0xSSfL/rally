@@ -146,3 +146,42 @@ export function writeThreadScroll(
 export function resetThreadScrollMemory(): void {
   memory = null;
 }
+
+/**
+ * May the transcript restore `sessionID`'s saved position now? Only once,
+ * and only when messages are actually on screen. The caller keys the
+ * transcript by session id, so the messages it renders always belong to
+ * `sessionID` — without that key a switch renders the old thread's
+ * messages under the new id for a frame, and restoring then would mark
+ * the new thread restored at the old thread's height.
+ */
+export function canRestoreThreadScroll(
+  sessionID: string | undefined,
+  restoredFor: string | null,
+  messageCount: number,
+): boolean {
+  return Boolean(sessionID) && restoredFor !== sessionID && messageCount > 0;
+}
+
+/**
+ * May this scroll offset be recorded for `forSessionID`? Only while that
+ * session is still the one on screen and the transcript actually
+ * overflows. The identity check is the switch guard: an effect cleanup
+ * that runs after the session changed would otherwise read the new
+ * thread's offset and overwrite the old thread's saved position with it.
+ * (Keying by session id makes the cleanup an unmount, where the ids still
+ * match and the final position is captured; this gate is the belt to
+ * that braces for any unkeyed reuse.)
+ */
+export function canSaveThreadScroll(
+  forSessionID: string | undefined,
+  currentSessionID: string | undefined,
+  scrollHeight: number,
+  clientHeight: number,
+): boolean {
+  return (
+    Boolean(forSessionID) &&
+    forSessionID === currentSessionID &&
+    scrollHeight > clientHeight
+  );
+}

@@ -36,7 +36,11 @@ import { toggleHidden, togglePinned, useSessionPrefs } from "../lib/sessionPrefs
 
 export default function ThreadPage() {
   const { id } = useParams({ from: "/thread/$id" });
-  return <ThreadPageView id={id} />;
+  // Keyed by session id: switching threads remounts the whole view, so
+  // the new thread never renders the old thread's messages (scroll
+  // restore/save, composer draft, find state all start from the new
+  // thread's own state instead of racing the switch).
+  return <ThreadPageView key={id} id={id} />;
 }
 
 /**
@@ -47,7 +51,18 @@ export default function ThreadPage() {
  * position — is what shows through the blurred backdrop instead of a
  * home screen, and closing Settings reveals it without a home flash.
  */
-export function ThreadPageView({ id }: { id: string }) {
+export function ThreadPageView({
+  id,
+  interactive = true,
+}: {
+  id: string;
+  /**
+   * False for the inert mount under the Settings modal: window listeners
+   * (find, title-menu keys, composer inserts) must not claim events
+   * meant for Settings. `inert` alone does not stop window listeners.
+   */
+  interactive?: boolean;
+}) {
   const { data: session, reload: reloadSession } = useRemote<SessionInfo | null>(
     () => getSession(id),
     null,
@@ -174,7 +189,7 @@ export function ThreadPageView({ id }: { id: string }) {
   const [titleMenuOpen, setTitleMenuOpen] = useState(false);
   const [sessionPrefs, updateSessionPrefs] = useSessionPrefs();
   useEffect(() => {
-    if (!titleMenuOpen) return;
+    if (!interactive || !titleMenuOpen) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setTitleMenuOpen(false);
@@ -191,7 +206,7 @@ export function ThreadPageView({ id }: { id: string }) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [titleMenuOpen, id, session?.title, updateSessionPrefs]);
+  }, [interactive, titleMenuOpen, id, session?.title, updateSessionPrefs]);
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const renameCancelledRef = useRef(false);
@@ -370,7 +385,7 @@ export function ThreadPageView({ id }: { id: string }) {
           </span>
         </div>
       )}
-      <Transcript messages={messages} sessionID={id} onChildSettled={reload} directory={session?.location?.directory} busy={busy} />
+      <Transcript key={id} messages={messages} sessionID={id} onChildSettled={reload} directory={session?.location?.directory} busy={busy} interactive={interactive} />
       {/* The root font is 13px, so max-w-2xl is 546px and the composer's own
           --chat-content-max-width cap (46rem) is 598px — both below the
           composer's 600px "wide" density threshold, so wide (send hint, full
@@ -381,7 +396,8 @@ export function ThreadPageView({ id }: { id: string }) {
       <div className="min-w-0 shrink-0 px-3 pb-5 pt-2 min-[900px]:px-6 min-[900px]:[--chat-content-max-width:720px]">
         <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-2 min-[900px]:max-w-[720px]">
           <Composer
-            voiceEnabled
+            voiceEnabled={interactive}
+            interactive={interactive}
             contextKey={id}
             onSend={onSend}
             models={models}

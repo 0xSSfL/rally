@@ -547,7 +547,7 @@ function RootLayout() {
                 className="pointer-events-none flex min-h-0 min-w-0 flex-1 select-none"
               >
                 <Suspense fallback={null}>
-                  <ThreadPageView id={settingsThreadId} />
+                  <ThreadPageView key={settingsThreadId} id={settingsThreadId} interactive={false} />
                 </Suspense>
               </div>
               <Outlet />

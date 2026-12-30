@@ -45,7 +45,9 @@ describe("archived matching by id and path", () => {
     const restored = withProjectArchived(archived, project("renamed", "/home/me/app/nested"), false);
     // Both keys of the visible row are gone, so the folder is unarchived.
     // The old id may linger as a stale entry; it matches no existing row
-    // (one row per folder) and the shell prunes it on toggle.
+    // (one row per folder) and is harmless — the shell never prunes keys
+    // for unlisted projects, because a partial list must not silently
+    // unarchive a project that is merely missing right now.
     expect(isProjectArchived(project("renamed", "/home/me/app/nested"), restored)).toBe(false);
     expect(archivedProjects([project("renamed", "/home/me/app/nested")], restored)).toEqual([]);
   });

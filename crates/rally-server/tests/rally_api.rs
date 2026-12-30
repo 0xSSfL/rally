@@ -18,7 +18,7 @@ use common::*;
 use rally_server::rally_api::{FactoryClaimRow, FactorySnapshot, FactoryTaskRow};
 use rally_server::{
     ApiError, ImportSource, ImportSummary, ProjectCreateMode, ProjectCreateOutcome, ProjectCreateRequest,
-    ProjectDeleteOutcome,
+    ProjectDeleteOutcome, ProjectDeleteRequest,
     ProviderHealth, ProviderHealthActionOutcome, ProviderHealthActionRequest, ProviderHealthRow, RallyApi,
     RallyApiRef, ServerOptions, UsageCacheRow, UsageRecordRow, UsageTokensRow,
 };
@@ -162,8 +162,14 @@ impl RallyApi for Fake {
         })
     }
 
-    async fn delete_project(&self, id: &str) -> Result<ProjectDeleteOutcome, ApiError> {
-        self.asked.lock().push(format!("project-delete:{id}"));
+    async fn delete_project(
+        &self,
+        id: &str,
+        request: ProjectDeleteRequest,
+    ) -> Result<ProjectDeleteOutcome, ApiError> {
+        self.asked
+            .lock()
+            .push(format!("project-delete:{id}:{}", request.exclude_folders.join(",")));
         match id {
             "global" => Err(ApiError::invalid_request("The global project cannot be deleted.")),
             "missing" => Err(ApiError::project_not_found(id)),
@@ -495,8 +501,29 @@ async fn deleting_a_project_answers_the_deleted_thread_count() {
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert_eq!(r.json()["_tag"], "ProjectNotFoundError");
 
+    // The optional excludeFolders body reaches the implementation (local
+    // projects nested in the target keep their threads), and a malformed
+    // body is a 400 — never silently treated as "exclude nothing".
+    let r = h
+        .req(
+            "DELETE",
+            "/api/rally/project/proj_1",
+            Some(json!({ "excludeFolders": ["/home/me/app/local"] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = h
+        .req("DELETE", "/api/rally/project/proj_1", Some(json!({ "excludeFolders": "oops" })))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+
     assert_eq!(
         fake.asked.lock().as_slice(),
-        ["project-delete:proj_1", "project-delete:global", "project-delete:missing"]
+        [
+            "project-delete:proj_1:",
+            "project-delete:global:",
+            "project-delete:missing:",
+            "project-delete:proj_1:/home/me/app/local"
+        ]
     );
 }

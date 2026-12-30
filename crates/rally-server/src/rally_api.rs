@@ -33,11 +33,17 @@
 //!   project row is new, `200` when it already existed. There is no `POST /api/project` in the spec surface:
 //!   projects otherwise appear implicitly when a session resolves its location, which gave the GUI no way to
 //!   add, create or clone a folder — or to learn that the folder was invalid.
-//! * `DELETE /api/rally/project/{id}` → `{"deletedSessions": n}` — deletes the project row, its
-//!   worktree rows and every root thread the project owns (subagent children cascade with their
-//!   parent, exactly like `DELETE /api/session/{id}`). Files on disk are never touched. The
-//!   shared `global` project is refused (`400`) and an unknown id is a `404`; there is no
-//!   archive-only substitute — archiving a project stays a GUI-local presentation choice.
+//! * `DELETE /api/rally/project/{id}` (optional body `{"excludeFolders": [path, …]}`) →
+//!   `{"deletedSessions": n}` — deletes the project row, its worktree rows and every root thread
+//!   the project owns (subagent children cascade with their parent, exactly like
+//!   `DELETE /api/session/{id}`). Files on disk are never touched. `excludeFolders` names
+//!   GUI-local-only project folders the server has no row for: threads inside them belong to
+//!   that local project, never to the deleted one, so they survive (re-recorded under `global`
+//!   when they were recorded under the deleted id). The shared `global` project is refused
+//!   (`400`), an unknown id is a `404`, and a thread that appears under the project while it is
+//!   being deleted aborts the project deletion with `409` instead of cascade-deleting silently;
+//!   there is no archive-only substitute — archiving a project stays a GUI-local presentation
+//!   choice.
 //!
 //! * Memory: `GET /api/rally/memory/status?path=` → `{path, exists, isVault, noteCount, message}` —
 //!   checks a folder on this (control) machine is an Obsidian vault; read-only, counts notes only.
@@ -395,6 +401,18 @@ pub struct ProjectCreateOutcome {
     pub directory: String,
 }
 
+
+/// The optional body of `DELETE /api/rally/project/{id}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectDeleteRequest {
+    /// Folders of GUI-local-only projects (no server row). A thread inside
+    /// one of these belongs to that local project in the sidebar, so the
+    /// backend must not count or delete it as the target's. Absolute paths
+    /// only; the backend validates and caps the list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_folders: Vec<String>,
+}
 
 /// What `DELETE /api/rally/project/{id}` did. `deletedSessions` counts the
 /// root threads removed; their subagent children cascade with them and are
@@ -1211,7 +1229,11 @@ pub trait RallyApi: Send + Sync + 'static {
     /// same removal as `DELETE /api/session/{id}`. The project and worktree
     /// rows go last; files on disk are never touched. `global` is a typed
     /// `400`, an unknown id a typed `404`. The default answers `501`.
-    async fn delete_project(&self, _id: &str) -> Result<ProjectDeleteOutcome, ApiError> {
+    async fn delete_project(
+        &self,
+        _id: &str,
+        _request: ProjectDeleteRequest,
+    ) -> Result<ProjectDeleteOutcome, ApiError> {
         Err(unsupported(UNSUPPORTED_PROJECT))
     }
     /// Local plus the saved environments on this machine (`GET /api/rally/environments`).
@@ -1838,13 +1860,30 @@ async fn create_project(
 
 
 /// `DELETE /api/rally/project/{id}` — delete the project and its threads.
-/// Answers `{"deletedSessions": n}`; files on disk are never touched.
+/// Answers `{"deletedSessions": n}`; files on disk are never touched. The
+/// body is optional, but when present it must parse strictly: silently
+/// ignoring a malformed `excludeFolders` list would delete threads the
+/// caller explicitly asked to keep, so it is a `400`, never a default.
 async fn delete_project(
     State(app): State<Arc<App>>,
     axum::extract::Path(id): axum::extract::Path<String>,
+    body: axum::body::Bytes,
 ) -> Response {
+    let request = if body.is_empty() {
+        ProjectDeleteRequest::default()
+    } else {
+        match serde_json::from_slice::<ProjectDeleteRequest>(&body) {
+            Ok(request) => request,
+            Err(e) => {
+                return ApiError::invalid_request(format!(
+                    "Invalid project-delete body: {e}. Expected an excludeFolders list of absolute paths, or no body."
+                ))
+                .into_response();
+            }
+        }
+    };
     let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED_PROJECT).into_response() };
-    match rally.delete_project(&id).await {
+    match rally.delete_project(&id, request).await {
         Ok(outcome) => crate::router::respond::json(StatusCode::OK, &outcome),
         Err(error) => error.into_response(),
     }

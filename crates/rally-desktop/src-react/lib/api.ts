@@ -1099,14 +1099,26 @@ export async function createProject(project: NewProject): Promise<ProjectInfo> {
 /**
  * `DELETE /api/rally/project/{id}` — delete the project, its worktree rows
  * and every root thread it owns (subagent children cascade). Files on disk
- * are never touched. Throws `ApiError` with the server's message: `400` for
- * the shared `global` project, `404` for an unknown id, `501` on a server
- * too old to delete projects. Resolves the root-thread count deleted.
+ * are never touched. `excludeFolders` names GUI-local-only project folders
+ * (no server row): threads inside them belong to that local project, so
+ * the backend must not delete them with this one — without the list, a
+ * local project nested inside the target would lose threads the confirm
+ * dialog counted under the local project. Throws `ApiError` with the
+ * server's message: `400` for the shared `global` project, `404` for an
+ * unknown id, `409` when a thread appeared under the project during
+ * deletion (nothing else was removed; retry), `501` on a server too old
+ * to delete projects. Resolves the root-thread count the server deleted.
  */
-export async function deleteProject(id: string): Promise<{ deletedSessions: number }> {
+export async function deleteProject(
+  id: string,
+  excludeFolders: string[] = [],
+): Promise<{ deletedSessions: number }> {
   const outcome = await api<{ deletedSessions?: unknown }>(
     `/rally/project/${encodeURIComponent(id)}`,
-    { method: "DELETE" },
+    {
+      method: "DELETE",
+      ...(excludeFolders.length > 0 ? { body: { excludeFolders } } : {}),
+    },
   );
   return {
     deletedSessions:

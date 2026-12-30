@@ -26,7 +26,6 @@ import {
   type SessionInfo,
 } from "../lib/api";
 import {
-  archivedKeysFor,
   archivedProjectIds,
   isProjectArchived,
   owningProject,
@@ -539,6 +538,7 @@ export function Sidebar({
   /** Project awaiting delete confirmation; null = dialog closed. */
   const [deleteTarget, setDeleteTarget] = useState<ProjectInfo | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const deleteDialogRef = useRef<HTMLDivElement>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   /** Transient success line (move queued, project deleted) above the lists. */
   const [notice, setNotice] = useState<string | null>(null);
@@ -887,8 +887,12 @@ export function Sidebar({
     ? filteredPartition.recent
     : filteredPartition.recent.slice(0, 8);
 
-  /** Archive/unarchive a project under both its id and folder keys,
-   *  pruning stale keys that match no existing project. */
+  /** Archive/unarchive a project under both its id and folder keys.
+   *  Keys for projects not in the current list are kept, never pruned:
+   *  the list can be partial (server unreachable, local entries not yet
+   *  loaded, a project temporarily missing), and pruning would silently
+   *  unarchive a project the user archived. Stale keys are harmless —
+   *  counts and matching only consider projects that exist. */
   const toggleArchiveProject = (project: ProjectInfo) => {
     setArchived((current) => {
       const next = withProjectArchived(
@@ -896,10 +900,8 @@ export function Sidebar({
         project,
         !isProjectArchived(project, current),
       );
-      const known = new Set(allProjects.flatMap((entry) => archivedKeysFor(entry)));
-      const pruned = new Set([...next].filter((key) => known.has(key)));
-      writeIdSet(ARCHIVED_KEY, pruned);
-      return pruned;
+      writeIdSet(ARCHIVED_KEY, next);
+      return next;
     });
   };
 
@@ -907,6 +909,15 @@ export function Sidebar({
   const moveThread = async (session: SessionInfo, project: ProjectInfo) => {
     const title = session.title?.trim() || "Untitled thread";
     const name = project.name ?? project.id;
+    if (project.id === "global") {
+      // `global` is the shared identity for folders without their own
+      // project yet, not a destination: moving there would scope the
+      // thread to whatever folder global currently names.
+      setActionError(
+        `Could not move “${title}” to ${name}: the global project is a shared placeholder, not a folder. Pick a real project.`,
+      );
+      return;
+    }
     const directory = projectFolder(project);
     if (!directory) {
       setActionError(`Could not move “${title}” to ${name}: that project has no folder.`);
@@ -962,11 +973,22 @@ export function Sidebar({
     try {
       const isLocal = (project as LocalProject).local === true;
       let serverMissed = false;
+      let serverDeleted: number | null = null;
       if (isLocal) {
         await deleteThreadsDirectly(counts.rootIds);
       } else {
         try {
-          await deleteProject(project.id);
+          // Local-only projects nested in the target keep their threads:
+          // the dialog counted them under the local project, so the
+          // backend must be told those folders are not the target's.
+          const excludeFolders = allProjects
+            .filter(
+              (entry) =>
+                (entry as LocalProject).local === true && entry.id !== project.id,
+            )
+            .map((entry) => projectFolder(entry))
+            .filter((folder): folder is string => Boolean(folder));
+          serverDeleted = (await deleteProject(project.id, excludeFolders)).deletedSessions;
         } catch (cause) {
           if (cause instanceof ApiError && cause.status === 404) {
             serverMissed = true;
@@ -1010,10 +1032,15 @@ export function Sidebar({
       setMenuFor(null);
       setDeleteTarget(null);
       announceProjectsChanged();
+      // The server's count wins when it deleted (it sees every thread,
+      // the GUI list is capped at the newest 100 sessions); the direct
+      // fallback only removed the threads the GUI knew, so say so when
+      // the cap may have hidden older ones.
+      const capped = sessions.length >= 100;
       setNotice(
-        serverMissed
-          ? `Deleted “${name}” and its ${counts.threads} thread${counts.threads === 1 ? "" : "s"} directly — the server no longer knew this project. Files on disk were not touched.`
-          : `Deleted project “${name}” and its ${counts.threads} thread${counts.threads === 1 ? "" : "s"}. Files on disk were not touched.`,
+        serverDeleted !== null
+          ? `Deleted project “${name}” and its ${serverDeleted} thread${serverDeleted === 1 ? "" : "s"}. Files on disk were not touched.`
+          : `Deleted “${name}” and its ${counts.threads} known thread${counts.threads === 1 ? "" : "s"} directly${serverMissed ? " — the server no longer knew this project" : ""}.${capped ? " The thread list only shows the newest 100 sessions, so older threads belonging to it may remain." : ""} Files on disk were not touched.`,
       );
       if (openThread && counts.sessionIds.has(openThread)) {
         void navigate({ to: "/" });
@@ -1024,6 +1051,35 @@ export function Sidebar({
       setDeleteBusy(false);
     }
   };
+  // Delete dialog keyboard contract: Escape cancels (never while a
+  // delete is running), Tab stays inside the dialog.
+  useEffect(() => {
+    if (!deleteTarget || preview) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !deleteBusy) {
+        setDeleteTarget(null);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const dialog = deleteDialogRef.current;
+      if (!dialog) return;
+      const focusable = dialog.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [deleteTarget, deleteBusy, preview]);
   const baseTitle = useRef<string | null>(null);
   useEffect(() => {
     if (baseTitle.current === null) {
@@ -1170,11 +1226,11 @@ export function Sidebar({
           onToggleHide={(target) =>
             updateSessionPrefs((prefs) => toggleHidden(prefs, target.id))
           }
-          moveTargets={
-            showArchived
-              ? allProjects
-              : allProjects.filter((project) => !isProjectArchived(project, archived))
-          }
+          moveTargets={allProjects.filter(
+            (project) =>
+              project.id !== "global" &&
+              (showArchived || !isProjectArchived(project, archived)),
+          )}
           currentProjectId={owningProject(session, allProjects)?.id}
           onMoveToProject={(target, project) => void moveThread(target, project)}
         />
@@ -2475,6 +2531,7 @@ export function Sidebar({
         />
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
           <div
+            ref={deleteDialogRef}
             role="alertdialog"
             aria-modal="true"
             aria-label={`Delete project ${deleteTarget.name ?? deleteTarget.id}`}
@@ -2504,7 +2561,11 @@ export function Sidebar({
                   {counts.subagents > 0 &&
                     ` (including ${counts.subagents} subagent thread${counts.subagents === 1 ? "" : "s"})`}{" "}
                   will be deleted. This cannot be undone. Files on disk are not touched — the
-                  folder and everything in it stay exactly as they are.
+                  folder and everything in it stay exactly as they are. Saved permission
+                  approvals for this project are removed with it.
+                  {(deleteTarget as LocalProject).local === true && sessions.length >= 100
+                    ? " Only the threads listed here can be removed for a local-only project, and the list shows the newest 100 sessions — older threads belonging to it may remain."
+                    : ""}
                 </p>
               );
             })()}

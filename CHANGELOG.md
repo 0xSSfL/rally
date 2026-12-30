@@ -44,10 +44,6 @@ Desktop auto-updates, provider-limit honesty, and a GUI polish round since 0.3.0
   attach as a file chip. Sounds + Notifications settings page. Dormant pane sweep / LRU.
 - Browser: agent activity ledger with flagged retries, compact menu, address bar, downloads;
   agent browser attached by default, incognito excluded.
-- Projects: archived projects (and their threads) actually leave the sidebar, with an honest
-  Show archived count; Delete project removes the project and all its threads after a confirm
-  that says files on disk stay untouched; threads move between projects from their … menu or by
-  dragging onto a project row. Thread hide is labelled Archive thread.
 - Dependency-aware tool scheduling wired into the runner; known-free catalog models with unknown
   cache pricing stay listed.
 

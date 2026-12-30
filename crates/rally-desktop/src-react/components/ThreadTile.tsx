@@ -192,11 +192,12 @@ export function ThreadTile({
           <Icon name="x" className="size-3.5" />
         </button>
       </header>
-      <Transcript messages={messages} sessionID={sessionId} onChildSettled={reload} directory={session?.location?.directory} busy={busy} />
+      <Transcript key={sessionId} messages={messages} sessionID={sessionId} onChildSettled={reload} directory={session?.location?.directory} busy={busy} interactive={focused} />
       <div className="min-w-0 shrink-0 px-2 pb-3 pt-1">
         <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-1">
           <Composer
             voiceEnabled
+            interactive={focused}
             contextKey={sessionId}
             onSend={onSend}
             models={models}

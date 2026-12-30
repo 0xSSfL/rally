@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
+  canRestoreThreadScroll,
+  canSaveThreadScroll,
   parseThreadScroll,
   readThreadScroll,
   resetThreadScrollMemory,
@@ -101,5 +103,27 @@ describe("thread scroll store", () => {
     // Negative offsets clamp to the top rather than being stored raw.
     writeThreadScroll("ses_1", { top: -20, atBottom: false }, storage, NOW);
     expect(readThreadScroll("ses_1", storage)?.top).toBe(0);
+  });
+});
+
+describe("thread switch gates", () => {
+  it("restores once per session, only with messages on screen", () => {
+    expect(canRestoreThreadScroll("ses_1", null, 3)).toBe(true);
+    expect(canRestoreThreadScroll("ses_1", "ses_1", 3)).toBe(false);
+    expect(canRestoreThreadScroll("ses_2", "ses_1", 3)).toBe(true);
+    // Messages not loaded yet: restoring now would land at a clamped
+    // offset and never retry.
+    expect(canRestoreThreadScroll("ses_1", null, 0)).toBe(false);
+    expect(canRestoreThreadScroll(undefined, null, 3)).toBe(false);
+  });
+
+  it("never saves one thread's offset under another thread's id", () => {
+    expect(canSaveThreadScroll("ses_1", "ses_1", 2000, 500)).toBe(true);
+    // Cleanup after a switch: the offset on screen is ses_2's now.
+    expect(canSaveThreadScroll("ses_1", "ses_2", 2000, 500)).toBe(false);
+    expect(canSaveThreadScroll(undefined, "ses_1", 2000, 500)).toBe(false);
+    // Empty/shrunk transcript: the clamped offset is not the reader's place.
+    expect(canSaveThreadScroll("ses_1", "ses_1", 500, 500)).toBe(false);
+    expect(canSaveThreadScroll("ses_1", "ses_1", 400, 500)).toBe(false);
   });
 });

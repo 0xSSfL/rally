@@ -122,8 +122,9 @@ impl rally_server::RallyApi for Engine {
     async fn delete_project(
         &self,
         id: &str,
+        request: rally_server::ProjectDeleteRequest,
     ) -> Result<rally_server::ProjectDeleteOutcome, rally_server::ApiError> {
-        crate::rally_project::delete(self, id).await
+        crate::rally_project::delete(self, id, request).await
     }
 
     /// Local plus this machine's saved `machines.json` entries

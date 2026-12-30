@@ -1866,8 +1866,9 @@ impl rally_server::RallyApi for CustomModelsApi {
     async fn delete_project(
         &self,
         id: &str,
+        request: rally_server::ProjectDeleteRequest,
     ) -> Result<rally_server::ProjectDeleteOutcome, ApiError> {
-        rally_server::RallyApi::delete_project(&*self.engine, id).await
+        rally_server::RallyApi::delete_project(&*self.engine, id, request).await
     }
     async fn list_environments(&self) -> Result<Vec<rally_server::EnvironmentInfo>, ApiError> {
         rally_server::RallyApi::list_environments(&*self.engine).await

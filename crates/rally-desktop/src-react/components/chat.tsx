@@ -60,6 +60,8 @@ import {
 } from "../lib/attachments";
 import { shouldAttachPastedText } from "../lib/pastedText";
 import {
+  canRestoreThreadScroll,
+  canSaveThreadScroll,
   readThreadScroll,
   resolveThreadScrollRestore,
   writeThreadScroll,
@@ -580,6 +582,14 @@ export interface ComposerProps {
    * so it never lingers as a duplicate queued row.
    */
   deliveredPromptIds?: ReadonlySet<string>;
+  /**
+   * False when this composer is mounted but not usable — inert under the
+   * Settings modal, or an unfocused tile. Window listeners (quote /
+   * selection insert, context-chip drain, menu dismissal) must not claim
+   * events meant for the visible UI: `inert` blocks focus and clicks,
+   * not window listeners.
+   */
+  interactive?: boolean;
 }
 
 export function Composer({
@@ -595,6 +605,7 @@ export function Composer({
   queued = [],
   onCancelQueued,
   deliveredPromptIds,
+  interactive = true,
 }: ComposerProps) {
   const navigate = useNavigate();
   // State stays local so typing never re-renders the transcript or sidebar.
@@ -1351,11 +1362,11 @@ export function Composer({
     setActiveIndex(0);
   }, [tokenKey]);
 
-  useDismiss(modelOpen, () => setModelOpen(false));
-  useDismiss(effortOpen, () => setEffortOpen(false));
-  useDismiss(healthOpen, () => setHealthOpen(false));
+  useDismiss(interactive && modelOpen, () => setModelOpen(false));
+  useDismiss(interactive && effortOpen, () => setEffortOpen(false));
+  useDismiss(interactive && healthOpen, () => setHealthOpen(false));
   useEffect(() => {
-    if (!effortOpen) return;
+    if (!interactive || !effortOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (target instanceof Element && target.closest("[data-effort-menu]")) return;
@@ -1363,7 +1374,7 @@ export function Composer({
     };
     window.addEventListener("pointerdown", onPointerDown);
     return () => window.removeEventListener("pointerdown", onPointerDown);
-  }, [effortOpen]);
+  }, [interactive, effortOpen]);
   // Textarea height follows content and reflows when bars open/close.
   useEffect(() => { resize(); }, [text, composerWidth]);
 
@@ -1371,7 +1382,7 @@ export function Composer({
   // suggestion row is inside the form and must still accept it); losing the
   // window closes it too, so it never reopens stale.
   useEffect(() => {
-    if (!suggestionsOpen) return;
+    if (!interactive || !suggestionsOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
@@ -1385,7 +1396,7 @@ export function Composer({
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("blur", onBlur);
     };
-  }, [suggestionsOpen]);
+  }, [interactive, suggestionsOpen]);
 
   // Focus the search as soon as the picker mounts, so typing filters directly.
   useEffect(() => {
@@ -1395,7 +1406,7 @@ export function Composer({
 
   // useDismiss handles Escape; a pointer down outside the picker closes it too.
   useEffect(() => {
-    if (!modelOpen) return;
+    if (!interactive || !modelOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
@@ -1405,7 +1416,7 @@ export function Composer({
     };
     window.addEventListener("pointerdown", onPointerDown);
     return () => window.removeEventListener("pointerdown", onPointerDown);
-  }, [modelOpen]);
+  }, [interactive, modelOpen]);
 
   // Keep the keyboard highlight inside the right pane's scroll view.
   useEffect(() => {
@@ -1734,7 +1745,10 @@ export function Composer({
   };
 
   // A reply's "Quote in reply" action inserts the quoted text at the caret.
+  // Only the interactive composer answers: an inert one under Settings
+  // must not swallow the quote (or try to focus through the modal).
   useEffect(() => {
+    if (!interactive) return;
     const onQuote = (event: Event) => {
       const detail = (event as CustomEvent<string>).detail ?? "";
       if (!detail) return;
@@ -1752,13 +1766,14 @@ export function Composer({
     return () => window.removeEventListener("rally:quote", onQuote);
     // The listener reads the latest draft and caret through this closure.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [caret, text]);
+  }, [interactive, caret, text]);
 
   // Transcript selection toolbar: Ask/Quote appends the quoted selection
   // to this draft (never clobbering it) and focuses the textarea with the
   // caret at the end, ready for the follow-up. Only the visible composer
   // answers, so a hidden preview composer cannot swallow the insert.
   useEffect(() => {
+    if (!interactive) return;
     const onSelectionInsert = (event: Event) => {
       const detail = (event as CustomEvent<SelectionInsertDetail>).detail;
       if (!detail?.text) return;
@@ -1776,7 +1791,7 @@ export function Composer({
     // Reads the latest draft through textRef; placeCaret is stable enough
     // through its closure over refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [interactive]);
 
   // --- Draft persistence + prompt stash (lib/draftStash.ts) --------------
   // Drafts are per contextKey (session id, or "home"); a composer without
@@ -1845,6 +1860,7 @@ export function Composer({
   // Only the visible composer drains, so a hidden preview cannot swallow a
   // chip meant for the real composer.
   useEffect(() => {
+    if (!interactive) return;
     const drain = () => {
       if (formRef.current && formRef.current.getClientRects().length === 0) return;
       const pending = drainPendingContextChips();
@@ -1855,7 +1871,7 @@ export function Composer({
     drain();
     window.addEventListener(CONTEXT_CHIP_EVENT, drain);
     return () => window.removeEventListener(CONTEXT_CHIP_EVENT, drain);
-  }, []);
+  }, [interactive]);
 
   /** Explicit effort pick: apply it and remember it for this model. */
   const selectVariant = (next: ModelVariantChoice) => {
@@ -6383,6 +6399,7 @@ export function Transcript({
   onChildSettled,
   directory,
   busy = false,
+  interactive = true,
 }: {
   messages: MessageInfo[];
   /** Owning session, for seeding/patching subagent child state. */
@@ -6393,6 +6410,16 @@ export function Transcript({
   onChildSettled?: () => void;
   /** A turn is running: shows its live elapsed time (no exact tok/s yet). */
   busy?: boolean;
+  /**
+   * False when mounted but not usable — inert under the Settings modal,
+   * or an unfocused tile. The Ctrl/Cmd+F find listener must not claim
+   * the key then: `inert` blocks focus and clicks, not window listeners,
+   * and Find in Settings has to keep working. (The other window
+   * listeners in this file — lightbox/raw-tool Escape, share/file menu
+   * dismissal — only exist while their surface is open, which an inert
+   * fresh mount never is.)
+   */
+  interactive?: boolean;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -6652,10 +6679,15 @@ export function Transcript({
 
 
   // --- Find in conversation -------------------------------------------------
-  // Ctrl/Cmd+F is only claimed while this transcript is mounted (a thread
-  // is open); everywhere else the browser/webview find keeps working. The
-  // find input takes focus, so composer typing is never fought over.
+  // Ctrl/Cmd+F is only claimed while this transcript is mounted *and*
+  // interactive (a thread is open and not inert under Settings);
+  // everywhere else the browser/webview find keeps working. The find
+  // input takes focus, so composer typing is never fought over.
   useEffect(() => {
+    if (!interactive) {
+      setFindOpen(false);
+      return;
+    }
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "f") {
         event.preventDefault();
@@ -6669,7 +6701,7 @@ export function Transcript({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [interactive]);
 
   const closeFind = useCallback(() => {
     setFindOpen(false);
@@ -6893,10 +6925,19 @@ export function Transcript({
   const saveScrollPosition = useCallback((forSessionID: string | undefined) => {
     const element = scroller.current;
     if (!element || !forSessionID) return;
-    // An empty/shrunk transcript (messages not loaded yet, or cleared
-    // for a session switch) has a clamped scrollTop that must not
-    // overwrite the reader's real position.
-    if (element.scrollHeight <= element.clientHeight) return;
+    // Never record another thread's offset under this id (a cleanup
+    // running after a switch), and never the clamped offset of an
+    // empty/shrunk transcript (messages not loaded yet).
+    if (
+      !canSaveThreadScroll(
+        forSessionID,
+        sessionIDRef.current,
+        element.scrollHeight,
+        element.clientHeight,
+      )
+    ) {
+      return;
+    }
     const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
     writeThreadScroll(forSessionID, {
       top: element.scrollTop,
@@ -6930,8 +6971,7 @@ export function Transcript({
       stick.current = true;
       return;
     }
-    if (restoredFor.current === sessionID) return;
-    if (messages.length === 0) return;
+    if (!canRestoreThreadScroll(sessionID, restoredFor.current, messages.length)) return;
     const element = scroller.current;
     if (!element) return;
     restoredFor.current = sessionID;
