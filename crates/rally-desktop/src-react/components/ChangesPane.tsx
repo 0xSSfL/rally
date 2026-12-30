@@ -187,7 +187,14 @@ export function InlineCommentBox({
   }, [key]);
 
   const range = formatLineRange(target);
-  const preview = target.snippet ? truncateSnippet(target.snippet) : null;
+  // Mask before truncating, exactly as formatCommentForComposer does,
+  // so the preview shows what will actually land in the composer.
+  // Memoized on the snippet: masking re-scans the whole patch, and
+  // this box re-renders on every draft keystroke.
+  const preview = useMemo(
+    () => (target.snippet ? truncateSnippet(maskSecrets(target.snippet)) : null),
+    [target.snippet],
+  );
   const canConfirm = draft.trim().length > 0;
 
   const confirm = () => {
@@ -245,7 +252,7 @@ export function InlineCommentBox({
           dir="ltr"
           className="mt-1.5 max-h-28 overflow-auto rounded-md border border-border bg-canvas px-2 py-1.5 font-mono text-3xs leading-[1.5] whitespace-pre text-muted"
         >
-          {maskSecrets(preview.text)}
+          {preview.text}
           {preview.truncated ? "\n…" : ""}
         </pre>
       )}

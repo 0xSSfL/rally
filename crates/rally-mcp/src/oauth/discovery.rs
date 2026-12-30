@@ -122,9 +122,14 @@ fn require_string(obj: &Map<String, Value>, key: &str, what: &str) -> Result<(),
 }
 
 fn require_url(obj: &Map<String, Value>, key: &str, what: &str) -> Result<(), McpError> {
+    // Allowlist, not denylist: authorization/token/jwks/resource
+    // endpoints are http(s) by spec (RFC 8414/9728; plain http only
+    // for loopback dev servers), and the authorization endpoint is
+    // later handed to a browser opener — a `file:` or custom-scheme
+    // value from a hostile metadata document must never get that far.
     match obj.get(key).and_then(Value::as_str).map(Url::parse) {
-        Some(Ok(url)) if !matches!(url.scheme(), "javascript" | "data" | "vbscript") => Ok(()),
-        _ => Err(invalid(what, &format!("{key} must be a valid URL"))),
+        Some(Ok(url)) if matches!(url.scheme(), "http" | "https") => Ok(()),
+        _ => Err(invalid(what, &format!("{key} must be a valid http(s) URL"))),
     }
 }
 
@@ -374,6 +379,26 @@ mod tests {
         assert_eq!(parsed.error.as_deref(), Some("insufficient_scope"));
         assert_eq!(parse_www_authenticate_value("Basic realm=x"), WwwAuthenticate::default());
         assert_eq!(parse_www_authenticate_value("Bearer"), WwwAuthenticate::default());
+    }
+
+    #[test]
+    fn metadata_urls_are_http_or_https_only() {
+        let oauth = |endpoint: &str| {
+            AuthServerMetadata::parse_oauth(serde_json::json!({
+                "issuer": "https://auth.test",
+                "authorization_endpoint": endpoint,
+                "token_endpoint": "https://auth.test/token",
+                "response_types_supported": ["code"],
+            }))
+        };
+        assert!(oauth("https://auth.test/authorize").is_ok());
+        // Loopback dev authorization servers stay usable.
+        assert!(oauth("http://127.0.0.1:8080/authorize").is_ok());
+        for blocked in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "vscode://file/x", "ftp://auth.test/x", "not a url"] {
+            assert!(oauth(blocked).is_err(), "must reject: {blocked}");
+        }
+        assert!(ResourceMetadata::parse(serde_json::json!({"resource": "file:///etc/passwd"})).is_err());
+        assert!(ResourceMetadata::parse(serde_json::json!({"resource": "https://mcp.test/mcp"})).is_ok());
     }
 
     #[test]

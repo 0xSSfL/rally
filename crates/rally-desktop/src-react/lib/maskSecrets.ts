@@ -5,8 +5,12 @@
  * per line while staying approvable — the owner sees *that* a key is
  * being set and where, never its value, so a screenshot or screen-share
  * of a permission card cannot leak a credential. Masking happens only
- * at render time; the underlying command, patch and comment targets
- * keep their original text.
+ * at render time; the underlying command and patch keep their original
+ * text. The one deliberate exception is the diff-comment composer
+ * block (lib/diffComment.ts): the snippet inserted into the composer
+ * is masked before truncation, so what the preview shows is exactly
+ * what gets inserted — and a secret straddling a truncation cap
+ * cannot leak its head.
  */
 
 export const MASKED = "••••";
