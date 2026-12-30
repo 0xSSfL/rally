@@ -317,6 +317,39 @@ impl AIError {
         }
     }
 
+    /// Whether this is a temporary provider capacity/overload failure: the model itself is
+    /// saturated, so the turn should wait it out on a stretched schedule (like a rate limit)
+    /// instead of spending its retries inside a minute. Deliberately narrower than
+    /// ProviderInternal: a generic 500/internal/"server is busy" failure is not capacity, and
+    /// hard stops, quota and rate limits never count (the kind check). A provider that said
+    /// `x-should-retry: false` is not waited out either.
+    pub fn is_capacity(&self) -> bool {
+        if !matches!(self.kind, ErrorKind::ProviderInternal { .. }) {
+            return false;
+        }
+        if let Some(http) = &self.http {
+            let no_retry = http
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-should-retry") && v.trim().eq_ignore_ascii_case("false"));
+            if no_retry {
+                return false;
+            }
+            if matches!(http.status, 503 | 529) {
+                return true;
+            }
+        }
+        // Stream errors often carry no HTTP status; the overload code/wording in the message
+        // or body is the signal. Scan a bounded prefix: bodies can be large and the code sits
+        // at the front of every provider error shape.
+        const CAPACITY_TEXT: &[&str] = &["overloaded_error", "server_is_overloaded", "at capacity", "overloaded"];
+        let mentions_capacity = |text: &str| {
+            let head: String = text.chars().take(4096).collect::<String>().to_lowercase();
+            CAPACITY_TEXT.iter().any(|needle| head.contains(needle))
+        };
+        mentions_capacity(&self.message) || self.body.as_deref().is_some_and(mentions_capacity)
+    }
+
     /// Interrupted stream: incomplete-stream output or a transport read failure.
     pub fn is_interrupted_stream(&self) -> bool {
         match &self.kind {
@@ -1090,5 +1123,41 @@ mod tests {
         h.insert("x-ratelimit-reset-requests".to_string(), "30s".to_string());
         let e = http_failure("slow".into(), Some("https://example.test"), Some(429), &h, None);
         assert_eq!(e.retry_after_ms(), Some(30_000.0));
+    }
+
+    #[test]
+    fn capacity_detection_is_narrow() {
+        let empty = IndexMap::new();
+        // HTTP 503/529 provider-internal failures are capacity, whatever the wording.
+        for status in [503, 529] {
+            let e = http_failure("boom".into(), Some("https://example.test"), Some(status), &empty, None);
+            assert_eq!(e.tag(), "ProviderInternal");
+            assert!(e.is_capacity(), "{status}");
+        }
+        // A stream overloaded_error with no status, and "at capacity" wording.
+        let e = classify("x", None, Some(r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#));
+        assert!(e.is_capacity());
+        let e = classify("x", None, Some(r#"{"error":{"code":"server_is_overloaded"}}"#));
+        assert!(e.is_capacity());
+        assert!(classify("The model is at capacity, please try again", None, None).is_capacity());
+        assert!(AIError::provider_internal("Overloaded").is_capacity());
+        // Generic internal failures are not capacity: 500, "busy", plain internal_error.
+        let e = http_failure("boom".into(), Some("https://example.test"), Some(500), &empty, None);
+        assert!(!e.is_capacity());
+        assert!(!classify("server is busy", Some(500), None).is_capacity());
+        assert!(!AIError::provider_internal("busy").is_capacity());
+        assert!(!classify("x", None, Some(r#"{"error":{"type":"api_error","message":"internal error"}}"#)).is_capacity());
+        // Other kinds never count, even with overload wording.
+        assert!(!classify("overloaded", Some(429), None).is_capacity(), "rate limit");
+        let e = classify("overloaded", Some(429), Some(r#"{"error":{"code":"insufficient_quota"}}"#));
+        assert_eq!(e.tag(), "QuotaExceeded");
+        assert!(!e.is_capacity(), "quota");
+        assert!(!AIError::authentication("overloaded").is_capacity(), "auth");
+        // A provider that said x-should-retry: false is not waited out.
+        let mut h = IndexMap::new();
+        h.insert("x-should-retry".to_string(), "false".to_string());
+        let e = http_failure("Overloaded".into(), Some("https://example.test"), Some(503), &h, None);
+        assert!(!e.is_capacity());
+        assert!(!e.is_retryable());
     }
 }
