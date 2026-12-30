@@ -1,7 +1,6 @@
 import { Link, Outlet, useLocation } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 
-import { Composer, Hero } from "../components/chat";
 import { Icon } from "../components/icons";
 import { SettingsModal, useCloseSettings } from "../components/SettingsModal";
 import { Button } from "../components/ui";
@@ -26,19 +25,11 @@ export default function SettingsLayoutPage() {
 
   return (
     <>
-      {/* Keep the conversation painted behind the modal so the blurred backdrop
-          reads as settings floating over the chat instead of a page swap. */}
-      <div
-        aria-hidden="true"
-        inert
-        className="pointer-events-none flex min-h-0 min-w-0 flex-1 select-none flex-col overflow-hidden bg-canvas"
-      >
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-8 px-6">
-          <Hero />
-          <Composer onSend={() => {}} models={[]} voiceEnabled={false} />
-        </div>
-      </div>
-
+      {/* Nothing is painted behind the modal here: the root layout keeps
+          the actual origin view (the thread Settings was opened from)
+          mounted inert under the blurred backdrop. This page used to
+          paint a fake home conversation behind the modal regardless of
+          origin, which read as "Settings took me home" from a thread. */}
       <SettingsModal>
         <div className="flex min-h-0 min-w-0 flex-1">
           <nav

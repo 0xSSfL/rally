@@ -18,6 +18,7 @@ use common::*;
 use rally_server::rally_api::{FactoryClaimRow, FactorySnapshot, FactoryTaskRow};
 use rally_server::{
     ApiError, ImportSource, ImportSummary, ProjectCreateMode, ProjectCreateOutcome, ProjectCreateRequest,
+    ProjectDeleteOutcome, ProjectDeleteRequest,
     ProviderHealth, ProviderHealthActionOutcome, ProviderHealthActionRequest, ProviderHealthRow, RallyApi,
     RallyApiRef, ServerOptions, UsageCacheRow, UsageRecordRow, UsageTokensRow,
 };
@@ -160,6 +161,21 @@ impl RallyApi for Fake {
             directory: request.path,
         })
     }
+
+    async fn delete_project(
+        &self,
+        id: &str,
+        request: ProjectDeleteRequest,
+    ) -> Result<ProjectDeleteOutcome, ApiError> {
+        self.asked
+            .lock()
+            .push(format!("project-delete:{id}:{}", request.exclude_folders.join(",")));
+        match id {
+            "global" => Err(ApiError::invalid_request("The global project cannot be deleted.")),
+            "missing" => Err(ApiError::project_not_found(id)),
+            _ => Ok(ProjectDeleteOutcome { deleted_sessions: 3 }),
+        }
+    }
 }
 
 /// A harness whose server registered `fake`.
@@ -202,6 +218,10 @@ async fn unregistered_import_endpoints_answer_501_not_404() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(r.json()["_tag"], "ServiceUnavailable");
+    // Project deletion too — a 404 here would read as "already gone".
+    let r = h.req("DELETE", "/api/rally/project/proj_1", None).await;
+    assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(r.json()["_tag"], "ServiceUnavailable");
 }
 
 #[tokio::test]
@@ -214,6 +234,7 @@ async fn import_endpoints_require_auth() {
         ("GET", "/api/rally/usage/records?to=1"),
         ("GET", "/api/rally/factory/snapshot"),
         ("POST", "/api/rally/project"),
+        ("DELETE", "/api/rally/project/proj_1"),
     ] {
         let r = h.send(Request::builder().method(method).uri(path).body(Body::empty()).unwrap()).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{method} {path}");
@@ -458,4 +479,51 @@ async fn provider_health_answers_sanitized_camel_case_and_requires_auth() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.json()["ok"], true);
     assert!(fake.asked.lock().iter().any(|a| a == "health-action:clear_cooldown:opencode/deepseek"));
+}
+
+#[tokio::test]
+async fn deleting_a_project_answers_the_deleted_thread_count() {
+    // The GUI confirm dialog promises "N threads will be deleted"; the
+    // answer carries that count in camelCase, and refusals stay typed:
+    // `global` is a 400, an unknown id a 404 — never a silent success.
+    let fake = Arc::new(Fake { asked: parking_lot::Mutex::new(Vec::new()) });
+    let h = harness_with(fake.clone());
+
+    let r = h.req("DELETE", "/api/rally/project/proj_1", None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json(), json!({ "deletedSessions": 3 }));
+
+    let r = h.req("DELETE", "/api/rally/project/global", None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.json()["message"].as_str().unwrap().contains("global"), "{}", r.json());
+
+    let r = h.req("DELETE", "/api/rally/project/missing", None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.json()["_tag"], "ProjectNotFoundError");
+
+    // The optional excludeFolders body reaches the implementation (local
+    // projects nested in the target keep their threads), and a malformed
+    // body is a 400 — never silently treated as "exclude nothing".
+    let r = h
+        .req(
+            "DELETE",
+            "/api/rally/project/proj_1",
+            Some(json!({ "excludeFolders": ["/home/me/app/local"] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = h
+        .req("DELETE", "/api/rally/project/proj_1", Some(json!({ "excludeFolders": "oops" })))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+
+    assert_eq!(
+        fake.asked.lock().as_slice(),
+        [
+            "project-delete:proj_1:",
+            "project-delete:global:",
+            "project-delete:missing:",
+            "project-delete:proj_1:/home/me/app/local"
+        ]
+    );
 }

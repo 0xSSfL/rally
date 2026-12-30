@@ -33,6 +33,17 @@
 //!   project row is new, `200` when it already existed. There is no `POST /api/project` in the spec surface:
 //!   projects otherwise appear implicitly when a session resolves its location, which gave the GUI no way to
 //!   add, create or clone a folder — or to learn that the folder was invalid.
+//! * `DELETE /api/rally/project/{id}` (optional body `{"excludeFolders": [path, …]}`) →
+//!   `{"deletedSessions": n}` — deletes the project row, its worktree rows and every root thread
+//!   the project owns (subagent children cascade with their parent, exactly like
+//!   `DELETE /api/session/{id}`). Files on disk are never touched. `excludeFolders` names
+//!   GUI-local-only project folders the server has no row for: threads inside them belong to
+//!   that local project, never to the deleted one, so they survive (re-recorded under `global`
+//!   when they were recorded under the deleted id). The shared `global` project is refused
+//!   (`400`), an unknown id is a `404`, and a thread that appears under the project while it is
+//!   being deleted aborts the project deletion with `409` instead of cascade-deleting silently;
+//!   there is no archive-only substitute — archiving a project stays a GUI-local presentation
+//!   choice.
 //!
 //! * Memory: `GET /api/rally/memory/status?path=` → `{path, exists, isVault, noteCount, message}` —
 //!   checks a folder on this (control) machine is an Obsidian vault; read-only, counts notes only.
@@ -390,6 +401,28 @@ pub struct ProjectCreateOutcome {
     pub directory: String,
 }
 
+
+/// The optional body of `DELETE /api/rally/project/{id}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectDeleteRequest {
+    /// Folders of GUI-local-only projects (no server row). A thread inside
+    /// one of these belongs to that local project in the sidebar, so the
+    /// backend must not count or delete it as the target's. Absolute paths
+    /// only; the backend validates and caps the list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_folders: Vec<String>,
+}
+
+/// What `DELETE /api/rally/project/{id}` did. `deletedSessions` counts the
+/// root threads removed; their subagent children cascade with them and are
+/// not counted separately, so the number matches the confirm dialog's
+/// "N threads will be deleted".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDeleteOutcome {
+    pub deleted_sessions: u64,
+}
 
 /// How an environment is reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1188,6 +1221,21 @@ pub trait RallyApi: Send + Sync + 'static {
     async fn create_project(&self, _request: ProjectCreateRequest) -> Result<ProjectCreateOutcome, ApiError> {
         Err(unsupported(UNSUPPORTED_PROJECT))
     }
+    /// Delete a project and every thread it owns (`DELETE /api/rally/project/{id}`).
+    ///
+    /// Ownership mirrors the GUI sidebar: a root thread belongs to the project
+    /// whose folder most specifically contains the thread's directory, else to
+    /// the project id recorded on the session. Children cascade through the
+    /// same removal as `DELETE /api/session/{id}`. The project and worktree
+    /// rows go last; files on disk are never touched. `global` is a typed
+    /// `400`, an unknown id a typed `404`. The default answers `501`.
+    async fn delete_project(
+        &self,
+        _id: &str,
+        _request: ProjectDeleteRequest,
+    ) -> Result<ProjectDeleteOutcome, ApiError> {
+        Err(unsupported(UNSUPPORTED_PROJECT))
+    }
     /// Local plus the saved environments on this machine (`GET /api/rally/environments`).
     /// The default answers `501`, like a server with no [`RallyApi`] at all.
     async fn list_environments(&self) -> Result<Vec<EnvironmentInfo>, ApiError> {
@@ -1664,9 +1712,9 @@ pub const UNSUPPORTED_USAGE: &str = "This rally server has no usage support regi
 pub const UNSUPPORTED_FACTORY: &str = "This rally server has no factory support registered; the factory snapshot \
                                         must be read on a server built with rally's factory reader";
 
-/// Message of a `501` for `POST /api/rally/project`.
-pub const UNSUPPORTED_PROJECT: &str = "This rally server cannot add projects; adding a project folder must run on \
-                                        a server built with rally's project creator";
+/// Message of a `501` for `POST /api/rally/project` and `DELETE /api/rally/project/{id}`.
+pub const UNSUPPORTED_PROJECT: &str = "This rally server cannot manage projects; adding or deleting a project must run on \
+                                        a server built with rally's project manager";
 
 /// Message of a `501` for `/api/rally/environments`.
 pub const UNSUPPORTED_ENVIRONMENTS: &str = "This rally server cannot manage environments; environments must be \
@@ -1810,6 +1858,36 @@ async fn create_project(
     }
 }
 
+
+/// `DELETE /api/rally/project/{id}` — delete the project and its threads.
+/// Answers `{"deletedSessions": n}`; files on disk are never touched. The
+/// body is optional, but when present it must parse strictly: silently
+/// ignoring a malformed `excludeFolders` list would delete threads the
+/// caller explicitly asked to keep, so it is a `400`, never a default.
+async fn delete_project(
+    State(app): State<Arc<App>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let request = if body.is_empty() {
+        ProjectDeleteRequest::default()
+    } else {
+        match serde_json::from_slice::<ProjectDeleteRequest>(&body) {
+            Ok(request) => request,
+            Err(e) => {
+                return ApiError::invalid_request(format!(
+                    "Invalid project-delete body: {e}. Expected an excludeFolders list of absolute paths, or no body."
+                ))
+                .into_response();
+            }
+        }
+    };
+    let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED_PROJECT).into_response() };
+    match rally.delete_project(&id, request).await {
+        Ok(outcome) => crate::router::respond::json(StatusCode::OK, &outcome),
+        Err(error) => error.into_response(),
+    }
+}
 
 /// `GET /api/rally/environments` — a bare array, Local first.
 async fn list_environments(State(app): State<Arc<App>>) -> Response {
@@ -3092,6 +3170,7 @@ pub(crate) fn routes() -> Router<Arc<App>> {
         .route("/api/rally/local-presets/{id}", delete(local_preset_delete).fallback(not_found))
         .route("/api/rally/factory/snapshot", get(factory_snapshot).fallback(not_found))
         .route("/api/rally/project", post(create_project).fallback(not_found))
+        .route("/api/rally/project/{id}", delete(delete_project).fallback(not_found))
         .route("/api/rally/environments", get(list_environments).post(create_environment).fallback(not_found))
         .route("/api/rally/environments/{name}", delete(delete_environment).fallback(not_found))
         .route("/api/rally/sandbox", get(sandbox_status).post(sandbox_update).fallback(not_found))

@@ -16,16 +16,29 @@ pub const MAX_TIMEOUT_RETRIES: u32 = 3;
 pub const RETRY_AFTER_MAX_MS: f64 = 15.0 * 60_000.0;
 pub const BASE_DELAY_MS: f64 = 2_000.0;
 pub const MAX_DELAY_MS: f64 = 10_000.0;
+/// Per-gap cap for capacity/overload failures (`AIError::is_capacity`): the same 10 retries
+/// stretched to 2,4,8,16,30,...s (~210s nominal) so a saturated model is waited out.
+pub const CAPACITY_MAX_DELAY_MS: f64 = 30_000.0;
 pub const JITTER_MIN: f64 = 0.8;
 pub const JITTER_MAX: f64 = 1.2;
 
 /// ChatGPT token-sharing codes whose presence in a failure body forbids retrying.
 pub use crate::credentials::flows::chatgpt::NON_RETRYABLE_SHARING_CODES;
 
+fn capped_base_delay_ms(n: u32, cap_ms: f64) -> f64 {
+    let exponent = n.saturating_sub(1).min(30) as i32;
+    (BASE_DELAY_MS * 2f64.powi(exponent)).min(cap_ms)
+}
+
 /// Un-jittered delay before retry `n` (1-based): `min(2 s × 2^(n-1), 10 s)` → 2, 4, 8, 10, 10, ...
 pub fn base_delay_ms(n: u32) -> f64 {
-    let exponent = n.saturating_sub(1).min(30) as i32;
-    (BASE_DELAY_MS * 2f64.powi(exponent)).min(MAX_DELAY_MS)
+    capped_base_delay_ms(n, MAX_DELAY_MS)
+}
+
+/// Un-jittered capacity/overload delay before retry `n` (1-based):
+/// `min(2 s × 2^(n-1), 30 s)` → 2, 4, 8, 16, 30, 30, ...
+pub fn capacity_base_delay_ms(n: u32) -> f64 {
+    capped_base_delay_ms(n, CAPACITY_MAX_DELAY_MS)
 }
 
 /// `retryAfterMs` bounded to 15 min, for every kind that carries one (a quota reset included:
@@ -47,8 +60,10 @@ pub fn eligible(error: &AIError, output_started: bool) -> bool {
 }
 
 /// Final delay for retry `n` with a jitter factor in `[0.8, 1.2]`: `ceil(max(base × jitter, retryAfter))`.
+/// Capacity/overload failures use the stretched 30s-capped base; everything else the 10s cap.
 pub fn delay_ms(n: u32, jitter: f64, error: &AIError) -> u64 {
-    let delay = base_delay_ms(n) * jitter;
+    let base = if error.is_capacity() { capacity_base_delay_ms(n) } else { base_delay_ms(n) };
+    let delay = base * jitter;
     let delay = match retry_after(error) {
         Some(minimum) => delay.max(minimum),
         None => delay,
@@ -91,8 +106,9 @@ pub fn outcome(output_started: bool) -> RetryOutcome {
     if output_started { RetryOutcome::RetryFresh } else { RetryOutcome::Retry }
 }
 
-/// Per-step retry state (`SessionRunnerRetry.policy`): exponential schedule capped at 10 s, 10 retries,
-/// jitter, provider retry-after floor and the Transport-Timeout cap.
+/// Per-step retry state (`SessionRunnerRetry.policy`): exponential schedule capped at 10 s
+/// (30 s for capacity/overload), 10 retries, jitter, provider retry-after floor and the
+/// Transport-Timeout cap.
 pub struct RetryPolicy {
     attempt: u32,
     steps: u32,

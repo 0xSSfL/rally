@@ -31,11 +31,38 @@ import { selectedEnvironment } from "../lib/environments";
 import { isEventForSession, useLiveRefresh, useRemote } from "../lib/hooks";
 import { sidebarChildStatus, subagentBannerHint } from "../lib/subagentPanel";
 import { modelRefsDiffer } from "../lib/modelVariants";
-import { isTurnRunning } from "../lib/format";
+import { isTurnRunning, replyBaseline, replySettled, type ReplyBaseline } from "../lib/format";
 import { toggleHidden, togglePinned, useSessionPrefs } from "../lib/sessionPrefs";
 
 export default function ThreadPage() {
   const { id } = useParams({ from: "/thread/$id" });
+  // Keyed by session id: switching threads remounts the whole view, so
+  // the new thread never renders the old thread's messages (scroll
+  // restore/save, composer draft, find state all start from the new
+  // thread's own state instead of racing the switch).
+  return <ThreadPageView key={id} id={id} />;
+}
+
+/**
+ * The thread view itself, keyed by an explicit session id. The route
+ * wrapper above supplies the id from the URL; the root layout also
+ * mounts this (inert) under the Settings modal when Settings was
+ * opened from this thread, so the thread — at its remembered scroll
+ * position — is what shows through the blurred backdrop instead of a
+ * home screen, and closing Settings reveals it without a home flash.
+ */
+export function ThreadPageView({
+  id,
+  interactive = true,
+}: {
+  id: string;
+  /**
+   * False for the inert mount under the Settings modal: window listeners
+   * (find, title-menu keys, composer inserts) must not claim events
+   * meant for Settings. `inert` alone does not stop window listeners.
+   */
+  interactive?: boolean;
+}) {
   const { data: session, reload: reloadSession } = useRemote<SessionInfo | null>(
     () => getSession(id),
     null,
@@ -58,7 +85,7 @@ export default function ThreadPage() {
   const [error, setError] = useState("");
   // Optimistic "a reply is on its way" flag, cleared once the turn settles.
   const [awaitingReply, setAwaitingReply] = useState(false);
-  const replyBaseline = useRef(0);
+  const replyBase = useRef<ReplyBaseline>({ completed: 0, idle: 0 });
 
   // No polling: SSE events for this session (or a child spawned from it)
   // trigger a max-wait-debounced reload; a reconnect reloads too, since
@@ -88,27 +115,22 @@ export default function ThreadPage() {
       : session?.agent;
   const parentTitle = parent?.title?.trim();
 
-  // The optimistic flag clears when the inbox took the prompt (queued behind a
-  // running turn) or when a new assistant message has completed.
+  // The optimistic flag clears when the inbox took the prompt (queued
+  // behind a running turn) or when the awaited reply settles. Settled
+  // is timestamp-based (replySettled), never message-count-based: a
+  // capped transcript keeps its length across a turn, which left the
+  // composer Stop button visible after a completed reply.
   useEffect(() => {
     if (!awaitingReply) return;
-    if (queue.items.length > 0) {
-      setAwaitingReply(false);
-      return;
-    }
-    if (
-      messages.length > replyBaseline.current &&
-      last?.type === "assistant" &&
-      last.time?.completed !== undefined
-    ) {
+    if (queue.items.length > 0 || replySettled(messages, replyBase.current, session?.time)) {
       setAwaitingReply(false);
     }
-  }, [awaitingReply, queue.items.length, messages.length, last]);
+  }, [awaitingReply, queue.items.length, messages, session?.time]);
 
   const onSend = useCallback(
     async ({ text, promptId, model, files, agents, skills, command }: SendPayload) => {
       setError("");
-      replyBaseline.current = messages.length;
+      replyBase.current = replyBaseline(messages, session?.time);
       setAwaitingReply(true);
       // A model/effort picked in the composer must actually apply to the
       // session, not just display. A variant-only change counts. Apply it
@@ -154,7 +176,7 @@ export default function ThreadPage() {
       reload();
       return sent;
     },
-    [id, messages.length, reload, session?.model],
+    [id, messages, reload, session?.model, session?.time],
   );
 
   const onStop = useCallback(async () => {
@@ -167,7 +189,7 @@ export default function ThreadPage() {
   const [titleMenuOpen, setTitleMenuOpen] = useState(false);
   const [sessionPrefs, updateSessionPrefs] = useSessionPrefs();
   useEffect(() => {
-    if (!titleMenuOpen) return;
+    if (!interactive || !titleMenuOpen) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setTitleMenuOpen(false);
@@ -184,7 +206,7 @@ export default function ThreadPage() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [titleMenuOpen, id, session?.title, updateSessionPrefs]);
+  }, [interactive, titleMenuOpen, id, session?.title, updateSessionPrefs]);
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const renameCancelledRef = useRef(false);
@@ -363,7 +385,7 @@ export default function ThreadPage() {
           </span>
         </div>
       )}
-      <Transcript messages={messages} sessionID={id} onChildSettled={reload} directory={session?.location?.directory} busy={busy} />
+      <Transcript key={id} messages={messages} sessionID={id} onChildSettled={reload} directory={session?.location?.directory} busy={busy} interactive={interactive} />
       {/* The root font is 13px, so max-w-2xl is 546px and the composer's own
           --chat-content-max-width cap (46rem) is 598px — both below the
           composer's 600px "wide" density threshold, so wide (send hint, full
@@ -374,7 +396,8 @@ export default function ThreadPage() {
       <div className="min-w-0 shrink-0 px-3 pb-5 pt-2 min-[900px]:px-6 min-[900px]:[--chat-content-max-width:720px]">
         <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-2 min-[900px]:max-w-[720px]">
           <Composer
-            voiceEnabled
+            voiceEnabled={interactive}
+            interactive={interactive}
             contextKey={id}
             onSend={onSend}
             models={models}

@@ -35,6 +35,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   { slug: "projects", label: "Projects", icon: "folder", group: "Connections" },
   { slug: "memory", label: "Memory", icon: "book", group: "Connections" },
   { slug: "about", label: "About", icon: "info", group: "System" },
+  { slug: "updates", label: "Updates", icon: "download", group: "System" },
 ];
 
 export const SETTINGS_GROUPS: readonly string[] = [

@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.4.0 — 2026-12-30
+
+Desktop auto-updates, provider-limit honesty, and a GUI polish round since 0.3.0.
+
+### Updates
+- Desktop app checks GitHub releases on launch: update banner (dismissible per version) and
+  Settings → Updates with current/latest version, release notes, and Check now. Nothing installs
+  without confirmation. AppImage installs download the exact release asset, verify size and
+  SHA-256 against `SHA256SUMS` (and GitHub's asset digest when present), keep a rollback copy,
+  replace atomically, and ask before restarting. .deb/.rpm never run sudo from the app — Settings
+  shows a copyable command that verifies the package checksum before `apt`/`dnf install`.
+- `rally upgrade` (alias `rally update`) keeps the outgoing binary as `rally.old` on Linux/macOS
+  as a rollback copy until the next upgrade.
+
+### Provider limits and retries
+- Provider/spending boundary enforced in the router: exclusive chains, allowed-provider filters,
+  known-free detection, and queue-until-reset with countdown instead of failing the turn.
+- Capacity/overload errors (503/529, "overloaded", "at capacity") wait on a stretched retry
+  schedule (~210s total) instead of burning all retries in ~84s. Quota, auth and rate limits
+  are unchanged; `Retry-After` is still respected.
+- Automatic compaction no longer repeats every turn when it freed too little context; manual
+  `/compact` and provider-overflow compaction are never blocked.
+- Provider health: cooldown/retry state, quota countdown banner, failover line, Retry now /
+  Cancel queue, honest cost accounting in Usage (per-step model/time, unknown prices not $0).
+
+### Desktop GUI
+- Delete a project with all its threads from the project menu (confirm dialog; files on disk
+  are never touched). Move a thread to another project from its menu or by dragging it onto
+  the project. Archived projects and their threads really leave the sidebar lists and counts
+  until shown again.
+- Settings opened from a thread (Ctrl+,) keeps that thread underneath and returns to it on
+  close — no home flash. Each thread remembers its scroll position.
+- Closing a terminal asks first in a centered confirmation modal (Yes / Cancel).
+- One working indicator per turn, and it stays live until the turn really finishes — chat,
+  sidebar spinner and Stop button agree.
+- Stop button clears when the reply settles; working indicator with live timer; narration before
+  tools; compact sidebar with hover floating panel; right panel hides on non-chat pages and
+  restores on chat; COLRv1 emoji font guard for the AppImage.
+- Models page: search, provider groups, Free badges; Add custom provider is just name, base URL,
+  API key. Local presets (Ollama/LM Studio/vLLM discovery) with honest capability labels.
+- Secrets masked in permission cards, diffs and CLI logs. Large pastes (>16 KiB or 200 lines)
+  attach as a file chip. Sounds + Notifications settings page. Dormant pane sweep / LRU.
+- Browser: agent activity ledger with flagged retries, compact menu, address bar, downloads;
+  agent browser attached by default, incognito excluded.
+- Dependency-aware tool scheduling wired into the runner; known-free catalog models with unknown
+  cache pricing stay listed.
+
 ## 0.3.0 — 2026-12-24
 
 Desktop GUI overhaul, sandbox all phases, phone companion.

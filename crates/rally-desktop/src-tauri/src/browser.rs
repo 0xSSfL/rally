@@ -3213,7 +3213,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
     fn script(code: &str, matches: &[&str]) -> BrowserUserScriptInput {
         BrowserUserScriptInput {
             code: code.into(),

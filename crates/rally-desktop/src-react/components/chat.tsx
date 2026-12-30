@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -58,6 +59,13 @@ import {
   type PromptFileInput,
 } from "../lib/attachments";
 import { shouldAttachPastedText } from "../lib/pastedText";
+import {
+  canRestoreThreadScroll,
+  canSaveThreadScroll,
+  readThreadScroll,
+  resolveThreadScrollRestore,
+  writeThreadScroll,
+} from "../lib/threadScroll";
 import { useActiveSession } from "../lib/activeSession";
 import { copyText } from "../lib/clipboard";
 import { maskSecrets } from "../lib/maskSecrets";
@@ -574,6 +582,14 @@ export interface ComposerProps {
    * so it never lingers as a duplicate queued row.
    */
   deliveredPromptIds?: ReadonlySet<string>;
+  /**
+   * False when this composer is mounted but not usable — inert under the
+   * Settings modal, or an unfocused tile. Window listeners (quote /
+   * selection insert, context-chip drain, menu dismissal) must not claim
+   * events meant for the visible UI: `inert` blocks focus and clicks,
+   * not window listeners.
+   */
+  interactive?: boolean;
 }
 
 export function Composer({
@@ -589,6 +605,7 @@ export function Composer({
   queued = [],
   onCancelQueued,
   deliveredPromptIds,
+  interactive = true,
 }: ComposerProps) {
   const navigate = useNavigate();
   // State stays local so typing never re-renders the transcript or sidebar.
@@ -1345,11 +1362,11 @@ export function Composer({
     setActiveIndex(0);
   }, [tokenKey]);
 
-  useDismiss(modelOpen, () => setModelOpen(false));
-  useDismiss(effortOpen, () => setEffortOpen(false));
-  useDismiss(healthOpen, () => setHealthOpen(false));
+  useDismiss(interactive && modelOpen, () => setModelOpen(false));
+  useDismiss(interactive && effortOpen, () => setEffortOpen(false));
+  useDismiss(interactive && healthOpen, () => setHealthOpen(false));
   useEffect(() => {
-    if (!effortOpen) return;
+    if (!interactive || !effortOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (target instanceof Element && target.closest("[data-effort-menu]")) return;
@@ -1357,7 +1374,7 @@ export function Composer({
     };
     window.addEventListener("pointerdown", onPointerDown);
     return () => window.removeEventListener("pointerdown", onPointerDown);
-  }, [effortOpen]);
+  }, [interactive, effortOpen]);
   // Textarea height follows content and reflows when bars open/close.
   useEffect(() => { resize(); }, [text, composerWidth]);
 
@@ -1365,7 +1382,7 @@ export function Composer({
   // suggestion row is inside the form and must still accept it); losing the
   // window closes it too, so it never reopens stale.
   useEffect(() => {
-    if (!suggestionsOpen) return;
+    if (!interactive || !suggestionsOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
@@ -1379,7 +1396,7 @@ export function Composer({
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("blur", onBlur);
     };
-  }, [suggestionsOpen]);
+  }, [interactive, suggestionsOpen]);
 
   // Focus the search as soon as the picker mounts, so typing filters directly.
   useEffect(() => {
@@ -1389,7 +1406,7 @@ export function Composer({
 
   // useDismiss handles Escape; a pointer down outside the picker closes it too.
   useEffect(() => {
-    if (!modelOpen) return;
+    if (!interactive || !modelOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
@@ -1399,7 +1416,7 @@ export function Composer({
     };
     window.addEventListener("pointerdown", onPointerDown);
     return () => window.removeEventListener("pointerdown", onPointerDown);
-  }, [modelOpen]);
+  }, [interactive, modelOpen]);
 
   // Keep the keyboard highlight inside the right pane's scroll view.
   useEffect(() => {
@@ -1728,7 +1745,10 @@ export function Composer({
   };
 
   // A reply's "Quote in reply" action inserts the quoted text at the caret.
+  // Only the interactive composer answers: an inert one under Settings
+  // must not swallow the quote (or try to focus through the modal).
   useEffect(() => {
+    if (!interactive) return;
     const onQuote = (event: Event) => {
       const detail = (event as CustomEvent<string>).detail ?? "";
       if (!detail) return;
@@ -1746,13 +1766,14 @@ export function Composer({
     return () => window.removeEventListener("rally:quote", onQuote);
     // The listener reads the latest draft and caret through this closure.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [caret, text]);
+  }, [interactive, caret, text]);
 
   // Transcript selection toolbar: Ask/Quote appends the quoted selection
   // to this draft (never clobbering it) and focuses the textarea with the
   // caret at the end, ready for the follow-up. Only the visible composer
   // answers, so a hidden preview composer cannot swallow the insert.
   useEffect(() => {
+    if (!interactive) return;
     const onSelectionInsert = (event: Event) => {
       const detail = (event as CustomEvent<SelectionInsertDetail>).detail;
       if (!detail?.text) return;
@@ -1770,7 +1791,7 @@ export function Composer({
     // Reads the latest draft through textRef; placeCaret is stable enough
     // through its closure over refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [interactive]);
 
   // --- Draft persistence + prompt stash (lib/draftStash.ts) --------------
   // Drafts are per contextKey (session id, or "home"); a composer without
@@ -1839,6 +1860,7 @@ export function Composer({
   // Only the visible composer drains, so a hidden preview cannot swallow a
   // chip meant for the real composer.
   useEffect(() => {
+    if (!interactive) return;
     const drain = () => {
       if (formRef.current && formRef.current.getClientRects().length === 0) return;
       const pending = drainPendingContextChips();
@@ -1849,7 +1871,7 @@ export function Composer({
     drain();
     window.addEventListener(CONTEXT_CHIP_EVENT, drain);
     return () => window.removeEventListener(CONTEXT_CHIP_EVENT, drain);
-  }, []);
+  }, [interactive]);
 
   /** Explicit effort pick: apply it and remember it for this model. */
   const selectVariant = (next: ModelVariantChoice) => {
@@ -5257,9 +5279,9 @@ export type TranscriptSegment =
       /** Intrinsically running (active tool / streaming / working block). */
       running: boolean;
       /**
-       * Final answer + actions rendered and nothing running after them:
-       * the turn is done whatever a stale session busy flag says, so the
-       * header reads `Worked for …` and the timer stops.
+       * Structural settle only: final answer + actions rendered, nothing
+       * after them, and the step did not end in `tool-calls`. This does
+       * NOT override the session busy signal — see resolveTurnRunning.
        */
       settled: boolean;
       /** Earliest / latest timestamps seen in the turn, for the header clock. */
@@ -5335,15 +5357,24 @@ export function segmentTurnBlocks(blocks: readonly Block[]): TranscriptSegment[]
         workKeys.add(block.key);
       }
     }
-    // Settled: final answer rendered, its actions row after it, and no
-    // tool/working/streaming block after the actions. A stuck busy flag or
-    // an earlier step's stale active status must not keep the header on
-    // "Working for …" with a counting timer after delivery.
+    // Structurally settled: final answer rendered, its actions row after
+    // it, and no tool/working/streaming block after the actions. A step
+    // that ended in `tool-calls` is intermediate narration, not a final
+    // answer (same rule replySettled uses for the Stop button), so it
+    // never settles the turn — the agent is between steps. Even a
+    // structural settle does not override the session busy signal:
+    // resolveTurnRunning decides, so chat and sidebar agree.
     const finalIndex = current.findIndex((block) => block.key === finalKey);
     const actionsIndex = current.findIndex(
       (block, index) => block.kind === "assistant-actions" && index > finalIndex,
     );
+    const actionsBlock = actionsIndex >= 0 ? current[actionsIndex] : undefined;
+    const intermediate =
+      actionsBlock?.kind === "assistant-actions" &&
+      actionsBlock.message.finish === "tool-calls";
+    if (intermediate) running = true;
     const settled =
+      !intermediate &&
       finalKey !== null &&
       actionsIndex > finalIndex &&
       !current
@@ -5376,6 +5407,25 @@ export function segmentTurnBlocks(blocks: readonly Block[]): TranscriptSegment[]
   }
   flush();
   return segments;
+}
+
+/**
+ * Whether the last turn is live right now. The session busy signal —
+ * the same isTurnRunning source the sidebar spinner and the composer
+ * Stop button use, passed in as `busy` — wins over a structural
+ * settle: intermediate narration + actions between steps (or a tool /
+ * subagent still running after a text step) must not flip the chat to
+ * `Worked for …` while the sidebar still shows the session running.
+ * Without busy, only intrinsic activity (active tool, streaming,
+ * between-steps `tool-calls`) keeps it live, and a settled turn with
+ * an earlier stale active status stays settled. Exported for tests.
+ */
+export function resolveTurnRunning(
+  segment: { running: boolean; settled: boolean } | undefined,
+  busy: boolean,
+): boolean {
+  if (busy) return true;
+  return Boolean(segment?.running && !segment.settled);
 }
 
 /**
@@ -5438,29 +5488,25 @@ function WorkingDot() {
 }
 
 /**
- * Live working indicator: pulsing dot + counting `Working for Xs` +
- * current activity, muted. The aria label omits the seconds so screen
- * readers are not spammed by the once-a-second tick.
+ * THE live working indicator — exactly one per active turn, rendered
+ * once at the end of the transcript (see Transcript). Pulsing dot +
+ * counting `Working for Xs` + current activity, muted. The aria label
+ * omits the seconds so screen readers are not spammed by the
+ * once-a-second tick. The turn header never duplicates it: while the
+ * turn runs the header is only the neutral `Work so far` fold toggle,
+ * and it becomes `Worked for …` once the turn really settles.
  */
 function WorkingIndicator({
   label,
   activity,
-  announce = true,
 }: {
   label: string;
   activity?: string;
-  /**
-   * False when the turn header already announces this state: the
-   * duplicate visual instance stays aria-hidden so there is exactly
-   * one live region per running turn.
-   */
-  announce?: boolean;
 }) {
   return (
     <p
-      {...(announce
-        ? { role: "status", "aria-label": activity ? `Working: ${activity}` : "Working" }
-        : { "aria-hidden": true })}
+      role="status"
+      aria-label={activity ? `Working: ${activity}` : "Working"}
       className="flex min-h-6 min-w-0 items-center gap-1.5 py-0.5 text-xs text-muted"
     >
       <WorkingDot />
@@ -5477,12 +5523,15 @@ function WorkingIndicator({
 }
 
 /**
- * One assistant turn: a small muted `Worked for Xm Ys ›` header (live:
- * `Working for … ›`) folding the whole work section — narration and
- * activity interleaved as produced — while the final answer and its
- * actions stay visible. Running turns start expanded and fold when they
- * complete; a manual toggle wins from then on. A turn with no final
- * answer yet never folds its only content away by default.
+ * One assistant turn: a small muted header folding the whole work
+ * section — narration and activity interleaved as produced — while the
+ * final answer and its actions stay visible. The header reads
+ * `Work so far ›` while the turn runs (the single live `Working for …`
+ * indicator sits at the end of the transcript, never duplicated here)
+ * and `Worked for Xm Ys ›` once it settles. Running turns start
+ * expanded and fold when they complete; a manual toggle wins from then
+ * on. A turn with no final answer yet never folds its only content
+ * away by default.
  */
 function AssistantTurn({
   segment,
@@ -5491,7 +5540,7 @@ function AssistantTurn({
   showReasoning,
   metrics,
   busy = false,
-  busySince,
+  live = false,
   directory,
 }: {
   segment: Extract<TranscriptSegment, { kind: "turn" }>;
@@ -5502,27 +5551,21 @@ function AssistantTurn({
   directory?: string;
   /** Session-level running signal; only the last turn can be busy. */
   busy?: boolean;
-  /** When the session-level busy flag first rose; live-clock fallback. */
-  busySince?: number;
+  /** Only the last turn can be live; history never shows Working. */
+  live?: boolean;
 }) {
-  const running = (busy || segment.running) && !segment.settled;
+  const running = live && resolveTurnRunning(segment, busy);
   const hasWork = segment.workKeys.size > 0;
   const [override, setOverride] = useState<boolean | null>(null);
   const expanded = override ?? (running || segment.finalKey === null);
-  const now = useNow(running);
-  const startedAt = metrics?.startedAt ?? segment.startedAt ?? busySince;
-  const activity = running
-    ? (turnActivityLabel(segment.blocks) ?? "Thinking…")
-    : undefined;
-  const durationMs = running
-    ? startedAt !== undefined
-      ? Math.max(0, now - startedAt)
-      : undefined
-    : (metrics?.elapsedMs ??
-      (segment.startedAt !== undefined && segment.completedAt !== undefined
-        ? Math.max(0, segment.completedAt - segment.startedAt)
-        : undefined));
-  const label = workedForLabel(durationMs, running);
+  // Settled duration only: the live counting label belongs to the one
+  // end-of-transcript indicator, so there is no second timer here.
+  const durationMs =
+    metrics?.elapsedMs ??
+    (segment.startedAt !== undefined && segment.completedAt !== undefined
+      ? Math.max(0, segment.completedAt - segment.startedAt)
+      : undefined);
+  const label = running ? "Work so far" : workedForLabel(durationMs, false);
   const visible = segment.blocks.filter(
     (block) => expanded || !hasWork || !segment.workKeys.has(block.key),
   );
@@ -5558,12 +5601,10 @@ function AssistantTurn({
           </div>
         );
       case "assistant-working":
-        // The end-of-turn live indicator. With no folded work the header
-        // row above already carries it, so don't stack a second one; a
-        // settled turn never shows it (stale working block included).
-        return running && hasWork ? (
-          <WorkingIndicator label={label} activity={activity} announce={false} />
-        ) : null;
+        // Empty streaming step placeholder. It only marks the turn
+        // intrinsically running; the one live indicator at the end of
+        // the transcript carries the label, so render nothing here.
+        return null;
       default:
         return null;
     }
@@ -5571,38 +5612,28 @@ function AssistantTurn({
 
   return (
     <article className="group flex min-w-0 flex-col">
-      {hasWork ? (
+      {hasWork && (
         <button
           type="button"
           aria-expanded={expanded}
-          aria-label={`${
-            running ? `Working${activity ? `: ${activity}` : ""}` : label
-          }. ${expanded ? "Collapse" : "Expand"} work section`}
+          aria-label={`${label}. ${expanded ? "Collapse" : "Expand"} work section`}
           onClick={() => setOverride(!expanded)}
           className="flex min-h-6 w-fit max-w-full cursor-pointer select-none items-center gap-1.5 py-0.5 text-xs text-muted outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary"
         >
-          {running && <WorkingDot />}
           <span aria-hidden="true" className="shrink-0 tabular-nums">
             {label}
           </span>
-          {activity && (
-            <span aria-hidden="true" className="min-w-0 truncate">
-              · {activity}
-            </span>
-          )}
           <Icon
             name="chevronRight"
             className={`size-3.5 shrink-0 opacity-70 transition-transform ${expanded ? "rotate-90" : ""}`}
           />
         </button>
-      ) : (
-        running && <WorkingIndicator label={label} activity={activity} />
       )}
       {visible.map((block, index) => (
         <div
           key={block.key}
           className={`min-w-0 max-w-full ${
-            index === 0 ? (hasWork || running ? "mt-2.5" : "mt-0") : turnBlockSpacing(block)
+            index === 0 ? (hasWork ? "mt-2.5" : "mt-0") : turnBlockSpacing(block)
           }`}
         >
           {renderBlock(block)}
@@ -6368,6 +6399,7 @@ export function Transcript({
   onChildSettled,
   directory,
   busy = false,
+  interactive = true,
 }: {
   messages: MessageInfo[];
   /** Owning session, for seeding/patching subagent child state. */
@@ -6378,6 +6410,16 @@ export function Transcript({
   onChildSettled?: () => void;
   /** A turn is running: shows its live elapsed time (no exact tok/s yet). */
   busy?: boolean;
+  /**
+   * False when mounted but not usable — inert under the Settings modal,
+   * or an unfocused tile. The Ctrl/Cmd+F find listener must not claim
+   * the key then: `inert` blocks focus and clicks, not window listeners,
+   * and Find in Settings has to keep working. (The other window
+   * listeners in this file — lightbox/raw-tool Escape, share/file menu
+   * dismissal — only exist while their surface is open, which an inert
+   * fresh mount never is.)
+   */
+  interactive?: boolean;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -6472,19 +6514,25 @@ export function Transcript({
       setBusySince(undefined);
     }
   }, [busy]);
-  // Live indicator at the end of the transcript, where the reader's eyes
-  // are during a long turn (the turn header carries the same label at
-  // its top). Shown while the session is busy or the last turn is
-  // intrinsically running (active tool / streaming), never once settled,
-  // and not when the turn's own working block already renders it.
+  // THE live working indicator: exactly one, at the end of the
+  // transcript where the reader's eyes are during a long turn, near the
+  // latest narration/tools and above the composer. The turn header, the
+  // assistant-working placeholder and the no-work turn render none.
+  // Shown while the session is busy (the sidebar/Stop signal — it wins
+  // over a structural settle between steps) or the last turn is
+  // intrinsically running; gone once the turn really settles, errors or
+  // is interrupted and busy clears.
   const lastSegment = segments[segments.length - 1];
   const lastTurn = lastSegment?.kind === "turn" ? lastSegment : undefined;
-  const liveRunning = (busy || Boolean(lastTurn?.running)) && !lastTurn?.settled;
-  const showLiveWorking =
-    liveRunning &&
-    !lastTurn?.blocks.some((block) => block.kind === "assistant-working");
+  const showLiveWorking = resolveTurnRunning(lastTurn, busy);
   const liveNow = useNow(showLiveWorking);
-  const liveStartedAt = turnMetrics.live?.startedAt ?? lastTurn?.startedAt ?? busySince;
+  // One timer, one anchor: the live turn's start. Before any assistant
+  // segment exists (just sent), the trailing user message anchors it.
+  const liveStartedAt = lastTurn
+    ? (turnMetrics.live?.startedAt ?? lastTurn.startedAt ?? busySince)
+    : lastSegment?.kind === "block" && lastSegment.block.kind === "message"
+      ? (lastSegment.block.message.time?.created ?? busySince)
+      : busySince;
   const liveLabel = workedForLabel(
     liveStartedAt !== undefined ? Math.max(0, liveNow - liveStartedAt) : undefined,
     true,
@@ -6631,10 +6679,15 @@ export function Transcript({
 
 
   // --- Find in conversation -------------------------------------------------
-  // Ctrl/Cmd+F is only claimed while this transcript is mounted (a thread
-  // is open); everywhere else the browser/webview find keeps working. The
-  // find input takes focus, so composer typing is never fought over.
+  // Ctrl/Cmd+F is only claimed while this transcript is mounted *and*
+  // interactive (a thread is open and not inert under Settings);
+  // everywhere else the browser/webview find keeps working. The find
+  // input takes focus, so composer typing is never fought over.
   useEffect(() => {
+    if (!interactive) {
+      setFindOpen(false);
+      return;
+    }
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "f") {
         event.preventDefault();
@@ -6648,7 +6701,7 @@ export function Transcript({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [interactive]);
 
   const closeFind = useCallback(() => {
     setFindOpen(false);
@@ -6862,7 +6915,76 @@ export function Transcript({
     stick.current = distance < 80;
     setShowScrollBottom(distance > 160);
   }, []);
-  const onScroll = updateScrollBottom;
+
+  // Per-thread scroll memory (lib/threadScroll.ts): record where the
+  // reader left this transcript so returning — from another thread,
+  // home, or Settings — restores it instead of always landing at the
+  // bottom. Saves are throttled; the unmount save below captures the
+  // final position.
+  const lastScrollSave = useRef(0);
+  const saveScrollPosition = useCallback((forSessionID: string | undefined) => {
+    const element = scroller.current;
+    if (!element || !forSessionID) return;
+    // Never record another thread's offset under this id (a cleanup
+    // running after a switch), and never the clamped offset of an
+    // empty/shrunk transcript (messages not loaded yet).
+    if (
+      !canSaveThreadScroll(
+        forSessionID,
+        sessionIDRef.current,
+        element.scrollHeight,
+        element.clientHeight,
+      )
+    ) {
+      return;
+    }
+    const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
+    writeThreadScroll(forSessionID, {
+      top: element.scrollTop,
+      atBottom: distance < 80,
+    });
+  }, []);
+  const onScroll = useCallback(() => {
+    updateScrollBottom();
+    const now = Date.now();
+    if (now - lastScrollSave.current >= 150) {
+      lastScrollSave.current = now;
+      saveScrollPosition(sessionIDRef.current);
+    }
+  }, [updateScrollBottom, saveScrollPosition]);
+
+  // Final capture on unmount / session switch (leaving for Settings
+  // included), after the last throttled save.
+  useEffect(() => {
+    const forSessionID = sessionID;
+    return () => saveScrollPosition(forSessionID);
+  }, [sessionID, saveScrollPosition]);
+
+  // Restore once per session, as soon as its messages are on screen
+  // and before paint (layout effect), so there is no bottom-then-jump
+  // flash. A reader who had scrolled up gets their offset back and
+  // stick stays off — new output in a running thread must not yank
+  // them down; a reader who was following the bottom keeps following.
+  const restoredFor = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!sessionID) {
+      stick.current = true;
+      return;
+    }
+    if (!canRestoreThreadScroll(sessionID, restoredFor.current, messages.length)) return;
+    const element = scroller.current;
+    if (!element) return;
+    restoredFor.current = sessionID;
+    const restore = resolveThreadScrollRestore(readThreadScroll(sessionID));
+    if (restore.kind === "offset") {
+      stick.current = false;
+      element.scrollTop = restore.top;
+    } else {
+      stick.current = true;
+      element.scrollTop = element.scrollHeight;
+    }
+    updateScrollBottom();
+  }, [sessionID, messages, updateScrollBottom]);
 
   useEffect(() => {
     const element = scroller.current;
@@ -6874,6 +6996,15 @@ export function Transcript({
     const element = scroller.current;
     if (!element) return;
     stick.current = true;
+    // Record the intent now: the smooth scroll's own events are
+    // throttled, and leaving mid-animation should still return to
+    // the bottom the reader asked for.
+    if (sessionIDRef.current) {
+      writeThreadScroll(sessionIDRef.current, {
+        top: element.scrollHeight,
+        atBottom: true,
+      });
+    }
     setShowScrollBottom(false);
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     element.scrollTo({
@@ -6996,9 +7127,7 @@ export function Transcript({
                   showReasoning={showReasoning}
                   metrics={metrics}
                   busy={busy && segmentIndex === segments.length - 1}
-                  busySince={
-                    segmentIndex === segments.length - 1 ? busySince : undefined
-                  }
+                  live={segmentIndex === segments.length - 1}
                   directory={directory}
                 />
               </div>
@@ -7034,11 +7163,7 @@ export function Transcript({
         })}
         {showLiveWorking && (
           <div className="mt-3">
-            <WorkingIndicator
-              label={liveLabel}
-              activity={liveActivity}
-              announce={!lastTurn}
-            />
+            <WorkingIndicator label={liveLabel} activity={liveActivity} />
           </div>
         )}
       </div>

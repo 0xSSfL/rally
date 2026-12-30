@@ -67,10 +67,11 @@ another provider's model as a subagent.
 ## Install
 
 > [!IMPORTANT]
-> Rally is pre-release: the first packaged release (**v0.3.0**, Linux) is being
-> prepared and no release is published yet. Until it lands, build from source
-> below. The installer and `rally upgrade` start working with that release —
-> this README will say so when they do.
+> Rally is pre-release (Linux only for now). Packaged releases are on
+> [GitHub Releases](https://github.com/0xSSfL/rally/releases): the installer
+> below fetches the latest, `rally upgrade` updates the CLI, and the desktop
+> app checks for updates itself (Settings → Updates). Building from source
+> also works.
 
 ### Build from source (today)
 
