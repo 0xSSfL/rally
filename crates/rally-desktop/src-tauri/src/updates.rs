@@ -966,7 +966,8 @@ fn install_appimage(app: &AppHandle) -> Result<InstallOutcome, String> {
             .map(|m| m.permissions().mode())
             .unwrap_or(0o755)
             | 0o111;
-        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode & 0o777 // never carry setuid/setgid/sticky into the new file));
+        // Mask to 0o777: never carry setuid/setgid/sticky into the new file.
+        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode & 0o777));
     }
     emit("installing", bytes, asset.size);
     let rollback = match replace_with_rollback(&staged, &target, current_version()) {

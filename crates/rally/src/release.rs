@@ -966,7 +966,9 @@ mod replacement {
         opened.read_to_end(&mut seen).unwrap();
         assert_eq!(seen.as_slice(), old, "the opened inode is untouched");
         assert_eq!(opened.metadata().unwrap().ino(), old_inode);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no staged file left");
+        // Only the new binary and its `rally.old` rollback copy remain.
+        assert_eq!(std::fs::read(dir.path().join("rally.old")).unwrap().as_slice(), old);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "no staged file left");
 
         // Close the old handle before running the new path.
         drop(opened);
