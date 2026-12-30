@@ -1,3 +1,6 @@
+// @ts-expect-error node types are not part of the browser tsconfig; vitest runs this in node
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it, vi } from "vitest";
 
 import type { MessageInfo } from "../lib/api";
@@ -5,6 +8,7 @@ import { normalizeToolPart, planTurnBlocks } from "../lib/toolpart";
 import { deriveTurnMetrics } from "../lib/turnMetrics";
 import {
   rawToolPayload,
+  resolveTurnRunning,
   segmentTurnBlocks,
   storedFileHref,
   turnActivityLabel,
@@ -264,5 +268,91 @@ describe("storedFileHref", () => {
     );
     expect(storedFileHref({ uri: "src/main.ts", name: "main.ts" })).toBeNull();
     expect(storedFileHref({ name: "main.ts" })).toBeNull();
+  });
+});
+
+describe("resolveTurnRunning (one working indicator, sidebar agreement)", () => {
+  // Exact reported sequence: narration + tool, then an intermediate
+  // text step ending in tool-calls at 51.2s. The chat showed a settled
+  // "Worked for 51.2s" while the sidebar still showed the session
+  // running; earlier the same turn showed two Working lines (header +
+  // end of transcript) with timers 1s apart.
+  const intermediate: MessageInfo[] = [
+    { id: "u1", type: "user", text: "go", time: { created: 0 } },
+    {
+      id: "a1",
+      type: "assistant",
+      finish: "tool-calls",
+      time: { created: 1_000, completed: 20_000 },
+      content: [
+        { type: "text", text: "Checking the files first." },
+        {
+          type: "tool",
+          id: "t1",
+          name: "read",
+          state: { status: "completed", input: { filePath: "a.ts" }, content: [] },
+        } as never,
+      ],
+    },
+    {
+      id: "a2",
+      type: "assistant",
+      finish: "tool-calls",
+      time: { created: 20_000, completed: 51_200 },
+      content: [{ type: "text", text: "Found it — now checking the rest." }],
+    },
+  ];
+
+  it("intermediate tool-calls narration never settles the turn", () => {
+    const turn = segmentTurnBlocks(planTurnBlocks(intermediate))[1]!;
+    if (turn.kind !== "turn") throw new Error("expected a turn");
+    expect(turn.settled).toBe(false);
+    expect(turn.running).toBe(true);
+    // Busy (sidebar isTurnRunning) or even a lagging busy flag: live.
+    expect(resolveTurnRunning(turn, true)).toBe(true);
+    expect(resolveTurnRunning(turn, false)).toBe(true);
+    expect(workedForLabel(51_200, resolveTurnRunning(turn, true))).toBe(
+      "Working for 51s",
+    );
+  });
+
+  it("busy wins over a structural settle; real completion settles once", () => {
+    const done: MessageInfo[] = [
+      ...intermediate,
+      {
+        id: "a3",
+        type: "assistant",
+        finish: "stop",
+        time: { created: 51_200, completed: 60_000 },
+        content: [{ type: "text", text: "All done." }],
+      },
+    ];
+    const turn = segmentTurnBlocks(planTurnBlocks(done))[1]!;
+    if (turn.kind !== "turn") throw new Error("expected a turn");
+    expect(turn.settled).toBe(true);
+    // Session still busy (tool/subagent finishing after the text step):
+    // chat stays Working, agreeing with the sidebar and Stop button.
+    expect(resolveTurnRunning(turn, true)).toBe(true);
+    // Busy clears on real completion/error/interrupt: settled, frozen.
+    expect(resolveTurnRunning(turn, false)).toBe(false);
+    expect(workedForLabel(60_000, resolveTurnRunning(turn, false))).toBe(
+      "Worked for 1m 0s",
+    );
+  });
+
+  it("idle, settled and absent turns show no indicator", () => {
+    expect(resolveTurnRunning(undefined, false)).toBe(false);
+    expect(resolveTurnRunning({ running: false, settled: true }, false)).toBe(false);
+    // Stale intrinsic activity in a settled turn stays settled.
+    expect(resolveTurnRunning({ running: true, settled: true }, false)).toBe(false);
+    // Just sent, no assistant segment yet: busy alone shows it.
+    expect(resolveTurnRunning(undefined, true)).toBe(true);
+  });
+
+  it("exactly one WorkingIndicator render site in chat.tsx", () => {
+    const source = readFileSync(new URL("./chat.tsx", import.meta.url), "utf8");
+    expect(source.match(/<WorkingIndicator[\s>]/g)).toHaveLength(1);
+    // The pulsing dot lives only inside that one indicator.
+    expect(source.match(/<WorkingDot \/>/g)).toHaveLength(1);
   });
 });
