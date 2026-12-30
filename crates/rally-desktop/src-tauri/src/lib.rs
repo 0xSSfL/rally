@@ -468,6 +468,46 @@ fn copy_text(text: String) {
     let _ = text;
 }
 
+/// Read an image from the system clipboard as a PNG data URL, or None.
+/// WebKitGTK delivers screenshot pastes with an empty `clipboardData`
+/// (no types/items/files) and does not reliably expose
+/// `navigator.clipboard.read()`, so the composer falls back to this —
+/// the read twin of `copy_text` above.
+#[tauri::command]
+fn read_clipboard_image() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let display = gtk::gdk::Display::default()?;
+        let clipboard = gtk::Clipboard::default(&display)?;
+        let pixbuf = clipboard.wait_for_image()?;
+        let png = pixbuf.save_to_bufferv("png", &[]).ok()?;
+        // Same 20 MiB attachment cap the composer and server enforce.
+        if png.len() > 20 * 1024 * 1024 {
+            return None;
+        }
+        Some(format!("data:image/png;base64,{}", base64_encode(&png)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Standard base64 (hand-rolled; this crate has no base64 dependency).
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
 /// A desktop notification for work that finished while the window was in the
 /// background. Best effort: a missing notification daemon is not an error.
 /// `silent` is set when the event's own Rally tone already sounded, so the
@@ -535,6 +575,7 @@ pub fn run() {
             server_url,
             wal_theme,
             copy_text,
+            read_clipboard_image,
             notify_desktop,
             logging::log_event,
             browser::browser_open,

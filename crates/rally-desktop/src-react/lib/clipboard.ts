@@ -39,3 +39,36 @@ export async function copyText(text: string): Promise<boolean> {
     return false;
   }
 }
+
+/** Image types providers accept, in preference order. */
+const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/**
+ * Read an image file from the system clipboard, or null when there is
+ * none. WebKitGTK delivers screenshot pastes with an empty
+ * `clipboardData` and unreliable `navigator.clipboard.read()`, so the
+ * desktop shell's GTK clipboard is tried first; the async clipboard API
+ * covers browser preview and other webviews.
+ */
+export async function readClipboardImageFile(): Promise<File | null> {
+  try {
+    const dataUrl = await invoke<string | null>("read_clipboard_image");
+    if (dataUrl) {
+      const blob = await (await fetch(dataUrl)).blob();
+      return new File([blob], "", { type: blob.type || "image/png" });
+    }
+  } catch {
+    // Not the desktop shell (browser preview): try the web API.
+  }
+  try {
+    for (const item of await navigator.clipboard.read()) {
+      const type = IMAGE_TYPES.find((entry) => item.types.includes(entry));
+      if (!type) continue;
+      const blob = await item.getType(type);
+      return new File([blob], "", { type: blob.type || type });
+    }
+  } catch {
+    // Denied or unavailable.
+  }
+  return null;
+}

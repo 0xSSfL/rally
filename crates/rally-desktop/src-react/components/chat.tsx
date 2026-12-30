@@ -48,6 +48,7 @@ import {
 import {
   attachmentToPromptFile,
   classifyAttachment,
+  clipboardFiles,
   fileToAttachment,
   fileUriFor,
   formatAttachmentSize,
@@ -67,7 +68,7 @@ import {
   writeThreadScroll,
 } from "../lib/threadScroll";
 import { useActiveSession } from "../lib/activeSession";
-import { copyText } from "../lib/clipboard";
+import { copyText, readClipboardImageFile } from "../lib/clipboard";
 import { maskSecrets } from "../lib/maskSecrets";
 import { downloadTextFile } from "../lib/exportSession";
 import {
@@ -1667,10 +1668,38 @@ export function Composer({
   };
 
   const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = Array.from(event.clipboardData.files);
+    // WebKitGTK can carry a clipboard image in `items` only, with
+    // `files` empty; clipboardFiles merges both (see lib/attachments).
+    const files = clipboardFiles(event.clipboardData);
     if (files.length > 0) {
       event.preventDefault();
       addFiles(files);
+      return;
+    }
+    // WebKitGTK delivers a screenshot paste with a completely empty
+    // clipboardData (no types, items or files). When the paste carries
+    // no text to lose, read the image from the system clipboard
+    // (native GTK first) instead of silently doing nothing. An empty
+    // clipboard stays silent; only an advertised-but-unreadable image
+    // earns a toast.
+    const types = Array.from(event.clipboardData.types);
+    const advertisedImage = types.some((type) => type.startsWith("image/"));
+    if (
+      !event.clipboardData.getData("text/plain") &&
+      (advertisedImage || !types.includes("text/html"))
+    ) {
+      event.preventDefault();
+      void readClipboardImageFile().then((file) => {
+        if (file) {
+          addFiles([file]);
+        } else if (advertisedImage) {
+          showLocalToast({
+            title: "Could not paste the image",
+            body: "The clipboard advertised an image but Rally could not read it. Attach it with the paperclip button instead.",
+            tone: "warning",
+          });
+        }
+      });
       return;
     }
     // A huge plain-text paste would make the composer crawl; attach it
@@ -1734,7 +1763,7 @@ export function Composer({
     event.preventDefault();
     dragDepthRef.current = 0;
     setDragActive(false);
-    addFiles(Array.from(event.dataTransfer.files));
+    addFiles(clipboardFiles(event.dataTransfer));
   };
 
   const onFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
