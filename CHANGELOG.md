@@ -26,6 +26,15 @@ Desktop auto-updates, provider-limit honesty, and a GUI polish round since 0.3.0
   Cancel queue, honest cost accounting in Usage (per-step model/time, unknown prices not $0).
 
 ### Desktop GUI
+- Delete a project with all its threads from the project menu (confirm dialog; files on disk
+  are never touched). Move a thread to another project from its menu or by dragging it onto
+  the project. Archived projects and their threads really leave the sidebar lists and counts
+  until shown again.
+- Settings opened from a thread (Ctrl+,) keeps that thread underneath and returns to it on
+  close — no home flash. Each thread remembers its scroll position.
+- Closing a terminal asks first in a centered confirmation modal (Yes / Cancel).
+- One working indicator per turn, and it stays live until the turn really finishes — chat,
+  sidebar spinner and Stop button agree.
 - Stop button clears when the reply settles; working indicator with live timer; narration before
   tools; compact sidebar with hover floating panel; right panel hides on non-chat pages and
   restores on chat; COLRv1 emoji font guard for the AppImage.
