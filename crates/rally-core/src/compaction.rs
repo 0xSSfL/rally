@@ -88,6 +88,19 @@ pub const CACHE_MARGIN: i64 = 30_000;
 pub const PRECOMPUTED_TAIL_SHARE: f64 = 0.4;
 /// Failed background summaries after which no new one starts until the next compaction.
 pub const PRECOMPUTE_MAX_FAILURES: u32 = 2;
+/// Growth past a checkpoint's floor before automatic compaction may run again when that floor is already
+/// at (or near) the ceiling: at least this many tokens, or [`REPEAT_GROWTH_SHARE`] of the ceiling when
+/// that is more. The floor is system + tools + summary + the kept recent text (`keep` alone defaults to
+/// 15k), so on a small window it can meet or pass the ceiling by itself; compacting again after one
+/// small turn then frees only that turn, at the price of a summary call and a summary of a summary,
+/// every turn. Waiting for this much growth batches those turns into one compaction that frees a
+/// meaningful amount. 5% of the ceiling stays well inside the reserve the ceiling leaves below the
+/// window (15% by default), so the reply still has room while waiting; the 2k minimum keeps a tiny
+/// window from re-compacting over a single short exchange. A user-configured buffer smaller than that
+/// can leave less room than the wait, in which case a provider rejection is an overflow compaction,
+/// which is never suppressed, and neither is a manual `/compact`.
+pub const REPEAT_GROWTH_MIN: i64 = 2_000;
+pub const REPEAT_GROWTH_SHARE: f64 = 0.05;
 
 pub const SUMMARY_TEMPLATE: &str = "You MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.
 <template>
@@ -379,6 +392,50 @@ fn is_completed_compaction(message: &Message) -> bool {
 /// History loads from the latest completed compaction, so a previous one is always the first message.
 pub fn previous_compaction(messages: &[Message]) -> Option<&Message> {
     messages.first().filter(|m| is_completed_compaction(m))
+}
+
+/// Whether automatic compaction would repeat a checkpoint that freed too little: its floor (what the
+/// context still costs with nothing after the checkpoint) is within the growth threshold of the ceiling
+/// or above it, and the context has not grown past that floor by more than the threshold. A floor well
+/// below the ceiling never suppresses: reaching the ceiling then means genuine growth, which is what
+/// compaction is for. Suppression lifts as soon as growth passes the threshold, so a context that keeps
+/// growing still compacts, just not every turn.
+pub fn repeat_compaction_suppressed(floor: u64, current: u64, ceiling: i64) -> bool {
+    if ceiling <= 0 {
+        return false;
+    }
+    let threshold = REPEAT_GROWTH_MIN.max((ceiling as f64 * REPEAT_GROWTH_SHARE).floor() as i64) as i128;
+    floor as i128 >= ceiling as i128 - threshold && current as i128 <= floor as i128 + threshold
+}
+
+/// A checkpoint floor scaled onto the provider's measured basis. The floor is a character estimate
+/// (chars/4 over the base system parts), while the current context is usually provider-measured once a
+/// response exists; the two bases differ by the model-family prompt and identity block the base parts
+/// leave out, the request's actual tool definitions, and tokenizer density — together easily the whole
+/// growth threshold on a small window, which would let the guard lift after one turn or never engage.
+/// `measured` is what the provider reported for a prompt whose character estimate is `char_estimate`;
+/// their ratio, clamped so one odd anchor cannot swing the floor, scales the floor to match. Without a
+/// measured anchor both sides are character estimates and no scaling applies.
+pub fn calibrated_floor(floor: u64, measured: u64, char_estimate: u64) -> u64 {
+    if char_estimate == 0 {
+        return floor;
+    }
+    let ratio = (measured as f64 / char_estimate as f64).clamp(0.5, 2.0);
+    (floor as f64 * ratio).round() as u64
+}
+
+/// The floor a summary checkpoint leaves behind, estimated the same way `estimate_prompt` estimates a
+/// context with no measured response: the base system parts, the tool definitions, and the checkpoint
+/// message as lowered (summary plus kept recent text). Derived from the checkpoint already in history
+/// rather than recorded when it was written, so checkpoints from before this guard are covered too and
+/// a model or tool change since is reflected in the floor. `None` without a previous summary
+/// compaction; a native window is the provider's own and re-compacting it can still shrink it, so it
+/// is never guarded here (its measured-response check in `compaction_due_with` already spaces it out).
+pub fn checkpoint_floor(messages: &[Message], model: &ModelRef, system: &[String], tools: &[ToolEntry]) -> Option<u64> {
+    let previous = previous_compaction(messages).filter(|m| !is_native_compaction(m))?;
+    let lowered = crate::lower::to_llm_messages(std::slice::from_ref(previous), model, None);
+    let system: Vec<SystemPart> = system.iter().map(SystemPart::text).collect();
+    Some(estimate_request(&system, tools, &lowered))
 }
 
 fn previous_summary(m: &Message) -> Option<&str> {
@@ -1291,8 +1348,52 @@ impl Engine {
         m + e
     }
 
+    /// Whether the repeat guard (see [`repeat_compaction_suppressed`]) holds automatic compaction back
+    /// for a context estimated at `current` against `ceiling`. Only the automatic path consults this:
+    /// overflow and manual compaction never do. A session whose model compacts natively is not guarded
+    /// either: native compaction replaces the window itself and can still shrink it, whatever floor a
+    /// previous summary checkpoint left. Tool definitions are only built when a checkpoint exists.
+    fn repeat_suppressed(&self, loaded: &Loaded, current: u64, ceiling: i64) -> bool {
+        if loaded.resolved.compaction.as_deref() == Some("native") {
+            return false;
+        }
+        if previous_compaction(&loaded.messages).filter(|m| !is_native_compaction(m)).is_none() {
+            return false;
+        }
+        let tools = self.estimate_tools(loaded);
+        let names: Vec<&str> = tools.iter().map(ToolEntry::name).collect();
+        let system = base_system(loaded, &names);
+        let model = loaded.resolved.model_ref();
+        let Some(floor) = checkpoint_floor(&loaded.messages, &model, &system, &tools) else { return false };
+        // `current` is provider-measured when a measured response exists; scale the character-estimated
+        // floor onto that basis (see [`calibrated_floor`]) using the latest measured response, whose
+        // character estimate is the same estimate over the context it was measured on.
+        let floor = match loaded.messages.iter().rposition(|m| has_measured_prompt(m, &model)) {
+            Some(anchor) => {
+                let Message::Assistant(a) = &loaded.messages[anchor] else { return false };
+                let Some(tokens) = &a.tokens else { return false };
+                let measured = tokens.input + tokens.cache.read + tokens.cache.write + tokens.output + tokens.reasoning;
+                // The anchor's own output is part of `measured` but not of its prompt; the estimate
+                // counts it as text, which keeps the two sides describing the same context.
+                let char_estimate = {
+                    let key = metadata_key(&loaded.resolved);
+                    let mut sent = crate::lower::to_llm_messages(&loaded.messages[..=anchor], &model, Some(&key));
+                    crate::prompt::unsupported_parts(&mut sent, &loaded.resolved.capabilities().input, "");
+                    crate::prompt::bound_images(&mut sent);
+                    let system: Vec<SystemPart> = system.iter().map(SystemPart::text).collect();
+                    estimate_request(&system, &tools, &sent)
+                };
+                calibrated_floor(floor, measured, char_estimate)
+            }
+            None => floor,
+        };
+        repeat_compaction_suppressed(floor, current, ceiling)
+    }
+
     /// `due(context, ceiling)`: false right after a completed compaction, or while the latest measured
-    /// response predates the latest native checkpoint; else whether the context estimate reaches the ceiling.
+    /// response predates the latest native checkpoint; else whether the context estimate reaches the
+    /// ceiling, unless the previous checkpoint freed too little and the context has barely grown past
+    /// its floor since (see [`repeat_compaction_suppressed`]).
     pub fn compaction_due(&self, loaded: &Loaded, ceiling: Option<i64>) -> bool {
         self.compaction_due_with(loaded, ceiling, None)
     }
@@ -1309,10 +1410,9 @@ impl Engine {
         if measured < checkpoint {
             return false;
         }
-        match ceiling {
-            None => false,
-            Some(c) => estimate.map(|(m, e)| m + e).unwrap_or_else(|| self.estimate_context(loaded)) as i64 >= c,
-        }
+        let Some(ceiling) = ceiling else { return false };
+        let current = estimate.map(|(m, e)| m + e).unwrap_or_else(|| self.estimate_context(loaded));
+        current as i64 >= ceiling && !self.repeat_suppressed(loaded, current, ceiling)
     }
 
     async fn compaction_model(&self, loaded: &Loaded) -> Option<ResolvedModel> {
@@ -1487,6 +1587,11 @@ impl Engine {
         if ((estimate.0 + estimate.1) as f64) < ceiling as f64 - lead {
             return Ok(());
         }
+        // The repeat guard does not gate this: while it holds automatic compaction back, a background
+        // summary started here is kept, not replaced — replacement needs a tail past 40% of the budget,
+        // far more than the growth that lifts the guard — so it is swapped in by the lifted automatic
+        // compaction (or a manual/overflow one meanwhile) instead of that compaction stalling in the
+        // foreground. One speculative summary call is the price, as with the lead itself.
         let Some(anchor_index) = messages.iter().rposition(|m| has_measured_prompt(m, &model_ref)).filter(|i| *i > 0) else {
             return Ok(());
         };
