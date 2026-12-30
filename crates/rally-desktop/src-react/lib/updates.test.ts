@@ -168,6 +168,22 @@ describe("freshCachedCheck", () => {
   it("rejects malformed cached statuses", () => {
     expect(sanitizeCachedStatus(null, "0.3.0")).toBeNull();
     expect(sanitizeCachedStatus({ ...status, tag: "nightly" }, "0.3.0")).toBeNull();
+    // Build metadata carrying shell metacharacters must not parse as a
+    // version: the tag is rebuilt into the copyable install command.
+    const evilTag = "v9.9.9+' ; id > /tmp/pwn ; echo '";
+    expect(compareVersions(evilTag, "0.3.0")).toBeNull();
+    expect(installCommandFor("deb", evilTag)).toBeNull();
+    expect(
+      sanitizeCachedStatus(
+        {
+          ...status,
+          tag: evilTag,
+          installKind: "deb" as const,
+          assetUrl: `https://github.com/0xSSfL/rally/releases/download/${evilTag}/rally-desktop-${evilTag}-linux-x64.deb`,
+        },
+        "0.3.0",
+      ),
+    ).toBeNull();
     expect(sanitizeCachedStatus({ ...status, installKind: "snap" }, "0.3.0")).toBeNull();
     // Pre-hasChecksums cache entries are dropped, not guessed at.
     const { hasChecksums: _dropped, ...legacy } = status;

@@ -75,7 +75,15 @@ export function updatesNativeAvailable(): boolean {
 
 function parseVersion(value: string): { core: [number, number, number]; pre: string[] } | null {
   const trimmed = value.trim().replace(/^v/, "");
-  const withoutBuild = trimmed.split("+")[0] ?? "";
+  // Build metadata is ignored for precedence (semver) but still validated:
+  // the tag is interpolated into URLs and the copyable install command, so
+  // no part of it may carry shell/awk/URL metacharacters. A tampered cache
+  // entry like v9.9.9+' ; id ; echo ' must not parse as a version.
+  const [withoutBuild = "", ...buildParts] = trimmed.split("+");
+  if (buildParts.length > 0) {
+    const build = buildParts.join("+");
+    if (build.split(".").some((id) => !/^[0-9A-Za-z-]+$/.test(id))) return null;
+  }
   const [corePart, ...preParts] = withoutBuild.split("-");
   const core = (corePart ?? "").split(".");
   if (core.length !== 3 || core.some((part) => !/^\d+$/.test(part))) return null;
@@ -165,6 +173,8 @@ export function expectedAssetUrl(tag: string, name: string): string {
  */
 export function installCommandFor(kind: InstallKind, tag: string): string | null {
   if (kind === "appimage") return null;
+  // Defence in depth: never interpolate an unvalidated tag into shell.
+  if (parseVersion(tag) === null) return null;
   const name = assetNameFor(kind, tag);
   const download =
     `curl --fail -LO '${expectedAssetUrl(tag, name)}' && ` +

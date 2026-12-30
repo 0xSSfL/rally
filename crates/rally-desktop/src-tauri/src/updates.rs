@@ -53,10 +53,23 @@ pub struct UpdateState {
 // versions
 
 /// Parse `[v]MAJOR.MINOR.PATCH[-prerelease][+build]` into comparable parts.
-/// Build metadata is ignored for precedence, as in semver.
+/// Build metadata is ignored for precedence, as in semver, but it is still
+/// validated: a tag is interpolated into URLs and the copyable install
+/// command, so no part of it may carry shell/awk/URL metacharacters.
 fn parse_version(input: &str) -> Option<((u64, u64, u64), Vec<String>)> {
     let s = input.trim().strip_prefix('v').unwrap_or(input.trim());
-    let s = s.split('+').next()?;
+    let (s, build) = match s.split_once('+') {
+        Some((s, build)) => (s, Some(build)),
+        None => (s, None),
+    };
+    if let Some(build) = build {
+        if build
+            .split('.')
+            .any(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        {
+            return None;
+        }
+    }
     let (core, pre) = match s.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
         None => (s, None),
@@ -953,7 +966,7 @@ fn install_appimage(app: &AppHandle) -> Result<InstallOutcome, String> {
             .map(|m| m.permissions().mode())
             .unwrap_or(0o755)
             | 0o111;
-        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode & 0o7777));
+        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode & 0o777 // never carry setuid/setgid/sticky into the new file));
     }
     emit("installing", bytes, asset.size);
     let rollback = match replace_with_rollback(&staged, &target, current_version()) {
@@ -1126,6 +1139,13 @@ mod tests {
         assert_eq!(compare_versions("0.4.0-beta.1", "0.4.0"), Some(Ordering::Less));
         assert_eq!(compare_versions("0.4.0-beta.2", "0.4.0-beta.10"), Some(Ordering::Less));
         assert_eq!(compare_versions("0.4.0-beta", "0.4.0-alpha.1"), Some(Ordering::Greater));
+        // Build metadata with shell metacharacters is not a version: the tag
+        // ends up inside the copyable install command.
+        assert_eq!(
+            compare_versions("v9.9.9+' ; id > /tmp/pwn ; echo '", "0.3.0"),
+            None
+        );
+        assert_eq!(compare_versions("9.9.9+../../etc", "0.3.0"), None);
         assert_eq!(compare_versions("not-a-version", "0.3.0"), None);
         assert_eq!(compare_versions("0.3", "0.3.0"), None);
     }
