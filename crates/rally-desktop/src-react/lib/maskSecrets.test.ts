@@ -80,6 +80,95 @@ describe("maskSecrets", () => {
     expect(masked[3]).toBe("+const x = 1;");
   });
 
+  it("masks YAML block-scalar bodies until dedent", () => {
+    expect(
+      maskSecretLines([
+        "password: |",
+        "  hunter2secret",
+        "  correct horse battery",
+        "username: bob",
+      ]),
+    ).toEqual(["password: |", "  ••••", "  ••••", "username: bob"]);
+    expect(
+      maskSecretLines(["+  password: >-", "+    hunter2secret", "+  username: bob"]),
+    ).toEqual(["+  password: >-", "+    ••••", "+  username: bob"]);
+    expect(maskSecrets("password: | # vault\n  hunter2secret\nnext: 1")).toBe(
+      "password: | # vault\n  ••••\nnext: 1",
+    );
+  });
+
+  it("masks an indented scalar after an empty secret assignment", () => {
+    expect(
+      maskSecretLines(["config:", "  api_key:", "    hunter2secret", "  username: bob"]),
+    ).toEqual(["config:", "  api_key:", "    ••••", "  username: bob"]);
+    expect(maskSecretLines(["-api_key:", "-  hunter2secret", "-username: bob"])).toEqual([
+      "-api_key:",
+      "-  ••••",
+      "-username: bob",
+    ]);
+    // Quoted scalar at the assignment's own level, JSON-style.
+    expect(maskSecretLines(['"password":', '"hunter2secret",', '"username": "bob"'])).toEqual([
+      '"password":',
+      '"••••",',
+      '"username": "bob"',
+    ]);
+  });
+
+  it("masks a parenthesized value on the following lines", () => {
+    expect(
+      maskSecretLines(["API_KEY = (", '    "hunter2secret"', ")", 'print("hello")']),
+    ).toEqual(["API_KEY = (", '    "••••"', ")", 'print("hello")']);
+    // Unindented quoted value inside the parens still masks; the
+    // closing paren and following code stay visible.
+    expect(maskSecretLines(["const API_KEY = (", '"hunter2secret"', ");", "run();"])).toEqual([
+      "const API_KEY = (",
+      '"••••"',
+      ");",
+      "run();",
+    ]);
+    expect(
+      maskSecretLines(["API_KEY = [", '  "hunter2secret",', '  "secondsecret",', "]", "run();"]),
+    ).toEqual(["API_KEY = [", '  "••••",', '  "••••",', "]", "run();"]);
+  });
+
+  it("does not mask normal following code", () => {
+    // Sibling assignment right after an empty secret key.
+    expect(maskSecretLines(["password:", "username: bob"])).toEqual([
+      "password:",
+      "username: bob",
+    ]);
+    // Blank line ends the value; indented code after it stays visible.
+    expect(
+      maskSecretLines(["password: |", "  hunter2secret", "", "  const label = 'x';"]),
+    ).toEqual(["password: |", "  ••••", "", "  const label = 'x';"]);
+    // Empty quoted value carries no state.
+    expect(maskSecretLines(['password: ""', "  username: bob"])).toEqual([
+      'password: ""',
+      "  username: bob",
+    ]);
+    // Metadata keys and prose comments start no state.
+    expect(maskSecretLines(["passwordPath:", "  /etc/rally/secret"])).toEqual([
+      "passwordPath:",
+      "  /etc/rally/secret",
+    ]);
+    expect(maskSecretLines(["# password:", "  rotate monthly"])).toEqual([
+      "# password:",
+      "  rotate monthly",
+    ]);
+    expect(maskSecretLines(["tokenCount:", "  4096"])).toEqual(["tokenCount:", "  4096"]);
+  });
+
+  it("masks backslash and unclosed-quote continuations", () => {
+    expect(maskSecretLines(["API_KEY = \\", "    hunter2secret", "run();"])).toEqual([
+      "API_KEY = \\",
+      "    ••••",
+      "run();",
+    ]);
+    expect(
+      maskSecretLines(["API_KEY = `first", "secondsecret`;", "run();"]),
+    ).toEqual(["API_KEY = `••••", "••••`;", "run();"]);
+  });
+
   it("is idempotent and empty-safe", () => {
     const once = maskSecrets("API_KEY=abc123456");
     expect(maskSecrets(once)).toBe(once);

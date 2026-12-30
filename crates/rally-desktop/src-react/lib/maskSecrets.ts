@@ -121,6 +121,12 @@ function isBenignValue(key: string, value: string): boolean {
     return true; // TS type annotations: `token: string;`
   }
   if (!isStrongKey(key) && /^\d+[;,)]?$/.test(bare)) return true;
+  // Structural value openers, not the secret itself: a YAML block
+  // scalar header (`password: >-`), a lone opening paren or a line
+  // continuation backslash. The value they introduce on the following
+  // lines is masked by maskSecretLines' assignment state.
+  if (/^[|>][+-]?\d*[+-]?$/.test(bare)) return true;
+  if (/^[(\\]$/.test(bare)) return true;
   // Code references, not literals: `apiKey = process.env.X;`,
   // `token = getToken();` — member/call expressions ending a statement.
   if (/^[{\[]/.test(value)) return true; // `auth: { provider: … }`
@@ -131,7 +137,10 @@ function isBenignValue(key: string, value: string): boolean {
 function maskValue(prefix: string, value: string): string {
   const quote = value[0];
   if (quote === '"' || quote === "'" || quote === "`") {
-    return `${prefix}${quote}${MASKED}${quote}`;
+    // An unclosed quote (`API_KEY = \`first`) keeps only its opener;
+    // the closing line masks through the assignment state instead.
+    const closed = value.length > 1 && value.endsWith(quote);
+    return closed ? `${prefix}${quote}${MASKED}${quote}` : `${prefix}${quote}${MASKED}`;
   }
   const trailing = /[,;]$/.test(value) ? value[value.length - 1] : "";
   return `${prefix}${MASKED}${trailing}`;
@@ -229,30 +238,307 @@ function dropMaskedTail(masked: string, original: string): string {
 }
 
 /**
- * Mask a run of display lines, tracking PEM private-key blocks: the
- * header alone is not the secret, the base64 body lines are — including
- * indented/quoted bodies embedded in source code.
+ * A secret assignment whose value is not on its own line: empty
+ * (`api_key:` then an indented scalar), a YAML block scalar header
+ * (`password: |`), an opening paren/bracket (`API_KEY = (` then a
+ * quoted line), an unclosed quote, or a trailing backslash. The
+ * following line(s) are the value, so they mask as a run until the
+ * value ends: dedent to (or past) the assignment's indent, a blank
+ * line, the closing bracket/quote, or the end of the run. Normal
+ * following code at the assignment's level is never masked.
+ */
+interface PendingSecret {
+  kind: "block" | "empty" | "open" | "quote" | "continuation";
+  /** Indent of the assignment line, diff sign excluded. */
+  baseIndent: number;
+  /** The assignment line carried an explicit diff `+`/`-` sign. */
+  diff: boolean;
+  /** Closing bracket (`open`) or quote character (`quote`). */
+  close: string;
+  /** Open-bracket depth still to close (`open` only). */
+  depth: number;
+  /** A continuation line has been masked already. */
+  seenValue: boolean;
+  /** Quoted strings after the opening bracket on the assignment line mask too. */
+  maskTailQuote: boolean;
+  /** Value already closed on the assignment line; no state to carry. */
+  complete: boolean;
+}
+
+/** Visual indent width, tabs to the next multiple of 8. */
+function indentWidth(whitespace: string): number {
+  let width = 0;
+  for (const ch of whitespace) width += ch === "\t" ? 8 - (width % 8) : 1;
+  return width;
+}
+
+interface LineParts {
+  /** Diff sign plus indentation, exactly as written. */
+  prefix: string;
+  indent: number;
+  /** Line content after sign and indentation. */
+  content: string;
+}
+
+/**
+ * Split a continuation line into diff sign, indent and content. In a
+ * diff run (the assignment carried a sign) every line's first
+ * character is its sign (`+`/`-`/context space); in plain text only a
+ * `+`/`-` followed by whitespace counts, so a YAML list item
+ * (`- hunter`) and a diff line (`+  hunter`) both parse, while plain
+ * indentation is measured as written.
+ */
+function continuationParts(line: string, pending: PendingSecret): LineParts {
+  let sign = "";
+  let rest = line;
+  if (pending.diff ? /^[+\- ]/.test(line) : /^[+-](?:\s|$)/.test(line)) {
+    sign = line[0]!;
+    rest = line.slice(1);
+  }
+  const leading = /^\s*/.exec(rest)![0];
+  return {
+    prefix: sign + leading,
+    indent: indentWidth(leading),
+    content: rest.slice(leading.length),
+  };
+}
+
+/** Bracket depth change of a fragment, quoted spans ignored. */
+function bracketDelta(text: string, open: string, close: string): number {
+  const bare = text.replace(new RegExp(QUOTED, "g"), "");
+  let delta = 0;
+  for (const ch of bare) {
+    if (ch === open) delta++;
+    else if (ch === close) delta--;
+  }
+  return delta;
+}
+
+function hasClosingQuote(text: string, quote: string): boolean {
+  for (let i = 1; i < text.length; i++) {
+    if (text[i] === "\\") i++;
+    else if (text[i] === quote) return true;
+  }
+  return false;
+}
+
+/**
+ * Does this line start a secret assignment whose value continues on
+ * the following lines? Only a leading assignment counts (after a diff
+ * sign, indentation and declaration modifiers), and only when the
+ * value is empty, a block scalar header, a lone opening bracket, an
+ * unclosed quote or a continuation backslash — a value already on the
+ * line is maskLine's job and carries no state, so the indented code
+ * after `password: ""` stays visible.
+ */
+function pendingSecretAssignment(line: string): PendingSecret | null {
+  const sign = /^[+-]/.test(line) ? line[0]! : "";
+  const content = sign ? line.slice(1) : line;
+  if (/^(?:\/\/|#|\*|--)/.test(content.trimStart())) return null; // prose comment
+  const m =
+    /^(\s*)(?:[{,]\s*)?(?:(?:export|const|let|var|static|readonly|public|private|protected|final)\s+)*["'`]?([A-Za-z_$][\w$-]*(?:\.[\w$-]+|\[[^\]]*\])*)["'`]?\s*(:=|[:=])(?![=>])(\s*)(.*)$/.exec(
+      content,
+    );
+  if (!m) return null;
+  const key = m[2]!;
+  if (!isSecretKey(key)) return null;
+  const sep = m[3]!;
+  const rest = m[5]!.trim();
+  const make = (kind: PendingSecret["kind"], close = ""): PendingSecret => ({
+    kind,
+    baseIndent: indentWidth(m[1]!),
+    diff: sign !== "",
+    close,
+    depth: 1,
+    seenValue: false,
+    maskTailQuote: false,
+    complete: false,
+  });
+  if (rest === "") return make("empty");
+  if (/^(?:#|\/\/)/.test(rest)) {
+    // Comment-only value. YAML needs a space before `#` for it to be
+    // a comment at all; `password:#hunter` carries a value instead.
+    if (sep === ":" && m[4] === "" && rest.startsWith("#")) return null;
+    return make("empty");
+  }
+  if (sep === ":" && /^[|>][+-]?\d*[+-]?(?:\s+(?:#|\/\/).*)?$/.test(rest)) {
+    return make("block");
+  }
+  const open = /^([(\[])(.*)$/.exec(rest);
+  if (open) {
+    const openChar = open[1]!;
+    const close = openChar === "(" ? ")" : "]";
+    const tail = open[2]!;
+    if (/^\s*(?:(?:#|\/\/).*)?$/.test(tail)) return make("open", close);
+    if (!/["'`]/.test(tail)) return null; // `(expression)` reference, stays visible
+    const pending = make("open", close);
+    pending.maskTailQuote = true;
+    pending.depth = bracketDelta(rest, openChar, close);
+    pending.complete = pending.depth <= 0;
+    return pending;
+  }
+  if (rest === "\\" && sep !== ":") return make("continuation");
+  const quote = /^["'`]/.exec(rest)?.[0];
+  if (quote && !hasClosingQuote(rest, quote)) return make("quote", quote);
+  return null;
+}
+
+/** Mask one continuation line whole, keeping sign, indent and shape. */
+function maskContinuationLine(parts: LineParts): string {
+  let { prefix, content } = parts;
+  const listItem = /^-(\s+)/.exec(content);
+  if (listItem) {
+    prefix += `-${listItem[1]!}`;
+    content = content.slice(listItem[0].length);
+  }
+  const trimmed = content.trim();
+  const suffix = /[)\]};,]+$/.exec(trimmed)?.[0] ?? "";
+  const core = suffix ? trimmed.slice(0, -suffix.length) : trimmed;
+  const quote = /^["'`]/.exec(core)?.[0];
+  if (quote && core.length > 1 && core.endsWith(quote)) {
+    return `${prefix}${quote}${MASKED}${quote}${suffix}`;
+  }
+  if (quote) return `${prefix}${quote}${MASKED}${suffix}`;
+  const tailQuote = /["'`]$/.exec(core)?.[0] ?? "";
+  return `${prefix}${MASKED}${tailQuote}${suffix}`;
+}
+
+/** Mask quoted strings after the first opening bracket of a line. */
+function maskQuotedTail(line: string): string {
+  const at = line.search(/[(\[]/);
+  if (at < 0) return line;
+  const tail = line
+    .slice(at)
+    .replace(new RegExp(QUOTED, "g"), (quoted) => `${quoted[0]!}${MASKED}${quoted[0]!}`);
+  return line.slice(0, at) + tail;
+}
+
+/**
+ * Mask a run of display lines, tracking PEM private-key blocks (the
+ * header alone is not the secret, the base64 body lines are —
+ * including indented/quoted bodies embedded in source code) and
+ * secret assignments whose value continues on the following lines
+ * (see PendingSecret).
  */
 export function maskSecretLines(lines: readonly string[]): string[] {
   let inPrivateKey = false;
-  return lines.map((line) => {
+  let pending: PendingSecret | null = null;
+  const out: string[] = [];
+  for (const line of lines) {
+    if (pending) {
+      const parts = continuationParts(line, pending);
+      const trimmed = parts.content.trim();
+      if (trimmed === "") {
+        pending = null; // blank line ends the value
+        out.push(line);
+        continue;
+      }
+      if (pending.kind === "quote") {
+        if (new RegExp(`^\\${pending.close}[;,)\\]]*$`).test(trimmed)) {
+          pending = null; // closing quote on its own line: shape only
+          out.push(line);
+          continue;
+        }
+        out.push(maskContinuationLine(parts));
+        if (hasClosingQuote(`x${trimmed}`, pending.close) || trimmed.startsWith(pending.close)) {
+          pending = null;
+        }
+        continue;
+      }
+      if (pending.kind === "continuation") {
+        out.push(maskContinuationLine(parts));
+        if (!trimmed.endsWith("\\")) pending = null;
+        continue;
+      }
+      if (pending.kind === "open") {
+        const openChar = pending.close === ")" ? "(" : "[";
+        const delta = bracketDelta(trimmed, openChar, pending.close);
+        if (/^[)\]][;,)\]]*\s*$/.test(trimmed)) {
+          // Closing bracket on its own line: shape, not secret.
+          pending.depth += delta;
+          if (pending.depth <= 0) pending = null;
+          out.push(maskLine(line));
+          continue;
+        }
+        if (/^(?:\/\/|#|\*|--)/.test(trimmed)) {
+          out.push(maskLine(line)); // comment inside the expression
+          continue;
+        }
+        if (
+          parts.indent <= pending.baseIndent &&
+          pending.seenValue &&
+          !/^["'`]/.test(trimmed) &&
+          !/^[^\s;,]+[;,]?$/.test(trimmed)
+        ) {
+          pending = null; // dedented statement: the value never closed here
+        } else {
+          out.push(maskContinuationLine(parts));
+          pending.seenValue = true;
+          pending.depth += delta;
+          if (pending.depth <= 0) pending = null;
+          continue;
+        }
+      } else {
+        // block / empty: indented lines are the value. A comment
+        // between an empty assignment and its value is not the value
+        // (in a block scalar it would be literal text, and masks).
+        if (
+          pending.kind === "empty" &&
+          parts.indent > pending.baseIndent &&
+          /^(?:\/\/|#|\*|--)/.test(trimmed)
+        ) {
+          out.push(maskLine(line));
+          continue;
+        }
+        const listScalar =
+          pending.kind === "empty" &&
+          parts.indent >= pending.baseIndent &&
+          /^-\s+\S/.test(trimmed) &&
+          !/^-\s+["'`]?[\w$-]+["'`]?\s*:\s/.test(trimmed);
+        if (parts.indent > pending.baseIndent || listScalar) {
+          out.push(maskContinuationLine(parts));
+          pending.seenValue = true;
+          continue;
+        }
+        if (
+          pending.kind === "empty" &&
+          !pending.seenValue &&
+          new RegExp(`^${QUOTED}[,;]?$`).test(trimmed)
+        ) {
+          // Quoted scalar at the assignment's own level
+          // (`"password":` then `"hunter",`): the value, once.
+          out.push(maskContinuationLine(parts));
+          pending = null;
+          continue;
+        }
+        pending = null; // dedent: sibling / normal following code
+      }
+    }
     if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(line)) {
       inPrivateKey = true;
-      return maskLine(line);
+      out.push(maskLine(line));
+      continue;
     }
     if (/-----END [A-Z ]*PRIVATE KEY-----/.test(line)) {
       inPrivateKey = false;
-      return line.replace(/-----END [A-Z ]*PRIVATE KEY-----/, MASKED);
+      out.push(line.replace(/-----END [A-Z ]*PRIVATE KEY-----/, MASKED));
+      continue;
     }
     if (
       inPrivateKey &&
       /^[+\- ]*["'`]?[A-Za-z0-9+/=]{8,}(?:\\n)?["'`]?\s*[,+]?$/.test(line.trim())
     ) {
       const sign = /^[+\-]/.test(line) ? line[0] : "";
-      return sign + MASKED;
+      out.push(sign + MASKED);
+      continue;
     }
-    return maskLine(line);
-  });
+    let masked = maskLine(line);
+    const started = inPrivateKey ? null : pendingSecretAssignment(line);
+    if (started?.maskTailQuote) masked = maskQuotedTail(masked);
+    if (started && !started.complete) pending = started;
+    out.push(masked);
+  }
+  return out;
 }
 
 /**
