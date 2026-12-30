@@ -62,6 +62,7 @@ import {
   type CustomModelFormErrors,
   type DiscoveredModel,
 } from "../../lib/customModels";
+import { isHttpUrl } from "../../lib/browser";
 import { formatContextTokens } from "../../lib/format";
 import {
   accountLabels,
@@ -1243,14 +1244,20 @@ function AddProviderWizard(props: AddModelDialogProps) {
                       )}
                       {attempt.url && (
                         <p className="mt-2 break-all text-sm">
-                          <a
-                            href={attempt.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-accent hover:underline"
-                          >
-                            {attempt.url}
-                          </a>
+                          {/* Server-supplied: only http/https renders as a
+                              link; anything else stays plain text. */}
+                          {isHttpUrl(attempt.url) ? (
+                            <a
+                              href={attempt.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-accent hover:underline"
+                            >
+                              {attempt.url}
+                            </a>
+                          ) : (
+                            <span className="text-muted">{attempt.url}</span>
+                          )}
                         </p>
                       )}
                       {(attempt.mode === "code" || attempt.paste) && (

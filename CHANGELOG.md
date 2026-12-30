@@ -40,7 +40,10 @@ Desktop auto-updates, provider-limit honesty, and a GUI polish round since 0.3.0
   restores on chat; COLRv1 emoji font guard for the AppImage.
 - Models page: search, provider groups, Free badges; Add custom provider is just name, base URL,
   API key. Local presets (Ollama/LM Studio/vLLM discovery) with honest capability labels.
-- Secrets masked in permission cards, diffs and CLI logs. Large pastes (>16 KiB or 200 lines)
+- Secrets masked in permission cards, diffs and CLI logs; diff comments mask before
+  truncation so a secret straddling the cap cannot leak. Link openers and MCP OAuth
+  discovery require http/https. Turn-finished toasts wait for subagent children.
+  Skill scan never follows symlinks. Large pastes (>16 KiB or 200 lines)
   attach as a file chip. Sounds + Notifications settings page. Dormant pane sweep / LRU.
 - Browser: agent activity ledger with flagged retries, compact menu, address bar, downloads;
   agent browser attached by default, incognito excluded.

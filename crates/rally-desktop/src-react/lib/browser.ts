@@ -56,6 +56,21 @@ export function normalizeBrowserUrl(input: string): string {
   return url.href;
 }
 
+/**
+ * Is this a link the UI may render as a clickable href? Server-supplied
+ * URLs (e.g. an OAuth authorization URL) are only ever http/https;
+ * anything else (`file:`, `javascript:`, a custom protocol handler)
+ * must render as plain text, never as a link the platform would launch.
+ */
+export function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (url.protocol === "http:" || url.protocol === "https:") && !!url.hostname;
+  } catch {
+    return false;
+  }
+}
+
 /** Hostname for the title row when the real page title is not readable. */
 export function browserHostLabel(url: string): string {
   try {

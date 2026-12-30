@@ -11,6 +11,7 @@ import {
   clampBrowserZoom,
   migrateStoredBrowserZoom,
   EMPTY_BROWSER_HISTORY,
+  isHttpUrl,
   isLoopbackListenerAddress,
   normalizeBrowserListeners,
   normalizeBrowserUrl,
@@ -165,6 +166,22 @@ describe("local listeners (start page)", () => {
     expect(listeners[0]?.inProject).toBe(false);
     expect(normalizeBrowserListeners("nope")).toEqual([]);
     expect(normalizeBrowserListeners(null)).toEqual([]);
+  });
+
+  it("only http/https URLs may render as clickable links", () => {
+    expect(isHttpUrl("https://auth.example.com/authorize")).toBe(true);
+    expect(isHttpUrl("http://127.0.0.1:8080/callback")).toBe(true);
+    for (const blocked of [
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "data:text/html,x",
+      "vscode://file/etc/passwd",
+      "//auth.example.com/authorize",
+      "not a url",
+      "",
+    ]) {
+      expect(isHttpUrl(blocked), blocked).toBe(false);
+    }
   });
 
   it("loopback and wildcard binds answer on localhost", () => {
