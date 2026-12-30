@@ -5,17 +5,36 @@ import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import {
+  announceProjectsChanged,
+  ApiError,
+  clearActiveProject,
   dedupeProjects,
+  deleteProject,
+  deleteSession,
+  errorMessage,
   getActiveProjectId,
   listLocalProjects,
   listPermissions,
+  moveSessionToProject,
   openProjectDialog,
+  pruneLocalProjects,
+  removeLocalProject,
   setActiveProjectId,
   type LocalProject,
   type PermissionInfo,
   type ProjectInfo,
   type SessionInfo,
 } from "../lib/api";
+import {
+  archivedKeysFor,
+  archivedProjectIds,
+  isProjectArchived,
+  owningProject,
+  projectFolder,
+  projectThreadCounts,
+  withProjectArchived,
+  withoutArchivedProjectThreads,
+} from "../lib/projectSidebar";
 import { copyText } from "../lib/clipboard";
 import { formatAbsoluteTime, formatRelativeTime, isTurnRunning } from "../lib/format";
 import { useConnection, useLiveRefresh } from "../lib/hooks";
@@ -151,7 +170,16 @@ interface ThreadRowProps {
   onToggleSelect?: (session: SessionInfo, shiftKey: boolean) => void;
   onTogglePin?: (session: SessionInfo) => void;
   onToggleHide?: (session: SessionInfo) => void;
+  /** Projects the thread can move to; with onMoveToProject, the row gets a
+   *  "…" menu (move picker, pin, archive) and can be dragged onto a project. */
+  moveTargets?: ProjectInfo[];
+  /** Project that owns the thread now, checked in the move picker. */
+  currentProjectId?: string;
+  onMoveToProject?: (session: SessionInfo, project: ProjectInfo) => void;
 }
+
+/** Drag payload type for dragging a thread row onto a project row. */
+const THREAD_DRAG_TYPE = "application/x-rally-thread";
 
 /** One thread row, shared by Pinned, Recents, Hidden and project chat lists. */
 function ThreadRow({
@@ -169,7 +197,28 @@ function ThreadRow({
   onToggleSelect,
   onTogglePin,
   onToggleHide,
+  moveTargets,
+  currentProjectId,
+  onMoveToProject,
 }: ThreadRowProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuUp, setMenuUp] = useState(false);
+  const [moveExpanded, setMoveExpanded] = useState(false);
+  const hasMenu = Boolean(onMoveToProject && moveTargets);
+  const closeMenu = () => {
+    setMenuOpen(false);
+    setMoveExpanded(false);
+  };
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeMenu();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // closeMenu only touches state setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [menuOpen]);
   const running = isTurnRunning(session.time);
   const title = session.title?.trim() || "Untitled thread";
   const when = formatRelativeTime(session.time?.updated ?? 0);
@@ -236,7 +285,15 @@ function ThreadRow({
     </>
   );
   return (
-    <div className={`group/row relative flex items-center ${isChild ? "ml-3" : ""}`}>
+    <div
+      draggable={hasMenu && !selectable && !isChild}
+      onDragStart={(event) => {
+        event.dataTransfer.setData(THREAD_DRAG_TYPE, session.id);
+        event.dataTransfer.setData("text/plain", session.id);
+        event.dataTransfer.effectAllowed = "move";
+      }}
+      className={`group/row relative flex items-center ${isChild ? "ml-3" : ""}`}
+    >
       {selectable && (
         <input
           type="checkbox"
@@ -259,6 +316,7 @@ function ThreadRow({
         </button>
       ) : (
         <Link
+          draggable={false}
           to="/thread/$id"
           params={{ id: session.id }}
           title={isChild && agentName ? `${title} — ${agentName}` : projectName ? `${title} — ${projectName}` : title}
@@ -279,7 +337,7 @@ function ThreadRow({
           >
             <Icon name="split" className="size-4" />
           </button>
-          {onTogglePin && (
+          {!hasMenu && onTogglePin && (
             <button
               type="button"
               title={pinned ? "Unpin thread" : "Pin thread"}
@@ -290,18 +348,104 @@ function ThreadRow({
               <Icon name="pin" className={`size-4 ${pinned ? "text-accent" : ""}`} />
             </button>
           )}
-          {onToggleHide && (
+          {!hasMenu && onToggleHide && (
             <button
               type="button"
-              title={hidden ? "Unhide thread" : "Hide thread"}
-              aria-label={hidden ? `Unhide ${title}` : `Hide ${title}`}
+              title={hidden ? "Unarchive thread" : "Archive thread"}
+              aria-label={hidden ? `Unarchive ${title}` : `Archive ${title}`}
               onClick={() => onToggleHide(session)}
               className="grid size-6 place-items-center rounded text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent"
             >
               <Icon name="archive" className="size-4" />
             </button>
           )}
+          {hasMenu && (
+            <button
+              type="button"
+              title="Thread actions"
+              aria-label={`Actions for ${title}`}
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              onClick={(event) => {
+                const rect = event.currentTarget.getBoundingClientRect();
+                setMenuUp(rect.bottom + 340 > window.innerHeight);
+                setMoveExpanded(false);
+                setMenuOpen((value) => !value);
+              }}
+              className={`grid size-6 place-items-center rounded text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent ${menuOpen ? "opacity-100" : ""}`}
+            >
+              <Icon name="more" className="size-4" />
+            </button>
+          )}
         </span>
+      )}
+      {hasMenu && menuOpen && (
+        <>
+          <div className="fixed inset-0 z-20" onClick={closeMenu} />
+          <div
+            role="menu"
+            aria-label={`Actions for ${title}`}
+            className={`absolute right-1 z-30 max-h-[calc(100dvh-1rem)] w-56 overflow-y-auto rounded-lg border border-border bg-raised p-1 shadow-xl ${menuUp ? "bottom-full mb-0.5" : "top-full mt-0.5"}`}
+          >
+            {onTogglePin && (
+              <MenuItem
+                icon="pin"
+                label={pinned ? "Unpin thread" : "Pin thread"}
+                onClick={() => {
+                  onTogglePin(session);
+                  closeMenu();
+                }}
+              />
+            )}
+            {onToggleHide && (
+              <MenuItem
+                icon="archive"
+                label={hidden ? "Unarchive thread" : "Archive thread"}
+                onClick={() => {
+                  onToggleHide(session);
+                  closeMenu();
+                }}
+              />
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              aria-expanded={moveExpanded}
+              onClick={() => setMoveExpanded((value) => !value)}
+              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground outline-none hover:bg-surface focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              <Icon name="folder" className="size-3.5 shrink-0 opacity-70" />
+              <span className="min-w-0 flex-1 truncate">Move to project</span>
+              <Icon
+                name={moveExpanded ? "chevronDown" : "chevronRight"}
+                className="size-3 shrink-0 opacity-70"
+              />
+            </button>
+            {moveExpanded && (
+              <div className="ml-3 border-l border-border pl-1">
+                {(moveTargets ?? []).map((project) => (
+                  <MenuItem
+                    key={project.id}
+                    icon="folder"
+                    label={project.name ?? project.id}
+                    checked={project.id === currentProjectId}
+                    onClick={() => {
+                      closeMenu();
+                      if (project.id !== currentProjectId) {
+                        onMoveToProject?.(session, project);
+                      }
+                    }}
+                  />
+                ))}
+                {(moveTargets ?? []).length === 0 && (
+                  <p className="px-2 py-1.5 text-xs text-sidebar-muted-foreground">
+                    No projects yet.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        </>
       )}
     </div>
   );
@@ -392,6 +536,21 @@ export function Sidebar({
   const [pendingDeleteSection, setPendingDeleteSection] = useState<string | null>(null);
   const [worktreeProject, setWorktreeProject] = useState<ProjectInfo | null>(null);
   const [showArchived, setShowArchived] = useState(false);
+  /** Project awaiting delete confirmation; null = dialog closed. */
+  const [deleteTarget, setDeleteTarget] = useState<ProjectInfo | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  /** Transient success line (move queued, project deleted) above the lists. */
+  const [notice, setNotice] = useState<string | null>(null);
+  /** Honest failure line for move/delete actions outside the dialog. */
+  const [actionError, setActionError] = useState<string | null>(null);
+  /** Project row a dragged thread is hovering, for the drop highlight. */
+  const [dragOverProject, setDragOverProject] = useState<string | null>(null);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
   /** "More" nav flyout (to the right of the sidebar, not inline expansion). */
   const [moreNavOpen, setMoreNavOpen] = useState(false);
   /** Collapsed-rail hover preview: full sidebar floats over content. */
@@ -520,6 +679,12 @@ export function Sidebar({
     () => dedupeProjects([...projects, ...localProjects]),
     [projects, localProjects],
   );
+  /** Actually-archived projects: matched by id or folder, stale ids ignored. */
+  const archivedIds = useMemo(
+    () => archivedProjectIds(allProjects, archived),
+    [allProjects, archived],
+  );
+  const archivedCount = archivedIds.size;
 
   // Chat threads per project, newest first. A session names its project when the
   // server knows it; older rows only carry the folder, so they fall back to the
@@ -534,24 +699,12 @@ export function Sidebar({
       // not as standalone chats under the project. Hidden threads leave
       // this list too; Search and the Hidden section still find them.
       if (session.parentID || sessionPrefs.hidden.has(session.id)) continue;
-      const directory = session.location?.directory;
       // Folder containment wins over the recorded project id: a fresh git
       // project's sessions resolve to the shared "global" identity until it
       // has a remote/root commit, and a second clone shares its remote's id.
-      // The longest containing folder is the project the thread belongs to.
-      const byDirectory = directory
-        ? allProjects
-            .filter((project) => {
-              const root = project.worktree?.replace(/[\\/]+$/, "");
-              return Boolean(root && (directory === root || directory.startsWith(`${root}/`)));
-            })
-            .sort((a, b) => (b.worktree?.length ?? 0) - (a.worktree?.length ?? 0))[0]
-        : undefined;
-      const owner =
-        byDirectory ??
-        (session.projectID
-          ? allProjects.find((project) => project.id === session.projectID)
-          : undefined);
+      // The longest containing folder is the project the thread belongs to
+      // (lib/projectSidebar, mirrored by the backend's project delete).
+      const owner = owningProject(session, allProjects);
       if (!owner) continue;
       const chats = map.get(owner.id) ?? [];
       if (chats.length < 20) chats.push(session);
@@ -585,13 +738,19 @@ export function Sidebar({
     }
     return { childrenByParent: groups.childrenByParent, sortedRoots: roots };
   }, [sessions, threadSort]);
+  // An archived project's threads leave Pinned/Recents/Hidden (and their
+  // counts) with the project, unless archived projects are being shown.
+  const visibleRoots = useMemo(
+    () => withoutArchivedProjectThreads(sortedRoots, allProjects, archived, showArchived),
+    [sortedRoots, allProjects, archived, showArchived],
+  );
   const partition = useMemo(
-    () => partitionSessions(sortedRoots, sessionPrefs),
-    [sortedRoots, sessionPrefs],
+    () => partitionSessions(visibleRoots, sessionPrefs),
+    [visibleRoots, sessionPrefs],
   );
   const runningCount = useMemo(
-    () => sortedRoots.filter((session) => isTurnRunning(session.time)).length,
-    [sortedRoots],
+    () => visibleRoots.filter((session) => isTurnRunning(session.time)).length,
+    [visibleRoots],
   );
   const projectNameById = useMemo(
     () => new Map(allProjects.map((project) => [project.id, project.name ?? project.id])),
@@ -618,7 +777,7 @@ export function Sidebar({
     () =>
       showArchived
         ? allProjects
-        : allProjects.filter((project) => !archived.has(project.id)),
+        : allProjects.filter((project) => !isProjectArchived(project, archived)),
     [allProjects, archived, showArchived],
   );
 
@@ -688,11 +847,11 @@ export function Sidebar({
         sidebarSort,
         projectActivity,
         pinned,
-        archived,
+        archivedIds,
       ),
     // idleStatus is a constant shape; projectStatus carries the real data.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [baseProjects, projectStatus, organize.filter, sidebarSort, projectActivity, pinned, archived],
+    [baseProjects, projectStatus, organize.filter, sidebarSort, projectActivity, pinned, archivedIds],
   );
   const pinnedProjects = useMemo(
     () => visibleProjects.filter((project) => pinned.has(project.id)),
@@ -727,6 +886,144 @@ export function Sidebar({
   const visibleRecent = showAllRecent
     ? filteredPartition.recent
     : filteredPartition.recent.slice(0, 8);
+
+  /** Archive/unarchive a project under both its id and folder keys,
+   *  pruning stale keys that match no existing project. */
+  const toggleArchiveProject = (project: ProjectInfo) => {
+    setArchived((current) => {
+      const next = withProjectArchived(
+        current,
+        project,
+        !isProjectArchived(project, current),
+      );
+      const known = new Set(allProjects.flatMap((entry) => archivedKeysFor(entry)));
+      const pruned = new Set([...next].filter((key) => known.has(key)));
+      writeIdSet(ARCHIVED_KEY, pruned);
+      return pruned;
+    });
+  };
+
+  /** Move one thread to another project (menu picker and drag-and-drop). */
+  const moveThread = async (session: SessionInfo, project: ProjectInfo) => {
+    const title = session.title?.trim() || "Untitled thread";
+    const name = project.name ?? project.id;
+    const directory = projectFolder(project);
+    if (!directory) {
+      setActionError(`Could not move “${title}” to ${name}: that project has no folder.`);
+      return;
+    }
+    setActionError(null);
+    try {
+      await moveSessionToProject(session.id, directory);
+      setExpanded((current) => new Set(current).add(project.id));
+      announceProjectsChanged();
+      // The move is queued on the session's inbox and lands at its next
+      // drain point (`session.moved`); refresh again shortly after so an
+      // idle thread's move shows even if that event is missed.
+      window.setTimeout(announceProjectsChanged, 1500);
+      setNotice(`Moving “${title}” to ${name} — it will appear under that project.`);
+    } catch (cause) {
+      setActionError(`Could not move “${title}” to ${name}: ${errorMessage(cause)}`);
+    }
+  };
+
+  /** Delete threads one by one (local-only project / server 404 fallback). */
+  const deleteThreadsDirectly = async (rootIds: string[]): Promise<void> => {
+    let deleted = 0;
+    let failure: unknown;
+    for (const id of rootIds) {
+      try {
+        await deleteSession(id);
+        deleted += 1;
+      } catch (cause) {
+        failure ??= cause;
+      }
+    }
+    if (failure) {
+      throw new Error(
+        `Deleted ${deleted} of ${rootIds.length} threads. The rest could not be deleted: ${errorMessage(failure)} The project was kept — try again.`,
+      );
+    }
+  };
+
+  /**
+   * Delete the confirmed project with all its threads. Server projects go
+   * through `DELETE /api/rally/project/{id}`; a legacy local-only project
+   * (or one the server no longer knows, 404) deletes its threads directly
+   * and drops the local entry. Files on disk are never touched.
+   */
+  const confirmDeleteProject = async () => {
+    const project = deleteTarget;
+    if (!project || deleteBusy) return;
+    const name = project.name ?? project.id;
+    const counts = projectThreadCounts(project, allProjects, sessions);
+    setDeleteBusy(true);
+    setDeleteError(null);
+    try {
+      const isLocal = (project as LocalProject).local === true;
+      let serverMissed = false;
+      if (isLocal) {
+        await deleteThreadsDirectly(counts.rootIds);
+      } else {
+        try {
+          await deleteProject(project.id);
+        } catch (cause) {
+          if (cause instanceof ApiError && cause.status === 404) {
+            serverMissed = true;
+            await deleteThreadsDirectly(counts.rootIds);
+          } else {
+            throw cause;
+          }
+        }
+      }
+      // Local cleanup: pins, archive keys, section assignment, expansion,
+      // the legacy local entry and the active-project pointer.
+      setPinned((current) => {
+        const next = new Set(current);
+        next.delete(project.id);
+        writeIdSet(PINNED_KEY, next);
+        return next;
+      });
+      setArchived((current) => {
+        const next = withProjectArchived(current, project, false);
+        writeIdSet(ARCHIVED_KEY, next);
+        return next;
+      });
+      updateOrganize((state) => moveProjectToSection(state, project.id, null));
+      setExpanded((current) => {
+        const next = new Set(current);
+        next.delete(project.id);
+        return next;
+      });
+      setShowAllChats((current) => {
+        const next = new Set(current);
+        next.delete(project.id);
+        return next;
+      });
+      removeLocalProject(project.id);
+      pruneLocalProjects([projectFolder(project)]);
+      setLocalProjects(listLocalProjects());
+      if (activeId === project.id) {
+        clearActiveProject();
+        setActiveId(null);
+      }
+      setMenuFor(null);
+      setDeleteTarget(null);
+      announceProjectsChanged();
+      setNotice(
+        serverMissed
+          ? `Deleted “${name}” and its ${counts.threads} thread${counts.threads === 1 ? "" : "s"} directly — the server no longer knew this project. Files on disk were not touched.`
+          : `Deleted project “${name}” and its ${counts.threads} thread${counts.threads === 1 ? "" : "s"}. Files on disk were not touched.`,
+      );
+      if (openThread && counts.sessionIds.has(openThread)) {
+        void navigate({ to: "/" });
+      }
+    } catch (cause) {
+      setDeleteError(errorMessage(cause));
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
   const baseTitle = useRef<string | null>(null);
   useEffect(() => {
     if (baseTitle.current === null) {
@@ -873,6 +1170,13 @@ export function Sidebar({
           onToggleHide={(target) =>
             updateSessionPrefs((prefs) => toggleHidden(prefs, target.id))
           }
+          moveTargets={
+            showArchived
+              ? allProjects
+              : allProjects.filter((project) => !isProjectArchived(project, archived))
+          }
+          currentProjectId={owningProject(session, allProjects)?.id}
+          onMoveToProject={(target, project) => void moveThread(target, project)}
         />
         {options.showChildren !== false && children.length > 0 && (
           <>
@@ -1098,10 +1402,33 @@ export function Sidebar({
             return (
               <div key={project.id} className="group flex flex-col">
                 <div
+                  onDragOver={(event) => {
+                    if (!event.dataTransfer.types.includes(THREAD_DRAG_TYPE)) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                    setDragOverProject(project.id);
+                  }}
+                  onDragLeave={() =>
+                    setDragOverProject((current) =>
+                      current === project.id ? null : current,
+                    )
+                  }
+                  onDrop={(event) => {
+                    const sessionId = event.dataTransfer.getData(THREAD_DRAG_TYPE);
+                    setDragOverProject(null);
+                    if (!sessionId) return;
+                    event.preventDefault();
+                    const session = sessions.find((entry) => entry.id === sessionId);
+                    if (session && owningProject(session, allProjects)?.id !== project.id) {
+                      void moveThread(session, project);
+                    }
+                  }}
                   className={`group/project relative flex h-[30px] items-center rounded-md ${
-                    activeId === project.id
-                      ? "bg-sidebar-row-hover"
-                      : "hover:bg-sidebar-row-hover"
+                    dragOverProject === project.id
+                      ? "bg-sidebar-row-hover ring-1 ring-inset ring-accent"
+                      : activeId === project.id
+                        ? "bg-sidebar-row-hover"
+                        : "hover:bg-sidebar-row-hover"
                   }`}
                 >
                   <button
@@ -1128,7 +1455,7 @@ export function Sidebar({
                         {pinned.has(project.id) && (
                           <Icon name="pin" className="size-3 shrink-0 text-sidebar-muted-foreground" />
                         )}
-                        {archived.has(project.id) && (
+                        {isProjectArchived(project, archived) && (
                           <span className="shrink-0 text-3xs uppercase tracking-wide text-sidebar-muted-foreground">
                             archived
                           </span>
@@ -1191,10 +1518,10 @@ export function Sidebar({
                             />
                             <MenuItem
                               icon="archive"
-                              danger={!archived.has(project.id)}
-                              label={archived.has(project.id) ? "Unarchive project" : "Archive project"}
+                              danger={!isProjectArchived(project, archived)}
+                              label={isProjectArchived(project, archived) ? "Unarchive project" : "Archive project"}
                               onClick={() => {
-                                setArchived((current) => flipId(ARCHIVED_KEY, current, project.id));
+                                toggleArchiveProject(project);
                                 setMenuFor(null);
                               }}
                             />
@@ -1327,6 +1654,21 @@ export function Sidebar({
                                 setMenuFor(null);
                               }}
                             />
+                            {project.id !== "global" && (
+                              <>
+                                <div className="my-1 border-t border-border" />
+                                <MenuItem
+                                  icon="trash"
+                                  danger
+                                  label="Delete project…"
+                                  onClick={() => {
+                                    setDeleteError(null);
+                                    setDeleteTarget(project);
+                                    setMenuFor(null);
+                                  }}
+                                />
+                              </>
+                            )}
                           </div>
                         </>
                       )}
@@ -1751,6 +2093,24 @@ export function Sidebar({
       )}
 
       <div className={`mt-1 min-h-0 flex-1 overflow-y-auto px-2 pb-2 ${collapsed ? "hidden" : ""}`}>
+        {!collapsed && notice && (
+          <p role="status" className="mx-2 mb-2 rounded-lg border border-sidebar-border bg-canvas/40 px-2 py-1.5 text-xs text-sidebar-foreground">
+            {notice}
+          </p>
+        )}
+        {!collapsed && actionError && (
+          <p role="alert" className="mx-2 mb-2 flex items-start gap-1 rounded-lg border border-danger/40 px-2 py-1.5 text-xs text-danger">
+            <span className="min-w-0 flex-1">{actionError}</span>
+            <button
+              type="button"
+              aria-label="Dismiss error"
+              onClick={() => setActionError(null)}
+              className="shrink-0 rounded outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              <Icon name="x" className="size-3.5" />
+            </button>
+          </p>
+        )}
         {!collapsed && organize.filter !== "all" && (
           <div className="mb-2 flex items-center gap-2 px-2 text-xs text-sidebar-muted-foreground">
             <span>
@@ -1805,9 +2165,10 @@ export function Sidebar({
                   : undefined,
           }),
         )}
-        {!collapsed && allProjects.length > 0 && archived.size > 0 && (organize.showProjects || visibleSections.length > 0) && (
+        {!collapsed && archivedCount > 0 && (organize.showProjects || visibleSections.length > 0 || organize.showRecents) && (
           <button
             type="button"
+            aria-expanded={showArchived}
             onClick={() => setShowArchived((value) => !value)}
             className="mx-2 mb-2 flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
           >
@@ -1815,7 +2176,7 @@ export function Sidebar({
               name={showArchived ? "chevronDown" : "chevronRight"}
               className="size-3 shrink-0"
             />
-            {showArchived ? "Hide archived" : `Show archived (${archived.size})`}
+            {showArchived ? "Hide archived" : `Show archived (${archivedCount})`}
           </button>
         )}
         {!collapsed && organize.showRecents && (
@@ -1880,7 +2241,7 @@ export function Sidebar({
                     <span className="tabular-nums">{runningCount}</span> running
                   </span>
                 )}
-                {sortedRoots.length > 0 && (
+                {visibleRoots.length > 0 && (
                   <button
                     type="button"
                     aria-pressed={selectMode}
@@ -1902,8 +2263,8 @@ export function Sidebar({
                   [
                     ["pin", "Pin"],
                     ["unpin", "Unpin"],
-                    ["hide", "Hide"],
-                    ["unhide", "Unhide"],
+                    ["hide", "Archive"],
+                    ["unhide", "Unarchive"],
                   ] as Array<[BulkAction, string]>
                 ).map(([action, label]) => (
                   <button
@@ -1925,13 +2286,15 @@ export function Sidebar({
                 </button>
               </div>
             )}
-            {collapsedGroups.has("recents") ? null : loading && sortedRoots.length === 0 ? (
+            {collapsedGroups.has("recents") ? null : loading && visibleRoots.length === 0 ? (
               <p className="px-2 py-1 text-xs text-sidebar-muted-foreground">Loading threads…</p>
-            ) : sortedRoots.length === 0 ? (
+            ) : visibleRoots.length === 0 ? (
               <p className="px-2 py-1 text-xs text-sidebar-muted-foreground">
                 {offline
                   ? "Server unreachable — threads will reappear on reconnect."
-                  : "No threads yet. Start a new thread above."}
+                  : archivedCount > 0 && !showArchived
+                    ? "No threads here — they are in archived projects. Use “Show archived” above."
+                    : "No threads yet. Start a new thread above."}
               </p>
             ) : (
               <div id="sidebar-group-recents" className="flex flex-col gap-px">
@@ -1975,7 +2338,7 @@ export function Sidebar({
                         name={showHidden ? "chevronDown" : "chevronRight"}
                         className="size-3 shrink-0"
                       />
-                      Hidden ({filteredPartition.hidden.length})
+                      Archived threads ({filteredPartition.hidden.length})
                     </button>
                     {showHidden &&
                       filteredPartition.hidden.map((session) =>
@@ -2100,6 +2463,78 @@ export function Sidebar({
     {!preview && <AddProjectDialog request={request} onClose={dismiss} />}
     {worktreeProject && (
       <WorktreeDialog project={worktreeProject} onClose={() => setWorktreeProject(null)} />
+    )}
+    {deleteTarget && !preview && (
+      <div className="fixed inset-0 z-50">
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 bg-black/60 backdrop-blur-sm"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !deleteBusy) setDeleteTarget(null);
+          }}
+        />
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-label={`Delete project ${deleteTarget.name ?? deleteTarget.id}`}
+            className="pointer-events-auto w-full max-w-md rounded-2xl border border-border bg-canvas p-5 shadow-2xl"
+          >
+            <div className="flex items-start gap-3">
+              <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-danger/40 bg-danger/10 text-danger">
+                <Icon name="trash" className="size-4" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <h2 className="truncate text-base font-semibold text-foreground">
+                  Delete project “{deleteTarget.name ?? deleteTarget.id}”?
+                </h2>
+                {projectFolder(deleteTarget) && (
+                  <p dir="ltr" className="bidi-isolate mt-0.5 truncate font-mono text-xs text-muted">
+                    {projectFolder(deleteTarget)}
+                  </p>
+                )}
+              </div>
+            </div>
+            {(() => {
+              const counts = projectThreadCounts(deleteTarget, allProjects, sessions);
+              return (
+                <p className="mt-3 text-sm text-muted">
+                  The project and its {sessions.length >= 100 ? "at least " : ""}
+                  {counts.threads} thread{counts.threads === 1 ? "" : "s"}
+                  {counts.subagents > 0 &&
+                    ` (including ${counts.subagents} subagent thread${counts.subagents === 1 ? "" : "s"})`}{" "}
+                  will be deleted. This cannot be undone. Files on disk are not touched — the
+                  folder and everything in it stay exactly as they are.
+                </p>
+              );
+            })()}
+            {deleteError && (
+              <p role="alert" className="mt-3 rounded-lg border border-danger/40 px-3 py-2 text-sm text-danger">
+                {deleteError}
+              </p>
+            )}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                autoFocus
+                disabled={deleteBusy}
+                onClick={() => setDeleteTarget(null)}
+                className="h-9 rounded-md border border-border px-3 text-sm text-foreground outline-none hover:bg-surface focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-40"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleteBusy}
+                onClick={() => void confirmDeleteProject()}
+                className="h-9 rounded-md bg-danger px-3 text-sm font-medium text-white outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-wait disabled:opacity-60"
+              >
+                {deleteBusy ? "Deleting…" : "Delete project"}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
     )}
     </>
   );

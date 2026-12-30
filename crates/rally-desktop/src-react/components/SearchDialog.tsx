@@ -189,7 +189,7 @@ export function SearchDialog({
       const projectName = session.projectID ? projectNameById.get(session.projectID) : undefined;
       const parentTitle = session.parentID ? sessionTitleById.get(session.parentID) : undefined;
       const badges = [
-        ...(hidden ? ["hidden"] : []),
+        ...(hidden ? ["archived"] : []),
         ...(pinned ? ["pinned"] : []),
         ...(session.parentID ? ["subagent"] : []),
       ];
@@ -638,7 +638,7 @@ export function SearchDialog({
                         }}
                         className="shrink-0 rounded border border-border px-1.5 py-0.5 text-11 text-muted outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
                       >
-                        Unhide
+                        Unarchive
                       </button>
                     )}
                   </div>

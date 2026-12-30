@@ -5,6 +5,10 @@
 //! one, clone into one, persist a name, or learn that a path was relative/missing/a file. This is that
 //! missing operation, rally-owned like the import/usage extras.
 //!
+//! `DELETE /api/rally/project/{id}` (bottom of this file) is the inverse: it deletes the
+//! project row, its worktree rows and every root thread the project owns — children cascade
+//! like `DELETE /api/session/{id}` — and never touches files on disk.
+//!
 //! Rules that matter:
 //!
 //! * The path must be absolute. A relative path is a `400`, never resolved against the server's cwd
@@ -353,6 +357,201 @@ pub async fn create(bus: &Bus, request: ProjectCreateRequest) -> Result<ProjectC
     })
 }
 
+// ---------------------------------------------------------------------------
+// Delete (`DELETE /api/rally/project/{id}`)
+// ---------------------------------------------------------------------------
+
+/// One `session_v2` row, as much of it as ownership needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRow {
+    pub id: String,
+    pub project_id: String,
+    pub directory: String,
+    pub parent_id: Option<String>,
+}
+
+/// Path spelling for containment checks: separators unified, trailing
+/// separators dropped (the root `/` keeps its one slash).
+fn normalized_path(path: &str) -> String {
+    let unified = path.replace('\\', "/");
+    let trimmed = unified.trim_end_matches('/');
+    if trimmed.is_empty() && unified.starts_with('/') { "/".to_string() } else { trimmed.to_string() }
+}
+
+/// Does `root` contain `directory` (itself or a folder under it)?
+fn contains_directory(root: &str, directory: &str) -> bool {
+    let root = normalized_path(root);
+    let directory = normalized_path(directory);
+    if root.is_empty() || directory.is_empty() {
+        return false;
+    }
+    directory == root || root == "/" || directory.starts_with(&format!("{root}/"))
+}
+
+/// Which project owns one session, mirroring the GUI sidebar exactly: the
+/// project whose folder most specifically contains the session's directory
+/// wins (a fresh git project's sessions resolve to `global` until it has a
+/// remote/root commit, and a second clone shares its remote's id), else the
+/// project id recorded on the session. `projects` is `(id, canonical)`.
+pub fn owning_project<'a>(
+    projects: &'a [(String, String)],
+    project_id: &str,
+    directory: &str,
+) -> Option<&'a str> {
+    let by_directory = projects
+        .iter()
+        .filter(|(_, canonical)| contains_directory(canonical, directory))
+        .max_by_key(|(_, canonical)| normalized_path(canonical).len());
+    match by_directory {
+        Some((id, _)) => Some(id.as_str()),
+        None => projects.iter().find(|(id, _)| id == project_id).map(|(id, _)| id.as_str()),
+    }
+}
+
+/// The root threads `target` owns. A root is a session with no parent in the
+/// list (orphan children count, so they are never silently kept); children
+/// with a listed parent cascade through `Engine::remove_session` and are
+/// not listed separately.
+pub fn owned_root_sessions(
+    projects: &[(String, String)],
+    sessions: &[SessionRow],
+    target: &str,
+) -> Vec<String> {
+    let ids: std::collections::HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+    sessions
+        .iter()
+        .filter(|session| match &session.parent_id {
+            Some(parent) => !ids.contains(parent.as_str()),
+            None => true,
+        })
+        .filter(|session| owning_project(projects, &session.project_id, &session.directory) == Some(target))
+        .map(|session| session.id.clone())
+        .collect()
+}
+
+/// Sessions recorded under `target` that survive its deletion, and the
+/// project each must be re-recorded under. `session_v2.project_id` cascades
+/// on project delete, so a thread the sidebar attributes to another project
+/// (its folder is inside that project, whatever id was recorded) would be
+/// silently deleted with the row unless it is reassigned first. Threads
+/// with no known owner fall back to `global`, like a fresh folder does.
+pub fn surviving_reassignments(
+    projects: &[(String, String)],
+    sessions: &[SessionRow],
+    target: &str,
+    deleted_roots: &[String],
+) -> Vec<(String, String)> {
+    let deleted: std::collections::HashSet<&str> =
+        deleted_roots.iter().map(String::as_str).collect();
+    // Children of deleted roots cascade with them; they need no reassignment.
+    let mut gone: std::collections::HashSet<&str> = deleted.clone();
+    loop {
+        let before = gone.len();
+        for session in sessions {
+            if let Some(parent) = &session.parent_id
+                && gone.contains(parent.as_str())
+            {
+                gone.insert(session.id.as_str());
+            }
+        }
+        if gone.len() == before {
+            break;
+        }
+    }
+    sessions
+        .iter()
+        .filter(|session| session.project_id == target && !gone.contains(session.id.as_str()))
+        .map(|session| {
+            let owner = owning_project(projects, &session.project_id, &session.directory)
+                .filter(|owner| *owner != target)
+                .unwrap_or(rally_core::project::GLOBAL);
+            (session.id.clone(), owner.to_string())
+        })
+        .collect()
+}
+
+/// Delete a project and every thread it owns. Files on disk are never
+/// touched — only session aggregates, the worktree rows and the project row.
+///
+/// Order matters: threads go first (each through the same removal as
+/// `DELETE /api/session/{id}`, so running turns are interrupted and children
+/// cascade), the project row last. A failure midway keeps the project row,
+/// so the caller can retry and only the remaining threads are recounted.
+/// `project.updated` is published at the end so open GUIs refresh.
+pub async fn delete(
+    engine: &crate::engine::Engine,
+    id: &str,
+) -> Result<rally_server::ProjectDeleteOutcome, ApiError> {
+    if id == rally_core::project::GLOBAL {
+        return Err(invalid(
+            "The global project cannot be deleted: it is the shared identity for folders \
+             without their own project yet. Archive it in the sidebar instead, or delete \
+             the individual threads.",
+            "id",
+        ));
+    }
+    let bus = &engine.app.bus;
+    // Archived rows included: an archived project must still be deletable.
+    let projects = rally_core::project::list(bus, true).map_err(crate::util::defect)?;
+    let Some(target) = projects.iter().find(|p| p["id"].as_str() == Some(id)).cloned() else {
+        return Err(ApiError::project_not_found(id));
+    };
+    let known: Vec<(String, String)> = projects
+        .iter()
+        .filter_map(|p| Some((p["id"].as_str()?.to_string(), p["canonical"].as_str()?.to_string())))
+        .collect();
+    let sessions: Vec<SessionRow> = engine
+        .app
+        .db
+        .with(|c| {
+            let mut stmt = c.prepare("SELECT id, project_id, directory, parent_id FROM session_v2")?;
+            let rows = stmt.query_map([], |r| {
+                Ok(SessionRow {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    directory: r.get(2)?,
+                    parent_id: r.get(3)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(crate::util::defect)?;
+    let roots = owned_root_sessions(&known, &sessions, id);
+    let reassignments = surviving_reassignments(&known, &sessions, id, &roots);
+    let mut deleted = 0u64;
+    for root in &roots {
+        engine.remove_session(root).await?;
+        deleted += 1;
+    }
+    let now = rally_schema::id::now_ms() as i64;
+    engine
+        .app
+        .db
+        .with(|c| {
+            // Re-record surviving threads under their owning project before
+            // the row goes: `session_v2.project_id` cascades on delete.
+            if reassignments.iter().any(|(_, owner)| owner == rally_core::project::GLOBAL) {
+                // Archived, so the placeholder never lists as a project.
+                c.execute(
+                    "INSERT INTO project (id, worktree, sandboxes, time_created, time_updated, time_archived) \
+                     VALUES (?1, '/', '[]', ?2, ?2, ?2) ON CONFLICT(id) DO NOTHING",
+                    rusqlite::params![rally_core::project::GLOBAL, now],
+                )?;
+            }
+            for (session_id, owner) in &reassignments {
+                c.execute(
+                    "UPDATE session_v2 SET project_id = ? WHERE id = ?",
+                    rusqlite::params![owner, session_id],
+                )?;
+            }
+            c.execute("DELETE FROM worktree WHERE project_id = ?", [id])?;
+            c.execute("DELETE FROM project WHERE id = ?", [id])
+        })
+        .map_err(crate::util::defect)?;
+    bus.publish("project.updated", target, None);
+    Ok(rally_server::ProjectDeleteOutcome { deleted_sessions: deleted })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,5 +891,46 @@ mod tests {
         assert!(again.already_exists);
         assert_eq!(again.project["id"], outcome.project["id"]);
         assert_eq!(rally_core::project::list(&bus, false).unwrap().len(), 1);
+    }
+    #[test]
+    fn delete_ownership_mirrors_the_sidebar() {
+        let projects = vec![
+            ("global".to_string(), "/home/me".to_string()),
+            ("outer".to_string(), "/home/me/app".to_string()),
+            ("inner".to_string(), "/home/me/app/nested".to_string()),
+        ];
+        let row = |id: &str, project: &str, directory: &str, parent: Option<&str>| SessionRow {
+            id: id.into(),
+            project_id: project.into(),
+            directory: directory.into(),
+            parent_id: parent.map(str::to_string),
+        };
+        let sessions = vec![
+            // Longest containing folder wins over the recorded id.
+            row("ses_inner", "global", "/home/me/app/nested/src", None),
+            row("ses_outer", "inner", "/home/me/app", None),
+            // No containing folder: the recorded project id decides.
+            row("ses_elsewhere", "inner", "/elsewhere/work", None),
+            // A sibling folder sharing a name prefix is not contained.
+            row("ses_prefix", "outer", "/home/me/app-other", None),
+            // Children cascade with their parent, never listed separately.
+            row("ses_child", "inner", "/home/me/app/nested", Some("ses_inner")),
+            // An orphan child is a root, so it cannot be silently kept.
+            row("ses_orphan", "inner", "/home/me/app/nested", Some("ses_gone")),
+        ];
+        assert_eq!(
+            owned_root_sessions(&projects, &sessions, "inner"),
+            ["ses_inner", "ses_elsewhere", "ses_orphan"]
+        );
+        assert_eq!(owned_root_sessions(&projects, &sessions, "outer"), ["ses_outer"]);
+        assert!(owned_root_sessions(&projects, &sessions, "missing").is_empty());
+
+        // Deleting "inner" must not cascade-delete threads recorded under
+        // it but owned elsewhere: ses_outer lives in outer's folder.
+        let roots = owned_root_sessions(&projects, &sessions, "inner");
+        assert_eq!(
+            surviving_reassignments(&projects, &sessions, "inner", &roots),
+            [("ses_outer".to_string(), "outer".to_string())]
+        );
     }
 }

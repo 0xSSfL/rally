@@ -223,6 +223,7 @@ function RootLayout() {
     filter: (event) =>
       event.type === "session.created" ||
       event.type === "session.deleted" ||
+      event.type === "session.moved" ||
       event.type === "session.renamed" ||
       event.type === "session.idle" ||
       event.type === "project.updated" ||

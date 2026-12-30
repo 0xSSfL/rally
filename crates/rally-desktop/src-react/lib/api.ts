@@ -1096,6 +1096,49 @@ export async function createProject(project: NewProject): Promise<ProjectInfo> {
   return normalizeProject(created);
 }
 
+/**
+ * `DELETE /api/rally/project/{id}` — delete the project, its worktree rows
+ * and every root thread it owns (subagent children cascade). Files on disk
+ * are never touched. Throws `ApiError` with the server's message: `400` for
+ * the shared `global` project, `404` for an unknown id, `501` on a server
+ * too old to delete projects. Resolves the root-thread count deleted.
+ */
+export async function deleteProject(id: string): Promise<{ deletedSessions: number }> {
+  const outcome = await api<{ deletedSessions?: unknown }>(
+    `/rally/project/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+  return {
+    deletedSessions:
+      typeof outcome?.deletedSessions === "number" ? outcome.deletedSessions : 0,
+  };
+}
+
+/**
+ * `DELETE /api/session/{id}` — delete one thread and its subagent children.
+ * Throws on failure; there is no silent "probably deleted".
+ */
+export async function deleteSession(id: string): Promise<void> {
+  await api<void>(`/session/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+/**
+ * `POST /api/session/{id}/move` — move a thread to another project's folder.
+ * The server queues the move on the session's inbox, so a running thread
+ * lands in the new project at its next drain point and announces
+ * `session.moved`; an idle one moves straight away. Throws on failure
+ * (unknown session, missing folder) with the server's message.
+ */
+export async function moveSessionToProject(
+  sessionId: string,
+  directory: string,
+): Promise<void> {
+  await api<void>(`/session/${encodeURIComponent(sessionId)}/move`, {
+    method: "POST",
+    body: { directory },
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Legacy locally-added projects
 //

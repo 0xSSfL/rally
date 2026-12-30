@@ -118,6 +118,14 @@ impl rally_server::RallyApi for Engine {
         crate::rally_project::create(&self.app.bus, request).await
     }
 
+    /// Delete a project and every thread it owns (see [`crate::rally_project`]).
+    async fn delete_project(
+        &self,
+        id: &str,
+    ) -> Result<rally_server::ProjectDeleteOutcome, rally_server::ApiError> {
+        crate::rally_project::delete(self, id).await
+    }
+
     /// Local plus this machine's saved `machines.json` entries
     /// (see [`crate::rally_environments`]).
     async fn list_environments(
