@@ -36,6 +36,18 @@ import { toggleHidden, togglePinned, useSessionPrefs } from "../lib/sessionPrefs
 
 export default function ThreadPage() {
   const { id } = useParams({ from: "/thread/$id" });
+  return <ThreadPageView id={id} />;
+}
+
+/**
+ * The thread view itself, keyed by an explicit session id. The route
+ * wrapper above supplies the id from the URL; the root layout also
+ * mounts this (inert) under the Settings modal when Settings was
+ * opened from this thread, so the thread — at its remembered scroll
+ * position — is what shows through the blurred backdrop instead of a
+ * home screen, and closing Settings reveals it without a home flash.
+ */
+export function ThreadPageView({ id }: { id: string }) {
   const { data: session, reload: reloadSession } = useRemote<SessionInfo | null>(
     () => getSession(id),
     null,

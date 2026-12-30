@@ -10,6 +10,12 @@ import { RallyLogo } from "../components/icons";
 import { SessionBridge } from "../lib/activeSession";
 import { isChatRoute } from "../lib/chatRoute";
 import {
+  isSettingsPath,
+  readSettingsReturn,
+  rememberSettingsReturn,
+  threadIdFromPath,
+} from "../lib/settingsReturn";
+import {
   listProjects,
   listSessions,
   PROJECTS_CHANGED_EVENT,
@@ -50,6 +56,12 @@ const DetailsPanel = lazy(() =>
 );
 const ThreadTile = lazy(() =>
   import("../components/ThreadTile").then((module) => ({ default: module.ThreadTile })),
+);
+// The thread Settings was opened from, kept mounted inert under the
+// Settings modal (see the render below). Same chunk as the thread
+// route, so this adds no weight when Settings opens from elsewhere.
+const ThreadPageView = lazy(() =>
+  import("../pages/ThreadPage").then((module) => ({ default: module.ThreadPageView })),
 );
 const PersistentActionDock = lazy(() =>
   import("../components/details").then((module) => ({
@@ -194,6 +206,15 @@ function RootLayout() {
     refresh();
   }, [refresh, pathname]);
 
+  // Remember where Settings should return to. Recorded here, on every
+  // route change, so every Settings entry point (Ctrl/Cmd+comma,
+  // sidebar, command palette, toasts, deep links) is covered without
+  // each caller having to pass its origin along. Settings paths are
+  // ignored inside, so moving between sections keeps the origin.
+  useEffect(() => {
+    rememberSettingsReturn(pathname);
+  }, [pathname]);
+
   // Sidebar truth without navigation: a turn starting/finishing, a thread
   // created/renamed/deleted or a project appearing must update Recent's
   // running dot/count and the project list live. Filtered to lifecycle
@@ -249,6 +270,15 @@ function RootLayout() {
   const standalone = STANDALONE.has(pathname);
   const chatRoute = isChatRoute(pathname);
   const activeId = pathname.startsWith("/thread/") ? pathname.slice(8) : undefined;
+  // Settings opened from a thread: that thread stays mounted inert
+  // under the modal (rendered below), so the blurred backdrop shows
+  // the thread the user was reading — at its remembered scroll
+  // position — and closing Settings returns to it with no home flash.
+  // The remembered origin was written when the thread route was
+  // active, so it is already stored by the time Settings renders.
+  const settingsThreadId = isSettingsPath(pathname)
+    ? threadIdFromPath(readSettingsReturn())
+    : null;
   const activeSession = sessions.find((session) => session.id === activeId);
   const openPalette = useCallback(() => setPaletteOpen(true), []);
   const closePalette = useCallback(() => setPaletteOpen(false), []);
@@ -501,6 +531,26 @@ function RootLayout() {
                 </Suspense>
               ))}
             </div>
+          ) : settingsThreadId ? (
+            <>
+              {/* Inert + aria-hidden: visible through the Settings
+                  backdrop, never focusable or announced twice. It is
+                  a fresh mount of the same thread view (the route
+                  instance unmounted when Settings opened); its
+                  transcript restores the remembered scroll offset,
+                  and closing Settings navigates back to the thread
+                  route, which restores the same offset. */}
+              <div
+                aria-hidden="true"
+                inert
+                className="pointer-events-none flex min-h-0 min-w-0 flex-1 select-none"
+              >
+                <Suspense fallback={null}>
+                  <ThreadPageView id={settingsThreadId} />
+                </Suspense>
+              </div>
+              <Outlet />
+            </>
           ) : (
             <Outlet />
           )}

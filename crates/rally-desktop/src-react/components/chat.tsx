@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -58,6 +59,11 @@ import {
   type PromptFileInput,
 } from "../lib/attachments";
 import { shouldAttachPastedText } from "../lib/pastedText";
+import {
+  readThreadScroll,
+  resolveThreadScrollRestore,
+  writeThreadScroll,
+} from "../lib/threadScroll";
 import { useActiveSession } from "../lib/activeSession";
 import { copyText } from "../lib/clipboard";
 import { maskSecrets } from "../lib/maskSecrets";
@@ -6877,7 +6883,68 @@ export function Transcript({
     stick.current = distance < 80;
     setShowScrollBottom(distance > 160);
   }, []);
-  const onScroll = updateScrollBottom;
+
+  // Per-thread scroll memory (lib/threadScroll.ts): record where the
+  // reader left this transcript so returning — from another thread,
+  // home, or Settings — restores it instead of always landing at the
+  // bottom. Saves are throttled; the unmount save below captures the
+  // final position.
+  const lastScrollSave = useRef(0);
+  const saveScrollPosition = useCallback((forSessionID: string | undefined) => {
+    const element = scroller.current;
+    if (!element || !forSessionID) return;
+    // An empty/shrunk transcript (messages not loaded yet, or cleared
+    // for a session switch) has a clamped scrollTop that must not
+    // overwrite the reader's real position.
+    if (element.scrollHeight <= element.clientHeight) return;
+    const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
+    writeThreadScroll(forSessionID, {
+      top: element.scrollTop,
+      atBottom: distance < 80,
+    });
+  }, []);
+  const onScroll = useCallback(() => {
+    updateScrollBottom();
+    const now = Date.now();
+    if (now - lastScrollSave.current >= 150) {
+      lastScrollSave.current = now;
+      saveScrollPosition(sessionIDRef.current);
+    }
+  }, [updateScrollBottom, saveScrollPosition]);
+
+  // Final capture on unmount / session switch (leaving for Settings
+  // included), after the last throttled save.
+  useEffect(() => {
+    const forSessionID = sessionID;
+    return () => saveScrollPosition(forSessionID);
+  }, [sessionID, saveScrollPosition]);
+
+  // Restore once per session, as soon as its messages are on screen
+  // and before paint (layout effect), so there is no bottom-then-jump
+  // flash. A reader who had scrolled up gets their offset back and
+  // stick stays off — new output in a running thread must not yank
+  // them down; a reader who was following the bottom keeps following.
+  const restoredFor = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!sessionID) {
+      stick.current = true;
+      return;
+    }
+    if (restoredFor.current === sessionID) return;
+    if (messages.length === 0) return;
+    const element = scroller.current;
+    if (!element) return;
+    restoredFor.current = sessionID;
+    const restore = resolveThreadScrollRestore(readThreadScroll(sessionID));
+    if (restore.kind === "offset") {
+      stick.current = false;
+      element.scrollTop = restore.top;
+    } else {
+      stick.current = true;
+      element.scrollTop = element.scrollHeight;
+    }
+    updateScrollBottom();
+  }, [sessionID, messages, updateScrollBottom]);
 
   useEffect(() => {
     const element = scroller.current;
@@ -6889,6 +6956,15 @@ export function Transcript({
     const element = scroller.current;
     if (!element) return;
     stick.current = true;
+    // Record the intent now: the smooth scroll's own events are
+    // throttled, and leaving mid-animation should still return to
+    // the bottom the reader asked for.
+    if (sessionIDRef.current) {
+      writeThreadScroll(sessionIDRef.current, {
+        top: element.scrollHeight,
+        atBottom: true,
+      });
+    }
     setShowScrollBottom(false);
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     element.scrollTo({

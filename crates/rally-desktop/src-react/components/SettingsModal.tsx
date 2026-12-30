@@ -2,19 +2,25 @@
 import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, type ReactNode } from "react";
 
+import { readSettingsReturn, resolveSettingsCloseTarget } from "../lib/settingsReturn";
+
 /**
- * Return to whatever was on screen before settings opened. Settings is an
- * overlay, so closing it must reveal the previous view; a direct link has no
- * in-app history to step back to and falls back to the conversation.
+ * Return to whatever was on screen before settings opened — the thread
+ * the user was reading, not home. The origin is remembered explicitly
+ * (lib/settingsReturn.ts, recorded by the root layout on every route
+ * change) because `history.back()` is not guaranteed to land there:
+ * redirects and replace navigations rewrite the previous entry, and a
+ * fresh webview has none. `replace` keeps Settings itself out of the
+ * back stack, so Back after closing does not reopen it. A direct entry
+ * with nothing remembered closes to the conversation.
  */
 export function useCloseSettings() {
   const router = useRouter();
   return useCallback(() => {
-    if (window.history.length > 1) {
-      router.history.back();
-    } else {
-      void router.navigate({ to: "/" });
-    }
+    void router.navigate({
+      href: resolveSettingsCloseTarget(readSettingsReturn()),
+      replace: true,
+    });
   }, [router]);
 }
 
