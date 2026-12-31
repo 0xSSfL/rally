@@ -208,7 +208,7 @@ pub fn iso_bmff_media_type(bytes: &[u8]) -> Option<&'static str> {
     }
     Some(match brand {
         b"qt  " => "video/quicktime",
-        b"M4A " => "audio/mp4",
+        b"M4A " | b"M4B " | b"M4P " | b"F4A " | b"F4B " => "audio/mp4",
         _ => "video/mp4",
     })
 }

@@ -11,6 +11,7 @@ use rally_schema::types::{AttachmentSource, FileAttachment, Metadata, ModelRef};
 use rally_schema::Message as SessionMessage;
 
 const IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+const AUDIO_MIMES: &[&str] = crate::attachment::AUDIO_MIMES;
 
 fn b64(data: &str) -> String {
     use base64::Engine;
@@ -76,10 +77,19 @@ fn attachment_content(f: &FileAttachment) -> Vec<ContentPart> {
         }
         return vec![text_part(format!("\n\n{}", lines.join("\n")), Some(attachment_meta(f)))];
     }
-    if IMAGE_MIMES.contains(&f.mime.as_str()) || f.mime == "application/pdf" {
+    if IMAGE_MIMES.contains(&f.mime.as_str()) || AUDIO_MIMES.contains(&f.mime.as_str()) || f.mime == "application/pdf" {
         let mut out = Vec::new();
         if let Some(loc) = location(f) {
-            out.push(ContentPart::text(format!("Attached file: {loc}")));
+            // The file reference rides beside the native media part: a
+            // model without this modality gets the media replaced by the
+            // gate, and the agent can still process the file with tools.
+            if AUDIO_MIMES.contains(&f.mime.as_str()) {
+                out.push(ContentPart::text(format!(
+                    "Attached audio file: {loc}. If you cannot listen to it directly, process this file with your tools (for example transcribe or probe it) instead of telling the user you cannot read it."
+                )));
+            } else {
+                out.push(ContentPart::text(format!("Attached file: {loc}")));
+            }
         }
         out.push(ContentPart::Media(MediaPart {
             media: MediaAsset::base64(f.data.clone(), f.mime.clone()),
@@ -94,7 +104,7 @@ fn attachment_content(f: &FileAttachment) -> Vec<ContentPart> {
         }));
         return out;
     }
-    // Any other type (HEIC/AVIF/BMP, audio/video, docx/zip, octet-stream, …) cannot be sent to the
+    // Any other type (HEIC/AVIF/BMP, video, docx/zip, octet-stream, …) cannot be sent to the
     // provider. Say so in the prompt — same wording as the modality gate in `prompt.rs` — instead of
     // silently dropping an attachment admission already accepted.
     let name = f.name.clone().or_else(|| uri_of(f).map(str::to_string)).unwrap_or_else(|| "inline attachment".into());
@@ -499,6 +509,20 @@ mod tests {
         let text = only_text(attachment_content(&f));
         assert!(text.contains("file:///tmp/photo.heic"), "{text}");
         assert!(text.contains("image/heic"), "{text}");
+    }
+
+    #[test]
+    fn audio_lowers_to_media_part_with_file_reference() {
+        let parts = attachment_content(&attachment(
+            "audio/mpeg",
+            Some("song.mp3"),
+            AttachmentSource::Uri { uri: "file:///data/rally/attachments/abc.mp3".into() },
+        ));
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        let ContentPart::Text(t) = &parts[0] else { panic!("{parts:?}") };
+        assert!(t.text.contains("/data/rally/attachments/abc.mp3"), "{}", t.text);
+        assert!(t.text.contains("process this file with your tools"), "{}", t.text);
+        assert!(matches!(parts[1], ContentPart::Media(_)), "{parts:?}");
     }
 
     #[test]

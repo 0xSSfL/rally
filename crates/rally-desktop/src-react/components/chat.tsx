@@ -52,9 +52,11 @@ import {
   fileToAttachment,
   fileUriFor,
   formatAttachmentSize,
+  isUnsupportedImageFile,
   MAX_ATTACHMENT_BYTES,
-  nextToken,
+  pasteNeedsNativeImage,
   storedFileImageSrc,
+  uriListAttachments,
   validateAttachment,
   type ComposerAttachment,
   type PromptFileInput,
@@ -1170,24 +1172,29 @@ export function Composer({
   );
   const healthActionable = selectedHealth !== undefined && !selectedHealth.available;
 
-  // Vision warning: only when the selected model's declared input kinds
-  // are known and an attached image/PDF is not among them. Unknown
-  // capabilities (including the Default model) never warn. Sending stays
-  // allowed — the server substitutes an error placeholder for the file.
+  // Modality warning: only when the selected model's declared input
+  // kinds are known and an attached image/PDF/audio is not among them.
+  // Unknown capabilities (including the Default model) never warn.
+  // Image/PDF reach the model as an error placeholder; audio still
+  // reaches the agent as a file reference it can process with tools.
   const modelInputKinds = modelId === "" ? undefined : selectedModelOption?.capabilitiesInput;
+  const modelAccepts = (kind: string) =>
+    modelInputKinds === undefined ||
+    modelInputKinds.some((entry) => entry === kind || entry.startsWith(`${kind}/`));
   const unsupportedAttachmentKinds =
     modelInputKinds === undefined
       ? []
       : [...new Set(attachments.map((attachment) => attachment.kind))].filter(
-          (kind) =>
-            (kind === "image" || kind === "pdf") && !modelInputKinds.includes(kind),
+          (kind) => (kind === "image" || kind === "pdf") && !modelAccepts(kind),
         );
   const visionWarning =
     unsupportedAttachmentKinds.length > 0
       ? `${selectedModelName} does not accept ${unsupportedAttachmentKinds
           .map((kind) => (kind === "pdf" ? "PDF" : "image"))
           .join(" or ")} input — the attachment will reach the model as an error placeholder, not the file itself.`
-      : null;
+      : attachments.some((attachment) => attachment.kind === "audio") && !modelAccepts("audio")
+        ? `${selectedModelName} does not accept audio input directly — the audio will be sent as a file reference the agent can process with its tools.`
+        : null;
 
   // Token search: every whitespace-separated token must appear somewhere in
   // the model's name/id/provider, so name and version match in either
@@ -1570,16 +1577,15 @@ export function Composer({
   };
 
   /**
-   * Attach picked/pasted/dropped files. Each file is validated; image and
-   * PDF files also get a token (e.g. `[Image 1]`) inserted at the caret so
-   * the prompt can refer to them inline. Rejections surface inline and as
-   * a toast; valid files in the same batch still attach.
+   * Attach picked/pasted/dropped files. Each file is validated; the
+   * chip (with preview for images) is the only placeholder — no literal
+   * "[Image 1]" text is inserted into the composer. Rejections surface
+   * once, inline; valid files in the same batch still attach.
    */
   const addFilesNow = async (incoming: File[]) => {
     if (incoming.length === 0) return;
     const errors: string[] = [];
     const added: ComposerAttachment[] = [];
-    const tokens: string[] = [];
     for (const original of incoming) {
       // Clipboard images can arrive nameless; give them a usable name.
       const fallbackExt = original.type.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "bin";
@@ -1591,20 +1597,13 @@ export function Composer({
         errors.push(problem);
         continue;
       }
-      const kind = classifyAttachment(file.name, file.type);
-      const token =
-        kind === "image" || kind === "pdf"
-          ? nextToken(kind, [...attachmentsRef.current, ...added])
-          : undefined;
       try {
-        const attachment = await fileToAttachment(file, token);
+        const attachment = await fileToAttachment(file);
         attachmentSeqRef.current += 1;
         added.push({
           ...attachment,
           id: attachment.id || `attachment-${attachmentSeqRef.current}`,
-          token: attachment.token ?? token,
         });
-        if (token) tokens.push(token);
       } catch {
         errors.push(`Could not read “${file.name}”.`);
       }
@@ -1614,37 +1613,33 @@ export function Composer({
       attachmentsRef.current = nextAttachments;
       setAttachments(nextAttachments);
     }
-    if (tokens.length > 0) {
-      const base = textRef.current;
-      const at = Math.min(
-        areaRef.current?.selectionStart ?? caretRef.current,
-        base.length,
-      );
-      const before = base.slice(0, at);
-      const after = base.slice(at);
-      const insertion = tokens.join(" ");
-      const prefix = before.length > 0 && !/\s$/.test(before) ? " " : "";
-      const suffix = after.length === 0 || !/^\s/.test(after) ? " " : "";
-      const nextText = before + prefix + insertion + suffix + after;
-      const nextCaret = before.length + prefix.length + insertion.length + suffix.length;
-      textRef.current = nextText;
-      caretRef.current = nextCaret;
-      setText(nextText);
-      setCaret(nextCaret);
-      setDismissed(true);
-      placeCaret(nextCaret);
-    }
     if (errors.length > 0) {
-      const message = errors.join(" ");
-      setComposerError(message);
-      showLocalToast({
-        title: "Some files could not be attached",
-        body: message,
-        tone: "warning",
-      });
+      // One surface only: the inline composer error. A toast repeating
+      // the same text is noise (owner report, 2026-12-31).
+      setComposerError(errors.join(" "));
     } else if (added.length > 0) {
       setComposerError(null);
     }
+  };
+
+  /** Attach `file://` clipboard entries (copied files) by reference. */
+  const addUriAttachments = (entries: ReturnType<typeof uriListAttachments>) => {
+    if (entries.length === 0) return;
+    const added = entries.map((entry) => {
+      attachmentSeqRef.current += 1;
+      return {
+        id: `attachment-${attachmentSeqRef.current}`,
+        name: entry.name,
+        mime: entry.mime,
+        size: 0,
+        kind: entry.kind,
+        fileUri: entry.fileUri,
+      } satisfies ComposerAttachment;
+    });
+    const nextAttachments = [...attachmentsRef.current, ...added];
+    attachmentsRef.current = nextAttachments;
+    setAttachments(nextAttachments);
+    setComposerError(null);
   };
 
   const addFiles = (incoming: File[]) => {
@@ -1678,28 +1673,45 @@ export function Composer({
     // WebKitGTK can carry a clipboard image in `items` only, with
     // `files` empty; clipboardFiles merges both (see lib/attachments).
     const files = clipboardFiles(event.clipboardData);
-    if (files.length > 0) {
-      event.preventDefault();
-      addFiles(files);
-      return;
-    }
-    // WebKitGTK delivers a screenshot paste with a completely empty
-    // clipboardData (no types, items or files). When the paste carries
-    // no text to lose, read the image from the system clipboard
-    // (native GTK first) instead of silently doing nothing. An empty
-    // clipboard stays silent; only an advertised-but-unreadable image
-    // earns a toast.
     const types = Array.from(event.clipboardData.types);
-    const advertisedImage = types.some((type) => type.startsWith("image/"));
-    if (
-      !event.clipboardData.getData("text/plain") &&
-      (advertisedImage || types.length === 0)
-    ) {
+    const uriList = event.clipboardData.getData("text/uri-list");
+    const uriEntries = uriListAttachments(uriList);
+    const pastedText = event.clipboardData.getData("text/plain");
+    // Native fallback: WebKitGTK delivers screenshot pastes with an
+    // empty clipboardData, some apps advertise an image beside text,
+    // and BMP/HEIC files need GTK conversion to PNG. The desktop
+    // shell reads the system clipboard; copied-file URIs are the
+    // fallback when no image target exists. Text is never lost: if
+    // no image materializes, the pasted text is inserted as-is.
+    const nativeImagePaste = (fallbackFiles: File[]) => {
       event.preventDefault();
       void readClipboardImageFile().then((file) => {
         if (file) {
           addFiles([file]);
-        } else if (advertisedImage) {
+          // Mixed copied-file paste (image + MP3/PDF): the native read
+          // only yields the image; attach the rest by reference too.
+          addUriAttachments(uriEntries.filter((entry) => entry.kind !== "image"));
+          return;
+        }
+        if (uriEntries.length > 0) {
+          addUriAttachments(uriEntries);
+          return;
+        }
+        if (fallbackFiles.length > 0) {
+          addFiles(fallbackFiles);
+          return;
+        }
+        if (pastedText && !uriList) {
+          const base = textRef.current;
+          const start = Math.min(areaRef.current?.selectionStart ?? caretRef.current, base.length);
+          const end = Math.min(areaRef.current?.selectionEnd ?? start, base.length);
+          const nextText = base.slice(0, start) + pastedText + base.slice(end);
+          textRef.current = nextText;
+          setText(nextText);
+          placeCaret(start + pastedText.length);
+          return;
+        }
+        if (types.length > 0) {
           showLocalToast({
             title: "Could not paste the image",
             body: "The clipboard advertised an image but Rally could not read it. Attach it with the paperclip button instead.",
@@ -1707,6 +1719,26 @@ export function Composer({
           });
         }
       });
+    };
+    if (files.length > 0) {
+      if (files.some((file) => isUnsupportedImageFile(file))) {
+        const supported = files.filter((file) => !isUnsupportedImageFile(file));
+        if (supported.length > 0) addFiles(supported);
+        nativeImagePaste(files.filter((file) => isUnsupportedImageFile(file)));
+        return;
+      }
+      event.preventDefault();
+      addFiles(files);
+      return;
+    }
+    if (pasteNeedsNativeImage(types, uriList)) {
+      nativeImagePaste([]);
+      return;
+    }
+    // Copied audio/PDF files arrive as uri-list with no image target.
+    if (uriEntries.length > 0) {
+      event.preventDefault();
+      addUriAttachments(uriEntries);
       return;
     }
     // A huge plain-text paste would make the composer crawl; attach it
@@ -2823,7 +2855,7 @@ export function Composer({
                     ) : (
                       <span className="grid size-8 shrink-0 place-items-center rounded bg-raised text-muted">
                         <Icon
-                          name={attachment.kind === "image" ? "image" : "file"}
+                          name={attachment.kind === "image" ? "image" : attachment.kind === "audio" ? "volume" : "file"}
                           className="size-4"
                         />
                       </span>

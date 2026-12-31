@@ -39,6 +39,9 @@ pub fn detect(bytes: &[u8]) -> &'static str {
     if let Some(mime) = rally_ai::media::iso_bmff_media_type(bytes) {
         return mime;
     }
+    if let Some(mime) = rally_ai::media::detect_media_type(bytes) {
+        return mime;
+    }
     if is_text(bytes) { "text/plain" } else { "application/octet-stream" }
 }
 
@@ -239,6 +242,101 @@ pub fn materialize_with(input: &Input, normalize: Option<ImageNormalizer>, blobs
         description: input.description.clone(),
         mention: input.mention.clone(),
     })
+}
+
+/// Audio types the composer accepts end-to-end (native media where the
+/// model supports it, a tool-readable file reference where it does not).
+pub const AUDIO_MIMES: &[&str] = &[
+    "audio/mpeg",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/ogg",
+    "audio/flac",
+    "audio/x-flac",
+    "audio/mp4",
+    "audio/aac",
+    "audio/webm",
+];
+
+fn audio_extension(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "audio/mpeg" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/ogg" => "ogg",
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/mp4" => "m4a",
+        "audio/aac" => "aac",
+        "audio/webm" => "webm",
+        _ => return None,
+    })
+}
+
+/// Persist an inline audio attachment under Rally's own data directory
+/// (content-addressed) and point its source at that file, so a model
+/// without audio input still leaves the agent a path its tools can
+/// process (transcribe, probe, convert). Non-audio and already-file
+/// attachments pass through unchanged. The bytes stay in the session
+/// record too, so native-audio models keep receiving the media part.
+pub fn persist_audio_reference(
+    file: &mut FileAttachment,
+    directory: &Path,
+) -> Result<(), AttachmentError> {
+    let Some(extension) = audio_extension(&file.mime) else { return Ok(()) };
+    if matches!(file.source, AttachmentSource::Uri { .. }) {
+        return Ok(());
+    }
+    let label = file.name.clone().unwrap_or_else(|| "inline attachment".into());
+    let err = |message: String| AttachmentError { uri: label.clone(), message };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&file.data)
+        .map_err(|_| err(format!("Invalid attachment data: {label}")))?;
+    use sha2::Digest;
+    let hash = format!("{:x}", sha2::Sha256::digest(&bytes));
+    std::fs::create_dir_all(directory)
+        .map_err(|e| err(format!("Could not store audio attachment {label}: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = directory.join(format!("{hash}.{extension}"));
+    // Trust an existing content-addressed file only if it is a regular
+    // file (not a planted symlink) whose bytes hash to its name.
+    let existing_ok = std::fs::symlink_metadata(&path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+        && std::fs::read(&path)
+            .map(|existing| format!("{:x}", sha2::Sha256::digest(&existing)) == hash)
+            .unwrap_or(false);
+    if !existing_ok {
+        // Unique tmp per writer: concurrent prompts with the same audio
+        // must not share (and truncate) one .part file.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = directory.join(format!(".{hash}.{}-{seq}.part", std::process::id()));
+        let write_tmp = || -> std::io::Result<()> {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            use std::io::Write;
+            options.open(&tmp)?.write_all(&bytes)
+        };
+        write_tmp()
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                err(format!("Could not store audio attachment {label}: {e}"))
+            })?;
+    }
+    let uri = url::Url::from_file_path(&path)
+        .map(|u| u.to_string())
+        .map_err(|()| err(format!("Could not reference audio attachment {label}")))?;
+    file.source = AttachmentSource::Uri { uri };
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -471,6 +569,34 @@ pub fn materialize_hook_attachments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_bytes_sniff_to_audio_mimes() {
+        assert_eq!(detect(b"ID3\x04\x00\x00\x00\x00\x00\x00"), "audio/mpeg");
+        assert_eq!(detect(b"RIFF\x24\x00\x00\x00WAVEfmt "), "audio/wav");
+        assert_eq!(detect(b"OggS\x00\x02"), "audio/ogg");
+        assert_eq!(detect(b"fLaC\x00\x00"), "audio/flac");
+    }
+
+    #[test]
+    fn inline_audio_persists_as_tool_readable_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = FileAttachment {
+            data: base64::engine::general_purpose::STANDARD.encode(b"ID3fake-mp3"),
+            mime: "audio/mpeg".into(),
+            source: AttachmentSource::Inline,
+            name: Some("song.mp3".into()),
+            description: None,
+            mention: None,
+        };
+        persist_audio_reference(&mut file, dir.path()).unwrap();
+        let AttachmentSource::Uri { uri } = &file.source else { panic!("{:?}", file.source) };
+        let path = url::Url::parse(uri).unwrap().to_file_path().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"ID3fake-mp3");
+        assert!(path.extension().is_some_and(|e| e == "mp3"));
+        // Idempotent: a second admission reuses the same file.
+        persist_audio_reference(&mut file, dir.path()).unwrap();
+    }
+
     #[test]
     fn data_urls() {
         let i = Input { uri: "data:text/plain,hello%20world".into(), source: None, name: None, description: None, mention: None };
