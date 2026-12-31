@@ -96,19 +96,24 @@ what just happened.
 
 ## Components and patterns
 
-- **Standalone consequential flows are centered popups.** Install,
-  update, delete, trust, and download progress appear as a centered
-  modal over a dimmed backdrop, not as an inline card buried in a
-  page and not as a full-width top banner. Scope matters: in-thread
-  approvals whose context is the conversation may stay inline, and
-  background work never steals focus with a modal — it reports
-  passively until the user chooses to look. State the exact cost up front (size, RAM,
-  version, what will change), one primary button naming the action
-  ("Install 148 MB", "Update to 0.4.1"), a quiet Cancel/Dismiss,
-  Escape and backdrop dismiss safely, focus trapped and restored.
-  Progress states live in the same popup: downloading with real
-  numbers, verifying, ready, error with retry. Dismissing mid-flow
-  must never silently kill the underlying work.
+- **Design is behavior, not just placement: match interruption to
+  consequence.** Centered popups are only for consequential or
+  irreversible flows — update restart, workspace trust, delete —
+  where stopping the user is the point. Reversible, low-risk actions
+  (installing a model, downloading an asset, toggling a feature)
+  never interrupt with a modal: the row/button itself morphs inline
+  through its states (idle → downloading with MB/total and % →
+  verifying → installed; error inline with retry; cancel inline),
+  and the user keeps browsing while it runs. Cost (size, RAM) is
+  stated on the row before the click, so no confirmation is owed.
+  A popup for a reversible action is an anti-pattern even when it
+  looks clean. When a popup is warranted: dimmed backdrop, exact
+  cost up front, one primary button naming the action
+  ("Update to 0.4.1"), quiet Cancel/Dismiss, Escape and backdrop
+  dismiss safely, focus trapped and restored, progress states in
+  the same popup, dismissing mid-flow never silently kills work.
+  Background work never steals focus with a modal — it reports
+  passively until the user chooses to look.
 - **Chips carry context.** Quotes, selections, attachments, and
   mentions appear as removable chips/cards above or inside the
   composer — snippet preview, source label, numbered when several
@@ -191,7 +196,8 @@ what just happened.
 - Raw internals in the UI: XML tags, markdown markers, JSON, stack
   traces, or placeholder tokens presented as content.
 - Inline confirmation cards and top banners for decisions that
-  deserve a centered popup; progress buried in a settings page.
+  deserve a centered popup; equally, centered popups interrupting
+  reversible actions whose row could morph inline instead.
 - Duplicated metadata: the same duration, error, or status shown in
   two places at once.
 - Quote/attachment context dumped into editable text instead of chips.
