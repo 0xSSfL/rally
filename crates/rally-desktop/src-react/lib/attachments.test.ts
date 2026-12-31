@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   attachmentToPromptFile,
   classifyAttachment,
+  clipboardFiles,
   fileToAttachment,
   fileUriFor,
   formatAttachmentSize,
@@ -265,6 +266,57 @@ describe("fileToAttachment", () => {
     expect(result.token).toBe("[PDF 1]");
     expect(result.dataUrl).toBe(`data:text/markdown;base64,${btoa("hello")}`);
     expect(result.id.length).toBeGreaterThan(0);
+  });
+});
+
+describe("clipboardFiles", () => {
+  const png = new File([new Uint8Array([137, 80, 78, 71])], "", {
+    type: "image/png",
+  });
+
+  it("reads files when the engine fills clipboardData.files", () => {
+    expect(clipboardFiles({ files: [png], items: [] })).toEqual([png]);
+  });
+
+  it("reads a WebKitGTK screenshot paste exposed only via items", () => {
+    const files = clipboardFiles({
+      files: [],
+      items: [{ kind: "file", getAsFile: () => png }],
+    });
+    expect(files).toEqual([png]);
+    expect(files[0].type).toBe("image/png");
+  });
+
+  it("does not double-attach when both files and items carry the image", () => {
+    // Chromium's getAsFile() returns a FRESH File per call, so identity
+    // dedupe cannot work; items must be ignored when files is populated.
+    const files = clipboardFiles({
+      files: [png],
+      items: [
+        {
+          kind: "file",
+          getAsFile: () =>
+            new File([new Uint8Array([137, 80, 78, 71])], "", {
+              type: "image/png",
+            }),
+        },
+      ],
+    });
+    expect(files).toEqual([png]);
+  });
+
+  it("ignores string items and null files", () => {
+    expect(
+      clipboardFiles({
+        files: [],
+        items: [
+          { kind: "string", getAsFile: () => null },
+          { kind: "file", getAsFile: () => null },
+          { kind: "file" },
+        ],
+      }),
+    ).toEqual([]);
+    expect(clipboardFiles({})).toEqual([]);
   });
 });
 

@@ -48,6 +48,7 @@ import {
 import {
   attachmentToPromptFile,
   classifyAttachment,
+  clipboardFiles,
   fileToAttachment,
   fileUriFor,
   formatAttachmentSize,
@@ -67,8 +68,8 @@ import {
   writeThreadScroll,
 } from "../lib/threadScroll";
 import { useActiveSession } from "../lib/activeSession";
-import { copyText } from "../lib/clipboard";
-import { maskSecrets } from "../lib/maskSecrets";
+import { copyText, readClipboardImageFile } from "../lib/clipboard";
+import { safeDisplayText } from "../lib/displayEscape";
 import { downloadTextFile } from "../lib/exportSession";
 import {
   actionErrorMessage,
@@ -1667,10 +1668,38 @@ export function Composer({
   };
 
   const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = Array.from(event.clipboardData.files);
+    // WebKitGTK can carry a clipboard image in `items` only, with
+    // `files` empty; clipboardFiles merges both (see lib/attachments).
+    const files = clipboardFiles(event.clipboardData);
     if (files.length > 0) {
       event.preventDefault();
       addFiles(files);
+      return;
+    }
+    // WebKitGTK delivers a screenshot paste with a completely empty
+    // clipboardData (no types, items or files). When the paste carries
+    // no text to lose, read the image from the system clipboard
+    // (native GTK first) instead of silently doing nothing. An empty
+    // clipboard stays silent; only an advertised-but-unreadable image
+    // earns a toast.
+    const types = Array.from(event.clipboardData.types);
+    const advertisedImage = types.some((type) => type.startsWith("image/"));
+    if (
+      !event.clipboardData.getData("text/plain") &&
+      (advertisedImage || types.length === 0)
+    ) {
+      event.preventDefault();
+      void readClipboardImageFile().then((file) => {
+        if (file) {
+          addFiles([file]);
+        } else if (advertisedImage) {
+          showLocalToast({
+            title: "Could not paste the image",
+            body: "The clipboard advertised an image but Rally could not read it. Attach it with the paperclip button instead.",
+            tone: "warning",
+          });
+        }
+      });
       return;
     }
     // A huge plain-text paste would make the composer crawl; attach it
@@ -1734,7 +1763,7 @@ export function Composer({
     event.preventDefault();
     dragDepthRef.current = 0;
     setDragActive(false);
-    addFiles(Array.from(event.dataTransfer.files));
+    addFiles(clipboardFiles(event.dataTransfer));
   };
 
   const onFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -6268,21 +6297,26 @@ const PERMISSION_VERBS: Record<string, string> = {
 };
 
 function permissionSentence(request: PermissionRequest): string {
-  const verb = PERMISSION_VERBS[request.action] ?? `Use the “${request.action}” tool`;
+  const verb =
+    PERMISSION_VERBS[request.action] ?? `Use the “${safeDisplayText(request.action)}” tool`;
   const [first, ...rest] = request.resources;
   if (!first || first === "*") return `${verb}.`;
   // Commands read best whole (truncated); paths read best as the file name,
   // with the full path one click away in Details.
   const isCommand = request.action === "shell" || request.action === "bash";
-  // Display-only masking: a command carrying a credential must not leak
-  // it into the card (or a screenshot of it); the reply still approves
-  // the original request.
-  const shown = maskSecrets(first);
+  // Display-only masking + escaping: a command carrying a credential
+  // must not leak it into the card (or a screenshot of it), and
+  // control/bidi/zero-width characters must show as visible notation
+  // instead of silently reordering or hiding text; the reply still
+  // approves the original request.
+  // safeDisplayText (not mask-then-escape): masking must not be evadable
+  // by an unsafe character inside the key name (API<U+202E>_KEY=...).
+  const shown = safeDisplayText(first);
   const target = isCommand
     ? shown.length > 80
       ? `${shown.slice(0, 80)}…`
       : shown
-    : (shown.split(/[\\/]/).pop() ?? shown);
+    : safeDisplayText(first.split(/[\\/]/).pop() ?? first);
   const more = rest.length > 0 ? ` and ${rest.length} more` : "";
   return `${verb}: ${target}${more}.`;
 }
@@ -6315,7 +6349,7 @@ function PermissionCard({
           </p>
           <p className="mt-0.5 text-xs text-muted">
             {fromSubagent ? "A subagent is waiting for your OK." : "The agent is waiting for your OK."}
-            {request.message ? ` ${maskSecrets(request.message)}` : ""}
+            {request.message ? ` ${safeDisplayText(request.message)}` : ""}
           </p>
           <details className="mt-1.5 text-xs text-muted">
             <summary className="cursor-pointer select-none outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary">
@@ -6324,7 +6358,7 @@ function PermissionCard({
             <dl className="mt-1.5 flex flex-col gap-1">
               <div className="flex gap-2">
                 <dt className="shrink-0 font-medium">Action</dt>
-                <dd dir="ltr" className="bidi-isolate font-mono text-11">{request.action}</dd>
+                <dd dir="ltr" className="bidi-isolate font-mono text-11">{safeDisplayText(request.action)}</dd>
               </div>
               {request.resources.length > 0 && (
                 <div className="flex gap-2">
@@ -6334,10 +6368,10 @@ function PermissionCard({
                       <span
                         key={resource}
                         dir="ltr"
-                        title={maskSecrets(resource)}
+                        title={safeDisplayText(resource)}
                         className="bidi-isolate block truncate font-mono text-11"
                       >
-                        {maskSecrets(resource)}
+                        {safeDisplayText(resource)}
                       </span>
                     ))}
                   </dd>
@@ -6350,7 +6384,7 @@ function PermissionCard({
                     remembers{" "}
                     {request.save?.map((pattern) => (
                       <span key={pattern} dir="ltr" className="bidi-isolate font-mono text-11">
-                        {maskSecrets(pattern)}{" "}
+                        {safeDisplayText(pattern)}{" "}
                       </span>
                     ))}
                   </dd>
@@ -6374,7 +6408,7 @@ function PermissionCard({
             type="button"
             disabled={busy}
             onClick={() => onReply(request, "always")}
-            title={`Always allow: ${maskSecrets(request.save?.join(", ") ?? "")}`}
+            title={`Always allow: ${safeDisplayText(request.save?.join(", ") ?? "")}`}
             className="h-7 rounded-md border border-border bg-canvas px-2.5 text-xs font-medium text-foreground outline-none hover:bg-raised focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40"
           >
             Always allow

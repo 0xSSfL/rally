@@ -587,7 +587,7 @@ impl<'a> Service<'a> {
                     crate::console_artifacts::delete(&self.app.db, self.key(), id).await.map_err(|m| provider_error(&provider, m))?;
                 }
                 None => {
-                    let _ = std::fs::remove_dir_all(self.item_dir(id));
+                    let _ = rally_util::fs::remove_dir_all_guarded(&self.item_dir(id));
                 }
                 Some(h) => {
                     self.call(&provider, &h.delete, vec![json!(id)]).await?;

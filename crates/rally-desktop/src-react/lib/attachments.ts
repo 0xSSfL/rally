@@ -102,6 +102,29 @@ export function validateAttachment(name: string, mime: string, size: number): st
   return null;
 }
 
+/**
+ * Files carried by a paste/drop `DataTransfer`. Chromium fills `files`;
+ * WebKitGTK (Tauri on Linux) can expose a clipboard image only through
+ * `items` (`kind: "file"`, `getAsFile()`) with `files` empty, so reading
+ * `files` alone silently drops screenshot pastes there. `items` is read
+ * only when `files` is empty: when populated, `files` is already the
+ * complete list, and Chromium's `getAsFile()` returns a fresh `File`
+ * object per call, so merging both would attach every file twice.
+ */
+export function clipboardFiles(data: {
+  files?: ArrayLike<File> | null;
+  items?: ArrayLike<{ kind: string; getAsFile?: () => File | null }> | null;
+}): File[] {
+  const files = Array.from(data.files ?? []);
+  if (files.length > 0) return files;
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind !== "file") continue;
+    const file = item.getAsFile?.();
+    if (file) files.push(file);
+  }
+  return files;
+}
+
 let fallbackIdCounter = 0;
 
 function attachmentId(): string {

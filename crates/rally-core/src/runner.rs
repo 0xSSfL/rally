@@ -2282,7 +2282,7 @@ impl Engine {
                         return Err(DrainError::Failed(
                             crate::errors::StepFailed(SessionError::new(
                                 "output-limit",
-                                "Response still truncated after two output token limit continuations",
+                                "The response kept hitting the output token limit, even after two continuations. Split the task into smaller pieces, switch to a model with a larger output limit, or raise this model's output limit if your provider allows it, then try again.",
                             ))
                             .into(),
                         ));

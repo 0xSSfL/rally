@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.1 — 2026-12-31
+
+- Paste image works on Linux/WebKitGTK: screenshot paste with empty `clipboardData` now reads
+  the system clipboard image natively (20 MiB cap); items-only paste and drag-drop attach
+  correctly without double-attaching. Text and large-text paste are unchanged.
+- Settings → Memory **Test connection** now shows progress and a timestamped pass/fail result
+  instead of silently returning the same badge.
+- Permission cards (GUI + TUI) escape hidden characters — terminal escapes, bidi overrides,
+  zero-width characters — as visible notation, with secret masking hardened against them.
+  Directory cleanup never follows a symlinked path. Output-limit errors explain next steps.
+
 ## 0.4.0 — 2026-12-30
 
 Desktop auto-updates, provider-limit honesty, and a GUI polish round since 0.3.0.

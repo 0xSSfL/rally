@@ -468,7 +468,31 @@ fn copy_text(text: String) {
     let _ = text;
 }
 
-/// A desktop notification for work that finished while the window was in the
+/// Read an image from the system clipboard as a PNG data URL, or None.
+/// WebKitGTK delivers screenshot pastes with an empty `clipboardData`
+/// (no types/items/files) and does not reliably expose
+/// `navigator.clipboard.read()`, so the composer falls back to this —
+/// the read twin of `copy_text` above.
+#[tauri::command]
+fn read_clipboard_image() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let display = gtk::gdk::Display::default()?;
+        let clipboard = gtk::Clipboard::default(&display)?;
+        let pixbuf = clipboard.wait_for_image()?;
+        let png = pixbuf.save_to_bufferv("png", &[]).ok()?;
+        // Same 20 MiB attachment cap the composer and server enforce.
+        if png.len() > 20 * 1024 * 1024 {
+            return None;
+        }
+        Some(format!("data:image/png;base64,{}", base64_encode(&png)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// background. Best effort: a missing notification daemon is not an error.
 /// `silent` is set when the event's own Rally tone already sounded, so the
 /// OS does not add a second sound for the same event (one event, one sound).
@@ -535,6 +559,7 @@ pub fn run() {
             server_url,
             wal_theme,
             copy_text,
+            read_clipboard_image,
             notify_desktop,
             logging::log_event,
             browser::browser_open,
