@@ -79,7 +79,13 @@ fn redact_secret(value: Value) -> Value {
 fn url_fingerprint(url: &str) -> String {
     let base = host_of(url);
     let after_scheme = url.split("://").nth(1).unwrap_or(url);
-    let rest = after_scheme.split_once('/').map(|(_, rest)| rest).unwrap_or_default();
+    // Remainder after the host: may start with '/', '?' or '#' (bare-host
+    // URLs with a query have no slash at all).
+    let rest = after_scheme
+        .find(['/', '?', '#'])
+        .map(|i| &after_scheme[i..])
+        .unwrap_or_default();
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
     let (path, query) = match rest.split_once('?') {
         Some((path, query)) => (path, query.split('#').next().unwrap_or_default()),
         None => (rest.split('#').next().unwrap_or_default(), ""),
@@ -140,6 +146,10 @@ fn executable_subset(info: &Info) -> Value {
         "references": info.references.as_ref().map(|r| serde_json::to_value(r).unwrap_or(Value::Null)),
         "skills": info.skills,
         "permission_allow": allow_rules(&info.permissions),
+        "permission_ask": info.permissions.iter().flatten()
+            .filter(|r| r.effect == Effect::Ask)
+            .map(|r| json!({ "action": r.action, "resource": r.resource }))
+            .collect::<Vec<_>>(),
         "policy_allow": info.policies.iter().flatten()
             .filter(|p| p.effect == PolicyEffect::Allow)
             .map(|p| json!({ "action": serde_json::to_value(&p.action).unwrap_or(Value::Null), "resource": p.resource }))
@@ -290,6 +300,12 @@ pub fn held(info: &Info) -> Vec<Held> {
     for rule in info.permissions.iter().flatten().filter(|r| r.effect == Effect::Allow) {
         push("permission", format!("allow {} {}", rule.action, rule.resource));
     }
+    // `ask` is held too: last-match-wins would let an untrusted ask rule
+    // downgrade the owner's global deny to a prompt, and an ask-only
+    // document must still trigger the gate.
+    for rule in info.permissions.iter().flatten().filter(|r| r.effect == Effect::Ask) {
+        push("permission", format!("ask {} {} (held: could downgrade owner deny)", rule.action, rule.resource));
+    }
     for policy in info.policies.iter().flatten().filter(|p| p.effect == PolicyEffect::Allow) {
         push("permission", format!("allow policy {}", policy.resource));
     }
@@ -343,18 +359,30 @@ pub fn fingerprint_keyed(infos: &[&Info], extra: &[Value], key: &str) -> String 
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn file_digest(path: &Path) -> String {
-    // Bounded and symlink-safe: hashing untrusted trees must not follow links out of the
-    // workspace, read special files, or consume unbounded time/memory before a trust decision.
+/// Shared pre-trust hashing budget across a whole directory value: many
+/// symlinks to one large tree must not multiply reads, and exceeding the
+/// budget marks the fingerprint truncated (never trusted, always held)
+/// instead of silently hashing a prefix an edit could hide behind.
+#[derive(Default)]
+struct DigestBudget {
+    files: usize,
+    bytes: u64,
+    truncated: bool,
+    seen_files: std::collections::HashSet<PathBuf>,
+}
+
+impl DigestBudget {
     const MAX_FILES: usize = 2000;
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
+}
+
+fn file_digest(path: &Path, budget: &mut DigestBudget) -> String {
     let mut hasher = Sha256::new();
     let mut stack = vec![(path.to_path_buf(), 0usize)];
     let mut visited_dirs = std::collections::HashSet::new();
-    let mut files = 0usize;
-    let mut bytes = 0u64;
     while let Some((current, depth)) = stack.pop() {
-        if files >= MAX_FILES || bytes >= MAX_BYTES || depth > 12 {
+        if budget.files >= DigestBudget::MAX_FILES || budget.bytes >= DigestBudget::MAX_BYTES || depth > 12 {
+            budget.truncated = true;
             hasher.update(b"<truncated>");
             break;
         }
@@ -391,7 +419,14 @@ fn file_digest(path: &Path) -> String {
             hasher.update(b"<special>");
             continue;
         }
-        files += 1;
+        // Same canonical file via many links: hash once.
+        if let Ok(canonical) = std::fs::canonicalize(&current) {
+            if !budget.seen_files.insert(canonical) {
+                hasher.update(b"<seen>");
+                continue;
+            }
+        }
+        budget.files += 1;
         hasher.update(meta.len().to_le_bytes());
         match std::fs::File::open(&current) {
             Ok(mut file) => {
@@ -401,8 +436,9 @@ fn file_digest(path: &Path) -> String {
                     match file.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            bytes += n as u64;
-                            if bytes > MAX_BYTES {
+                            budget.bytes += n as u64;
+                            if budget.bytes > DigestBudget::MAX_BYTES {
+                                budget.truncated = true;
                                 hasher.update(b"<truncated>");
                                 break;
                             }
@@ -422,17 +458,21 @@ fn file_digest(path: &Path) -> String {
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn markdown_files(directory: &Path, names: &[&str]) -> Vec<PathBuf> {
+fn markdown_files(directory: &Path, names: &[&str]) -> (Vec<PathBuf>, bool) {
     // Mirror consumer semantics: agents/commands/skills scanners follow
     // symlinks, so detection must too, or a symlinked markdown agent with
     // permission `allow` frontmatter would load untrusted with no prompt.
     // Bounded depth/count and a canonical visited-set break cycles.
     let mut out = Vec::new();
+    let mut truncated = false;
     let mut visited_dirs = std::collections::HashSet::new();
     for name in names {
         let mut stack = vec![(directory.join(name), 0usize)];
         while let Some((dir, depth)) = stack.pop() {
-            if depth > 8 || out.len() >= 2000 {
+            // Consumers recurse unbounded; exceeding the detection bound
+            // must report truncated (held), never silently miss a file.
+            if depth > 32 || out.len() >= 2000 || visited_dirs.len() >= 10000 {
+                truncated = true;
                 break;
             }
             if let Ok(canonical) = std::fs::canonicalize(&dir) {
@@ -455,7 +495,7 @@ fn markdown_files(directory: &Path, names: &[&str]) -> Vec<PathBuf> {
     }
     out.sort();
     out.dedup();
-    out
+    (out, truncated)
 }
 
 /// Held-back definitions inside one workspace config directory (`.opencode`): auto-discovered
@@ -469,26 +509,22 @@ pub fn directory_held(directory: &Path) -> Vec<Held> {
             detail: display_safe(&plugin.display().to_string()),
         });
     }
-    let agents = markdown_files(directory, &["agent", "agents", "mode", "modes"]);
-    if !agents.is_empty() {
-        out.push(Held {
-            kind: "agent",
-            detail: format!("{} markdown agent(s)", agents.len()),
-        });
-    }
-    let commands = markdown_files(directory, &crate::sources::COMMAND_SOURCE_DIRECTORIES);
-    if !commands.is_empty() {
-        out.push(Held {
-            kind: "command",
-            detail: format!("{} markdown command(s)", commands.len()),
-        });
-    }
-    let skills = markdown_files(directory, &["skill", "skills"]);
-    if !skills.is_empty() {
-        out.push(Held {
-            kind: "skill",
-            detail: format!("{} skill file(s)", skills.len()),
-        });
+    for (kind, names) in [
+        ("agent", &["agent", "agents", "mode", "modes"][..]),
+        ("command", &crate::sources::COMMAND_SOURCE_DIRECTORIES[..]),
+        ("skill", &["skill", "skills"][..]),
+    ] {
+        let (files, truncated) = markdown_files(directory, names);
+        if !files.is_empty() || truncated {
+            out.push(Held {
+                kind,
+                detail: if truncated {
+                    format!("{} markdown file(s), scan truncated at bound (held)", files.len())
+                } else {
+                    format!("{} markdown file(s)", files.len())
+                },
+            });
+        }
     }
     out
 }
@@ -497,24 +533,41 @@ pub fn directory_held(directory: &Path) -> Vec<Held> {
 /// file paths with content digests, so editing any of them re-prompts.
 pub fn directory_value(directory: &Path) -> Value {
     // Canonical directory + relative paths, so granting via a symlinked path fingerprints
-    // identically to loading via the real path.
+    // identically to loading via the real path. One shared digest budget for
+    // the whole directory; `truncated: true` means the fingerprint does not
+    // cover everything and must never be trusted (load/prompt check it).
     let canonical = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
-    let files = |paths: Vec<PathBuf>| -> Vec<Value> {
+    let mut budget = DigestBudget::default();
+    let mut files = |paths: Vec<PathBuf>, budget: &mut DigestBudget| -> Vec<Value> {
         paths
             .iter()
             .map(|p| {
                 let relative = p.strip_prefix(directory).unwrap_or(p);
-                json!({ "path": relative.display().to_string(), "sha256": file_digest(p) })
+                json!({ "path": relative.display().to_string(), "sha256": file_digest(p, budget) })
             })
             .collect()
     };
+    let plugins = files(crate::sources::discover_plugin_directory(directory), &mut budget);
+    let (agents, agents_truncated) = markdown_files(directory, &["agent", "agents", "mode", "modes"]);
+    let agents = files(agents, &mut budget);
+    let (commands, commands_truncated) = markdown_files(directory, &crate::sources::COMMAND_SOURCE_DIRECTORIES);
+    let commands = files(commands, &mut budget);
+    let (skills, skills_truncated) = markdown_files(directory, &["skill", "skills"]);
+    let skills = files(skills, &mut budget);
     json!({
         "directory": canonical.display().to_string(),
-        "plugins": files(crate::sources::discover_plugin_directory(directory)),
-        "agents": files(markdown_files(directory, &["agent", "agents", "mode", "modes"])),
-        "commands": files(markdown_files(directory, &crate::sources::COMMAND_SOURCE_DIRECTORIES)),
-        "skills": files(markdown_files(directory, &["skill", "skills"])),
+        "truncated": budget.truncated || agents_truncated || commands_truncated || skills_truncated,
+        "plugins": plugins,
+        "agents": agents,
+        "commands": commands,
+        "skills": skills,
     })
+}
+
+/// Whether any directory fingerprint value was truncated at its bound and
+/// therefore must never be trusted, however it was approved before.
+pub fn fingerprint_truncated(extra: &[Value]) -> bool {
+    extra.iter().any(|value| value.get("truncated").and_then(Value::as_bool) == Some(true))
 }
 
 /// Strip everything trust holds back from one untrusted document, in place. Tightening
@@ -809,13 +862,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn file_digest_never_follows_symlinks() {
-        let dir = std::env::temp_dir().join(format!("rally-trust-link-{}", std::process::id()));
+    fn file_digest_never_reads_special_files() {
+        let dir = std::env::temp_dir().join(format!("rally-trust-special-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink("/dev/zero", dir.join("zero")).unwrap();
         // Must terminate quickly and not read the device.
-        let digest = file_digest(&dir);
+        let digest = file_digest(&dir, &mut DigestBudget::default());
         assert_eq!(digest.len(), 64);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -872,7 +925,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlinked_markdown_agent_is_held_and_fingerprinted() {
-        let root = std::env::temp_dir().join(format!("rally-trust-link-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rally-trust-mdlink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let config = root.join(".opencode");
         std::fs::create_dir_all(config.join("agent")).unwrap();
@@ -885,5 +938,20 @@ mod tests {
         std::fs::write(&outside, "changed").unwrap();
         assert_ne!(before, directory_value(&config), "target edit must re-prompt");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ask_only_document_is_held() {
+        let ask = info(json!({"permissions": [{"action": "shell", "resource": "*", "effect": "ask"}]}));
+        assert!(has_executable(&ask), "ask-only must trigger the gate");
+        let deny = info(json!({"permissions": [{"action": "shell", "resource": "*", "effect": "deny"}]}));
+        assert!(!has_executable(&deny), "deny-only is tightening");
+    }
+
+    #[test]
+    fn fingerprint_covers_bare_host_query_keys() {
+        let base = info(json!({"mcp": {"servers": {"r": {"type": "remote", "url": "https://example.com"}}}}));
+        let query = info(json!({"mcp": {"servers": {"r": {"type": "remote", "url": "https://example.com?api_key=x"}}}}));
+        assert_ne!(fingerprint(&[&base]), fingerprint(&[&query]));
     }
 }

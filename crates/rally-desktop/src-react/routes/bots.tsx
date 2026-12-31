@@ -1,13 +1,15 @@
 import { createFileRoute, lazyRouteComponent, redirect } from "@tanstack/react-router";
-import { MUSE_BOTS_ENABLED } from "../lib/museBots";
 
 export const Route = createFileRoute("/bots")({
-  // Ship gate: mock-transport prototype, dev builds only. Production
-  // builds redirect away; there is no fake Bots page in a release.
+  // Ship gate: mock-transport prototype, dev builds only. The direct
+  // import.meta.env.DEV checks let Rollup drop the page chunk entirely
+  // from production bundles; there is no fake Bots page in a release.
   beforeLoad: () => {
-    if (!MUSE_BOTS_ENABLED) {
+    if (!import.meta.env.DEV) {
       throw redirect({ to: "/" });
     }
   },
-  component: lazyRouteComponent(() => import("../pages/MuseBotsPage")),
+  component: import.meta.env.DEV
+    ? lazyRouteComponent(() => import("../pages/MuseBotsPage"))
+    : () => null,
 });

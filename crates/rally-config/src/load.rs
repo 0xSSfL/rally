@@ -387,12 +387,19 @@ impl Loader {
         Ok((direct, project))
     }
 
-    fn workspace_fingerprint(&self, sources: &Sources, infos: &[&Info], directories: &[PathBuf]) -> String {
+    /// Fingerprint plus whether directory hashing truncated at its bound.
+    /// A truncated fingerprint does not cover everything, so it is never
+    /// trusted: the workspace stays held and re-prompts.
+    fn workspace_fingerprint(&self, sources: &Sources, infos: &[&Info], directories: &[PathBuf]) -> (String, bool) {
         let mut extra: Vec<Value> = directories.iter().map(|dir| crate::trust::directory_value(dir)).collect();
         extra.extend(
             sources.claude.iter().filter(|root| **root != self.home.join(".claude")).chain(sources.agents.iter().filter(|root| **root != self.home.join(".agents"))).map(|root| crate::trust::directory_value(root)),
         );
-        crate::trust::fingerprint_keyed(infos, &extra, &crate::trust::Store::ensure_key(&self.global_config))
+        let truncated = crate::trust::fingerprint_truncated(&extra);
+        (
+            crate::trust::fingerprint_keyed(infos, &extra, &crate::trust::Store::ensure_key(&self.global_config)),
+            truncated,
+        )
     }
 
     /// The trust prompt for this location, when its workspace documents carry executable or
@@ -422,9 +429,9 @@ impl Loader {
             return Ok(None);
         }
         let directory_paths: Vec<PathBuf> = directories.iter().map(|dir| (*dir).clone()).collect();
-        let fingerprint = self.workspace_fingerprint(sources, &infos, &directory_paths);
+        let (fingerprint, truncated) = self.workspace_fingerprint(sources, &infos, &directory_paths);
         let store = crate::trust::Store::load(&self.global_config);
-        if crate::trust::env_trusted() || store.is_trusted(&self.directory, &fingerprint) {
+        if !truncated && (crate::trust::env_trusted() || store.is_trusted(&self.directory, &fingerprint)) {
             return Ok(None);
         }
         Ok(Some(TrustPrompt {
@@ -450,9 +457,9 @@ impl Loader {
         let directory_held: Vec<crate::trust::Held> =
             directories.iter().flat_map(|dir| crate::trust::directory_held(dir)).collect();
         if infos.iter().any(|info| crate::trust::has_executable(info)) || !directory_held.is_empty() {
-            let fingerprint = self.workspace_fingerprint(sources, &infos, &directories);
+            let (fingerprint, truncated) = self.workspace_fingerprint(sources, &infos, &directories);
             let store = crate::trust::Store::load(&self.global_config);
-            if !crate::trust::env_trusted() && !store.is_trusted(&self.directory, &fingerprint) {
+            if truncated || (!crate::trust::env_trusted() && !store.is_trusted(&self.directory, &fingerprint)) {
                 let held: Vec<String> = infos
                     .iter()
                     .flat_map(|info| crate::trust::held(info))

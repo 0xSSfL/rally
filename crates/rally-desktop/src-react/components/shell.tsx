@@ -35,7 +35,6 @@ import {
   withoutArchivedProjectThreads,
 } from "../lib/projectSidebar";
 import { copyText } from "../lib/clipboard";
-import { MUSE_BOTS_ENABLED } from "../lib/museBots";
 import { formatAbsoluteTime, formatRelativeTime, isTurnRunning } from "../lib/format";
 import { useConnection, useLiveRefresh } from "../lib/hooks";
 import { chordFor, formatChord } from "../lib/keymap";
@@ -2079,7 +2078,7 @@ export function Sidebar({
             <Icon name="plus" className="size-[18px]" />
             New thread
           </button>
-          {MUSE_BOTS_ENABLED && (
+          {import.meta.env.DEV && (
             <button
               type="button"
               onClick={() => void navigate({ to: "/bots" })}
