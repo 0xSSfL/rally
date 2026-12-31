@@ -213,6 +213,37 @@ pub fn iso_bmff_media_type(bytes: &[u8]) -> Option<&'static str> {
     })
 }
 
+/// MPEG audio (MP3) vs ADTS AAC from the 4-byte frame header. A bare `FF Ex` sync is not enough:
+/// UTF-16LE text starts `FF FE` and random binary hits the sync often, so validate the fields a
+/// real encoder cannot emit reserved values for. ADTS has a 12-bit sync and layer bits always
+/// `00`; MPEG audio has an 11-bit sync, a non-reserved version/layer, a real bitrate index
+/// (not free-format `0` or bad `0xF`) and a non-reserved sampling index.
+fn mpeg_audio_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 4 || bytes[0] != 0xff || (bytes[1] & 0xe0) != 0xe0 {
+        return None;
+    }
+    if bytes[1] == 0xfe {
+        return None; // UTF-16LE BOM; its following text can otherwise parse as a valid header
+    }
+    let layer = (bytes[1] >> 1) & 0x03;
+    if layer == 0 {
+        // ADTS: 12-bit sync, reserved profile (3) and sampling indices 13-15 are invalid.
+        let profile = bytes[2] >> 6;
+        let sampling = (bytes[2] >> 2) & 0x0f;
+        if (bytes[1] & 0xf0) == 0xf0 && profile != 3 && sampling < 13 {
+            return Some("audio/aac");
+        }
+        return None;
+    }
+    let version = (bytes[1] >> 3) & 0x03;
+    let bitrate = bytes[2] >> 4;
+    let sampling = (bytes[2] >> 2) & 0x03;
+    if version != 1 && bitrate != 0 && bitrate != 0x0f && sampling != 3 {
+        return Some("audio/mpeg");
+    }
+    None
+}
+
 pub fn detect_media_type(bytes: &[u8]) -> Option<&'static str> {
     let starts = |prefix: &[u8]| bytes.len() >= prefix.len() && &bytes[..prefix.len()] == prefix;
     if starts(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
@@ -244,8 +275,8 @@ pub fn detect_media_type(bytes: &[u8]) -> Option<&'static str> {
     if starts(&[0x49, 0x44, 0x33]) {
         return Some("audio/mpeg");
     }
-    if bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0 {
-        return Some(if (bytes[1] & 0x06) == 0 { "audio/aac" } else { "audio/mpeg" });
+    if let Some(mime) = mpeg_audio_media_type(bytes) {
+        return Some(mime);
     }
     if starts(&[0x4f, 0x67, 0x67, 0x53]) {
         return Some("audio/ogg");
@@ -284,6 +315,21 @@ mod tests {
         ] {
             assert_eq!(detect_media_type(&ftyp(hex)), Some(mime), "{hex}");
         }
+    }
+
+    #[test]
+    fn mpeg_audio_header_validation() {
+        // Valid MP3 frame header (MPEG-1 Layer III, 128 kbps, 44.1 kHz) and ADTS AAC header.
+        assert_eq!(detect_media_type(&[0xff, 0xfb, 0x90, 0x00]), Some("audio/mpeg"));
+        assert_eq!(detect_media_type(&[0xff, 0xf1, 0x50, 0x80]), Some("audio/aac"));
+        // UTF-16LE BOM, truncated headers, and sync-looking random bytes are not audio.
+        assert_eq!(detect_media_type(&[0xff, 0xfe, 0x00]), None);
+        assert_eq!(detect_media_type(&[0xff, 0xfe, 0x68, 0x00]), None);
+        assert_eq!(detect_media_type(&[0xff, 0xfb, 0x90]), None);
+        assert_eq!(detect_media_type(&[0xff, 0xe3, 0xff, 0xff]), None); // bad bitrate index
+        assert_eq!(detect_media_type(&[0xff, 0xeb, 0x90, 0x00]), None); // reserved version
+        assert_eq!(detect_media_type(&[0xff, 0xfb, 0x9c, 0x00]), None); // reserved sampling
+        assert_eq!(detect_media_type(&[0xff, 0xf1, 0xfc, 0x00]), None); // ADTS reserved profile/sampling
     }
 
     #[test]
