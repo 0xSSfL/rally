@@ -496,7 +496,7 @@ fn file_digest(path: &Path, budget: &mut DigestBudget) -> String {
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn markdown_files(directory: &Path, names: &[&str]) -> (Vec<PathBuf>, bool) {
+fn markdown_files(directory: &Path, names: &[&str], budget: &mut DigestBudget) -> (Vec<PathBuf>, bool) {
     // Mirror consumer semantics: agents/commands/skills scanners follow
     // symlinks, so detection must too, or a symlinked markdown agent with
     // permission `allow` frontmatter would load untrusted with no prompt.
@@ -511,6 +511,7 @@ fn markdown_files(directory: &Path, names: &[&str]) -> (Vec<PathBuf>, bool) {
             // must report truncated (held), never silently miss a file.
             if depth > 32 || out.len() >= 2000 || visited_dirs.len() >= 10000 {
                 truncated = true;
+                budget.truncated = true;
                 break;
             }
             if let Ok(canonical) = std::fs::canonicalize(&dir) {
@@ -520,10 +521,17 @@ fn markdown_files(directory: &Path, names: &[&str]) -> (Vec<PathBuf>, bool) {
             }
             let Ok(read) = std::fs::read_dir(&dir) else { continue };
             for entry in read.flatten() {
-                // Charge inside the loop: one huge directory must not push
-                // unbounded entries into out/stack/JSON.
-                if out.len() >= 2000 || visited_dirs.len() >= 10000 || stack.len() >= 10000 {
+                // Charge every entry (non-md/special/unreadable included) to
+                // the shared budget inside the loop: one huge directory must
+                // not scan unbounded or push unbounded entries into JSON.
+                budget.entries += 1;
+                if budget.entries > DigestBudget::MAX_ENTRIES
+                    || out.len() >= 2000
+                    || visited_dirs.len() >= 10000
+                    || stack.len() >= 10000
+                {
                     truncated = true;
+                    budget.truncated = true;
                     break;
                 }
                 let path = entry.path();
@@ -542,23 +550,80 @@ fn markdown_files(directory: &Path, names: &[&str]) -> (Vec<PathBuf>, bool) {
     (out, truncated)
 }
 
+
+/// Bounded mirror of `sources::discover_plugin_directory` for pre-trust
+/// scanning: every child charged to the shared budget inside the read_dir
+/// loop, list capped before materializing held details or JSON.
+fn plugin_paths(directory: &Path, budget: &mut DigestBudget) -> (Vec<PathBuf>, bool) {
+    let mut children: Vec<(PathBuf, std::fs::FileType)> = Vec::new();
+    let mut truncated = false;
+    for name in crate::sources::PLUGIN_DIRECTORIES {
+        let Ok(read) = std::fs::read_dir(directory.join(name)) else { continue };
+        for entry in read.flatten() {
+            budget.entries += 1;
+            if budget.entries > DigestBudget::MAX_ENTRIES || children.len() >= DigestBudget::MAX_FILES {
+                truncated = true;
+                budget.truncated = true;
+                break;
+            }
+            if let Ok(ft) = entry.file_type() {
+                children.push((entry.path(), ft));
+            }
+        }
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    let paths = children
+        .into_iter()
+        .filter(|(target, ft)| {
+            let s = target.to_string_lossy();
+            let source = s.ends_with(".ts") || s.ends_with(".js");
+            if ft.is_file() {
+                return source;
+            }
+            if ft.is_dir() {
+                return true;
+            }
+            if !ft.is_symlink() {
+                return false;
+            }
+            let meta = std::fs::metadata(target);
+            (source && meta.as_ref().is_ok_and(|m| m.is_file())) || meta.is_ok_and(|m| m.is_dir())
+        })
+        .map(|(t, _)| t)
+        .collect();
+    (paths, truncated)
+}
+
 /// Held-back definitions inside one workspace config directory (`.opencode`): auto-discovered
 /// directory plugins execute code, Markdown agents can carry permission `allow`, and Markdown
 /// commands/skills are held with them until the workspace is trusted.
 pub fn directory_held(directory: &Path) -> Vec<Held> {
     let mut out = Vec::new();
-    for plugin in crate::sources::discover_plugin_directory(directory) {
+    let mut budget = DigestBudget::default();
+    let (plugins, plugins_truncated) = plugin_paths(directory, &mut budget);
+    if plugins.len() > 20 || plugins_truncated {
         out.push(Held {
             kind: "plugin",
-            detail: display_safe(&plugin.display().to_string()),
+            detail: format!(
+                "{} directory plugin(s){}",
+                plugins.len(),
+                if plugins_truncated { ", scan truncated at bound (held)" } else { "" }
+            ),
         });
+    } else {
+        for plugin in plugins {
+            out.push(Held {
+                kind: "plugin",
+                detail: display_safe(&plugin.display().to_string()),
+            });
+        }
     }
     for (kind, names) in [
         ("agent", &["agent", "agents", "mode", "modes"][..]),
         ("command", &crate::sources::COMMAND_SOURCE_DIRECTORIES[..]),
         ("skill", &["skill", "skills"][..]),
     ] {
-        let (files, truncated) = markdown_files(directory, names);
+        let (files, truncated) = markdown_files(directory, names, &mut budget);
         if !files.is_empty() || truncated {
             out.push(Held {
                 kind,
@@ -596,21 +661,18 @@ pub(crate) fn directory_value_with_budget(directory: &Path, budget: &mut DigestB
             })
             .collect()
     };
-    let mut plugin_paths = crate::sources::discover_plugin_directory(directory);
-    if plugin_paths.len() > DigestBudget::MAX_FILES {
-        budget.truncated = true;
-        plugin_paths.truncate(DigestBudget::MAX_FILES);
-    }
-    let plugins = files(plugin_paths, budget);
-    let (agents, agents_truncated) = markdown_files(directory, &["agent", "agents", "mode", "modes"]);
+    let (plugin_list, plugins_truncated) = plugin_paths(directory, budget);
+    let plugins = files(plugin_list, budget);
+    let (agents, agents_truncated) = markdown_files(directory, &["agent", "agents", "mode", "modes"], budget);
     let agents = files(agents, budget);
-    let (commands, commands_truncated) = markdown_files(directory, &crate::sources::COMMAND_SOURCE_DIRECTORIES);
+    let (commands, commands_truncated) =
+        markdown_files(directory, &crate::sources::COMMAND_SOURCE_DIRECTORIES, budget);
     let commands = files(commands, budget);
-    let (skills, skills_truncated) = markdown_files(directory, &["skill", "skills"]);
+    let (skills, skills_truncated) = markdown_files(directory, &["skill", "skills"], budget);
     let skills = files(skills, budget);
     json!({
         "directory": canonical.display().to_string(),
-        "truncated": budget.truncated || agents_truncated || commands_truncated || skills_truncated,
+        "truncated": budget.truncated || plugins_truncated || agents_truncated || commands_truncated || skills_truncated,
         "plugins": plugins,
         "agents": agents,
         "commands": commands,
