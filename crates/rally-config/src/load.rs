@@ -197,6 +197,14 @@ fn strip_untrusted_sandbox_opt_out(entry: Entry) -> Entry {
     }
 }
 
+/// An unapproved workspace's held-back definitions, for the trust prompt.
+#[derive(Debug, Clone)]
+pub struct TrustPrompt {
+    pub workspace: PathBuf,
+    pub fingerprint: String,
+    pub held: Vec<crate::trust::Held>,
+}
+
 /// Location config loader.
 #[derive(Clone)]
 pub struct Loader {
@@ -362,12 +370,119 @@ impl Loader {
         Ok([managed_policies, integrated, wellknown, self.load_local(sources)?, managed_settings].concat())
     }
 
-    /// Wellknown-less, managed-less local entries, in priority order.
-    pub fn load_local(&self, sources: &Sources) -> Result<Vec<Entry>, LoadError> {
+    /// Raw workspace documents: `rally.json` files found walking up from the location
+    /// (`direct`) and `.opencode` directories (`project`). These arrive with a cloned
+    /// project, so they are untrusted until the owner approves them (see `crate::trust`).
+    fn load_workspace(&self, sources: &Sources) -> Result<(Vec<Entry>, Vec<Entry>), LoadError> {
         let mut direct = Vec::new();
         for file in &sources.direct {
             if let Some(entry) = load_file(file)? {
                 direct.push(entry);
+            }
+        }
+        let mut project = Vec::new();
+        for root in sources.project.iter().filter(|r| r.present) {
+            project.extend(load_directory(&root.path)?);
+        }
+        Ok((direct, project))
+    }
+
+    fn workspace_fingerprint(&self, sources: &Sources, infos: &[&Info], directories: &[PathBuf]) -> String {
+        let mut extra: Vec<Value> = directories.iter().map(|dir| crate::trust::directory_value(dir)).collect();
+        extra.extend(
+            sources.claude.iter().filter(|root| **root != self.home.join(".claude")).chain(sources.agents.iter().filter(|root| **root != self.home.join(".agents"))).map(|root| crate::trust::directory_value(root)),
+        );
+        crate::trust::fingerprint_keyed(infos, &extra, &crate::trust::Store::ensure_key(&self.global_config))
+    }
+
+    /// The trust prompt for this location, when its workspace documents carry executable or
+    /// loosening definitions the owner has not approved (or approved before they changed).
+    /// `None` when there is nothing to hold back or the current definitions are trusted.
+    pub fn trust_prompt(&self, sources: &Sources) -> Result<Option<TrustPrompt>, LoadError> {
+        let (direct, project) = self.load_workspace(sources)?;
+        let infos: Vec<&Info> = direct
+            .iter()
+            .chain(&project)
+            .filter_map(|entry| entry.info())
+            .collect();
+        let directories: Vec<&PathBuf> = project.iter().filter_map(|entry| entry.directory()).collect();
+        let mut held: Vec<crate::trust::Held> = infos
+            .iter()
+            .flat_map(|info| crate::trust::held(info))
+            .collect();
+        held.extend(directories.iter().flat_map(|dir| crate::trust::directory_held(dir)));
+        // Project compatibility skill roots (.claude/.agents beyond the global first entry).
+        for root in sources.claude.iter().filter(|root| **root != self.home.join(".claude")).chain(sources.agents.iter().filter(|root| **root != self.home.join(".agents"))) {
+            let skills = root.join("skills");
+            if skills.is_dir() {
+                held.push(crate::trust::Held { kind: "skill", detail: crate::trust::display_safe(&skills.display().to_string()) });
+            }
+        }
+        if held.is_empty() {
+            return Ok(None);
+        }
+        let directory_paths: Vec<PathBuf> = directories.iter().map(|dir| (*dir).clone()).collect();
+        let fingerprint = self.workspace_fingerprint(sources, &infos, &directory_paths);
+        let store = crate::trust::Store::load(&self.global_config);
+        if crate::trust::env_trusted() || store.is_trusted(&self.directory, &fingerprint) {
+            return Ok(None);
+        }
+        Ok(Some(TrustPrompt {
+            workspace: self.directory.clone(),
+            fingerprint,
+            held,
+        }))
+    }
+
+    /// Wellknown-less, managed-less local entries, in priority order.
+    pub fn load_local(&self, sources: &Sources) -> Result<Vec<Entry>, LoadError> {
+        let (mut direct, mut project) = self.load_workspace(sources)?;
+        // Workspace trust boundary: untrusted project documents may tighten but never
+        // loosen or execute. Owner layers (global, explicit file, managed) are untouched;
+        // inline content keeps its sandbox-only strip.
+        let infos: Vec<&Info> = direct
+            .iter()
+            .chain(&project)
+            .filter_map(|entry| entry.info())
+            .collect();
+        let directories: Vec<PathBuf> =
+            project.iter().filter_map(|entry| entry.directory().cloned()).collect();
+        let directory_held: Vec<crate::trust::Held> =
+            directories.iter().flat_map(|dir| crate::trust::directory_held(dir)).collect();
+        if infos.iter().any(|info| crate::trust::has_executable(info)) || !directory_held.is_empty() {
+            let fingerprint = self.workspace_fingerprint(sources, &infos, &directories);
+            let store = crate::trust::Store::load(&self.global_config);
+            if !crate::trust::env_trusted() && !store.is_trusted(&self.directory, &fingerprint) {
+                let held: Vec<String> = infos
+                    .iter()
+                    .flat_map(|info| crate::trust::held(info))
+                    .chain(directory_held.iter().cloned())
+                    .map(|h| format!("{}: {}", h.kind, h.detail))
+                    .collect();
+                tracing::warn!(
+                    workspace = %crate::trust::display_safe(&self.directory.display().to_string()),
+                    held = %held.join("; "),
+                    "untrusted workspace configuration held back; run `rally trust` to approve"
+                );
+                for entry in direct.iter_mut() {
+                    if let Entry::Document { info, .. } = entry {
+                        crate::trust::sanitize(info);
+                    }
+                }
+                // Directory entries auto-discover plugins/commands/skills; replace each
+                // untrusted one with its Markdown agents only, allow rules stripped.
+                let mut sanitized_project = Vec::new();
+                for entry in project {
+                    match entry {
+                        Entry::Document { path, mut info, integration, wellknown } => {
+                            crate::trust::sanitize(&mut info);
+                            sanitized_project.push(Entry::Document { path, info, integration, wellknown });
+                        }
+                        // Directory plugins/agents/commands/skills all held until trusted.
+                        Entry::Directory { .. } => {}
+                    }
+                }
+                project = sanitized_project;
             }
         }
         let explicit = match &sources.explicit {
@@ -375,17 +490,16 @@ impl Loader {
             None => vec![],
         };
         let content = match &self.options.content {
-            Some(content) => load_content(content, &self.directory)?.into_iter().map(strip_untrusted_sandbox_opt_out).collect(),
+            Some(content) => load_content(content, &self.directory)?
+                .into_iter()
+                .map(strip_untrusted_sandbox_opt_out)
+                .collect(),
             None => vec![],
         };
         let global = match &sources.global {
             Some(dir) => load_directory(dir)?,
             None => vec![],
         };
-        let mut project = Vec::new();
-        for root in sources.project.iter().filter(|r| r.present) {
-            project.extend(load_directory(&root.path)?.into_iter().map(strip_untrusted_sandbox_opt_out));
-        }
         Ok([global, explicit, direct, project, content].concat())
     }
 

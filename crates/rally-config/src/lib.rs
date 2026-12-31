@@ -19,6 +19,7 @@ pub mod redact;
 pub mod schema;
 pub mod sources;
 pub mod template;
+pub mod trust;
 
 pub use normalize::{Diagnostic, DiagnosticKind, NormalizeResult, normalize};
 pub use schema::{Entry, Info};
