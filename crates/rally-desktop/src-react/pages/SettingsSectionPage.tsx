@@ -1,7 +1,7 @@
 import { Link, useParams } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
 
-import { Icon } from "../components/icons";
+import { Icon, RallyLogo } from "../components/icons";
 import { OpenAiImageGenerationNote } from "../components/OpenAiImageGenerationNote";
 import { SandboxSettings } from "../components/SandboxSettings";
 import { EnvironmentsSettings } from "../components/settings/EnvironmentsSettings";
@@ -53,6 +53,7 @@ import {
   type MergedProvider,
 } from "../lib/providerCatalog";
 import { useRemote } from "../lib/hooks";
+import { assessService, GUI_BUILD, GUI_VERSION } from "../lib/serviceVersion";
 import { isOpenAiProvider } from "../lib/imageGeneration";
 import { formatChord } from "../lib/keymap";
 import {
@@ -409,11 +410,28 @@ export default function SettingsSectionPage() {
       case "about":
         cards.push(
           connectionCard,
-          <Card title="About rally" description="Build information.">
-            <Row label="Application"><span className="text-sm text-foreground">rally.</span></Row>
+          <Card title="About rally" description="Build and connection information.">
+            <div className="flex items-center gap-4 border-b border-border py-3">
+              <RallyLogo className="size-12 shrink-0" />
+              <div className="min-w-0">
+                <p className="text-lg font-semibold tracking-tight text-foreground">rally.</p>
+                <p className="text-sm text-muted">One fast TUI and GUI for all your coding agents.</p>
+              </div>
+            </div>
+            <Row label="GUI build"><Badge tone="muted">{GUI_BUILD ?? GUI_VERSION}</Badge></Row>
+            <Row label="Service build"><Badge tone="muted">{info.rally?.build ?? "unknown (old service)"}</Badge></Row>
+            <Row label="Service status">
+              <span className="text-sm text-foreground">
+                {assessService(info).status === "ok"
+                  ? "Up to date for this GUI"
+                  : assessService(info).status === "mismatch"
+                    ? "Out of date — run `rally upgrade`"
+                    : "Unknown"}
+              </span>
+            </Row>
             <Row label="Hostname"><span className="text-sm text-foreground">{info.hostname ?? "unknown"}</span></Row>
             <Row label="Process ID"><span className="text-sm text-foreground">{info.pid ?? "—"}</span></Row>
-            <Row label="Details"><Link to="/about" className="text-sm text-accent hover:underline">Open About</Link></Row>
+            <Row label="Connect"><Link to="/connect" className="text-sm text-accent hover:underline">Connect to a server</Link></Row>
           </Card>,
         );
         break;
