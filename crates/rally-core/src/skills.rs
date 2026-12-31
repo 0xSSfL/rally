@@ -441,7 +441,7 @@ mod tests {
         assert_eq!(design.path, PathBuf::from("skill://design/SKILL.md"));
         assert!(design.files.is_empty());
         assert!(design.content.lines().count() < 500, "a skill is a briefing, not a manual");
-        for needle in ["centered popup", "chips", "screenshot", "RTL", "contrast"] {
+        for needle in ["centered popup", "chips", "screenshot", "rtl", "contrast"] {
             assert!(design.content.to_lowercase().contains(needle), "design skill covers {needle}");
         }
     }
