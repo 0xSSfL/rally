@@ -17,6 +17,7 @@ mod browser_mcp;
 #[cfg(target_os = "linux")]
 mod fontconfig;
 mod logging;
+mod sound;
 mod updates;
 mod voice;
 
@@ -561,6 +562,7 @@ pub fn run() {
             copy_text,
             read_clipboard_image,
             notify_desktop,
+            sound::play_notification_sound,
             logging::log_event,
             browser::browser_open,
             browser::browser_bounds,
