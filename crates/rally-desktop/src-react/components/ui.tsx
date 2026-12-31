@@ -519,6 +519,62 @@ export function Checkbox({
   );
 }
 
+/**
+ * Layout-matched loading placeholder. Decorative only: the surface that
+ * renders skeletons owns the `aria-busy` region and the sr-only
+ * "Loading…" status, so assistive tech hears one announcement, not a
+ * pile of empty boxes. Size it with the same classes as the content it
+ * stands in for (height/width), so rows do not shift when data lands.
+ */
+export function Skeleton({ className = "" }: { className?: string }) {
+  return (
+    <div
+      aria-hidden="true"
+      className={`animate-pulse rounded-md bg-raised motion-reduce:animate-none ${className}`}
+    />
+  );
+}
+
+/**
+ * A failed load, stated as a failure — never as the empty state. The
+ * message says what could not load in plain language (no raw server
+ * string); Retry re-runs the same loader. `compact` is the inline
+ * banner form for a surface that still has stale content to show.
+ */
+export function ErrorState({
+  title,
+  description,
+  onRetry,
+  compact = false,
+}: {
+  title: string;
+  description?: string;
+  onRetry?: () => void;
+  compact?: boolean;
+}) {
+  return (
+    <div
+      role="alert"
+      className={
+        compact
+          ? "flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-danger/40 bg-surface px-3 py-2 text-left"
+          : "flex flex-col items-center justify-center px-6 py-10 text-center"
+      }
+    >
+      <div className={compact ? "min-w-0 flex-1" : undefined}>
+        <p className="text-sm font-medium text-foreground">{title}</p>
+        {description && <p className="mt-0.5 text-sm text-muted">{description}</p>}
+      </div>
+      {onRetry && (
+        <Button size="xs" variant="outline" onClick={onRetry} className={compact ? undefined : "mt-4"}>
+          <Icon name="refresh" className="size-3.5" />
+          Retry
+        </Button>
+      )}
+    </div>
+  );
+}
+
 export function EmptyState({
   icon,
   title,

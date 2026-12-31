@@ -104,10 +104,10 @@ import WorktreeDialog from "./WorktreeDialog";
 
 const INITIAL_COLORS = [
   "bg-accent/20 text-accent",
-  "bg-sky-500/15 text-sky-300",
-  "bg-emerald-500/15 text-emerald-300",
-  "bg-violet-500/15 text-violet-300",
-  "bg-amber-500/15 text-amber-300",
+  "bg-accent/15 text-accent-text",
+  "bg-emerald-500/15 text-emerald-800 dark:text-emerald-300",
+  "bg-violet-500/15 text-violet-800 dark:text-violet-300",
+  "bg-warning/15 text-warning",
 ];
 
 function initials(label: string): string {
@@ -271,7 +271,7 @@ function ThreadRow({
           role="img"
           aria-label="Needs you"
           title="Needs you"
-          className="shrink-0 text-amber-400"
+          className="shrink-0 text-warning"
         >
           <Icon name="bell" className="size-3" />
         </span>
@@ -475,7 +475,7 @@ function MenuItem({
       role={checked === undefined ? "menuitem" : (checkRole ?? "menuitemradio")}
       aria-checked={checked}
       onClick={onClick}
-      className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs outline-none hover:bg-surface focus-visible:ring-2 focus-visible:ring-accent ${danger ? "text-red-400" : "text-foreground"}`}
+      className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs outline-none hover:bg-surface focus-visible:ring-2 focus-visible:ring-accent ${danger ? "text-danger" : "text-foreground"}`}
     >
       <Icon name={icon} className="size-3.5 shrink-0 opacity-70" />
       <span className="min-w-0 flex-1 truncate">{label}</span>
@@ -1129,7 +1129,7 @@ export function Sidebar({
           : `${needsYou.length} session${needsYou.length === 1 ? "" : "s"} need you`
       }
       aria-label={`${needsYou.length} sessions need you`}
-      className="flex shrink-0 items-center gap-1 rounded-full border border-amber-400/40 bg-amber-400/10 px-1.5 py-0.5 text-3xs font-medium tabular-nums text-amber-300 outline-none hover:bg-amber-400/20 focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-default"
+      className="flex shrink-0 items-center gap-1 rounded-full border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-3xs font-medium tabular-nums text-warning outline-none hover:bg-warning/20 focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-default"
     >
       <Icon name="bell" className="size-3" />
       {needsYou.length}
@@ -1285,9 +1285,9 @@ export function Sidebar({
                     <span
                       className={`tabular-nums ${
                         part.key === "failed"
-                          ? "text-red-400"
+                          ? "text-danger"
                           : part.key === "waiting"
-                            ? "text-amber-400"
+                            ? "text-warning"
                             : ""
                       }`}
                     >
@@ -1407,7 +1407,7 @@ export function Sidebar({
                       setPendingDeleteSection(null);
                     }}
                     title="Delete this section — its projects return to Projects"
-                    className="rounded px-1.5 py-0.5 text-3xs font-medium text-red-400 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent"
+                    className="rounded px-1.5 py-0.5 text-3xs font-medium text-danger outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent"
                   >
                     Delete section?
                   </button>
@@ -1472,7 +1472,7 @@ export function Sidebar({
                 role="img"
                 aria-label="Needs attention"
                 title="A thread here needs you"
-                className="size-1.5 shrink-0 rounded-full bg-amber-400"
+                className="size-1.5 shrink-0 rounded-full bg-warning"
               />
             ) : status?.running ? (
               <span
@@ -1705,7 +1705,7 @@ export function Sidebar({
                                 {moveNewSection !== null &&
                                   moveNewSection.trim() &&
                                   sectionNameError(organize, moveNewSection) && (
-                                    <p className="px-2 pb-1 text-3xs text-amber-400">
+                                    <p className="px-2 pb-1 text-3xs text-warning">
                                       {sectionNameError(organize, moveNewSection)}
                                     </p>
                                   )}
@@ -1948,7 +1948,7 @@ export function Sidebar({
                   </button>
                 </div>
                 {newSectionDraft.trim() && sectionNameError(organize, newSectionDraft) && (
-                  <p className="px-1 pt-1 text-3xs text-amber-400">
+                  <p className="px-1 pt-1 text-3xs text-warning">
                     {sectionNameError(organize, newSectionDraft)}
                   </p>
                 )}
@@ -2463,7 +2463,7 @@ export function Sidebar({
         }`}
       >
         <SidebarRailLink to="/settings" icon="settings" label="Settings" large={collapsed} />
-        {!collapsed && <SidebarRailLink to="/pull-requests" icon="pull" label="Pull requests" />}
+        {!collapsed && <SidebarRailLink to="/pull-requests" icon="branch" label="Branches & threads" />}
         {!collapsed && <SidebarRailLink to="/usage" icon="chart" label="Usage" />}
       </div>
       {!collapsed && (
@@ -2622,7 +2622,7 @@ export function Sidebar({
                 type="button"
                 disabled={deleteBusy}
                 onClick={() => void confirmDeleteProject()}
-                className="h-9 rounded-md bg-danger px-3 text-sm font-medium text-white outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-wait disabled:opacity-60"
+                className="h-9 rounded-md bg-danger-fill px-3 text-sm font-medium text-white outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-wait disabled:opacity-60"
               >
                 {deleteBusy ? "Deleting…" : "Delete project"}
               </button>

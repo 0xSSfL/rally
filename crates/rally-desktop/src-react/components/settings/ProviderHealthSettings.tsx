@@ -15,9 +15,9 @@ import {
 } from "../../lib/providerHealth";
 
 function stateDot(row: ProviderHealthRow): string {
-  if (row.available) return "bg-emerald-500";
+  if (row.available) return "bg-success";
   if (row.state === "auth_failed") return "bg-danger";
-  return "bg-amber-500";
+  return "bg-warning";
 }
 
 function quotaText(row: ProviderHealthRow): string | null {

@@ -129,14 +129,14 @@ export function QuotaWaitBanner({
         aria-label={wait.limit ? "Queued until limit reset" : "Waiting to retry"}
         className={
           wait.limit
-            ? "flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-foreground"
+            ? "flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground"
             : "flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 rounded-xl border border-border bg-surface/60 px-3 py-2 text-xs text-foreground"
         }
       >
         <span
           aria-hidden="true"
           className={`size-2 shrink-0 animate-pulse rounded-full ${
-            wait.limit ? "bg-amber-500" : "bg-muted"
+            wait.limit ? "bg-warning" : "bg-muted"
           }`}
         />
         <span className="min-w-0 flex-1">
@@ -202,9 +202,9 @@ export function QuotaWaitBanner({
     <div
       role="status"
       aria-label="Usage limit"
-      className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-foreground"
+      className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground"
     >
-      <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-amber-500" />
+      <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-warning" />
       <span className="min-w-0 flex-1">
         <span className="font-medium">
           {healthStateLabel(healthRow.state)} on {healthRow.providerID} / {healthRow.modelID}

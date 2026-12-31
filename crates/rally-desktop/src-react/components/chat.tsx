@@ -3112,9 +3112,9 @@ export function Composer({
                   aria-expanded={healthOpen}
                   aria-label={`Provider health: ${healthStateLabel(selectedHealth.state)}${retryLabel(selectedHealth.retryAt, healthNow) ? `, ${retryLabel(selectedHealth.retryAt, healthNow)}` : ""}`}
                   title="Provider health"
-                  className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 text-2xs text-amber-600 outline-none transition-colors hover:bg-amber-500/15 focus-visible:ring-1 focus-visible:ring-primary dark:text-amber-400"
+                  className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-warning/40 bg-warning/10 px-2.5 text-2xs text-warning outline-none transition-colors hover:bg-warning/15 focus-visible:ring-1 focus-visible:ring-primary"
                 >
-                  <span aria-hidden="true" className="size-2 rounded-full bg-amber-500" />
+                  <span aria-hidden="true" className="size-2 rounded-full bg-warning" />
                   {healthStateLabel(selectedHealth.state)}
                   {layout.density !== "tight" && retryLabel(selectedHealth.retryAt, healthNow)
                     ? ` · ${retryLabel(selectedHealth.retryAt, healthNow)}`
@@ -3435,7 +3435,7 @@ function MessageTime({ ms }: { ms: number | undefined }) {
   const label = clock(ms);
   if (!label) return null;
   return (
-    <time dateTime={new Date(ms!).toISOString()} dir="ltr" className="bidi-isolate text-3xs text-muted/80">
+    <time dateTime={new Date(ms!).toISOString()} dir="ltr" className="bidi-isolate text-3xs text-muted">
       {label}
     </time>
   );
@@ -5025,7 +5025,7 @@ function FailoverNoticeCard({ event }: { event: ProviderFailover }) {
         onClick={() => setOpen((value) => !value)}
         className="flex w-full items-center gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent"
       >
-        <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-amber-500" />
+        <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-warning" />
         <span className="min-w-0 flex-1 truncate">{failoverLine(event, now)}</span>
         <span aria-hidden="true">{open ? "▾" : "▸"}</span>
       </button>

@@ -436,7 +436,7 @@ function FilesBrowser({
                 <Icon
                   name={entry.type === "directory" ? "folder" : "file"}
                   className={`size-3.5 shrink-0 ${
-                    entry.type === "directory" ? "text-sky-300/80" : fileTone(entry.name)
+                    entry.type === "directory" ? "text-accent-text" : fileTone(entry.name)
                   }`}
                 />
                 <span className="min-w-0 flex-1 truncate font-mono text-11 text-foreground" title={entry.path}>
@@ -612,7 +612,7 @@ function FilesBrowser({
             const path = segments.slice(0, index + 1).join("/");
             return (
               <Fragment key={path}>
-                <Icon name="chevronRight" className="size-3 shrink-0 text-muted/60" />
+                <Icon name="chevronRight" className="size-3 shrink-0 text-muted" />
                 <button
                   type="button"
                   title={path}

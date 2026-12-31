@@ -426,7 +426,7 @@ function lineClass(kind: DiffLineKind): string {
     case "hunk":
       return "text-muted";
     case "meta":
-      return "text-muted/70";
+      return "text-muted";
     case "context":
       return "text-muted";
   }
