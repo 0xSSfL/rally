@@ -442,7 +442,11 @@ fn file_digest(path: &Path, budget: &mut DigestBudget) -> String {
             if let Ok(read) = std::fs::read_dir(&current) {
                 let mut entries: Vec<_> = Vec::new();
                 for entry in read.flatten() {
-                    if entries.len() >= DigestBudget::MAX_ENTRIES {
+                    // Charge collection itself, not only stack pops, so a
+                    // chain of huge directories cannot grow the stack far
+                    // past the shared budget before it trips.
+                    budget.entries += 1;
+                    if budget.entries > DigestBudget::MAX_ENTRIES {
                         budget.truncated = true;
                         break;
                     }
