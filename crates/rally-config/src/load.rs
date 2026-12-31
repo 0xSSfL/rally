@@ -391,9 +391,20 @@ impl Loader {
     /// A truncated fingerprint does not cover everything, so it is never
     /// trusted: the workspace stays held and re-prompts.
     fn workspace_fingerprint(&self, sources: &Sources, infos: &[&Info], directories: &[PathBuf]) -> (String, bool) {
-        let mut extra: Vec<Value> = directories.iter().map(|dir| crate::trust::directory_value(dir)).collect();
+        // One digest budget across all roots: nested walk-up roots must
+        // not multiply the pre-trust hashing bound.
+        let mut budget = crate::trust::DigestBudget::default();
+        let mut extra: Vec<Value> = directories
+            .iter()
+            .map(|dir| crate::trust::directory_value_with_budget(dir, &mut budget))
+            .collect();
         extra.extend(
-            sources.claude.iter().filter(|root| **root != self.home.join(".claude")).chain(sources.agents.iter().filter(|root| **root != self.home.join(".agents"))).map(|root| crate::trust::directory_value(root)),
+            sources
+                .claude
+                .iter()
+                .filter(|root| **root != self.home.join(".claude"))
+                .chain(sources.agents.iter().filter(|root| **root != self.home.join(".agents")))
+                .map(|root| crate::trust::directory_value_with_budget(root, &mut budget)),
         );
         let truncated = crate::trust::fingerprint_truncated(&extra);
         (

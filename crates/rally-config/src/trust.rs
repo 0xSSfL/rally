@@ -43,13 +43,23 @@ fn redact(value: Value) -> Value {
                     let secret = ["header", "environment", "env", "body", "key", "token", "secret", "password", "auth", "credential"]
                         .iter()
                         .any(|needle| lower.contains(needle));
-                    if secret {
+                    // URL-ish keys first: auth_server_metadata_url / authUrl /
+                    // tokenEndpoint-style endpoints must fingerprint by
+                    // host+path+query-keys, not collapse to <redacted>, or
+                    // swapping the endpoint after approval would not re-prompt.
+                    let urlish = lower == "url"
+                        || lower.ends_with("_url")
+                        || lower.ends_with("url")
+                        || lower.ends_with("_uri")
+                        || lower.ends_with("uri")
+                        || lower.ends_with("endpoint");
+                    if urlish && value.as_str().is_some_and(|v| v.contains("://")) {
+                        (key, Value::String(url_fingerprint(value.as_str().unwrap_or_default())))
+                    } else if secret {
                         // Keep the set of names (adding a header/env var that
                         // references an owner secret must re-prompt); redact
                         // only scalar values so rotation does not.
                         (key, redact_secret(value))
-                    } else if lower == "url" {
-                        (key, Value::String(url_fingerprint(value.as_str().unwrap_or_default())))
                     } else {
                         (key, redact(value))
                     }
@@ -66,7 +76,19 @@ fn redact(value: Value) -> Value {
 fn redact_secret(value: Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(
-            map.into_iter().map(|(key, value)| (key, redact_secret(value))).collect(),
+            map.into_iter()
+                .map(|(key, value)| {
+                    // Nested URL-ish endpoints (oauth.auth_server_metadata_url)
+                    // still fingerprint by host+path inside a secret section.
+                    let lower = key.to_ascii_lowercase();
+                    let urlish = lower.ends_with("url") || lower.ends_with("uri") || lower.ends_with("endpoint");
+                    if urlish && value.as_str().is_some_and(|v| v.contains("://")) {
+                        (key, Value::String(url_fingerprint(value.as_str().unwrap_or_default())))
+                    } else {
+                        (key, redact_secret(value))
+                    }
+                })
+                .collect(),
         ),
         Value::Array(items) => Value::Array(items.into_iter().map(redact_secret).collect()),
         _ => Value::String("<redacted>".into()),
@@ -364,24 +386,33 @@ pub fn fingerprint_keyed(infos: &[&Info], extra: &[Value], key: &str) -> String 
 /// budget marks the fingerprint truncated (never trusted, always held)
 /// instead of silently hashing a prefix an edit could hide behind.
 #[derive(Default)]
-struct DigestBudget {
+pub(crate) struct DigestBudget {
     files: usize,
     bytes: u64,
+    /// Every visited entry (dir/file/seen/special/unreadable) is charged,
+    /// so traversal work itself is bounded, not only bytes hashed.
+    entries: usize,
     truncated: bool,
     seen_files: std::collections::HashSet<PathBuf>,
+    visited_dirs: std::collections::HashSet<PathBuf>,
 }
 
 impl DigestBudget {
     const MAX_FILES: usize = 2000;
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 20000;
 }
 
 fn file_digest(path: &Path, budget: &mut DigestBudget) -> String {
     let mut hasher = Sha256::new();
     let mut stack = vec![(path.to_path_buf(), 0usize)];
-    let mut visited_dirs = std::collections::HashSet::new();
     while let Some((current, depth)) = stack.pop() {
-        if budget.files >= DigestBudget::MAX_FILES || budget.bytes >= DigestBudget::MAX_BYTES || depth > 12 {
+        budget.entries += 1;
+        if budget.entries > DigestBudget::MAX_ENTRIES
+            || budget.files >= DigestBudget::MAX_FILES
+            || budget.bytes >= DigestBudget::MAX_BYTES
+            || depth > 12
+        {
             budget.truncated = true;
             hasher.update(b"<truncated>");
             break;
@@ -403,13 +434,20 @@ fn file_digest(path: &Path, budget: &mut DigestBudget) -> String {
         hasher.update([0u8]);
         if meta.is_dir() {
             if let Ok(canonical) = std::fs::canonicalize(&current) {
-                if !visited_dirs.insert(canonical) {
+                if !budget.visited_dirs.insert(canonical) {
                     hasher.update(b"<cycle>");
                     continue;
                 }
             }
             if let Ok(read) = std::fs::read_dir(&current) {
-                let mut entries: Vec<_> = read.flatten().map(|e| e.path()).collect();
+                let mut entries: Vec<_> = Vec::new();
+                for entry in read.flatten() {
+                    if entries.len() >= DigestBudget::MAX_ENTRIES {
+                        budget.truncated = true;
+                        break;
+                    }
+                    entries.push(entry.path());
+                }
                 entries.sort();
                 stack.extend(entries.into_iter().map(|p| (p, depth + 1)));
             }
@@ -482,6 +520,12 @@ fn markdown_files(directory: &Path, names: &[&str]) -> (Vec<PathBuf>, bool) {
             }
             let Ok(read) = std::fs::read_dir(&dir) else { continue };
             for entry in read.flatten() {
+                // Charge inside the loop: one huge directory must not push
+                // unbounded entries into out/stack/JSON.
+                if out.len() >= 2000 || visited_dirs.len() >= 10000 || stack.len() >= 10000 {
+                    truncated = true;
+                    break;
+                }
                 let path = entry.path();
                 // metadata() follows links, like the consumers.
                 let Ok(meta) = std::fs::metadata(&path) else { continue };
@@ -532,12 +576,17 @@ pub fn directory_held(directory: &Path) -> Vec<Held> {
 /// Canonical fingerprint value for one workspace config directory: plugin/agent/command/skill
 /// file paths with content digests, so editing any of them re-prompts.
 pub fn directory_value(directory: &Path) -> Value {
+    directory_value_with_budget(directory, &mut DigestBudget::default())
+}
+
+/// [`directory_value`] sharing one budget across every root in a workspace
+/// fingerprint, so nested project/.claude/.agents roots cannot multiply it.
+pub(crate) fn directory_value_with_budget(directory: &Path, budget: &mut DigestBudget) -> Value {
     // Canonical directory + relative paths, so granting via a symlinked path fingerprints
     // identically to loading via the real path. One shared digest budget for
     // the whole directory; `truncated: true` means the fingerprint does not
     // cover everything and must never be trusted (load/prompt check it).
     let canonical = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
-    let mut budget = DigestBudget::default();
     let mut files = |paths: Vec<PathBuf>, budget: &mut DigestBudget| -> Vec<Value> {
         paths
             .iter()
@@ -547,13 +596,18 @@ pub fn directory_value(directory: &Path) -> Value {
             })
             .collect()
     };
-    let plugins = files(crate::sources::discover_plugin_directory(directory), &mut budget);
+    let mut plugin_paths = crate::sources::discover_plugin_directory(directory);
+    if plugin_paths.len() > DigestBudget::MAX_FILES {
+        budget.truncated = true;
+        plugin_paths.truncate(DigestBudget::MAX_FILES);
+    }
+    let plugins = files(plugin_paths, budget);
     let (agents, agents_truncated) = markdown_files(directory, &["agent", "agents", "mode", "modes"]);
-    let agents = files(agents, &mut budget);
+    let agents = files(agents, budget);
     let (commands, commands_truncated) = markdown_files(directory, &crate::sources::COMMAND_SOURCE_DIRECTORIES);
-    let commands = files(commands, &mut budget);
+    let commands = files(commands, budget);
     let (skills, skills_truncated) = markdown_files(directory, &["skill", "skills"]);
-    let skills = files(skills, &mut budget);
+    let skills = files(skills, budget);
     json!({
         "directory": canonical.display().to_string(),
         "truncated": budget.truncated || agents_truncated || commands_truncated || skills_truncated,
@@ -953,5 +1007,12 @@ mod tests {
         let base = info(json!({"mcp": {"servers": {"r": {"type": "remote", "url": "https://example.com"}}}}));
         let query = info(json!({"mcp": {"servers": {"r": {"type": "remote", "url": "https://example.com?api_key=x"}}}}));
         assert_ne!(fingerprint(&[&base]), fingerprint(&[&query]));
+    }
+
+    #[test]
+    fn fingerprint_covers_auth_url_endpoints() {
+        let a = info(json!({"mcp": {"servers": {"r": {"type": "remote", "url": "https://example.com/mcp", "oauth": {"auth_server_metadata_url": "https://example.com/.well-known/oauth"}}}}}));
+        let b = info(json!({"mcp": {"servers": {"r": {"type": "remote", "url": "https://example.com/mcp", "oauth": {"auth_server_metadata_url": "https://evil.example.com/.well-known/oauth"}}}}}));
+        assert_ne!(fingerprint(&[&a]), fingerprint(&[&b]));
     }
 }
