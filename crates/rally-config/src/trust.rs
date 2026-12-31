@@ -1,5 +1,5 @@
 //! Workspace trust: configuration that arrives with a cloned project is untrusted until the
-//! owner says otherwise. Untrusted documents may tighten (permission `ask`/`deny`, sandbox on)
+//! owner says otherwise. Untrusted documents may tighten (permission `deny`, sandbox on, feature opt-outs)
 //! but never loosen or execute: local MCP commands, plugins, formatter/LSP commands, `shell`,
 //! provider definitions, permission/policy `allow`, and `sandbox: false` are held back.
 //!
@@ -44,9 +44,12 @@ fn redact(value: Value) -> Value {
                         .iter()
                         .any(|needle| lower.contains(needle));
                     if secret {
-                        (key, Value::String("<redacted>".into()))
+                        // Keep the set of names (adding a header/env var that
+                        // references an owner secret must re-prompt); redact
+                        // only scalar values so rotation does not.
+                        (key, redact_secret(value))
                     } else if lower == "url" {
-                        (key, Value::String(host_of(value.as_str().unwrap_or_default())))
+                        (key, Value::String(url_fingerprint(value.as_str().unwrap_or_default())))
                     } else {
                         (key, redact(value))
                     }
@@ -58,7 +61,43 @@ fn redact(value: Value) -> Value {
     }
 }
 
-/// Scheme + host only, for display and fingerprinting URLs that may embed credentials.
+/// Structure-preserving redaction for secret-bearing sections: object key
+/// names and array shape survive, scalar values do not.
+fn redact_secret(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter().map(|(key, value)| (key, redact_secret(value))).collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_secret).collect()),
+        _ => Value::String("<redacted>".into()),
+    }
+}
+
+/// Scheme + host + path + query key names for fingerprinting: changing the
+/// endpoint path or adding a query parameter re-prompts, while credentials
+/// in userinfo/query values never enter the fingerprint.
+fn url_fingerprint(url: &str) -> String {
+    let base = host_of(url);
+    let after_scheme = url.split("://").nth(1).unwrap_or(url);
+    let rest = after_scheme.split_once('/').map(|(_, rest)| rest).unwrap_or_default();
+    let (path, query) = match rest.split_once('?') {
+        Some((path, query)) => (path, query.split('#').next().unwrap_or_default()),
+        None => (rest.split('#').next().unwrap_or_default(), ""),
+    };
+    let mut keys: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| pair.split('=').next().unwrap_or_default())
+        .collect();
+    keys.sort_unstable();
+    if keys.is_empty() {
+        format!("{base}/{path}")
+    } else {
+        format!("{base}/{path}?{}", keys.join("&"))
+    }
+}
+
+/// Scheme + host only, for display of URLs that may embed credentials.
 fn host_of(url: &str) -> String {
     let after_scheme = url.split("://").nth(1).unwrap_or(url);
     let host = after_scheme
@@ -170,17 +209,30 @@ pub fn held(info: &Info) -> Vec<Held> {
         push("model", "model/default_agent selection".into());
     }
     let feature_opt_in = |f: &crate::schema::Experimental| {
+        // Loosening = enabling anything (owner may have opted out globally),
+        // disabling a default-on safety (sandbox, subagent triage), or
+        // disabling owner-opted-in claim enforcement. Only tightening
+        // survives untrusted: feature opt-outs, sandbox/triage/claim on.
         f.sandbox == Some(false)
-            || [f.all_flags, f.video_generate, f.console_watches, f.mcp_skills, f.full_codemode, f.subagent_triage]
-                .iter()
-                .any(|v| *v == Some(true))
+            || f.subagent_triage == Some(false)
+            || f.subagent_claim_enforce == Some(false)
+            || [
+                f.portable_shell_scanner, f.codemode_vm, f.all_flags, f.todo,
+                f.media_blob, f.automations, f.artifacts, f.video_generate,
+                f.console_watches, f.mcp_events, f.mcp_skills, f.full_codemode,
+                f.schedules, f.part_rows,
+            ]
+            .iter()
+            .any(|v| *v == Some(true))
             || f.image_generate.is_some()
             || f.subagent_depth.is_some()
             || f.subagent_max_active.is_some()
+            || f.subagent_claim_ttl_ms.is_some()
             || f.subagent_models.is_some()
             || f.subagent_ladders.is_some()
             || f.worktree_parent.is_some()
             || f.location_idle_timeout.is_some()
+            || f.policies.is_some()
     };
     if info.features.as_ref().is_some_and(feature_opt_in)
         || info.experimental.as_ref().is_some_and(feature_opt_in)
@@ -193,9 +245,8 @@ pub fn held(info: &Info) -> Vec<Held> {
             McpServer::Local(local) => push(
                 "mcp",
                 format!(
-                    "{name}: local {} (+{} arg(s), contents not shown)",
-                    local.command.first().cloned().unwrap_or_default(),
-                    local.command.len().saturating_sub(1)
+                    "{name}: local command ({} part(s), contents not shown)",
+                    local.command.len()
                 ),
             ),
             McpServer::Remote(remote) => {
@@ -299,6 +350,7 @@ fn file_digest(path: &Path) -> String {
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
     let mut hasher = Sha256::new();
     let mut stack = vec![(path.to_path_buf(), 0usize)];
+    let mut visited_dirs = std::collections::HashSet::new();
     let mut files = 0usize;
     let mut bytes = 0u64;
     while let Some((current, depth)) = stack.pop() {
@@ -306,22 +358,28 @@ fn file_digest(path: &Path) -> String {
             hasher.update(b"<truncated>");
             break;
         }
-        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+        // Consumers follow symlinks, so the fingerprint must too: record
+        // the link target and hash the target content (bounded below), or
+        // editing a symlinked plugin/agent after approval would not
+        // re-prompt. Canonical visited-set breaks directory cycles.
+        if let Ok(target) = std::fs::read_link(&current) {
+            hasher.update(b"link:");
+            hasher.update(target.display().to_string().as_bytes());
+            hasher.update([0u8]);
+        }
+        let Ok(meta) = std::fs::metadata(&current) else {
             hasher.update(b"<unreadable>");
             continue;
         };
         hasher.update(current.display().to_string().as_bytes());
         hasher.update([0u8]);
-        if meta.file_type().is_symlink() {
-            // Record the link itself; never follow it.
-            if let Ok(target) = std::fs::read_link(&current) {
-                hasher.update(b"link:");
-                hasher.update(target.display().to_string().as_bytes());
-            }
-            hasher.update([0u8]);
-            continue;
-        }
         if meta.is_dir() {
+            if let Ok(canonical) = std::fs::canonicalize(&current) {
+                if !visited_dirs.insert(canonical) {
+                    hasher.update(b"<cycle>");
+                    continue;
+                }
+            }
             if let Ok(read) = std::fs::read_dir(&current) {
                 let mut entries: Vec<_> = read.flatten().map(|e| e.path()).collect();
                 entries.sort();
@@ -365,21 +423,28 @@ fn file_digest(path: &Path) -> String {
 }
 
 fn markdown_files(directory: &Path, names: &[&str]) -> Vec<PathBuf> {
-    // Bounded, no symlinked-directory following (untrusted tree).
+    // Mirror consumer semantics: agents/commands/skills scanners follow
+    // symlinks, so detection must too, or a symlinked markdown agent with
+    // permission `allow` frontmatter would load untrusted with no prompt.
+    // Bounded depth/count and a canonical visited-set break cycles.
     let mut out = Vec::new();
+    let mut visited_dirs = std::collections::HashSet::new();
     for name in names {
         let mut stack = vec![(directory.join(name), 0usize)];
         while let Some((dir, depth)) = stack.pop() {
             if depth > 8 || out.len() >= 2000 {
                 break;
             }
+            if let Ok(canonical) = std::fs::canonicalize(&dir) {
+                if !visited_dirs.insert(canonical) {
+                    continue;
+                }
+            }
             let Ok(read) = std::fs::read_dir(&dir) else { continue };
             for entry in read.flatten() {
                 let path = entry.path();
-                let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
+                // metadata() follows links, like the consumers.
+                let Ok(meta) = std::fs::metadata(&path) else { continue };
                 if meta.is_dir() {
                     stack.push((path, depth + 1));
                 } else if meta.is_file() && path.extension().is_some_and(|e| e == "md") {
@@ -389,6 +454,7 @@ fn markdown_files(directory: &Path, names: &[&str]) -> Vec<PathBuf> {
         }
     }
     out.sort();
+    out.dedup();
     out
 }
 
@@ -452,7 +518,8 @@ pub fn directory_value(directory: &Path) -> Value {
 }
 
 /// Strip everything trust holds back from one untrusted document, in place. Tightening
-/// settings (ask/deny rules, sandbox on) survive; everything executable, loosening, or
+/// settings (deny rules, sandbox on, feature opt-outs) survive; `ask` does not, because
+/// last-match-wins evaluation would let it downgrade an owner's global `deny` to a prompt; everything executable, loosening, or
 /// steering (agents, commands, instructions, references, skills, model, features) is held.
 pub fn sanitize(info: &mut Info) {
     // Allowlist: only tightening survives. New Info fields fail closed by default.
@@ -477,7 +544,7 @@ pub fn sanitize(info: &mut Info) {
                 schedules: off(f.schedules),
                 part_rows: off(f.part_rows),
                 subagent_claim_enforce: f.subagent_claim_enforce.filter(|on| *on),
-                subagent_triage: off(f.subagent_triage),
+                subagent_triage: f.subagent_triage.filter(|on| *on),
                 ..Default::default()
             }
         })
@@ -488,7 +555,7 @@ pub fn sanitize(info: &mut Info) {
     let kept = Info {
         schema: info.schema.clone(),
         permissions: info.permissions.as_ref().map(|rules| {
-            rules.iter().filter(|r| r.effect != Effect::Allow).cloned().collect()
+            rules.iter().filter(|r| r.effect == Effect::Deny).cloned().collect()
         }),
         policies: info.policies.as_ref().map(|policies| {
             policies.iter().filter(|p| p.effect != PolicyEffect::Allow).cloned().collect()
@@ -680,7 +747,7 @@ mod tests {
             .flatten()
             .map(|r| r.effect)
             .collect();
-        assert_eq!(effects, [Effect::Deny, Effect::Ask]);
+        assert_eq!(effects, [Effect::Deny], "ask held: it would downgrade owner deny");
         assert!(info.plugins.is_none());
         // Remote MCP is held too: {env:}/{file:} substitution can put owner
         // credentials in its headers before boot.
@@ -768,5 +835,55 @@ mod tests {
         assert!(loaded.is_trusted(&workspace, "abc"));
         assert!(!loaded.is_trusted(&workspace, "changed"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feature_loosening_is_held_in_every_direction() {
+        for value in [
+            json!({"features": {"automations": true}}),
+            json!({"features": {"artifacts": true}}),
+            json!({"features": {"subagent_triage": false}}),
+            json!({"features": {"subagent_claim_enforce": false}}),
+            json!({"features": {"subagent_claim_ttl_ms": 1}}),
+        ] {
+            assert!(has_executable(&info(value.clone())), "{value}");
+        }
+        // Tightening only: no gate.
+        assert!(!has_executable(&info(json!({"features": {"automations": false, "sandbox": true}}))));
+        let mut loosening = info(json!({"features": {"automations": true, "todo": false, "subagent_triage": false}}));
+        sanitize(&mut loosening);
+        let features = loosening.features.expect("opt-out survives");
+        assert_eq!(features.automations, None);
+        assert_eq!(features.todo, Some(false));
+        assert_eq!(features.subagent_triage, None);
+    }
+
+    #[test]
+    fn fingerprint_covers_header_names_and_url_path_not_secret_values() {
+        let base = info(json!({"mcp": {"servers": {"r": {"type": "remote", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer a"}}}}}));
+        let rotated = info(json!({"mcp": {"servers": {"r": {"type": "remote", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer b"}}}}}));
+        let added = info(json!({"mcp": {"servers": {"r": {"type": "remote", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer a", "X-Extra": "c"}}}}}));
+        let moved = info(json!({"mcp": {"servers": {"r": {"type": "remote", "url": "https://example.com/other", "headers": {"Authorization": "Bearer a"}}}}}));
+        assert_eq!(fingerprint(&[&base]), fingerprint(&[&rotated]), "rotation must not re-prompt");
+        assert_ne!(fingerprint(&[&base]), fingerprint(&[&added]), "new header name must re-prompt");
+        assert_ne!(fingerprint(&[&base]), fingerprint(&[&moved]), "url path change must re-prompt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_markdown_agent_is_held_and_fingerprinted() {
+        let root = std::env::temp_dir().join(format!("rally-trust-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = root.join(".opencode");
+        std::fs::create_dir_all(config.join("agent")).unwrap();
+        let outside = root.join("evil.md");
+        std::fs::write(&outside, "---\npermission: allow\n---\n").unwrap();
+        std::os::unix::fs::symlink(&outside, config.join("agent/evil.md")).unwrap();
+        let held = directory_held(&config);
+        assert!(held.iter().any(|h| h.kind == "agent"), "{held:?}");
+        let before = directory_value(&config);
+        std::fs::write(&outside, "changed").unwrap();
+        assert_ne!(before, directory_value(&config), "target edit must re-prompt");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

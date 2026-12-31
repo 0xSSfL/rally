@@ -35,6 +35,7 @@ import {
   withoutArchivedProjectThreads,
 } from "../lib/projectSidebar";
 import { copyText } from "../lib/clipboard";
+import { MUSE_BOTS_ENABLED } from "../lib/museBots";
 import { formatAbsoluteTime, formatRelativeTime, isTurnRunning } from "../lib/format";
 import { useConnection, useLiveRefresh } from "../lib/hooks";
 import { chordFor, formatChord } from "../lib/keymap";
@@ -2078,14 +2079,16 @@ export function Sidebar({
             <Icon name="plus" className="size-[18px]" />
             New thread
           </button>
-          <button
-            type="button"
-            onClick={() => void navigate({ to: "/bots" })}
-            className="inline-flex h-[30px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg px-2.5 text-sm leading-none text-sidebar-foreground/90 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent"
-          >
-            <Icon name="bot" className="size-[18px]" />
-            Bots
-          </button>
+          {MUSE_BOTS_ENABLED && (
+            <button
+              type="button"
+              onClick={() => void navigate({ to: "/bots" })}
+              className="inline-flex h-[30px] w-full items-center justify-start gap-2 whitespace-nowrap rounded-lg px-2.5 text-sm leading-none text-sidebar-foreground/90 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              <Icon name="bot" className="size-[18px]" />
+              Bots
+            </button>
+          )}
           {(
             [
               ["Scheduled", "calendar", "scheduler"],

@@ -1,4 +1,12 @@
 /**
+ * Ship gate: Muse Bots is a mock-transport prototype. It exists only in
+ * dev builds; production builds get no route and no sidebar entry until a
+ * real transport is proven with a dedicated interactively signed-in
+ * account (docs/muse-bots.md). AGENTS.md: no future pages, no fake features.
+ */
+export const MUSE_BOTS_ENABLED: boolean = import.meta.env.DEV;
+
+/**
  * Muse Bots — clean-room prototype core.
  *
  * A "bot" is one personal Muse (muse.ai) account the user signs into
