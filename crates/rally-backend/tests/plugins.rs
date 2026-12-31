@@ -458,7 +458,7 @@ async fn effect_plugin_agents_skills_and_rejecting_hook() {
     let skills = s.h.get("/api/skill").await.json();
     let ids: Vec<&str> = skills["data"].as_array().unwrap().iter().map(|k| k["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["rally", "report", "team", "design", "fixture-skill", "browser"], "{skills}");
-    let browser = &skills["data"][3];
+    let browser = &skills["data"][5];
     assert_eq!(browser["name"], "Browser");
     assert_eq!(browser["path"], "skill://browser/SKILL.md");
     assert!(browser["content"].as_str().unwrap().starts_with("# In-app browser\n\nThe browser tools drive"));

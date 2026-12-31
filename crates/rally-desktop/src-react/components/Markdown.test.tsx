@@ -100,14 +100,16 @@ describe("Markdown ChatGPT-level structure", () => {
     expect(html.match(/<ul/g)?.length).toBe(2);
   });
 
-  it("renders https images and setext headings, blocks unsafe images", () => {
+  it("click-to-load https images and setext headings, blocks unsafe images", () => {
     const html = renderToString(
       <Markdown
         text={"Title here\n===\n\n![diagram](https://example.com/a.png) ![local](/etc/passwd)"}
       />,
     );
     expect(html).toContain("<h1");
-    expect(html).toContain('src="https://example.com/a.png"');
+    expect(html).not.toContain("<img");
+    expect(html).toContain("example.com");
+    expect(html).toContain("click to load");
     expect(html).not.toContain("/etc/passwd");
   });
 
@@ -204,8 +206,9 @@ describe("Markdown re-review blockers", () => {
         }
       />,
     );
-    expect(html.match(/<img/g)?.length).toBe(1);
-    expect(html).toContain("https://example.com/x.png");
+    expect(html).not.toContain("<img");
+    expect(html).toContain("example.com");
+    expect(html).not.toContain("127.0.0.1");
   });
 
   it("mixed nested list groups are all kept, table after intro line renders", () => {
@@ -230,8 +233,8 @@ describe("Markdown image host classification (final review)", () => {
         }
       />,
     );
-    expect(html).toContain('src="https://[::ffff:808:808]/a.png"');
-    expect(html.match(/<img/g)?.length).toBe(1);
+    expect(html).not.toContain("<img");
+    expect(html).toContain("click to load");
     expect(html).toContain("<math");
     expect(html).toContain("more prose");
   });

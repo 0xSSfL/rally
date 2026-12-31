@@ -227,7 +227,10 @@ fn lower_media(part: &MediaPart, request: &LLMRequest, adapter: &Adapter) -> Res
                 "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
                 _ => return Err(AIError::invalid_request(format!("Responses input_audio does not support {mime}"))),
             };
-            let data = location.rsplit(',').next().unwrap_or(&location);
+            // URL-sourced audio has no inline bytes; never send the URL
+            // itself as base64 data.
+            let inline = shared::require_inline_media(adapter.name, &part.media)?;
+            let data = inline.data_url.rsplit(',').next().unwrap_or(&inline.data_url);
             return Ok(json!({"type": "input_audio", "input_audio": {"data": data, "format": format}}));
         }
         if part.media.kind() == MediaKind::Video {

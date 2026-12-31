@@ -312,12 +312,14 @@ function safeHref(raw: string): string | null {
 }
 
 /**
- * Images auto-load, so model output must not reach loopback or private
- * hosts (tracking pixels / local-service pings from injected content).
+ * Remote images never auto-load (click-to-load in RemoteImage): a public
+ * hostname can still resolve to loopback/LAN via attacker DNS, and
+ * tracking pixels leak read-time. Host classification here is the first
+ * gate; the user's click is the second.
  */
 function safeImageHref(raw: string): string | null {
   const href = safeHref(raw);
-  if (!href) return null;
+  if (!href || !href.startsWith("https://")) return null;
   let host = new URL(href).hostname.toLowerCase().replace(/\.$/, "");
   if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
   if (
@@ -359,7 +361,7 @@ function safeImageHref(raw: string): string | null {
         ? mapped[1]!
         : `${parseInt(mapped[1]!, 16) >> 8}.${parseInt(mapped[1]!, 16) & 255}.${parseInt(mapped[2]!, 16) >> 8}.${parseInt(mapped[2]!, 16) & 255}`;
       // Classify the embedded IPv4, but keep the original URL intact.
-      return safeImageHref(`http://${dotted}/`) ? href : null;
+      return safeImageHref(`https://${dotted}/`) ? href : null;
     }
     if (host.startsWith("ff") || /^fe[89ab]/.test(host) || host.startsWith("fec")) {
       return null; // multicast ff00::/8, link-local fe80::/10, site-local fec0::/10
@@ -375,6 +377,41 @@ function safeImageHref(raw: string): string | null {
     }
   }
   return href;
+}
+
+/** Click-to-load remote image: no network request until the user asks. */
+function RemoteImage({ href, alt }: { href: string; alt: string }) {
+  const [loaded, setLoaded] = useState(false);
+  if (loaded) {
+    return (
+      <img
+        src={href}
+        alt={alt}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        className="my-1 block max-h-[420px] max-w-full rounded-xl border border-border/60 object-contain"
+      />
+    );
+  }
+  let host = href;
+  try {
+    host = new URL(href).hostname;
+  } catch {
+    /* href already validated */
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => setLoaded(true)}
+      title={href}
+      className="my-1 flex max-w-full items-center gap-2 rounded-xl border border-border/60 bg-surface px-3 py-2 text-left text-sm text-muted outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+    >
+      <span aria-hidden="true">🖼</span>
+      <span className="min-w-0 truncate">
+        {alt || "Image"} · {host} — click to load
+      </span>
+    </button>
+  );
 }
 
 const INLINE_SOURCE =
@@ -540,14 +577,7 @@ function inline(text: string, keyPrefix: string, rtl = hasRtlScript(text)): Reac
       const href = safeImageHref(token.slice(split + 2, -1).split(/\s+/)[0] ?? "");
       nodes.push(
         href ? (
-          <img
-            key={key}
-            src={href}
-            alt={alt}
-            loading="lazy"
-            referrerPolicy="no-referrer"
-            className="my-1 block max-h-[420px] max-w-full rounded-xl border border-border/60 object-contain"
-          />
+          <RemoteImage key={key} href={href} alt={alt} />
         ) : (
           <span key={key} className="text-muted">
             {alt || "image"}
