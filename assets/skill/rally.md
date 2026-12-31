@@ -175,7 +175,8 @@ comments when editing an existing file.
   `skill/` or `skills/` in a config root. Discovery is bounded and breadth-first,
   skipping dot directories and `node_modules`, `.git`, `.venv`, `venv` and
   `__pycache__`; configured sources can also be directories or URLs. rally's own
-  built-in skills are `rally` (this one), `report`, `team` and `browser`;
+  built-in skills are `rally` (this one), `report`, `team`, `design` and
+  `browser`; `design` covers UI/UX design and screenshot critique;
   `browser` is denied to every agent until a desktop browser attaches.
   In-memory skills read as `skill://<id>/SKILL.md` and their extra files as
   `skill://<id>/<path>`.
