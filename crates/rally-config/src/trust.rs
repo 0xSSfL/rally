@@ -481,6 +481,9 @@ pub fn sanitize(info: &mut Info) {
                 ..Default::default()
             }
         })
+        // A section whose every value was held (e.g. only `sandbox: false`)
+        // collapses to absent, not an empty struct.
+        .filter(|kept| *kept != crate::schema::Experimental::default())
     };
     let kept = Info {
         schema: info.schema.clone(),
