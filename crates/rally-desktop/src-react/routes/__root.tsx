@@ -3,7 +3,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 
 import { Notifications, showLocalToast } from "../components/Notifications";
 import { ServiceVersionBanner } from "../components/ServiceVersionBanner";
-import { UpdateBanner } from "../components/UpdateBanner";
+import { UpdatePopup } from "../components/UpdatePopup";
 import { StartupGate, startupComplete } from "../components/StartupGate";
 import { CommandPalette, Sidebar, Topbar } from "../components/shell";
 import { RallyLogo } from "../components/icons";
@@ -432,7 +432,7 @@ function RootLayout() {
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <ConnectionBanner onRecovered={refresh} />
         <ServiceVersionBanner />
-        <UpdateBanner />
+        <UpdatePopup />
         {!standalone && (
           <Topbar
             breadcrumb={breadcrumbFor(pathname)}

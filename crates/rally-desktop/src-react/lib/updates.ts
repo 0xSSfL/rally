@@ -10,9 +10,9 @@
  * directly (read-only, real data) and installing honestly reports that
  * it needs the desktop app.
  *
- * One shared check feeds both the update banner and Settings → Updates,
+ * One shared check feeds both the update popup and Settings → Updates,
  * so opening Settings does not re-hit GitHub; "Check now" forces a fresh
- * lookup. A failed background check is silent (no banner); the error is
+ * lookup. A failed background check is silent (no popup); the error is
  * kept for Settings to show.
  */
 import { invoke } from "@tauri-apps/api/core";
@@ -332,7 +332,7 @@ function errorText(error: unknown): string {
 }
 
 // ---------------------------------------------------------------------------
-// shared check state (banner + Settings)
+// shared check state (popup + Settings)
 
 export interface UpdateCheckState {
   status: UpdateStatus | null;
@@ -341,7 +341,7 @@ export interface UpdateCheckState {
   /** Epoch ms of the last completed check (success or failure). */
   checkedAt: number | null;
   /**
-   * The update installed this session, if any. Shared so the banner
+   * The update installed this session, if any. Shared so the popup
    * hides and Settings keeps the restart path even after remounting;
    * the running process is still the old version until restart, and a
    * second install this session is refused (here and in the shell).
@@ -373,7 +373,7 @@ export function updateCheckState(): UpdateCheckState {
   return state;
 }
 
-/** React view of the shared check state (banner + Settings). */
+/** React view of the shared check state (popup + Settings). */
 export function useUpdateCheck(): UpdateCheckState {
   return useSyncExternalStore(subscribeUpdateCheck, updateCheckState, updateCheckState);
 }
@@ -520,7 +520,7 @@ function writeCachedCheck(status: UpdateStatus, checkedAt: number): void {
 
 /**
  * Check for updates. Concurrent callers share one request; without
- * `force`, a completed check is reused (the banner checks once per
+ * `force`, a completed check is reused (the popup checks once per
  * launch, Settings shows that result until "Check now"), and a fresh
  * cached check from a previous launch is reused instead of hitting
  * GitHub on every start.
@@ -590,7 +590,7 @@ export function checkForUpdates(force = false): Promise<UpdateCheckState> {
 }
 
 // ---------------------------------------------------------------------------
-// banner dismissal (per version: a newer release banners again)
+// popup dismissal (per version: a newer release pops up again)
 
 export function dismissedVersion(
   storage: Pick<Storage, "getItem"> | undefined = safeStorage(),
@@ -609,7 +609,7 @@ export function dismissUpdate(
   try {
     storage?.setItem(DISMISSED_KEY, version);
   } catch {
-    // Private mode etc.: the banner simply returns next launch.
+    // Private mode etc.: the popup simply returns next launch.
   }
 }
 
@@ -622,11 +622,11 @@ function safeStorage(): Storage | undefined {
 }
 
 /**
- * Whether the banner should show for this status right now. An update
- * already installed this session never banners again (the restart path
+ * Whether the popup should show for this status right now. An update
+ * already installed this session never pops up again (the restart path
  * lives in Settings → Updates); a still-newer release does.
  */
-export function bannerVisible(
+export function updatePopupVisible(
   status: UpdateStatus | null,
   dismissed: string | null = dismissedVersion(),
   installed: InstallOutcome | null = state.installed,

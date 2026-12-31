@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  bannerVisible,
+  updatePopupVisible,
   CHECK_CACHE_MS,
   compareVersions,
   dismissUpdate,
@@ -98,7 +98,7 @@ describe("statusFromGitHubRelease", () => {
   });
 });
 
-describe("banner dismissal", () => {
+describe("popup dismissal", () => {
   it("hides only the dismissed version", () => {
     const store = new Map<string, string>();
     const storage = {
@@ -106,12 +106,12 @@ describe("banner dismissal", () => {
       setItem: (key: string, value: string) => void store.set(key, value),
     };
     const status = statusFromGitHubRelease(release("v0.4.0"), "0.3.0");
-    expect(bannerVisible(status, dismissedVersion(storage))).toBe(true);
+    expect(updatePopupVisible(status, dismissedVersion(storage))).toBe(true);
     dismissUpdate("0.4.0", storage);
-    expect(bannerVisible(status, dismissedVersion(storage))).toBe(false);
+    expect(updatePopupVisible(status, dismissedVersion(storage))).toBe(false);
     const newer = statusFromGitHubRelease(release("v0.5.0"), "0.3.0");
-    expect(bannerVisible(newer, dismissedVersion(storage))).toBe(true);
-    expect(bannerVisible(null, null)).toBe(false);
+    expect(updatePopupVisible(newer, dismissedVersion(storage))).toBe(true);
+    expect(updatePopupVisible(null, null)).toBe(false);
   });
 });
 
@@ -234,14 +234,14 @@ describe("installCommandFor", () => {
   });
 });
 
-describe("banner after install", () => {
+describe("popup after install", () => {
   it("hides for the installed version, shows for a newer one", () => {
     const status = statusFromGitHubRelease(release("v0.4.0"), "0.3.0");
     const installed = { version: "0.4.0", path: "/tmp/rally.AppImage", rollbackPath: "/tmp/r" };
-    expect(bannerVisible(status, null, installed)).toBe(false);
+    expect(updatePopupVisible(status, null, installed)).toBe(false);
     const newer = statusFromGitHubRelease(release("v0.5.0"), "0.3.0");
-    expect(bannerVisible(newer, null, installed)).toBe(true);
-    expect(bannerVisible(status, null, null)).toBe(true);
+    expect(updatePopupVisible(newer, null, installed)).toBe(true);
+    expect(updatePopupVisible(status, null, null)).toBe(true);
   });
 });
 
