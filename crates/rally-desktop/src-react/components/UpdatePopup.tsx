@@ -3,20 +3,21 @@
  * once per launch (shared with Settings → Updates via lib/updates.ts);
  * a failed check is silent here — Settings shows the error when the
  * user checks manually. The popup never installs anything itself: it
- * routes to Settings → Updates, where the user confirms and the shell
+ * opens the update flow popup, where the user confirms and the shell
  * verifies the download against the release SHA256SUMS before
  * replacing the AppImage (or shows the verified install command for
  * .deb/.rpm). Dismissing (X, Dismiss, backdrop, or Escape) hides this
  * version only; the next release pops up again.
  */
-import { Link } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   checkForUpdates,
   dismissUpdate,
+  openUpdateFlow,
   updatePopupVisible,
   useUpdateCheck,
+  useUpdateFlowOpen,
 } from "../lib/updates";
 import { Icon } from "./icons";
 import { Button } from "./ui";
@@ -30,8 +31,12 @@ export function UpdatePopup() {
     void checkForUpdates();
   }, []);
 
+  const flowOpen = useUpdateFlowOpen();
   const visible =
-    !dismissed && updatePopupVisible(status, undefined, installed) && !!status?.latestVersion;
+    !dismissed &&
+    !flowOpen &&
+    updatePopupVisible(status, undefined, installed) &&
+    !!status?.latestVersion;
 
   const dismiss = useCallback(() => {
     if (status?.latestVersion) dismissUpdate(status.latestVersion);
@@ -143,14 +148,16 @@ export function UpdatePopup() {
             >
               Dismiss
             </Button>
-            <Link
-              to="/settings/$section"
-              params={{ section: "updates" }}
-              onClick={() => setDismissed(true)}
+            <button
+              type="button"
+              onClick={() => {
+                setDismissed(true);
+                openUpdateFlow();
+              }}
               className="inline-flex h-8 shrink-0 items-center gap-2 rounded-lg bg-accent px-3 text-sm font-medium text-onaccent outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-accent"
             >
               Update…
-            </Link>
+            </button>
           </footer>
         </div>
       </div>

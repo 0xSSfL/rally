@@ -3,6 +3,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 
 import { Notifications, showLocalToast } from "../components/Notifications";
 import { ServiceVersionBanner } from "../components/ServiceVersionBanner";
+import { UpdateFlowPopup } from "../components/UpdateFlowPopup";
 import { UpdatePopup } from "../components/UpdatePopup";
 import { StartupGate, startupComplete } from "../components/StartupGate";
 import { CommandPalette, Sidebar, Topbar } from "../components/shell";
@@ -433,6 +434,7 @@ function RootLayout() {
         <ConnectionBanner onRecovered={refresh} />
         <ServiceVersionBanner />
         <UpdatePopup />
+        <UpdateFlowPopup />
         {!standalone && (
           <Topbar
             breadcrumb={breadcrumbFor(pathname)}

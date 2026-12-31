@@ -611,6 +611,9 @@ export function dismissUpdate(
   } catch {
     // Private mode etc.: the popup simply returns next launch.
   }
+  // The banner subscribes to the flow store; without this it would keep
+  // showing until an unrelated rerender after "Later" in the popup.
+  publishFlow();
 }
 
 function safeStorage(): Storage | undefined {
@@ -682,4 +685,119 @@ export async function restartIntoUpdate(): Promise<void> {
   } catch (error) {
     throw new Error(errorText(error));
   }
+}
+
+// ---------------------------------------------------------------------------
+// update flow popup (centered modal; Settings keeps status + check)
+//
+// The flow itself — confirm, download progress, checksum verify,
+// ready-to-restart — lives in one centered popup
+// (components/UpdateFlowPopup.tsx) instead of buried in Settings.
+// Anything that learns an update exists (the banner / notice popup,
+// Settings → Updates) opens it through this tiny shared store; the
+// popup is mounted once at the root so a download keeps running while
+// the user navigates or minimizes it.
+
+let flowOpen = false;
+let flowMinimized = false;
+let flowInstalling = false;
+const flowListeners = new Set<() => void>();
+
+function publishFlow(): void {
+  for (const listener of flowListeners) listener();
+}
+
+/** Open the popup; reopening while minimized un-minimizes it, so the
+ * banner / Settings "Update…" always lands on the live state. */
+export function openUpdateFlow(): void {
+  if (flowOpen && !flowMinimized) return;
+  flowOpen = true;
+  flowMinimized = false;
+  publishFlow();
+}
+
+export function closeUpdateFlow(): void {
+  if (!flowOpen && !flowMinimized) return;
+  flowOpen = false;
+  flowMinimized = false;
+  publishFlow();
+}
+
+/** Shrink to the progress pill; the download keeps running. */
+export function minimizeUpdateFlow(): void {
+  if (!flowOpen || flowMinimized) return;
+  flowMinimized = true;
+  publishFlow();
+}
+
+export function updateFlowIsMinimized(): boolean {
+  return flowMinimized;
+}
+
+export function useUpdateFlowMinimized(): boolean {
+  return useSyncExternalStore(subscribeUpdateFlow, updateFlowIsMinimized, updateFlowIsMinimized);
+}
+
+/** Mirrored by the popup so Settings can disable "Check now" mid-install. */
+export function setUpdateFlowInstalling(installing: boolean): void {
+  if (flowInstalling === installing) return;
+  flowInstalling = installing;
+  publishFlow();
+}
+
+export function useUpdateFlowInstalling(): boolean {
+  return useSyncExternalStore(
+    subscribeUpdateFlow,
+    () => flowInstalling,
+    () => flowInstalling,
+  );
+}
+
+export function updateFlowIsOpen(): boolean {
+  return flowOpen;
+}
+
+export function subscribeUpdateFlow(listener: () => void): () => void {
+  flowListeners.add(listener);
+  return () => flowListeners.delete(listener);
+}
+
+export function useUpdateFlowOpen(): boolean {
+  return useSyncExternalStore(subscribeUpdateFlow, updateFlowIsOpen, updateFlowIsOpen);
+}
+
+/** Download percent for the progress bar, or null when indeterminate. */
+export function progressPercent(progress: UpdateProgress | null): number | null {
+  if (!progress || progress.total <= 0) return null;
+  if (progress.phase === "verifying" || progress.phase === "installing" || progress.phase === "done") {
+    return 100;
+  }
+  return Math.min(100, Math.max(0, Math.round((progress.downloaded / progress.total) * 100)));
+}
+
+export type UpdateFlowPhase =
+  | "available"
+  | "installing"
+  | "ready"
+  | "error"
+  | "manual"
+  | "uptodate";
+
+/**
+ * Which face the flow popup shows. An install already running or
+ * finished this session always wins over the available/manual faces,
+ * so reopening the popup mid-download (or after) lands back on the
+ * progress / restart state instead of offering a second install.
+ */
+export function updateFlowPhase(input: {
+  status: UpdateStatus | null;
+  installed: InstallOutcome | null;
+  installing: boolean;
+  installError: string | null;
+}): UpdateFlowPhase {
+  if (input.installing) return "installing";
+  if (input.installed) return "ready";
+  if (input.installError) return "error";
+  if (!input.status?.updateAvailable) return "uptodate";
+  return input.status.canInstallInApp ? "available" : "manual";
 }

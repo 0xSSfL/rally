@@ -9,8 +9,16 @@ import {
   formatBytes,
   freshCachedCheck,
   githubCheckError,
+  closeUpdateFlow,
   installCommandFor,
+  minimizeUpdateFlow,
+  openUpdateFlow,
+  progressPercent,
   sanitizeCachedStatus,
+  subscribeUpdateFlow,
+  updateFlowIsMinimized,
+  updateFlowIsOpen,
+  updateFlowPhase,
   statusFromGitHubRelease,
 } from "./updates";
 
@@ -284,5 +292,82 @@ describe("githubCheckError", () => {
     expect(past).not.toContain("resets at");
     expect(githubCheckError(401, headers({}), now)).toContain("401");
     expect(githubCheckError(401, headers({}), now)).not.toContain("rate limit is reached");
+  });
+});
+
+describe("update flow popup", () => {
+  const available = statusFromGitHubRelease(
+    {
+      tag_name: "v9.9.9",
+      html_url: "https://github.com/0xSSfL/rally/releases/tag/v9.9.9",
+      body: "## Notes",
+      assets: [
+        {
+          name: "rally-desktop-v9.9.9-linux-x64.AppImage",
+          browser_download_url:
+            "https://github.com/0xSSfL/rally/releases/download/v9.9.9/rally-desktop-v9.9.9-linux-x64.AppImage",
+          size: 145_000_000,
+        },
+        {
+          name: "SHA256SUMS",
+          browser_download_url:
+            "https://github.com/0xSSfL/rally/releases/download/v9.9.9/SHA256SUMS",
+          size: 200,
+        },
+      ],
+    },
+    "0.4.0",
+  );
+  const installed = { version: "9.9.9", path: "/tmp/rally.AppImage", rollbackPath: "/tmp/rally.AppImage.bak" };
+
+  it("picks the popup face, install state winning over available", () => {
+    expect(updateFlowPhase({ status: available, installed: null, installing: false, installError: null })).toBe("manual");
+    expect(
+      updateFlowPhase({
+        status: { ...available, canInstallInApp: true },
+        installed: null,
+        installing: false,
+        installError: null,
+      }),
+    ).toBe("available");
+    expect(updateFlowPhase({ status: available, installed: null, installing: true, installError: null })).toBe("installing");
+    expect(updateFlowPhase({ status: available, installed, installing: false, installError: null })).toBe("ready");
+    expect(updateFlowPhase({ status: available, installed: null, installing: false, installError: "boom" })).toBe("error");
+    expect(updateFlowPhase({ status: null, installed: null, installing: false, installError: null })).toBe("uptodate");
+  });
+
+  it("computes progress percent, full once verifying", () => {
+    expect(progressPercent(null)).toBeNull();
+    expect(progressPercent({ phase: "downloading", downloaded: 0, total: 0 })).toBeNull();
+    expect(progressPercent({ phase: "downloading", downloaded: 12_400_000, total: 145_000_000 })).toBe(9);
+    expect(progressPercent({ phase: "downloading", downloaded: 999, total: 100 })).toBe(100);
+    expect(progressPercent({ phase: "verifying", downloaded: 145, total: 145 })).toBe(100);
+  });
+
+  it("opens and closes through the shared store, notifying once per change", () => {
+    closeUpdateFlow();
+    let calls = 0;
+    const unsubscribe = subscribeUpdateFlow(() => {
+      calls += 1;
+    });
+    openUpdateFlow();
+    openUpdateFlow();
+    expect(updateFlowIsOpen()).toBe(true);
+    expect(calls).toBe(1);
+    closeUpdateFlow();
+    expect(updateFlowIsOpen()).toBe(false);
+    expect(calls).toBe(2);
+    unsubscribe();
+  });
+
+  it("reopening while minimized un-minimizes instead of doing nothing", () => {
+    openUpdateFlow();
+    minimizeUpdateFlow();
+    expect(updateFlowIsOpen()).toBe(true);
+    expect(updateFlowIsMinimized()).toBe(true);
+    openUpdateFlow();
+    expect(updateFlowIsMinimized()).toBe(false);
+    closeUpdateFlow();
+    expect(updateFlowIsOpen()).toBe(false);
   });
 });
