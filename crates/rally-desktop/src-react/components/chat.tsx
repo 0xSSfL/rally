@@ -69,8 +69,7 @@ import {
 } from "../lib/threadScroll";
 import { useActiveSession } from "../lib/activeSession";
 import { copyText, readClipboardImageFile } from "../lib/clipboard";
-import { escapeDisplayText, safeDisplayText } from "../lib/displayEscape";
-import { maskSecrets } from "../lib/maskSecrets";
+import { safeDisplayText } from "../lib/displayEscape";
 import { downloadTextFile } from "../lib/exportSession";
 import {
   actionErrorMessage,
@@ -1687,7 +1686,7 @@ export function Composer({
     const advertisedImage = types.some((type) => type.startsWith("image/"));
     if (
       !event.clipboardData.getData("text/plain") &&
-      (advertisedImage || !types.includes("text/html"))
+      (advertisedImage || types.length === 0)
     ) {
       event.preventDefault();
       void readClipboardImageFile().then((file) => {
@@ -6310,13 +6309,14 @@ function permissionSentence(request: PermissionRequest): string {
   // control/bidi/zero-width characters must show as visible notation
   // instead of silently reordering or hiding text; the reply still
   // approves the original request.
-  const masked = maskSecrets(first);
-  const shown = escapeDisplayText(masked);
+  // safeDisplayText (not mask-then-escape): masking must not be evadable
+  // by an unsafe character inside the key name (API<U+202E>_KEY=...).
+  const shown = safeDisplayText(first);
   const target = isCommand
     ? shown.length > 80
       ? `${shown.slice(0, 80)}…`
       : shown
-    : escapeDisplayText(masked.split(/[\\/]/).pop() ?? masked);
+    : safeDisplayText(first.split(/[\\/]/).pop() ?? first);
   const more = rest.length > 0 ? ` and ${rest.length} more` : "";
   return `${verb}: ${target}${more}.`;
 }

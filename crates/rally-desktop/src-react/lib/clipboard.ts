@@ -53,10 +53,14 @@ const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 export async function readClipboardImageFile(): Promise<File | null> {
   try {
     const dataUrl = await invoke<string | null>("read_clipboard_image");
-    if (dataUrl) {
-      const blob = await (await fetch(dataUrl)).blob();
-      return new File([blob], "", { type: blob.type || "image/png" });
-    }
+    // A null from the desktop shell is authoritative (no image, or over
+    // the size cap): do not fall through to the web API, which on
+    // WebKitGTK is the unreliable path this command exists to avoid and
+    // elsewhere can raise a clipboard-read permission prompt on an
+    // ordinary empty paste.
+    if (!dataUrl) return null;
+    const blob = await (await fetch(dataUrl)).blob();
+    return new File([blob], "", { type: blob.type || "image/png" });
   } catch {
     // Not the desktop shell (browser preview): try the web API.
   }
