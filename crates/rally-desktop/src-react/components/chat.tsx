@@ -192,6 +192,7 @@ import {
   nestedToolCalls,
   normalizeToolPart,
   parseSyntheticImage,
+  parseSyntheticShell,
   parseSyntheticSubagent,
   planTurnBlocks,
   pruneLiveFragments,
@@ -212,6 +213,7 @@ import {
   type LiveFragmentOverlay,
   type NormalizedTool,
   type SyntheticImageResult,
+  type SyntheticShellResult,
   type AssistantGroupEntry,
   type TurnBlock,
   type SyntheticState,
@@ -3461,11 +3463,14 @@ function MessageActions({
   message,
   text,
   metrics,
+  hideElapsed = false,
 }: {
   message: MessageInfo;
   text: string;
   /** Whole-turn metrics (elapsed, tok/s, tokens, cost); see lib/turnMetrics. */
   metrics?: TurnMetrics;
+  /** The Worked-for header already shows elapsed; don't repeat it here. */
+  hideElapsed?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const [metricsOpen, setMetricsOpen] = useState(false);
@@ -3538,7 +3543,7 @@ function MessageActions({
         else setShareFeedback("failed");
       });
   };
-  const metricsSummary = metrics ? turnMetricsSummary(metrics) : "";
+  const metricsSummary = metrics ? turnMetricsSummary(metrics, { hideElapsed }) : "";
   const metricsDetailLines = metrics ? turnMetricsDetails(metrics) : [];
 
   return (
@@ -5188,6 +5193,108 @@ function ImageResultCard({
   );
 }
 
+/**
+ * A finished shell command (synthetic `<shell>` notice): one collapsed
+ * tool-card row — command, outcome chips (timeout / exit code / signal /
+ * cancelled / truncated) — with the output behind an expand toggle.
+ * The raw wrapper the model saw must never render as chat text.
+ * Command and output go through safeDisplayText so credentials stay
+ * masked and control/bidi characters show as visible notation.
+ */
+export function ShellResultCard({
+  result,
+  message,
+}: {
+  result: SyntheticShellResult;
+  message: MessageInfo;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const failed =
+    result.state === "error" ||
+    result.timedOut ||
+    (result.exit !== undefined && result.exit !== 0);
+  const chips: string[] = [];
+  if (result.timedOut)
+    chips.push(
+      result.timeoutSeconds !== undefined
+        ? `Timed out after ${result.timeoutSeconds}s`
+        : "Timed out",
+    );
+  if (result.exit !== undefined)
+    chips.push(`Exit ${result.exit}${result.signal ? ` (${result.signal})` : ""}`);
+  else if (result.signal) chips.push(result.signal);
+  if (result.state === "cancelled" || result.killed) chips.push("Cancelled");
+  if (result.truncated) chips.push("Output truncated");
+  const command = result.command ? safeDisplayText(result.command) : undefined;
+  const lines = result.body ? result.body.split("\n").length : 0;
+  return (
+    <article
+      className={`min-w-0 overflow-hidden rounded-lg border bg-canvas/60 ${
+        failed ? "border-danger/40" : "border-border/60"
+      }`}
+    >
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-label={`${result.byUser ? "You ran" : "Ran command"}${command ? `: ${command}` : ""}. ${expanded ? "Collapse" : "Expand"} output`}
+        onClick={() => setExpanded(!expanded)}
+        className="flex min-h-7 w-full cursor-pointer items-center gap-2 px-2 py-1 text-start text-3xs text-muted outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary"
+      >
+        <Icon name="terminal" className="size-3.5 shrink-0 text-accent" />
+        <span className="shrink-0 font-medium text-foreground/90">
+          {result.byUser ? "You ran" : "Ran command"}
+        </span>
+        {command && (
+          <span
+            dir="ltr"
+            title={command}
+            className="bidi-isolate min-w-0 truncate font-mono text-11"
+          >
+            {command}
+          </span>
+        )}
+        <span className="flex-1" />
+        {chips.map((chip) => (
+          <span
+            key={chip}
+            className={`shrink-0 rounded border px-1.5 py-px ${
+              failed
+                ? "border-danger/40 text-danger"
+                : "border-border/60 text-muted"
+            }`}
+          >
+            {chip}
+          </span>
+        ))}
+        <MessageTime ms={message.time?.created} />
+        <Icon
+          name="chevronRight"
+          className={`size-3.5 shrink-0 opacity-70 transition-transform ${expanded ? "rotate-90" : ""}`}
+        />
+      </button>
+      {expanded && (
+        <div className="border-t border-border/50 px-3 py-2">
+          {result.body ? (
+            <pre
+              dir="ltr"
+              className="max-h-80 overflow-auto whitespace-pre-wrap break-words font-mono text-11 leading-relaxed text-foreground/90"
+            >
+              {safeDisplayText(result.body)}
+            </pre>
+          ) : (
+            <p className="text-xs text-muted">No output recorded.</p>
+          )}
+          {lines > 0 && (
+            <p className="mt-1 text-3xs text-muted">
+              {lines} line{lines === 1 ? "" : "s"} of output
+            </p>
+          )}
+        </div>
+      )}
+    </article>
+  );
+}
+
 interface TranscriptStores {
   childStore: ChildStore;
   progressStore: ProgressStore;
@@ -5618,6 +5725,7 @@ function AssistantTurn({
             message={block.message}
             text={assistantText(block.message)}
             metrics={metrics}
+            hideElapsed={hasWork}
           />
         );
       case "assistant-error":
@@ -6187,6 +6295,8 @@ const MessageRow = memo(function MessageRow({
         />
       );
     }
+    const shell = parseSyntheticShell(message);
+    if (shell) return <ShellResultCard result={shell} message={message} />;
     const image = parseSyntheticImage(message);
     if (image)
       return (
@@ -7202,7 +7312,7 @@ export function Transcript({
         )}
       </div>
       {showScrollBottom && (
-        <div className="pointer-events-none sticky bottom-4 z-10 flex h-0 justify-center">
+        <div className="pointer-events-none sticky bottom-4 z-10 flex h-0 justify-end pe-4 sm:pe-6">
           <button
             type="button"
             aria-label="Scroll to bottom"
