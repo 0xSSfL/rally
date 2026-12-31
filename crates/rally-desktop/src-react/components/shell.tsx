@@ -2,7 +2,7 @@
  * unified Search dialog lives in SearchDialog.tsx and is re-exported at
  * the bottom under its old CommandPalette name for the root layout. */
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import {
   announceProjectsChanged,
@@ -51,8 +51,11 @@ import { requestOpenThreadTile } from "../lib/threadTiles";
 import {
   clampSidebarWidth,
   persistSidebarWidth,
+  sidebarCssWidth,
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
+  SIDEBAR_TRANSITION_VAR,
+  SIDEBAR_WIDTH_VAR,
   storedSidebarWidth,
 } from "../lib/sidebarWidth";
 import { setPref, usePrefs } from "../lib/prefs";
@@ -604,12 +607,36 @@ export function Sidebar({
   const lastSelectedIndex = useRef<number | null>(null);
   /** Drag/keyboard-resizable sidebar width, persisted (lib/sidebarWidth). */
   const [sidebarWidth, setSidebarWidth] = useState(() => storedSidebarWidth());
+  const [sidebarDragging, setSidebarDragging] = useState(false);
   const sidebarDrag = useRef<{ startX: number; startWidth: number } | null>(null);
   const applySidebarWidth = (value: number, persist = false) => {
     const next = clampSidebarWidth(value);
     setSidebarWidth(next);
     if (persist) persistSidebarWidth(next);
   };
+  // Publish the effective width so fixed chrome docked against the
+  // sidebar (the terminal drawer) tracks resize/collapse/70vw instead
+  // of assuming 240px expanded / 56px collapsed from a breakpoint —
+  // the mismatch left the drawer floating over, or gapped from, the
+  // sidebar whenever the real width differed.
+  useLayoutEffect(() => {
+    // The collapsed-rail hover preview is a floating overlay instance of
+    // this component: it must never publish (its expanded width would
+    // shove docked chrome right) nor clean up (removing the real
+    // sidebar's value, which would not republish until the next
+    // collapse/resize and would strand the drawer at its fallback).
+    if (preview) return;
+    const root = document.documentElement;
+    root.style.setProperty(SIDEBAR_WIDTH_VAR, sidebarCssWidth(collapsed, sidebarWidth));
+    root.style.setProperty(
+      SIDEBAR_TRANSITION_VAR,
+      sidebarDragging ? "0ms" : "var(--panel-animation-ms, 150ms)",
+    );
+    return () => {
+      root.style.removeProperty(SIDEBAR_WIDTH_VAR);
+      root.style.removeProperty(SIDEBAR_TRANSITION_VAR);
+    };
+  }, [collapsed, sidebarWidth, sidebarDragging, preview]);
   /** Pending permission requests: sessions blocked on the user. */
   const [permissions, setPermissions] = useState<PermissionInfo[]>([]);
   const toggleProject = (project: ProjectInfo) => {
@@ -1954,10 +1981,15 @@ export function Sidebar({
   return (
     <>
     <aside
-      style={collapsed ? undefined : { width: `min(${sidebarWidth}px, 70vw)` }}
-      className={`relative flex shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground ${
-        collapsed ? "w-14 transition-[width] [transition-duration:var(--panel-animation-ms,150ms)]" : ""
-      }`}
+      style={{
+        width: sidebarCssWidth(collapsed, sidebarWidth),
+        // Local dragging state, not only the published var: the hover
+        // preview never publishes, so its own drag would otherwise lag.
+        transitionDuration: sidebarDragging
+          ? "0ms"
+          : `var(${SIDEBAR_TRANSITION_VAR}, var(--panel-animation-ms, 150ms))`,
+      }}
+      className="relative flex shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-[width] motion-reduce:transition-none"
     >
       <div
         onMouseEnter={collapsed ? showHoverPreview : undefined}
@@ -2447,6 +2479,7 @@ export function Sidebar({
             event.preventDefault();
             event.currentTarget.setPointerCapture(event.pointerId);
             sidebarDrag.current = { startX: event.clientX, startWidth: sidebarWidth };
+            setSidebarDragging(true);
           }}
           onPointerMove={(event) => {
             const drag = sidebarDrag.current;
@@ -2456,6 +2489,7 @@ export function Sidebar({
             const drag = sidebarDrag.current;
             if (!drag) return;
             sidebarDrag.current = null;
+            setSidebarDragging(false);
             const finalWidth = clampSidebarWidth(drag.startWidth + event.clientX - drag.startX);
             setSidebarWidth(finalWidth);
             if (event.currentTarget.hasPointerCapture(event.pointerId)) {
@@ -2463,7 +2497,7 @@ export function Sidebar({
             }
             persistSidebarWidth(finalWidth);
           }}
-          onPointerCancel={(event) => { const drag = sidebarDrag.current; sidebarDrag.current = null; if (drag) applySidebarWidth(drag.startWidth + event.clientX - drag.startX, true); }}
+          onPointerCancel={(event) => { const drag = sidebarDrag.current; sidebarDrag.current = null; setSidebarDragging(false); if (drag) applySidebarWidth(drag.startWidth + event.clientX - drag.startX, true); }}
           onDoubleClick={() => applySidebarWidth(240, true)}
           onKeyDown={(event) => {
             const step = event.shiftKey ? 24 : 8;
