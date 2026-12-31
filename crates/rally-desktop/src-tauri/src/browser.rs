@@ -1551,7 +1551,7 @@ fn clear_profile(app: &tauri::AppHandle, profile: &BrowserProfile) -> Result<()>
         let Some(dir) = profile.dir(&data) else {
             return Ok(());
         };
-        match std::fs::remove_dir_all(&dir) {
+        match rally_util::fs::remove_dir_all_guarded(&dir) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(format!(

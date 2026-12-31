@@ -30,6 +30,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useActiveSession } from "../lib/activeSession";
 import { maskSecretLines, maskSecrets } from "../lib/maskSecrets";
+import { safeDisplayText } from "../lib/displayEscape";
 import { activeProjectDirectory, errorMessage, listMessages } from "../lib/api";
 import {
   CHANGES_POLL_MS,
@@ -480,10 +481,10 @@ function HunkView({
       <div className="flex items-center gap-1 bg-raised/40 pr-1 pl-2">
         <span
           dir="ltr"
-          title={maskSecrets(hunk.header.text)}
+          title={safeDisplayText(hunk.header.text)}
           className="min-w-0 flex-1 truncate py-1 font-mono text-11 text-muted"
         >
-          {maskSecrets(hunk.header.text)}
+          {safeDisplayText(hunk.header.text)}
         </span>
         <CommentButton
           labelled
