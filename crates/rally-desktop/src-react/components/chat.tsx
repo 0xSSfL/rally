@@ -227,6 +227,8 @@ import {
   type ToolStatus,
 } from "../lib/toolpart";
 import { Icon, type IconName } from "./icons";
+import { providerDisplayName } from "../lib/format";
+import { ProviderLogo } from "./ProviderLogo";
 import { PromptQueue, type QueuedPrompt } from "./PromptQueue";
 import { QuotaWaitBanner } from "./QuotaWaitBanner";
 import {
@@ -408,23 +410,6 @@ interface ModelGroup {
   id: string;
   name: string;
   models: ModelOption[];
-}
-
-/** Static Tailwind classes, cycled per provider so each keeps a stable dot. */
-const PROVIDER_DOT_CLASSES = [
-  "bg-accent",
-  "bg-success",
-  "bg-warning",
-  "bg-danger",
-  "bg-muted",
-  "bg-primary",
-] as const;
-
-function providerDotClass(id: string): string {
-  if (id.length === 0) return "bg-muted";
-  let hash = 0;
-  for (const char of id) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
-  return PROVIDER_DOT_CLASSES[hash % PROVIDER_DOT_CLASSES.length] ?? "bg-muted";
 }
 
 function toModelOption(model: ModelInfo): ModelOption {
@@ -3011,12 +2996,19 @@ export function Composer({
               type="button"
               onClick={() => (modelOpen ? setModelOpen(false) : openModelPicker())}
               onKeyDown={onModelTriggerKeyDown}
-              aria-label={`Model: ${modelQuotaDetail(selectedModelName, selectedQuotaBadge)}`}
+              aria-label={`Model: ${modelQuotaDetail(selectedModelName, selectedQuotaBadge)} via ${providerDisplayName(selectedModelOption?.providerID ?? modelProviderId)}`}
               title={modelQuotaDetail(selectedModelName, selectedQuotaBadge)}
               aria-haspopup="dialog"
               aria-expanded={modelOpen}
               className="flex h-8 min-w-0 max-w-64 flex-[0_1_auto] items-center gap-1.5 rounded-lg border border-border bg-canvas px-2.5 text-2xs whitespace-nowrap text-muted outline-none transition-colors hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary"
             >
+              <ProviderLogo
+                providerId={selectedModelOption?.providerID ?? modelProviderId}
+                displayName={providerDisplayName(
+                  selectedModelOption?.providerID ?? modelProviderId,
+                )}
+                size={16}
+              />
               <span dir="ltr" className="bidi-isolate min-w-0 truncate">{selectedModelName}</span>
               {layout.showQuotaBadge && selectedQuotaBadge && quotaBadgeVisible(selectedQuotaBadge) && (
                 <QuotaBadgeChip badge={selectedQuotaBadge} />
@@ -3354,9 +3346,7 @@ export function Composer({
                         active ? "bg-accent/15 text-accent" : "text-foreground hover:bg-raised"
                       }`}
                     >
-                      <span
-                        className={`size-2 shrink-0 rounded-full ${providerDotClass(group.id)}`}
-                      />
+                      <ProviderLogo providerId={group.id} displayName={providerDisplayName(group.id)} />
                       <span dir="ltr" className="bidi-isolate min-w-0 flex-1 truncate">{group.name}</span>
                       <span className="shrink-0 text-3xs text-muted">{group.models.length}</span>
                     </button>
@@ -3395,6 +3385,11 @@ export function Composer({
                         active ? "bg-accent/15 text-accent" : "text-foreground hover:bg-raised"
                       }`}
                     >
+                      <ProviderLogo
+                        providerId={option.providerID}
+                        displayName={providerDisplayName(option.providerID)}
+                        size={16}
+                      />
                       <span dir="ltr" className="bidi-isolate min-w-0 flex-1 truncate">
                         {option.name}
                         {activeGroup?.id === FREE_GROUP_ID && option.providerID && (

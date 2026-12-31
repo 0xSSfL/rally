@@ -610,3 +610,11 @@ html.rally-reduce-motion .rally-panel-out {
     inset: -16px;
   }
 }
+
+/* Provider logo marks: brand colour per theme (vars set inline). */
+.provider-logo-mark {
+  color: var(--provider-logo-dark);
+}
+html[data-theme="light"] .provider-logo-mark {
+  color: var(--provider-logo-light);
+}
