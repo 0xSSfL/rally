@@ -4721,7 +4721,7 @@ function ToolGroup({
                     />
                   </summary>
                   <div className="py-1.5 ps-6">
-                    {entry.text ? <Markdown text={entry.text} /> : <p>Thinking…</p>}
+                    {entry.text ? <Markdown text={entry.text} size="compact" /> : <p>Thinking…</p>}
                   </div>
                 </details>
               );
@@ -5055,7 +5055,7 @@ function SyntheticResultCard({
         {results.map(({ message, body }) =>
           body ? (
             <div key={message.id} dir="auto" className="min-w-0 text-sm leading-relaxed text-foreground">
-              <Markdown text={body} />
+              <Markdown text={body} size="compact" />
             </div>
           ) : (
             <p key={message.id} className="text-xs text-muted">
@@ -5221,7 +5221,7 @@ function AssistantPartBlock({
           />
         </summary>
         <div className="py-1.5 ps-6">
-          <Markdown text={part.text} />
+          <Markdown text={part.text} size="compact" />
         </div>
       </details>
     );
@@ -6203,7 +6203,7 @@ const MessageRow = memo(function MessageRow({
     if (!text) return null;
     return (
       <div dir="auto" className="rounded-lg px-3 py-2 text-xs text-muted">
-        <Markdown text={text} />
+        <Markdown text={text} size="compact" />
       </div>
     );
   }
@@ -6214,7 +6214,7 @@ const MessageRow = memo(function MessageRow({
       <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted [overflow-wrap:anywhere]">
         <p className="mb-1 text-3xs font-medium uppercase tracking-wide">{message.type}</p>
         <div dir="auto">
-          <Markdown text={text} />
+          <Markdown text={text} size="compact" />
         </div>
       </div>
     );

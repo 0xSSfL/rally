@@ -552,3 +552,11 @@ html.rally-reduce-motion .rally-panel-in,
 html.rally-reduce-motion .rally-panel-out {
   animation: none;
 }
+
+/* \boxed{...}: Chromium/WebKit MathML do not paint menclose notation,
+   so the box is drawn with CSS on the menclose element itself. */
+.rally-math-box {
+  border: 1px solid currentColor;
+  border-radius: 2px;
+  padding: 0.12em 0.3em;
+}
