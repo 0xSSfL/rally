@@ -814,8 +814,16 @@ function VoiceSettings() {
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<{
-    action: "install" | "remove";
+    action: "remove";
     model: VoiceModelInfo;
+  } | null>(null);
+  const [installError, setInstallError] = useState<{
+    modelId: string;
+    message: string;
+  } | null>(null);
+  const [installNotice, setInstallNotice] = useState<{
+    modelId: string;
+    message: string;
   } | null>(null);
   const [progress, setProgress] = useState<VoiceDownloadProgress | null>(null);
   const [catalogQuery, setCatalogQuery] = useState("");
@@ -866,7 +874,12 @@ function VoiceSettings() {
     );
   }
 
-  async function run(action: string, work: () => Promise<void>) {
+  async function run(
+    action: string,
+    work: () => Promise<void>,
+    onError?: (message: string) => void,
+    onCancelled?: () => void,
+  ) {
     setBusy(action);
     setError("");
     setStatus("");
@@ -875,7 +888,10 @@ function VoiceSettings() {
     } catch (caught) {
       const voiceError = parseVoiceError(caught);
       if (voiceError.kind === "cancelled") {
-        setStatus("Download cancelled. Nothing was installed.");
+        if (onCancelled) onCancelled();
+        else setStatus("Download cancelled. Nothing was installed.");
+      } else if (onError) {
+        onError(voiceError.message);
       } else {
         setError(voiceError.message);
       }
@@ -884,19 +900,38 @@ function VoiceSettings() {
     }
   }
 
+  // Install is reversible and low-risk, so it never interrupts with a
+  // confirmation popup: the row itself morphs through downloading,
+  // verifying and installed states while the catalog stays browsable.
   function install(model: VoiceModelInfo) {
     setConfirm(null);
+    setInstallError(null);
+    setInstallNotice(null);
     setProgress(null);
-    void run(`install:${model.id}`, async () => {
-      const next = await downloadVoiceModel(model.id);
-      setState(next);
-      setProgress(null);
-      setStatus(
-        next.selectedModel === model.id && next.backend === "native"
-          ? `${model.name} installed and selected for dictation.`
-          : `${model.name} installed. Select it to use it for dictation.`,
-      );
-    });
+    void run(
+      `install:${model.id}`,
+      async () => {
+        const next = await downloadVoiceModel(model.id);
+        setState(next);
+        setProgress(null);
+        setStatus(
+          next.selectedModel === model.id && next.backend === "native"
+            ? `${model.name} installed and selected for dictation.`
+            : `${model.name} installed. Select it to use it for dictation.`,
+        );
+      },
+      (message) => {
+        setProgress(null);
+        setInstallError({ modelId: model.id, message });
+      },
+      () => {
+        setProgress(null);
+        setInstallNotice({
+          modelId: model.id,
+          message: "Download cancelled. Nothing was installed.",
+        });
+      },
+    );
   }
 
   function remove(model: VoiceModelInfo) {
@@ -932,6 +967,8 @@ function VoiceSettings() {
     [
       state?.downloading,
       confirm?.model.id,
+      installError?.modelId,
+      installNotice?.modelId,
       busy?.startsWith("install:") ? busy.slice("install:".length) : null,
     ].filter(
       (id): id is string => Boolean(id),
@@ -958,7 +995,7 @@ function VoiceSettings() {
       <VoiceStatusRows />
       <VoiceSubsection
         title="Speech models"
-        description="Browse local speech models by language, accuracy, speed and size. Each model lists its exact download size and RAM use; nothing is downloaded until you confirm that size — never automatically."
+        description="Browse local speech models by language, accuracy, speed and size. Each model lists its exact download size and RAM use; installs run inline in the row and can be cancelled — nothing downloads automatically."
       >
         {state?.configError && (
           <p role="alert" className="mb-3 text-sm text-warning">
@@ -1127,32 +1164,52 @@ function VoiceSettings() {
                     )}
                 </div>
                 {model.selected && <Badge tone="accent">Selected</Badge>}
-                <Badge tone="muted">
-                  {model.installed ? "Installed" : "Not installed"}
+                <Badge tone={downloading ? "accent" : "muted"}>
+                  {downloading
+                    ? downloadProgress?.kind === "verifying"
+                      ? "Verifying"
+                      : "Downloading"
+                    : model.installed
+                      ? "Installed"
+                      : "Not installed"}
                 </Badge>
-                {downloading ? (
+                {!model.installed ? (
+                  // One morphing button node: Install → Cancel → Retry,
+                  // so keyboard focus survives state transitions.
                   <Button
                     size="xs"
-                    variant="ghost"
+                    variant={downloading ? "ghost" : "primary"}
+                    disabled={!downloading && busy !== null}
+                    aria-disabled={
+                      downloading &&
+                      downloadProgress?.kind === "verifying"
+                        ? true
+                        : undefined
+                    }
+                    className={
+                      downloading &&
+                      downloadProgress?.kind === "verifying"
+                        ? "opacity-50"
+                        : ""
+                    }
                     onClick={() =>
-                      void cancelVoiceModelDownload().catch((caught) =>
-                        setError(parseVoiceError(caught).message),
-                      )
+                      downloading
+                        ? downloadProgress?.kind === "verifying"
+                          ? undefined
+                          : void cancelVoiceModelDownload().catch((caught) =>
+                              setError(parseVoiceError(caught).message),
+                            )
+                        : install(model)
                     }
                   >
-                    Cancel download
+                    {downloading
+                      ? "Cancel download"
+                      : installError?.modelId === model.id
+                        ? "Retry install"
+                        : `Install ${formatModelSize(model.bytes)}`}
                   </Button>
                 ) : (
                   <>
-                    {!model.installed && (
-                      <Button
-                        size="xs"
-                        disabled={busy !== null}
-                        onClick={() => setConfirm({ action: "install", model })}
-                      >
-                        Install
-                      </Button>
-                    )}
                     {model.installed && !model.selected && (
                       <Button
                         size="xs"
@@ -1179,7 +1236,14 @@ function VoiceSettings() {
                 downloadProgress.received !== null &&
                 downloadProgress.total !== null && (
                   <div className="mt-3">
-                    <div className="h-1.5 overflow-hidden rounded-full bg-canvas">
+                    <div
+                      role="progressbar"
+                      aria-label={`Downloading ${model.name}`}
+                      aria-valuemin={0}
+                      aria-valuemax={downloadProgress.total}
+                      aria-valuenow={downloadProgress.received}
+                      className="h-1.5 overflow-hidden rounded-full bg-canvas"
+                    >
                       <div
                         className="h-full bg-accent transition-all"
                         style={{
@@ -1195,35 +1259,39 @@ function VoiceSettings() {
                       />
                     </div>
                     <p className="mt-1 text-11 text-muted">
-                      Downloading {formatModelSize(downloadProgress.received)}{" "}
-                      of {formatModelSize(downloadProgress.total)}…
+                      {formatModelSize(downloadProgress.received)} of{" "}
+                      {formatModelSize(downloadProgress.total)} ·{" "}
+                      {Math.min(
+                        100,
+                        Math.round(
+                          (downloadProgress.received /
+                            downloadProgress.total) *
+                            100,
+                        ),
+                      )}
+                      %
                     </p>
                   </div>
                 )}
-              {downloading && downloadProgress?.kind === "verifying" && (
-                <p className="mt-3 text-sm text-muted">
-                  Verifying the downloaded model…
+              {downloading && !downloadProgress && (
+                <p className="mt-3 text-sm text-muted" aria-live="polite">
+                  Starting download…
                 </p>
               )}
-              {confirming && confirm.action === "install" && (
-                <div className="mt-3 rounded-lg border border-border bg-canvas p-2.5">
-                  <p className="text-xs text-foreground">
-                    Download the {model.name} speech model? The download is{" "}
-                    {formatModelSize(model.bytes)} (
-                    {model.bytes.toLocaleString()} bytes) and it takes about{" "}
-                    {model.estimatedRamMb} MB of RAM when loaded. The file is
-                    stored in rally's data directory and checked against its
-                    pinned SHA-256 before it is installed.
-                  </p>
-                  <div className="mt-2 flex gap-2">
-                    <Button size="xs" variant="ghost" onClick={() => setConfirm(null)}>
-                      Cancel
-                    </Button>
-                    <Button size="xs" onClick={() => install(model)}>
-                      Install {formatModelSize(model.bytes)}
-                    </Button>
-                  </div>
-                </div>
+              {downloading && downloadProgress?.kind === "verifying" && (
+                <p className="mt-3 text-sm text-muted" aria-live="polite">
+                  Verifying checksum…
+                </p>
+              )}
+              {installError?.modelId === model.id && !downloading && (
+                <p role="alert" className="mt-3 text-sm text-danger">
+                  {installError.message}
+                </p>
+              )}
+              {installNotice?.modelId === model.id && !downloading && (
+                <p className="mt-3 text-sm text-muted" aria-live="polite">
+                  {installNotice.message}
+                </p>
               )}
               {confirming && confirm.action === "remove" && (
                 <div className="mt-3 rounded-lg border border-border bg-canvas p-2.5">
@@ -1235,10 +1303,10 @@ function VoiceSettings() {
                       : " You can install it again here."}
                   </p>
                   <div className="mt-2 flex gap-2">
-                    <Button size="xs" variant="ghost" onClick={() => setConfirm(null)}>
+                    <Button size="xs" variant="ghost" disabled={busy !== null} onClick={() => setConfirm(null)}>
                       Cancel
                     </Button>
-                    <Button size="xs" variant="secondary" onClick={() => remove(model)}>
+                    <Button size="xs" variant="secondary" disabled={busy !== null} onClick={() => remove(model)}>
                       Remove model
                     </Button>
                   </div>
