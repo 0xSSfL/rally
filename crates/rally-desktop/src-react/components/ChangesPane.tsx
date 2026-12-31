@@ -202,7 +202,10 @@ export function InlineCommentBox({
     if (!canConfirm) return;
     window.dispatchEvent(
       new CustomEvent<SelectionInsertDetail>(SELECTION_INSERT_EVENT, {
-        detail: { text: formatCommentForComposer(target, draft), mode: "ask" },
+        detail: {
+          text: formatCommentForComposer(target, draft),
+          kind: "comment",
+        },
       }),
     );
     commentDrafts.clearDraft(key);

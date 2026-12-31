@@ -2,7 +2,8 @@
  * Floating toolbar + context menu for text selected in the transcript
  * (the "Ask ChatGPT"-style popup): Ask about the selection, copy it, or
  * quote it into the composer. Neither Ask nor Quote sends anything; both
- * append a blockquote to the visible composer's draft and focus it.
+ * attach a removable Selection chip above the visible composer's draft
+ * (the draft text itself stays clean) and focus it.
  *
  * Triggering is deliberately redundant so real and programmatic
  * selections both work: `mouseup`, `keyup` (shift-selection) and a
@@ -30,39 +31,14 @@ export const SELECTION_INSERT_EVENT = "rally:selection-insert";
 
 export interface SelectionInsertDetail {
   text: string;
-  mode: "ask" | "quote";
+  /** "comment" payloads are pre-structured (diff comments) and are not
+   *  blockquoted again when folded into the prompt. */
+  kind?: "selection" | "comment";
 }
 
 /** A selection is worth a toolbar when it has real, non-space content. */
 export function isUsableSelectionText(text: string): boolean {
   return text.trim().length >= MIN_SELECTION_LENGTH;
-}
-
-/** Blockquote form of a selection, one `> ` per line. */
-export function formatQuote(text: string): string {
-  return text
-    .replace(/\r\n?/g, "\n")
-    .trim()
-    .split("\n")
-    .map((line) => (line.length > 0 ? `> ${line}` : ">"))
-    .join("\n");
-}
-
-/**
- * Append a quoted selection to a draft without clobbering it. Ask leaves
- * a blank line after the quote, cursor there, ready for the follow-up;
- * Quote leaves just a newline. The caret always lands at the very end.
- */
-export function buildSelectionInsertion(
-  draft: string,
-  selection: string,
-  mode: "ask" | "quote",
-): { text: string; caret: number } {
-  const quote = formatQuote(selection);
-  const separator =
-    draft.length === 0 ? "" : draft.endsWith("\n\n") ? "" : draft.endsWith("\n") ? "\n" : "\n\n";
-  const text = draft + separator + quote + (mode === "ask" ? "\n\n" : "\n");
-  return { text, caret: text.length };
 }
 
 export interface RectLike {
@@ -283,10 +259,10 @@ export function SelectionToolbar({
 
   if (!state) return null;
 
-  const insert = (mode: "ask" | "quote") => {
+  const insert = () => {
     window.dispatchEvent(
       new CustomEvent<SelectionInsertDetail>(SELECTION_INSERT_EVENT, {
-        detail: { text: state.text, mode },
+        detail: { text: state.text },
       }),
     );
     window.getSelection()?.removeAllRanges();
@@ -330,11 +306,11 @@ export function SelectionToolbar({
           <Icon name={copied ? "check" : "copy"} className="size-3.5 shrink-0 text-muted" />
           {copied ? "Copied" : "Copy"}
         </button>
-        <button type="button" role="menuitem" onClick={() => insert("ask")} className={itemClass}>
+        <button type="button" role="menuitem" onClick={() => insert()} className={itemClass}>
           <Icon name="spark" className="size-3.5 shrink-0 text-muted" />
-          Ask about selection
+          Ask Rally about selection
         </button>
-        <button type="button" role="menuitem" onClick={() => insert("quote")} className={itemClass}>
+        <button type="button" role="menuitem" onClick={() => insert()} className={itemClass}>
           <Icon name="chat" className="size-3.5 shrink-0 text-muted" />
           Quote
         </button>
@@ -354,11 +330,11 @@ export function SelectionToolbar({
     >
       <button
         type="button"
-        onClick={() => insert("ask")}
+        onClick={() => insert()}
         className="flex h-7 items-center gap-1.5 rounded-full bg-accent px-3 text-xs font-medium text-onaccent outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-primary"
       >
         <Icon name="spark" className="size-3.5" />
-        Ask
+        Ask Rally
       </button>
       <button
         type="button"
@@ -371,7 +347,7 @@ export function SelectionToolbar({
       </button>
       <button
         type="button"
-        onClick={() => insert("quote")}
+        onClick={() => insert()}
         className="flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs text-foreground outline-none hover:bg-raised focus-visible:ring-2 focus-visible:ring-primary"
       >
         <Icon name="chat" className="size-3.5 text-muted" />

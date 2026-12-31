@@ -112,11 +112,16 @@ import {
   type ModelVariantChoice,
 } from "../lib/modelVariants";
 import {
+  addContextChips,
+  buildSelectionChip,
+  cleanQuoteText,
+  PENDING_CHIP_LIMIT,
   CONTEXT_CHIP_EVENT,
   drainPendingContextChips,
   formatChipsForPrompt,
   type ContextChip,
 } from "../lib/contextChips";
+import { splitQuoteBlocks } from "../lib/quoteBlocks";
 import {
   addStashEntry,
   DRAFT_PRIVACY_NOTE,
@@ -252,12 +257,12 @@ import {
 } from "../lib/voice";
 import { BidiText, Markdown } from "./Markdown";
 import {
-  buildSelectionInsertion,
   SelectionToolbar,
   SELECTION_INSERT_EVENT,
   type SelectionInsertDetail,
 } from "./selectionToolbar";
 import { showLocalToast } from "./Notifications";
+import { QuoteChipCard } from "./quoteChip";
 
 export function Hero({ projectName }: { projectName?: string } = {}) {
   return (
@@ -1775,52 +1780,53 @@ export function Composer({
     addFiles(files);
   };
 
-  // A reply's "Quote in reply" action inserts the quoted text at the caret.
-  // Only the interactive composer answers: an inert one under Settings
-  // must not swallow the quote (or try to focus through the modal).
+  // Quoting (a reply's "Quote in reply", or the transcript selection
+  // toolbar's Ask/Quote) attaches a removable Selection chip above the
+  // draft — never raw `> ` markdown inside the editable text. The
+  // blockquote is folded into the prompt only at send time
+  // (formatChipsForPrompt), and quoting the same text twice dedupes to
+  // one chip. Only the interactive, visible composer answers: an inert
+  // one under Settings or a hidden preview must not swallow the quote.
   useEffect(() => {
     if (!interactive) return;
+    const attachQuote = (text: string, source: "selection" | "comment") => {
+      if (!formRef.current || formRef.current.getClientRects().length === 0) return;
+      const chip = buildSelectionChip(text, {
+        preformatted: source === "comment",
+        source,
+      });
+      if (!chip) return;
+      const current = contextChipsRef.current;
+      const duplicate = current.some(
+        (entry) => entry.kind === chip.kind && entry.detail === chip.detail,
+      );
+      if (!duplicate && current.length >= PENDING_CHIP_LIMIT) {
+        showLocalToast({
+          title: "Context limit reached",
+          body: `Remove an attached chip first — at most ${PENDING_CHIP_LIMIT} can ride along.`,
+          tone: "warning",
+        });
+        return;
+      }
+      setContextChips((entries) => addContextChips(entries, [chip]));
+      setDismissed(true);
+      placeCaret(caretRef.current);
+    };
     const onQuote = (event: Event) => {
       const detail = (event as CustomEvent<string>).detail ?? "";
-      if (!detail) return;
-      const quoted = `${detail
-        .split("\n")
-        .map((line) => `> ${line}`)
-        .join("\n")}\n\n`;
-      const position = Math.min(caret, text.length);
-      const next = text.slice(0, position) + quoted + text.slice(position);
-      setText(next);
-      setCaret(position + quoted.length);
-      placeCaret(position + quoted.length);
+      if (detail) attachQuote(detail, "selection");
     };
-    window.addEventListener("rally:quote", onQuote);
-    return () => window.removeEventListener("rally:quote", onQuote);
-    // The listener reads the latest draft and caret through this closure.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [interactive, caret, text]);
-
-  // Transcript selection toolbar: Ask/Quote appends the quoted selection
-  // to this draft (never clobbering it) and focuses the textarea with the
-  // caret at the end, ready for the follow-up. Only the visible composer
-  // answers, so a hidden preview composer cannot swallow the insert.
-  useEffect(() => {
-    if (!interactive) return;
     const onSelectionInsert = (event: Event) => {
       const detail = (event as CustomEvent<SelectionInsertDetail>).detail;
-      if (!detail?.text) return;
-      if (!formRef.current || formRef.current.getClientRects().length === 0) return;
-      const inserted = buildSelectionInsertion(textRef.current, detail.text, detail.mode);
-      textRef.current = inserted.text;
-      caretRef.current = inserted.caret;
-      setText(inserted.text);
-      setCaret(inserted.caret);
-      setDismissed(true);
-      placeCaret(inserted.caret);
+      if (detail?.text) attachQuote(detail.text, detail.kind ?? "selection");
     };
+    window.addEventListener("rally:quote", onQuote);
     window.addEventListener(SELECTION_INSERT_EVENT, onSelectionInsert);
-    return () => window.removeEventListener(SELECTION_INSERT_EVENT, onSelectionInsert);
-    // Reads the latest draft through textRef; placeCaret is stable enough
-    // through its closure over refs.
+    return () => {
+      window.removeEventListener("rally:quote", onQuote);
+      window.removeEventListener(SELECTION_INSERT_EVENT, onSelectionInsert);
+    };
+    // placeCaret is stable enough through its closure over refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [interactive]);
 
@@ -1896,7 +1902,7 @@ export function Composer({
       if (formRef.current && formRef.current.getClientRects().length === 0) return;
       const pending = drainPendingContextChips();
       if (pending.length > 0) {
-        setContextChips((current) => [...current, ...pending].slice(-10));
+        setContextChips((current) => addContextChips(current, pending));
       }
     };
     drain();
@@ -2740,40 +2746,62 @@ export function Composer({
         )}
         <div data-chat-composer-body="true" className={`relative pb-2 pt-3.5 ${layout.density === "tight" ? "px-2.5" : "px-4"}`}>
           {contextChips.length > 0 && (
-            <ul aria-label="Attached context" className="mb-2 flex flex-wrap gap-1.5">
-              {contextChips.map((chip) => (
-                <li
-                  key={chip.id}
-                  title={chip.detail}
-                  className="flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-canvas py-1 pl-2 pr-1.5 text-xs text-foreground"
-                >
-                  <Icon
-                    name={chip.kind === "terminal" ? "terminal" : "globe"}
-                    className="size-3.5 shrink-0 text-muted"
-                  />
-                  <span dir="ltr" className="bidi-isolate max-w-56 truncate font-medium">
-                    {chip.label}
-                  </span>
-                  {chip.kind === "browser-element" && (
-                    <span className="shrink-0 rounded bg-raised px-1 py-px text-3xs text-muted">
-                      untrusted
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setContextChips((current) =>
-                        current.filter((entry) => entry.id !== chip.id),
-                      )
-                    }
-                    aria-label={`Remove ${chip.label}`}
-                    title={`Remove ${chip.label}`}
-                    className="grid size-5 shrink-0 place-items-center rounded text-muted outline-none hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary"
+            <ul aria-label="Attached context" className="mb-2 flex max-h-44 flex-wrap items-start gap-1.5 overflow-y-auto">
+              {contextChips.map((chip) => {
+                const remove = () =>
+                  setContextChips((current) =>
+                    current.filter((entry) => entry.id !== chip.id),
+                  );
+                if (chip.kind === "selection") {
+                  const selections = contextChips.filter(
+                    (entry) => entry.kind === "selection" && entry.source !== "comment",
+                  );
+                  const number = selections.findIndex((entry) => entry.id === chip.id) + 1;
+                  const title =
+                    chip.source === "comment"
+                      ? "Comment"
+                      : selections.length > 1
+                        ? `Selection ${number}`
+                        : "Selection";
+                  return (
+                    <QuoteChipCard
+                      key={chip.id}
+                      snippet={chip.snippet ?? chip.label}
+                      title={title}
+                      onRemove={remove}
+                    />
+                  );
+                }
+                return (
+                  <li
+                    key={chip.id}
+                    title={chip.detail}
+                    className="flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-canvas py-1 pl-2 pr-1.5 text-xs text-foreground"
                   >
-                    <Icon name="x" className="size-3.5" />
-                  </button>
-                </li>
-              ))}
+                    <Icon
+                      name={chip.kind === "terminal" ? "terminal" : "globe"}
+                      className="size-3.5 shrink-0 text-muted"
+                    />
+                    <span dir="ltr" className="bidi-isolate max-w-56 truncate font-medium">
+                      {chip.label}
+                    </span>
+                    {chip.kind === "browser-element" && (
+                      <span className="shrink-0 rounded bg-raised px-1 py-px text-3xs text-muted">
+                        untrusted
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={remove}
+                      aria-label={`Remove ${chip.label}`}
+                      title={`Remove ${chip.label}`}
+                      className="grid size-5 shrink-0 place-items-center rounded text-muted outline-none hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary"
+                    >
+                      <Icon name="x" className="size-3.5" />
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           )}
           {attachments.length > 0 && (
@@ -6118,9 +6146,23 @@ const MessageRow = memo(function MessageRow({
           ) : (
             text.length > 0 && (
               <div className="relative">
-                <p className={`whitespace-pre-wrap ${long && !expanded ? "line-clamp-6" : ""}`}>
-                  <BidiText text={text} />
-                </p>
+                <div className={long && !expanded ? "line-clamp-6" : ""}>
+                  {splitQuoteBlocks(text).map((segment, index) =>
+                    segment.kind === "quote" ? (
+                      <blockquote
+                        key={index}
+                        dir="auto"
+                        className="my-1.5 whitespace-pre-wrap rounded-lg border-s-2 border-accent/60 bg-canvas/60 px-3 py-2 text-muted"
+                      >
+                        <BidiText text={cleanQuoteText(segment.text)} />
+                      </blockquote>
+                    ) : (
+                      <p key={index} className="whitespace-pre-wrap">
+                        <BidiText text={segment.text} />
+                      </p>
+                    ),
+                  )}
+                </div>
                 {long && !expanded && (
                   <span
                     aria-hidden="true"

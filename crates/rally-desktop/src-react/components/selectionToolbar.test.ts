@@ -1,10 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  buildSelectionInsertion,
   clampMenuPosition,
   clampToolbarPosition,
-  formatQuote,
   isUsableSelectionText,
 } from "./selectionToolbar";
 
@@ -21,41 +19,6 @@ describe("isUsableSelectionText", () => {
   it("accepts real selections, Arabic included", () => {
     expect(isUsableSelectionText("ab")).toBe(true);
     expect(isUsableSelectionText(ARABIC)).toBe(true);
-  });
-});
-
-describe("formatQuote", () => {
-  it("quotes every line and trims the edges", () => {
-    expect(formatQuote("  first\nsecond  ")).toBe("> first\n> second");
-    expect(formatQuote("a\n\nb")).toBe("> a\n>\n> b");
-  });
-
-  it("keeps Arabic text intact", () => {
-    expect(formatQuote(ARABIC)).toBe(`> ${ARABIC}`);
-  });
-});
-
-describe("buildSelectionInsertion", () => {
-  it("ask appends quote plus a blank line, caret at the end", () => {
-    const inserted = buildSelectionInsertion("", ARABIC, "ask");
-    expect(inserted.text).toBe(`> ${ARABIC}\n\n`);
-    expect(inserted.caret).toBe(inserted.text.length);
-  });
-
-  it("quote appends the blockquote only", () => {
-    expect(buildSelectionInsertion("", "hello", "quote").text).toBe("> hello\n");
-  });
-
-  it("never clobbers an existing draft", () => {
-    expect(buildSelectionInsertion("draft", "hello", "ask").text).toBe(
-      "draft\n\n> hello\n\n",
-    );
-    expect(buildSelectionInsertion("draft\n", "hello", "quote").text).toBe(
-      "draft\n\n> hello\n",
-    );
-    expect(buildSelectionInsertion("draft\n\n", "hello", "quote").text).toBe(
-      "draft\n\n> hello\n",
-    );
   });
 });
 
