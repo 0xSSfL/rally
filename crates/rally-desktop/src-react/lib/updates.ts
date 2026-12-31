@@ -10,9 +10,9 @@
  * directly (read-only, real data) and installing honestly reports that
  * it needs the desktop app.
  *
- * One shared check feeds both the update banner and Settings → Updates,
+ * One shared check feeds both the update popup and Settings → Updates,
  * so opening Settings does not re-hit GitHub; "Check now" forces a fresh
- * lookup. A failed background check is silent (no banner); the error is
+ * lookup. A failed background check is silent (no popup); the error is
  * kept for Settings to show.
  */
 import { invoke } from "@tauri-apps/api/core";
@@ -332,7 +332,7 @@ function errorText(error: unknown): string {
 }
 
 // ---------------------------------------------------------------------------
-// shared check state (banner + Settings)
+// shared check state (popup + Settings)
 
 export interface UpdateCheckState {
   status: UpdateStatus | null;
@@ -341,7 +341,7 @@ export interface UpdateCheckState {
   /** Epoch ms of the last completed check (success or failure). */
   checkedAt: number | null;
   /**
-   * The update installed this session, if any. Shared so the banner
+   * The update installed this session, if any. Shared so the popup
    * hides and Settings keeps the restart path even after remounting;
    * the running process is still the old version until restart, and a
    * second install this session is refused (here and in the shell).
@@ -373,7 +373,7 @@ export function updateCheckState(): UpdateCheckState {
   return state;
 }
 
-/** React view of the shared check state (banner + Settings). */
+/** React view of the shared check state (popup + Settings). */
 export function useUpdateCheck(): UpdateCheckState {
   return useSyncExternalStore(subscribeUpdateCheck, updateCheckState, updateCheckState);
 }
@@ -520,7 +520,7 @@ function writeCachedCheck(status: UpdateStatus, checkedAt: number): void {
 
 /**
  * Check for updates. Concurrent callers share one request; without
- * `force`, a completed check is reused (the banner checks once per
+ * `force`, a completed check is reused (the popup checks once per
  * launch, Settings shows that result until "Check now"), and a fresh
  * cached check from a previous launch is reused instead of hitting
  * GitHub on every start.
@@ -590,7 +590,7 @@ export function checkForUpdates(force = false): Promise<UpdateCheckState> {
 }
 
 // ---------------------------------------------------------------------------
-// banner dismissal (per version: a newer release banners again)
+// popup dismissal (per version: a newer release pops up again)
 
 export function dismissedVersion(
   storage: Pick<Storage, "getItem"> | undefined = safeStorage(),
@@ -609,8 +609,11 @@ export function dismissUpdate(
   try {
     storage?.setItem(DISMISSED_KEY, version);
   } catch {
-    // Private mode etc.: the banner simply returns next launch.
+    // Private mode etc.: the popup simply returns next launch.
   }
+  // The banner subscribes to the flow store; without this it would keep
+  // showing until an unrelated rerender after "Later" in the popup.
+  publishFlow();
 }
 
 function safeStorage(): Storage | undefined {
@@ -622,11 +625,11 @@ function safeStorage(): Storage | undefined {
 }
 
 /**
- * Whether the banner should show for this status right now. An update
- * already installed this session never banners again (the restart path
+ * Whether the popup should show for this status right now. An update
+ * already installed this session never pops up again (the restart path
  * lives in Settings → Updates); a still-newer release does.
  */
-export function bannerVisible(
+export function updatePopupVisible(
   status: UpdateStatus | null,
   dismissed: string | null = dismissedVersion(),
   installed: InstallOutcome | null = state.installed,
@@ -682,4 +685,119 @@ export async function restartIntoUpdate(): Promise<void> {
   } catch (error) {
     throw new Error(errorText(error));
   }
+}
+
+// ---------------------------------------------------------------------------
+// update flow popup (centered modal; Settings keeps status + check)
+//
+// The flow itself — confirm, download progress, checksum verify,
+// ready-to-restart — lives in one centered popup
+// (components/UpdateFlowPopup.tsx) instead of buried in Settings.
+// Anything that learns an update exists (the banner / notice popup,
+// Settings → Updates) opens it through this tiny shared store; the
+// popup is mounted once at the root so a download keeps running while
+// the user navigates or minimizes it.
+
+let flowOpen = false;
+let flowMinimized = false;
+let flowInstalling = false;
+const flowListeners = new Set<() => void>();
+
+function publishFlow(): void {
+  for (const listener of flowListeners) listener();
+}
+
+/** Open the popup; reopening while minimized un-minimizes it, so the
+ * banner / Settings "Update…" always lands on the live state. */
+export function openUpdateFlow(): void {
+  if (flowOpen && !flowMinimized) return;
+  flowOpen = true;
+  flowMinimized = false;
+  publishFlow();
+}
+
+export function closeUpdateFlow(): void {
+  if (!flowOpen && !flowMinimized) return;
+  flowOpen = false;
+  flowMinimized = false;
+  publishFlow();
+}
+
+/** Shrink to the progress pill; the download keeps running. */
+export function minimizeUpdateFlow(): void {
+  if (!flowOpen || flowMinimized) return;
+  flowMinimized = true;
+  publishFlow();
+}
+
+export function updateFlowIsMinimized(): boolean {
+  return flowMinimized;
+}
+
+export function useUpdateFlowMinimized(): boolean {
+  return useSyncExternalStore(subscribeUpdateFlow, updateFlowIsMinimized, updateFlowIsMinimized);
+}
+
+/** Mirrored by the popup so Settings can disable "Check now" mid-install. */
+export function setUpdateFlowInstalling(installing: boolean): void {
+  if (flowInstalling === installing) return;
+  flowInstalling = installing;
+  publishFlow();
+}
+
+export function useUpdateFlowInstalling(): boolean {
+  return useSyncExternalStore(
+    subscribeUpdateFlow,
+    () => flowInstalling,
+    () => flowInstalling,
+  );
+}
+
+export function updateFlowIsOpen(): boolean {
+  return flowOpen;
+}
+
+export function subscribeUpdateFlow(listener: () => void): () => void {
+  flowListeners.add(listener);
+  return () => flowListeners.delete(listener);
+}
+
+export function useUpdateFlowOpen(): boolean {
+  return useSyncExternalStore(subscribeUpdateFlow, updateFlowIsOpen, updateFlowIsOpen);
+}
+
+/** Download percent for the progress bar, or null when indeterminate. */
+export function progressPercent(progress: UpdateProgress | null): number | null {
+  if (!progress || progress.total <= 0) return null;
+  if (progress.phase === "verifying" || progress.phase === "installing" || progress.phase === "done") {
+    return 100;
+  }
+  return Math.min(100, Math.max(0, Math.round((progress.downloaded / progress.total) * 100)));
+}
+
+export type UpdateFlowPhase =
+  | "available"
+  | "installing"
+  | "ready"
+  | "error"
+  | "manual"
+  | "uptodate";
+
+/**
+ * Which face the flow popup shows. An install already running or
+ * finished this session always wins over the available/manual faces,
+ * so reopening the popup mid-download (or after) lands back on the
+ * progress / restart state instead of offering a second install.
+ */
+export function updateFlowPhase(input: {
+  status: UpdateStatus | null;
+  installed: InstallOutcome | null;
+  installing: boolean;
+  installError: string | null;
+}): UpdateFlowPhase {
+  if (input.installing) return "installing";
+  if (input.installed) return "ready";
+  if (input.installError) return "error";
+  if (!input.status?.updateAvailable) return "uptodate";
+  return input.status.canInstallInApp ? "available" : "manual";
 }

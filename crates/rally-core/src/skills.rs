@@ -15,10 +15,19 @@ use crate::skill_discovery::{McpSkill, mcp_skill_ids};
 const RALLY_CONTENT: &str = include_str!("../../../assets/skill/rally.md");
 const REPORT_CONTENT: &str = include_str!("../../../assets/skill/report.md");
 const TEAM_CONTENT: &str = include_str!("../../../assets/skill/team.md");
+const DESIGN_CONTENT: &str = include_str!("../../../assets/skill/design.md");
 /// `BrowserSkill.info.content` (plugin-browser/src/skill.ts), its operation list included.
 const BROWSER_CONTENT: &str = include_str!("../../../assets/skill/browser.md");
 const BROWSER_DESCRIPTION: &str = "In-app browser fast path: “open Chrome/browser” means Rally tab; narrate briefly, do NOT load this skill first — immediately call tools.browser.tabs.open({url}) (signatures are pinned in the catalog), batch follow-ups in one execute program, and answer from the returned title/URL or find result. Load this skill only for advanced work: screenshots, console/network, design inspect, downloads/uploads, or failures.";
 pub const RALLY_DESCRIPTION: &str = "Use this skill for any question about rally itself — how it works, configuring it, its CLI, TUI, HTTP API, agents, commands, skills, tools, permissions, MCP servers, providers and models, sessions and storage, plugins, the background service, and the fleet/Connect features — and for contributing to the rally codebase.";
+const DESIGN_DESCRIPTION: &str = concat!(
+    "Design and review app interfaces with a screenshot-first critique loop: visual hierarchy, spacing and type systems, colour/contrast and dark mode, component patterns (centered popups for confirmations and flows, context chips for quotes/attachments, collapsed tool cards, separated settings cards), motion, RTL/i18n, and accessibility. ",
+    "Use proactively whenever building or changing anything a user sees or touches — screens, panels, dialogs, composers, settings, landing pages, empty/loading/error states — and when reviewing a screenshot or UI for defects like floating panes, raw markup leaks, duplicated metadata, or inline confirm cards.\n\n",
+    "Examples:\n",
+    "- user: \"Make this settings page look better\" → hierarchy/spacing/token pass, render screenshots at wide and narrow sizes, critique, iterate\n",
+    "- user: \"Why does this terminal look like it is floating?\" → name the defect from the screenshot, fix docking inside the existing grammar, prove with before/after at real sizes\n",
+    "- user: \"Add an install confirmation\" → centered popup with exact size/cost, one primary action, safe dismiss, progress states in the same popup",
+);
 const REPORT_DESCRIPTION: &str = "Use when the user wants to report a rally issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI.";
 const TEAM_DESCRIPTION: &str = concat!(
     "Coordinate a small team of agents through rally's durable team generation: open a generation, decompose work into task-board rows with disjoint write scopes and dependencies, spawn workers and an independent reviewer when the work needs one, exchange directed peer/Lead messages, track claims, review structured findings, and close the team cleanly. ",
@@ -115,6 +124,7 @@ pub fn builtin_with(version: &str, plugins: &[String]) -> Vec<Skill> {
         ("rally", "Rally", RALLY_DESCRIPTION, "skill://rally/SKILL.md", RALLY_CONTENT.to_string()),
         ("report", "Report", REPORT_DESCRIPTION, "skill://report/SKILL.md", report_content(version, rally_util::version::CHANNEL, plugins)),
         ("team", "Team", TEAM_DESCRIPTION, "skill://team/SKILL.md", TEAM_CONTENT.to_string()),
+        ("design", "Design", DESIGN_DESCRIPTION, "skill://design/SKILL.md", DESIGN_CONTENT.to_string()),
     ] {
         out.push(Skill { id: id.into(), name: name.into(), description: Some(description.into()), autoinvoke: None, path: PathBuf::from(path), content, files: Vec::new() });
     }
@@ -420,6 +430,27 @@ mod tests {
         assert_eq!(team.path, PathBuf::from("skill://team/SKILL.md"));
         assert!(team.files.is_empty());
         assert!(team.content.lines().count() < 500, "a skill is a briefing, not a manual");
+    }
+
+    #[test]
+    fn design_is_a_builtin_skill() {
+        let skills = builtin_with("0.0.0", &[]);
+        let design = skills.iter().find(|s| s.id == "design").expect("the design skill is built in");
+        assert_eq!(design.name, "Design");
+        assert_eq!(design.description.as_deref(), Some(DESIGN_DESCRIPTION));
+        assert_eq!(design.path, PathBuf::from("skill://design/SKILL.md"));
+        assert!(design.files.is_empty());
+        assert!(design.content.lines().count() < 500, "a skill is a briefing, not a manual");
+        for needle in ["centered popup", "chips", "screenshot", "rtl", "contrast"] {
+            assert!(design.content.to_lowercase().contains(needle), "design skill covers {needle}");
+        }
+    }
+
+    #[test]
+    fn design_description_carries_its_triggers() {
+        assert!(DESIGN_DESCRIPTION.contains("Use proactively"));
+        assert!(DESIGN_DESCRIPTION.contains("Examples:"));
+        assert!(DESIGN_DESCRIPTION.contains("screenshot"));
     }
 
     #[test]

@@ -567,7 +567,7 @@ function FilesBrowser({
           )}
           {fileState.text && viewing && isMarkdownPath(viewing) && mdRendered ? (
             <div className="min-h-0 flex-1 overflow-auto px-3 py-2">
-              <Markdown text={fileState.text} />
+              <Markdown text={fileState.text} size="compact" />
             </div>
           ) : fileState.text ? (
             <div className="min-h-0 flex-1 overflow-auto">

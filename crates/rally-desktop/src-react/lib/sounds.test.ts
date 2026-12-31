@@ -358,6 +358,41 @@ describe("previewSound", () => {
     expect(oscillators.length).toBeGreaterThan(0);
   });
 
+  it("prefers the native player and never touches WebAudio when it works", async () => {
+    const createContext = vi.fn(() => fakeContext().context);
+    const nativePlay = vi.fn(async () => true);
+    await expect(
+      previewSound("approval", prefs({ soundVolume: 0.75 }), {
+        createContext,
+        nativePlay,
+      }),
+    ).resolves.toBe(true);
+    expect(nativePlay).toHaveBeenCalledWith("approval", 0.75);
+    expect(createContext).not.toHaveBeenCalled();
+  });
+
+  it("surfaces native failure instead of claiming WebAudio success", async () => {
+    // In the shell, native failure must reach the UI/OS fallback:
+    // WebAudio may be running-but-silent, so scheduling into it
+    // and reporting success would hide the failure again.
+    const { context, oscillators } = fakeContext();
+    await expect(
+      previewSound("done", prefs({ soundVolume: 0.75 }), {
+        createContext: () => context,
+        nativePlay: async () => false,
+      }),
+    ).resolves.toBe(false);
+    await expect(
+      previewSound("done", prefs({ soundVolume: 0.75 }), {
+        createContext: () => context,
+        nativePlay: async () => {
+          throw new Error("no player");
+        },
+      }),
+    ).resolves.toBe(false);
+    expect(oscillators).toHaveLength(0);
+  });
+
   it("stays silent at zero volume", async () => {
     const createContext = vi.fn(() => fakeContext().context);
     await expect(

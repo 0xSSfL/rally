@@ -269,10 +269,18 @@ export function formatCostUsd(value: number): string {
   return `$${value.toFixed(2)}`;
 }
 
-/** One-line summary for the actions row: `1m 39s · 176.8 tok/s`. */
-export function turnMetricsSummary(metrics: TurnMetrics): string {
+/**
+ * One-line summary for the actions row: `1m 39s · 176.8 tok/s`.
+ * `hideElapsed` drops the duration when the turn's `Worked for …` header
+ * already shows the same elapsed time — one number, one place.
+ */
+export function turnMetricsSummary(
+  metrics: TurnMetrics,
+  options: { hideElapsed?: boolean } = {},
+): string {
   const parts: string[] = [];
-  if (metrics.elapsedMs !== undefined) parts.push(formatTurnDuration(metrics.elapsedMs));
+  if (!options.hideElapsed && metrics.elapsedMs !== undefined)
+    parts.push(formatTurnDuration(metrics.elapsedMs));
   if (metrics.tokensPerSecond !== undefined) {
     parts.push(formatTokensPerSecond(metrics.tokensPerSecond));
   }

@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+
 /**
  * Original notification sounds, generated with WebAudio oscillators.
  *
@@ -180,10 +182,12 @@ export function shouldPlaySound(
 }
 
 /**
- * Peak gain at volume 1. Deliberately low: even at full volume these are
- * background nudges, and the default volume (0.5) peaks around 0.08.
+ * Peak gain at volume 1. The old 0.16 put 75% volume near -20 dBFS
+ * under an exponential decay — the owner clicked Preview at 75% and
+ * heard nothing. 0.55 peaks near -10 dBFS at 75%: clearly audible,
+ * still a nudge, like the native player's render.
  */
-const PEAK_GAIN = 0.16;
+const PEAK_GAIN = 0.55;
 
 // One lazily-created context, reused for every sound. Creating it before
 // any user gesture leaves it `suspended` under autoplay policies, so it
@@ -209,6 +213,8 @@ function defaultContext(): AudioContext | null {
 /** Injectable context factory, so playback logic is unit-testable. */
 export interface SoundDeps {
   createContext?: () => AudioContext | null;
+  /** Injectable native player, so playback logic is unit-testable. */
+  nativePlay?: (kind: SoundKind, volume: number) => Promise<boolean>;
   /** How long to wait for a suspended context to resume (ms). */
   resumeTimeoutMs?: number;
 }
@@ -249,11 +255,55 @@ async function ensureRunning(
   return (context.state as AudioContextState) === "running";
 }
 
+/**
+ * Native playback through the desktop shell (`play_notification_sound`
+ * in src-tauri/src/sound.rs): synthesizes the tone and plays it with
+ * the system player (pw-play/paplay/…). WebAudio oscillators are
+ * silent on some WebKitGTK/AppImage builds — context `running`,
+ * tones scheduled, nothing audible — so native is tried first in
+ * the Tauri shell. WebAudio runs only when native is unavailable
+ * (browser dev); a native failure surfaces, never masked.
+ */
+type NativeOutcome = "played" | "failed" | "unavailable";
+
+async function nativeRender(
+  kind: SoundKind,
+  volume: number,
+  deps?: SoundDeps,
+): Promise<NativeOutcome> {
+  if (deps?.nativePlay) {
+    try {
+      return (await deps.nativePlay(kind, volume)) ? "played" : "failed";
+    } catch {
+      return "failed";
+    }
+  }
+  // An injected AudioContext (tests) means WebAudio is the subject.
+  if (deps?.createContext) return "unavailable";
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+    return "unavailable";
+  }
+  try {
+    await invoke("play_notification_sound", { kind, volume });
+    return "played";
+  } catch {
+    return "failed";
+  }
+}
+
 async function render(
   kind: SoundKind,
   volume: number,
   deps?: SoundDeps,
 ): Promise<boolean> {
+  const native = await nativeRender(kind, volume, deps);
+  if (native === "played") return true;
+  // Native was available but failed: surface it. Falling back to
+  // WebAudio here would schedule tones into the very
+  // running-but-silent context this path exists to bypass, report
+  // success, and keep the OS notification silent. WebAudio is
+  // only for when native is unavailable (browser dev).
+  if (native === "failed") return false;
   try {
     const context = deps?.createContext ? deps.createContext() : defaultContext();
     if (!context) return false;

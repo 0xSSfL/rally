@@ -60,6 +60,9 @@ describe("deriveTurnMetrics", () => {
       { id: "gpt-x", providerID: "openai", variant: "high", agent: "build" },
     ]);
     expect(turnMetricsSummary(metrics!)).toBe("1m 39s · 225.0 tok/s");
+    // The Worked-for header owns the duration; the actions row must not
+    // repeat the same elapsed number next to it.
+    expect(turnMetricsSummary(metrics!, { hideElapsed: true })).toBe("225.0 tok/s");
   });
 
   it("starts the clock at the first input since idle, including synthetic", () => {

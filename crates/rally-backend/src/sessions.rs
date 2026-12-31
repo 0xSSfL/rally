@@ -368,6 +368,14 @@ impl Engine {
                         .map(|i| rally_core::attachment::materialize_with(i, Some(&normalize), Some(&blobs)))
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(|e| (e.message, "files"))?;
+                    // Inline audio also lands as a file under Rally's own
+                    // data dir, so models without audio input still leave
+                    // the agent a tool-readable reference.
+                    let audio_dir = rally_util::Global::resolve().data.join("attachments");
+                    for file in &mut out {
+                        rally_core::attachment::persist_audio_reference(file, &audio_dir)
+                            .map_err(|e| (e.message, "files"))?;
+                    }
                     if let Some(attachments) = &hook_attachments {
                         let hooked = rally_core::attachment::materialize_hook_attachments(attachments, &workspace, Some(&normalize))
                             .map_err(|e| (e.message, "attachments"))?;

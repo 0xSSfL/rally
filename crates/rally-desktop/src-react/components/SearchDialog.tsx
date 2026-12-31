@@ -45,7 +45,7 @@ import { resolvedAppearanceMode, updateAppearance } from "../lib/appearance";
 import { THEMES } from "../lib/theme";
 import { Icon, type IconName } from "./icons";
 import { requestNewThread } from "../lib/newThread";
-import { Kbd } from "./ui";
+import { Kbd, Select } from "./ui";
 
 type SearchTab = "all" | "threads" | "projects" | "models" | "commands";
 
@@ -326,7 +326,7 @@ export function SearchDialog({
       command("view-agents", "Agents", "Views", "bot", () => void navigate({ to: "/agents" })),
       command("view-mcp", "MCP", "Views", "plug", () => void navigate({ to: "/mcp" })),
       command("view-projects", "Projects", "Views", "folder", () => void navigate({ to: "/projects" })),
-      command("view-about", "About", "Views", "info", () => void navigate({ to: "/about" })),
+      command("view-about", "About", "Views", "info", () => void navigate({ to: "/settings/$section", params: { section: "about" } })),
       command("refresh", "Refresh threads", "Actions", "refresh", () => onRefresh()),
       command("theme", "Toggle theme", "Actions", "sun", () =>
         updateAppearance({ mode: resolvedAppearanceMode() === "dark" ? "light" : "dark" }),
@@ -547,14 +547,15 @@ export function SearchDialog({
             ))}
           </div>
           {(tab === "all" || tab === "threads") && projects.length > 0 && (
-            <select
+            <Select
               value={projectFilter}
               onChange={(event) => {
                 setProjectFilter(event.currentTarget.value);
                 setHighlight(0);
+                inputRef.current?.focus();
               }}
               aria-label="Filter threads by project"
-              className="ml-auto min-w-0 max-w-44 truncate rounded-md border border-border bg-canvas px-1.5 py-1 text-xs text-muted outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              className="ms-auto min-w-0 max-w-44"
             >
               <option value="">All projects</option>
               {projects.map((project) => (
@@ -562,7 +563,7 @@ export function SearchDialog({
                   {project.name ?? project.id}
                 </option>
               ))}
-            </select>
+            </Select>
           )}
         </div>
 

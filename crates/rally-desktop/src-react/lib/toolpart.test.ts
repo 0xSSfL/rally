@@ -16,6 +16,7 @@ import {
   nestedToolCalls,
   normalizeToolPart,
   parseSyntheticImage,
+  parseSyntheticShell,
   parseSyntheticSubagent,
   planAssistantParts,
   planTranscriptRows,
@@ -503,6 +504,115 @@ describe("synthetic image results", () => {
     expect(call.label).toBe("Generate image");
     expect(call.icon).toBe("image");
     expect(toolSummary(call)).toBe("a red cap on a cat");
+  });
+});
+
+describe("synthetic shell results", () => {
+  // Fixture from ahmed's screenshot: AppImage launch, 120s timeout, exit 143.
+  const message = {
+    id: "msg-shell-1",
+    type: "synthetic",
+    text:
+      '<shell id="sh_2cbd419af001bmaWAn4gJwXmg7" state="completed" ' +
+      'command="/home/souaib/.local/opt/rally-desktop/rally-desktop-0.4.0.AppImage">\n' +
+      "rally desktop: using server at http://<redacted>@127.0.0.1:18107\n" +
+      "Command timed out after 120 seconds. If it needs longer and isn't waiting for input, rerun with a larger timeout.\n\n" +
+      "Exit code: 143 (SIGTERM)\n</shell>",
+    metadata: { source: "shell", shellID: "sh_2cbd419af001bmaWAn4gJwXmg7", state: "completed" },
+  };
+
+  it("strips the wrapper and reads command, timeout and exit from the body", () => {
+    const result = parseSyntheticShell(message);
+    expect(result?.command).toBe(
+      "/home/souaib/.local/opt/rally-desktop/rally-desktop-0.4.0.AppImage",
+    );
+    expect(result?.body).not.toContain("<shell");
+    expect(result?.body).not.toContain("</shell>");
+    expect(result?.body).toContain("<redacted>@127.0.0.1:18107");
+    expect(result?.timedOut).toBe(true);
+    expect(result?.timeoutSeconds).toBe(120);
+    expect(result?.exit).toBe(143);
+    expect(result?.signal).toBe("SIGTERM");
+    expect(result?.byUser).toBe(false);
+  });
+
+  it("prefers metadata exit/signal/timeout and handles quoted commands", () => {
+    const result = parseSyntheticShell({
+      type: "synthetic",
+      text: '<shell id="sh_1" state="completed" command="echo "hi there"">\nhi there\n</shell>',
+      metadata: {
+        source: "shell",
+        state: "completed",
+        exit: 0,
+        truncated: true,
+      },
+    });
+    expect(result?.command).toBe('echo "hi there"');
+    expect(result?.exit).toBe(0);
+    expect(result?.timedOut).toBe(false);
+    expect(result?.truncated).toBe(true);
+  });
+
+  it("marks user-run commands and ignores unrelated messages", () => {
+    const byUser = parseSyntheticShell({
+      type: "synthetic",
+      text: 'The following shell command was executed by the user:\n<shell id="sh_2" state="cancelled" command="sleep 100">\nCancelled\n</shell>',
+      metadata: { source: "shell", state: "cancelled", killed: true },
+    });
+    expect(byUser?.byUser).toBe(true);
+    expect(byUser?.state).toBe("cancelled");
+    expect(byUser?.killed).toBe(true);
+    expect(parseSyntheticShell({ type: "assistant", text: "<shell>hi</shell>" })).toBeNull();
+  });
+
+  it("keeps redirects and literal closing tags in the body intact", () => {
+    const redirect = parseSyntheticShell({
+      type: "synthetic",
+      text: '<shell id="sh_3" state="completed" command="echo hi > out.txt">\ndone\n</shell>',
+      metadata: { source: "shell", state: "completed", exit: 0 },
+    });
+    expect(redirect?.command).toBe("echo hi > out.txt");
+    expect(redirect?.body).toBe("done");
+    const literal = parseSyntheticShell({
+      type: "synthetic",
+      text: '<shell id="sh_4" state="completed" command="cat x">\n</shell> inside\n</shell>',
+      metadata: { source: "shell", state: "completed", exit: 0 },
+    });
+    expect(literal?.body).toBe("</shell> inside");
+  });
+
+  it("reads boolean timeout metadata and anchors body notices to the tail", () => {
+    const timedOut = parseSyntheticShell({
+      type: "synthetic",
+      text:
+        '<shell id="sh_5" state="completed" command="sleep 999">\n' +
+        "Command timed out. If it needs longer and isn't waiting for input, rerun with a larger timeout.\n" +
+        "Exit code: unknown\n</shell>",
+      metadata: { source: "shell", state: "completed", timeout: true },
+    });
+    expect(timedOut?.timedOut).toBe(true);
+    expect(timedOut?.timeoutSeconds).toBeUndefined();
+    // Output echoing "Exit code: 1" mid-body is not a failure notice.
+    const echo = parseSyntheticShell({
+      type: "synthetic",
+      text: '<shell id="sh_6" state="completed" command="run-tests">\nExit code: 1\nall good\n</shell>',
+      metadata: { source: "shell", state: "completed" },
+    });
+    expect(echo?.exit).toBeUndefined();
+    expect(echo?.timedOut).toBe(false);
+    // Same for an echoed timeout sentence that is not the tail notice.
+    const echoTimeout = parseSyntheticShell({
+      type: "synthetic",
+      text:
+        '<shell id="sh_7" state="completed" command="grep log">\n' +
+        "Command timed out after 5 seconds. If it needs longer and isn't waiting for input, rerun with a larger timeout.\n" +
+        "found in log, command itself finished fine\n</shell>",
+      metadata: { source: "shell", state: "completed", exit: 0 },
+    });
+    expect(echoTimeout?.timedOut).toBe(false);
+    expect(
+      parseSyntheticShell({ type: "synthetic", text: "note", metadata: { source: "system" } }),
+    ).toBeNull();
   });
 });
 
