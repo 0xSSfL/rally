@@ -16,6 +16,7 @@ import { Route as ApproveAgentRouteImport } from './routes/approve-agent'
 import { Route as BotsRouteImport } from './routes/bots'
 import { Route as ConnectRouteImport } from './routes/connect'
 import { Route as ConnectAgentRouteImport } from './routes/connect-agent'
+import { Route as FactoryRouteImport } from './routes/factory'
 import { Route as GuestRouteImport } from './routes/guest'
 import { Route as IssuesRouteImport } from './routes/issues'
 import { Route as McpRouteImport } from './routes/mcp'
@@ -63,6 +64,11 @@ const ConnectRoute = ConnectRouteImport.update({
 const ConnectAgentRoute = ConnectAgentRouteImport.update({
   id: '/connect-agent',
   path: '/connect-agent',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FactoryRoute = FactoryRouteImport.update({
+  id: '/factory',
+  path: '/factory',
   getParentRoute: () => rootRouteImport,
 } as any)
 const GuestRoute = GuestRouteImport.update({
@@ -139,6 +145,7 @@ export interface FileRoutesByFullPath {
   '/bots': typeof BotsRoute
   '/connect': typeof ConnectRoute
   '/connect-agent': typeof ConnectAgentRoute
+  '/factory': typeof FactoryRoute
   '/guest': typeof GuestRoute
   '/issues': typeof IssuesRoute
   '/mcp': typeof McpRoute
@@ -161,6 +168,7 @@ export interface FileRoutesByTo {
   '/bots': typeof BotsRoute
   '/connect': typeof ConnectRoute
   '/connect-agent': typeof ConnectAgentRoute
+  '/factory': typeof FactoryRoute
   '/guest': typeof GuestRoute
   '/issues': typeof IssuesRoute
   '/mcp': typeof McpRoute
@@ -184,6 +192,7 @@ export interface FileRoutesById {
   '/bots': typeof BotsRoute
   '/connect': typeof ConnectRoute
   '/connect-agent': typeof ConnectAgentRoute
+  '/factory': typeof FactoryRoute
   '/guest': typeof GuestRoute
   '/issues': typeof IssuesRoute
   '/mcp': typeof McpRoute
@@ -208,6 +217,7 @@ export interface FileRouteTypes {
     | '/bots'
     | '/connect'
     | '/connect-agent'
+    | '/factory'
     | '/guest'
     | '/issues'
     | '/mcp'
@@ -230,6 +240,7 @@ export interface FileRouteTypes {
     | '/bots'
     | '/connect'
     | '/connect-agent'
+    | '/factory'
     | '/guest'
     | '/issues'
     | '/mcp'
@@ -252,6 +263,7 @@ export interface FileRouteTypes {
     | '/bots'
     | '/connect'
     | '/connect-agent'
+    | '/factory'
     | '/guest'
     | '/issues'
     | '/mcp'
@@ -275,6 +287,7 @@ export interface RootRouteChildren {
   BotsRoute: typeof BotsRoute
   ConnectRoute: typeof ConnectRoute
   ConnectAgentRoute: typeof ConnectAgentRoute
+  FactoryRoute: typeof FactoryRoute
   GuestRoute: typeof GuestRoute
   IssuesRoute: typeof IssuesRoute
   McpRoute: typeof McpRoute
@@ -338,6 +351,13 @@ declare module '@tanstack/react-router' {
       path: '/connect-agent'
       fullPath: '/connect-agent'
       preLoaderRoute: typeof ConnectAgentRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/factory': {
+      id: '/factory'
+      path: '/factory'
+      fullPath: '/factory'
+      preLoaderRoute: typeof FactoryRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/guest': {
@@ -454,6 +474,7 @@ const rootRouteChildren: RootRouteChildren = {
   BotsRoute: BotsRoute,
   ConnectRoute: ConnectRoute,
   ConnectAgentRoute: ConnectAgentRoute,
+  FactoryRoute: FactoryRoute,
   GuestRoute: GuestRoute,
   IssuesRoute: IssuesRoute,
   McpRoute: McpRoute,

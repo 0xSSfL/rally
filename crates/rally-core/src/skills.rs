@@ -16,17 +16,42 @@ const RALLY_CONTENT: &str = include_str!("../../../assets/skill/rally.md");
 const REPORT_CONTENT: &str = include_str!("../../../assets/skill/report.md");
 const TEAM_CONTENT: &str = include_str!("../../../assets/skill/team.md");
 const DESIGN_CONTENT: &str = include_str!("../../../assets/skill/design.md");
+const DESIGN_PRINCIPLES_CONTENT: &str = include_str!("../../../assets/skill/design-principles.md");
+const PROJECT_GOALS_CONTENT: &str = include_str!("../../../assets/skill/project-goals.md");
+const EMPIRICAL_RESEARCH_CONTENT: &str =
+    include_str!("../../../assets/skill/empirical-research.md");
 /// `BrowserSkill.info.content` (plugin-browser/src/skill.ts), its operation list included.
 const BROWSER_CONTENT: &str = include_str!("../../../assets/skill/browser.md");
 const BROWSER_DESCRIPTION: &str = "In-app browser fast path: “open Chrome/browser” means Rally tab; narrate briefly, do NOT load this skill first — immediately call tools.browser.tabs.open({url}) (signatures are pinned in the catalog), batch follow-ups in one execute program, and answer from the returned title/URL or find result. Load this skill only for advanced work: screenshots, console/network, design inspect, downloads/uploads, or failures.";
 pub const RALLY_DESCRIPTION: &str = "Use this skill for any question about rally itself — how it works, configuring it, its CLI, TUI, HTTP API, agents, commands, skills, tools, permissions, MCP servers, providers and models, sessions and storage, plugins, the background service, and the fleet/Connect features — and for contributing to the rally codebase.";
 const DESIGN_DESCRIPTION: &str = concat!(
-    "Design and review app interfaces with a screenshot-first critique loop: visual hierarchy, spacing and type systems, colour/contrast and dark mode, component patterns (centered popups for confirmations and flows, context chips for quotes/attachments, collapsed tool cards, separated settings cards), motion, RTL/i18n, and accessibility. ",
+    "Design and review app interfaces with a screenshot-first critique loop: visual hierarchy, spacing and type systems, colour/contrast and dark mode, component patterns (centered popups only for consequential flows, inline morphing controls for reversible ones, context chips for quotes/attachments, collapsed tool cards, separated settings cards), motion, RTL/i18n, and accessibility. ",
     "Use proactively whenever building or changing anything a user sees or touches — screens, panels, dialogs, composers, settings, landing pages, empty/loading/error states — and when reviewing a screenshot or UI for defects like floating panes, raw markup leaks, duplicated metadata, or inline confirm cards.\n\n",
     "Examples:\n",
     "- user: \"Make this settings page look better\" → hierarchy/spacing/token pass, render screenshots at wide and narrow sizes, critique, iterate\n",
     "- user: \"Why does this terminal look like it is floating?\" → name the defect from the screenshot, fix docking inside the existing grammar, prove with before/after at real sizes\n",
-    "- user: \"Add an install confirmation\" → centered popup with exact size/cost, one primary action, safe dismiss, progress states in the same popup",
+    "- user: \"Add an install confirmation\" → installing is reversible, so no popup: the row morphs inline with size/cost on it, progress, verifying, installed, error with retry",
+);
+const DESIGN_PRINCIPLES_DESCRIPTION: &str = concat!(
+    "Decide user-facing tradeoffs the way the owner would: interruption matches consequence (centered popup only for consequential flows, inline morphing controls for reversible ones), one surface per thing, rendered never raw, features work by default, screenshots and owner approval before ship. ",
+    "Use proactively whenever proposing, building, or reviewing anything a user sees, when two good options conflict, or when a decision might otherwise be re-asked instead of settled in the skill file.\n\n",
+    "Examples:\n",
+    "- user: \"Add a confirmation before installing\" → reversible action, so the row morphs inline with progress instead of interrupting with a popup\n",
+    "- user: \"Where should the version live?\" → one surface per thing: pick one home, link from elsewhere, delete the duplicate",
+);
+const PROJECT_GOALS_DESCRIPTION: &str = concat!(
+    "Judge what to work on and whether a result is good enough against measurable project goals: main always green, proof attached to every PR, revert rate, time-to-proof, fast checks, visible native-test debt, no repeated corrections. ",
+    "Use proactively when choosing or scoping work, prioritising a backlog, or reporting whether a change actually improved anything.\n\n",
+    "Examples:\n",
+    "- user: \"Is this PR ready?\" → check proof attached, exact-commit CI green, unproven parts labelled\n",
+    "- user: \"What should we do next?\" → pick the ticket that moves a measured goal, name the measure",
+);
+const EMPIRICAL_RESEARCH_DESCRIPTION: &str = concat!(
+    "Find out what is true before building on it: falsifiable hypothesis, baseline benchmark on current code, smallest change, same benchmark again, keep only what wins; research existing harnesses and open source first, prove in real conditions, A/B every skill and rule. ",
+    "Use proactively before any improvement, optimisation, or adoption decision, and whenever a claim needs evidence instead of intuition.\n\n",
+    "Examples:\n",
+    "- user: \"Make lint faster\" → benchmark the current lint first, change, re-run the identical benchmark, honest table\n",
+    "- user: \"Should we adopt this tool?\" → verify capability, licence, and maturity at the source; build only for a demonstrated gap",
 );
 const REPORT_DESCRIPTION: &str = "Use when the user wants to report a rally issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI.";
 const TEAM_DESCRIPTION: &str = concat!(
@@ -125,6 +150,9 @@ pub fn builtin_with(version: &str, plugins: &[String]) -> Vec<Skill> {
         ("report", "Report", REPORT_DESCRIPTION, "skill://report/SKILL.md", report_content(version, rally_util::version::CHANNEL, plugins)),
         ("team", "Team", TEAM_DESCRIPTION, "skill://team/SKILL.md", TEAM_CONTENT.to_string()),
         ("design", "Design", DESIGN_DESCRIPTION, "skill://design/SKILL.md", DESIGN_CONTENT.to_string()),
+        ("design-principles", "Design Principles", DESIGN_PRINCIPLES_DESCRIPTION, "skill://design-principles/SKILL.md", DESIGN_PRINCIPLES_CONTENT.to_string()),
+        ("project-goals", "Project Goals", PROJECT_GOALS_DESCRIPTION, "skill://project-goals/SKILL.md", PROJECT_GOALS_CONTENT.to_string()),
+        ("empirical-research", "Empirical Research", EMPIRICAL_RESEARCH_DESCRIPTION, "skill://empirical-research/SKILL.md", EMPIRICAL_RESEARCH_CONTENT.to_string()),
     ] {
         out.push(Skill { id: id.into(), name: name.into(), description: Some(description.into()), autoinvoke: None, path: PathBuf::from(path), content, files: Vec::new() });
     }
@@ -482,6 +510,36 @@ mod tests {
             "subagent",
         ] {
             assert!(TEAM_CONTENT.contains(tool), "team.md must document {tool}");
+        }
+    }
+
+
+    #[test]
+    fn factory_skills_are_builtin() {
+        let skills = builtin_with("0.0.0", &[]);
+        for (id, name, description, needles) in [
+            ("design-principles", "Design Principles", DESIGN_PRINCIPLES_DESCRIPTION, ["interruption matches consequence", "one surface per thing", "rendered, never raw", "morphing inline", "compact and calm"][..].as_ref()),
+            ("project-goals", "Project Goals", PROJECT_GOALS_DESCRIPTION, ["main is always green", "revert rate", "time-to-proof", "trust per change"][..].as_ref()),
+            ("empirical-research", "Empirical Research", EMPIRICAL_RESEARCH_DESCRIPTION, ["hypothesis", "baseline", "keep or delete", "factory-bench"][..].as_ref()),
+        ] {
+            let skill = skills.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("the {id} skill is built in"));
+            assert_eq!(skill.name, name);
+            assert_eq!(skill.description.as_deref(), Some(description));
+            assert_eq!(skill.path, PathBuf::from(format!("skill://{id}/SKILL.md")));
+            assert!(skill.files.is_empty());
+            assert!(skill.content.lines().count() < 500, "a skill is a briefing, not a manual");
+            for needle in needles {
+                assert!(skill.content.to_lowercase().contains(needle), "{id} covers {needle}");
+            }
+            assert!(description.contains("Use proactively"), "{id} description carries its triggers");
+            assert!(description.contains("Examples:"), "{id} description carries examples");
+        }
+    }
+
+    #[test]
+    fn the_rally_skill_lists_the_factory_skills() {
+        for id in ["design-principles", "project-goals", "empirical-research"] {
+            assert!(RALLY_CONTENT.contains(&format!("`{id}`")), "rally.md enumerates {id}");
         }
     }
 

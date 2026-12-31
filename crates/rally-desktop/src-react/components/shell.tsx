@@ -2475,6 +2475,7 @@ export function Sidebar({
         <SidebarRailLink to="/settings" icon="settings" label="Settings" large={collapsed} />
         {!collapsed && <SidebarRailLink to="/pull-requests" icon="branch" label="Branches & threads" />}
         {!collapsed && <SidebarRailLink to="/usage" icon="chart" label="Usage" />}
+        {!collapsed && <SidebarRailLink to="/factory" icon="layers" label="Factory" />}
       </div>
       {!collapsed && (
         <div
@@ -2648,7 +2649,7 @@ export function Sidebar({
 function SidebarRailLink({ to, icon, label, large = false }: { to: string; icon: IconName; label: string; large?: boolean }) {
   return (
     <Link
-      to={to as "/settings" | "/pull-requests" | "/usage"}
+      to={to as "/settings" | "/pull-requests" | "/usage" | "/factory"}
       title={label}
       aria-label={label}
       className={`grid place-items-center rounded-lg text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-accent ${large ? "size-10" : "size-9"}`}
@@ -2677,6 +2678,7 @@ const SELF_TITLED_ROUTES = new Set([
   "/about",
   "/issues",
   "/pull-requests",
+  "/factory",
 ]);
 
 export function Topbar({

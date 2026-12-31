@@ -372,6 +372,7 @@ export function SearchDialog({
       command("view-agents", "Agents", "Views", "bot", () => void navigate({ to: "/agents" })),
       command("view-mcp", "MCP", "Views", "plug", () => void navigate({ to: "/mcp" })),
       command("view-projects", "Projects", "Views", "folder", () => void navigate({ to: "/projects" })),
+      command("view-factory", "Factory", "Views", "layers", () => void navigate({ to: "/factory" })),
       command("view-about", "About", "Views", "info", () => void navigate({ to: "/settings/$section", params: { section: "about" } })),
       command("refresh", "Refresh threads", "Actions", "refresh", () => onRefresh()),
       command("theme", "Toggle theme", "Actions", "sun", () =>
