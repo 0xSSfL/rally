@@ -411,16 +411,6 @@ dependencies = [
 
 [[package]]
 name = "brotli-decompressor"
-version = "4.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a334ef7c9e23abf0ce748e8cd309037da93e606ad52eb372e4ce327a0dcfbdfd"
-dependencies = [
- "alloc-no-stdlib 2.0.4",
- "alloc-stdlib 0.2.4",
-]
-
-[[package]]
-name = "brotli-decompressor"
 version = "5.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
@@ -3651,7 +3641,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "brotli 8.0.4",
- "brotli-decompressor 4.0.3",
+ "brotli-decompressor 6.3.2",
  "bytes",
  "form_urlencoded",
  "futures",
