@@ -3248,7 +3248,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "brotli 8.0.4",
  "bytes",
  "chrono",
@@ -3304,7 +3304,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "crc32fast",
@@ -3350,7 +3350,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "chrono-tz",
@@ -3392,7 +3392,7 @@ version = "2.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "futures",
  "indexmap",
@@ -3445,7 +3445,7 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures",
  "ignore",
  "indexmap",
@@ -3474,7 +3474,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "chrono-tz",
@@ -3555,7 +3555,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "eventsource-stream",
  "futures",
@@ -3586,7 +3586,7 @@ dependencies = [
 name = "rally-persistent-pty"
 version = "2.3.1"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "flate2",
  "futures",
  "hex",
@@ -3648,7 +3648,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "brotli 8.0.4",
  "brotli-decompressor 4.0.3",
  "bytes",
@@ -3688,7 +3688,7 @@ name = "rally-storage"
 version = "2.3.1"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "parking_lot 0.13.0",
  "rally-schema",
@@ -3710,7 +3710,7 @@ version = "2.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "fancy-regex 0.14.0",
@@ -3750,7 +3750,7 @@ name = "rally-tui"
 version = "2.3.1"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "chrono-tz",
  "crossterm",
@@ -3788,7 +3788,7 @@ name = "rally-tunnel"
 version = "2.3.1"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "futures",
@@ -3814,7 +3814,7 @@ version = "2.3.1"
 dependencies = [
  "aes",
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "cbc",
  "chrono",
  "cipher",
