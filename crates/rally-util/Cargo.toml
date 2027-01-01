@@ -27,7 +27,7 @@ webpki-roots.workspace = true
 webpki.workspace = true
 sha1 = "0.10"
 base64.workspace = true
-pkcs8 = { version = "0.10", features = ["encryption", "3des", "std"] }
+pkcs8 = { version = "0.11", features = ["encryption", "3des", "std"] }
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 cipher = { version = "0.4", features = ["alloc", "block-padding"] }
