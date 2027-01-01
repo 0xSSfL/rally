@@ -19,11 +19,22 @@ updates:
         versions: [">= 0.19"]
       - dependency-name: cairo-rs
         versions: [">= 0.19"]
+      # tauri-plugin-dialog 2.9 pulls rfd 0.18 -> gtk-sys 0.19, which conflicts
+      # with the held gtk 0.18 stack (links = "gtk-3" clash). Hold until the
+      # same coordinated gtk-stack upgrade; the JS package is held to match.
+      - dependency-name: tauri-plugin-dialog
+        versions: [">= 2.9"]
   - package-ecosystem: npm
     directory: /crates/rally-desktop
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # JS/Rust plugin versions must match minor-for-minor or `tauri build`
+    # rejects the pair; Rust tauri-plugin-dialog is held at 2.8.x by the
+    # gtk 0.18 stack (see cargo ignore above), so hold the JS side too.
+    ignore:
+      - dependency-name: "@tauri-apps/plugin-dialog"
+        versions: [">= 2.9"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
