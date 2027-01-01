@@ -16,6 +16,7 @@
  * must survive that. The store is session-only (nothing is persisted).
  */
 import type { DiffLine } from "./changes";
+import { maskSecrets } from "./maskSecrets";
 
 /** Which pane a comment target belongs to; open-box state is kept per pane. */
 export type CommentScope = "changes" | "files";
@@ -174,7 +175,10 @@ export function formatCommentForComposer(target: CommentTarget, comment: string)
     : `Comment on \`${codeSpanPath(target.path)}\`:`;
   const parts = [header];
 
-  const snippet = target.snippet ? truncateSnippet(target.snippet) : null;
+  // Mask before truncating: a secret straddling a cap would otherwise
+  // leak its head into the composer (and the preview, which masks the
+  // truncated text, would disagree with what is actually inserted).
+  const snippet = target.snippet ? truncateSnippet(maskSecrets(target.snippet)) : null;
   if (snippet && snippet.text) {
     const fence = fenceFor(snippet.text);
     parts.push(`${fence}${fenceLanguage(target.language)}\n${snippet.text}\n${fence}`);

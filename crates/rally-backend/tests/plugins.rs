@@ -189,6 +189,7 @@ async fn setup_with(plugins: Value, turns: Vec<Turn>, extra: Value) -> Setup {
     let mock = mock(turns).await;
     // SAFETY: tests only ever set this to the same value.
     unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_WORKSPACE_TRUST", "1") }; // owner-authored fixtures
     let root = tempfile::tempdir().unwrap();
     let root_path = rally_util::fs::canonicalize(root.path()).unwrap();
     let cwd = root_path.join("work");
@@ -457,8 +458,8 @@ async fn effect_plugin_agents_skills_and_rejecting_hook() {
     // The browser skill follows the plugins' skills (`opencode.browser` is a `post` plugin).
     let skills = s.h.get("/api/skill").await.json();
     let ids: Vec<&str> = skills["data"].as_array().unwrap().iter().map(|k| k["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["rally", "report", "team", "fixture-skill", "browser"], "{skills}");
-    let browser = &skills["data"][3];
+    assert_eq!(ids, ["rally", "report", "team", "design", "design-principles", "project-goals", "empirical-research", "fixture-skill", "browser"], "{skills}");
+    let browser = &skills["data"][8];
     assert_eq!(browser["name"], "Browser");
     assert_eq!(browser["path"], "skill://browser/SKILL.md");
     assert!(browser["content"].as_str().unwrap().starts_with("# In-app browser\n\nThe browser tools drive"));

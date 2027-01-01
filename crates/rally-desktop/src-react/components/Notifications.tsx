@@ -3,6 +3,9 @@
  *
  * Two events are worth interrupting a person for: a permission request (work
  * is blocked until they answer) and a session going idle (a turn finished).
+ * Subagent children going idle do not count, and a parent that idles while
+ * its children still work is deferred until the last child idles
+ * (lib/turnFinished.ts), so one finished piece of work toasts once.
  * Repeats of the same event for the same session within a few seconds are
  * dropped, since a busy session emits several transitions in a row. When the
  * window is not focused, the same message also goes to the desktop's
@@ -51,6 +54,7 @@ import {
   type SoundOutcome,
 } from "../lib/sounds";
 import { renderedTileSessionIds, sessionIsWatched } from "../lib/threadTiles";
+import { PendingExpiryScheduler, TurnFinishedGate } from "../lib/turnFinished";
 import { Icon } from "./icons";
 
 interface Toast {
@@ -116,6 +120,22 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
   const lastErrorSound = useRef(new Map<string, number>());
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
+  /** Suppresses child idles, defers a parent until its children finish. */
+  const turnGate = useRef(new TurnFinishedGate());
+  /**
+   * Expiry timers for deferred parents, synced with the gate after
+   * every gate event (see PendingExpiryScheduler): re-deferral gets a
+   * fresh deadline, release/supersede clears the timer. Created
+   * lazily so its callback can reach the latest notifyTurnFinished
+   * through a ref instead of capturing a stale render's.
+   */
+  const pendingExpiry = useRef<PendingExpiryScheduler | null>(null);
+  const notifyTurnFinishedRef = useRef<(sessionID: string) => void>(() => undefined);
+  if (pendingExpiry.current === null) {
+    pendingExpiry.current = new PendingExpiryScheduler(turnGate.current, (sessionID) =>
+      notifyTurnFinishedRef.current(sessionID),
+    );
+  }
 
   const dismiss = useCallback((id: number) => {
     setToasts((current) => current.filter((toast) => toast.id !== id));
@@ -235,6 +255,54 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
     [addToast],
   );
 
+  /**
+   * Fire the "Turn finished" sound + toast for a session the gate has
+   * released (its own idle, its last busy child's idle, or the pending
+   * cap). Dedupe is claimed here, at delivery time, so a deferred
+   * parent is not deduped against its own earlier idle.
+   */
+  const notifyTurnFinished = useCallback(
+    (sessionID: string, suppressSound = false) => {
+      const prefs = getPrefs();
+      if (!claim(`session.idle:${sessionID}`)) return;
+      const session = sessionsRef.current.find((candidate) => candidate.id === sessionID);
+      const where = session?.title?.trim() || sessionID.slice(0, 12);
+      // Done-after-error is a deliberate suppression, not a render
+      // failure: the OS notification stays silent behind the error.
+      const outcome: Promise<SoundOutcome> =
+        suppressSound ||
+        suppressDoneAfterError(lastErrorSound.current.get(sessionID), Date.now())
+          ? Promise.resolve("suppressed")
+          : playSound("done", prefs, soundContext(sessionID));
+      if (!prefs.notifications || !prefs.completionAlerts) return;
+      const privacy = notificationPrivacyOn();
+      if (privacy) {
+        // Privacy on: generic body, no reply text — and no fetch either.
+        deliver("Turn finished", "Reply ready", "info", sessionID, outcome);
+        return;
+      }
+      // The idle event carries no reply text, so fetch the tail of the
+      // session and preview the latest assistant message. Any failure
+      // (server gone, tool-only turn) falls back to the session title —
+      // the notification itself must never be lost to the preview.
+      void listMessages(sessionID)
+        .then((messages) => lastAssistantPreview(messages) ?? where)
+        .catch(() => where)
+        .then((body) => deliver("Turn finished", body, "info", sessionID, outcome));
+    },
+    [claim, deliver, soundContext],
+  );
+
+  notifyTurnFinishedRef.current = notifyTurnFinished;
+
+  // A deferred parent must not wait forever on a child that never
+  // ends: the scheduler releases it at the gate's cap. Timers die
+  // with the component.
+  useEffect(() => {
+    const scheduler = pendingExpiry.current;
+    return () => scheduler?.clearAll();
+  }, []);
+
   // Local toasts (e.g. "no voice model installed" from the composer mic)
   // are direct feedback for something the person just did, so they are not
   // gated by the notification preferences and never go to the OS daemon.
@@ -319,41 +387,55 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
       const formID = typeof form.id === "string" ? form.id : undefined;
       if (!claim(`${type}:${formID ?? sessionID}`)) return;
       void playSound("approval", prefs, soundContext(sessionID));
-    } else if (type === "session.execution.failed") {
-      if (!claim(`${type}:${sessionID}`)) return;
-      lastErrorSound.current.set(sessionID ?? "", Date.now());
-      void playSound("error", prefs, soundContext(sessionID));
-    } else if (type === "session.idle") {
-      if (!claim(`${type}:${sessionID}`)) return;
-      // Done-after-error is a deliberate suppression, not a render
-      // failure: the OS notification stays silent behind the error.
-      const outcome: Promise<SoundOutcome> = suppressDoneAfterError(
-        lastErrorSound.current.get(sessionID ?? ""),
+    } else if (
+      type === "session.created" ||
+      type === "session.execution.started" ||
+      type === "session.execution.succeeded" ||
+      type === "session.execution.failed" ||
+      type === "session.execution.interrupted" ||
+      type === "session.deleted" ||
+      type === "session.idle"
+    ) {
+      // The gate tracks busy children: a child ending (idle, succeeded,
+      // failed, interrupted, deleted) never toasts for itself but may
+      // release a deferred parent; a parent idle defers until its last
+      // busy child ends (capped by the pending-expiry scheduler). A
+      // root's succeeded/interrupted/deleted never toasts by itself —
+      // idle stays the toast trigger. The gate returns who to notify
+      // now, if anyone.
+      const parentIDHint =
+        typeof payload.parentID === "string" ? payload.parentID : undefined;
+      const gateSessionID =
+        sessionID ??
+        (type === "session.created" && typeof payload.id === "string"
+          ? payload.id
+          : undefined);
+      const notify = turnGate.current.handle(
+        type,
+        gateSessionID,
+        sessionsRef.current,
         Date.now(),
-      )
-        ? Promise.resolve("suppressed")
-        : playSound("done", prefs, soundContext(sessionID));
-      if (!prefs.notifications || !prefs.completionAlerts) return;
-      const privacy = notificationPrivacyOn();
-      if (privacy || !sessionID) {
-        // Privacy on: generic body, no reply text — and no fetch either.
-        deliver(
-          "Turn finished",
-          privacy ? "Reply ready" : where,
-          "info",
-          sessionID,
-          outcome,
-        );
-        return;
+        parentIDHint,
+      );
+      // Keep expiry timers in step with the gate: a deferral (or
+      // re-deferral) gets a timer for its own deadline; a release or
+      // a superseding new turn clears the old one, so a later
+      // deferral is never left without a cap.
+      if (gateSessionID) pendingExpiry.current?.sync(gateSessionID);
+      if (notify && notify !== gateSessionID) pendingExpiry.current?.sync(notify);
+      if (type === "session.execution.failed") {
+        if (claim(`${type}:${sessionID}`)) {
+          lastErrorSound.current.set(sessionID ?? "", Date.now());
+          void playSound("error", prefs, soundContext(sessionID));
+        }
+        // A failed last child releases its deferred parent; the error
+        // sound just played, so the done sound stays suppressed.
+        if (notify) notifyTurnFinished(notify, true);
+      } else if (notify) {
+        // Idle root, or a deferred parent released by its last busy
+        // child ending (idle / succeeded / interrupted / deleted).
+        notifyTurnFinished(notify);
       }
-      // The idle event carries no reply text, so fetch the tail of the
-      // session and preview the latest assistant message. Any failure
-      // (server gone, tool-only turn) falls back to the session title —
-      // the notification itself must never be lost to the preview.
-      void listMessages(sessionID)
-        .then((messages) => lastAssistantPreview(messages) ?? where)
-        .catch(() => where)
-        .then((body) => deliver("Turn finished", body, "info", sessionID, outcome));
     }
   });
 
@@ -361,7 +443,7 @@ export function Notifications({ sessions }: { sessions: SessionInfo[] }) {
   return (
     <div
       aria-live="polite"
-      className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-80 flex-col gap-2"
+      className="pointer-events-none fixed bottom-4 end-4 z-toast flex w-[min(20rem,calc(100vw-2rem))] flex-col gap-2"
     >
       {toasts.map((toast) => (
         <div

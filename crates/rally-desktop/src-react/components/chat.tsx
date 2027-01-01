@@ -48,12 +48,15 @@ import {
 import {
   attachmentToPromptFile,
   classifyAttachment,
+  clipboardFiles,
   fileToAttachment,
   fileUriFor,
   formatAttachmentSize,
+  isUnsupportedImageFile,
   MAX_ATTACHMENT_BYTES,
-  nextToken,
+  pasteNeedsNativeImage,
   storedFileImageSrc,
+  uriListAttachments,
   validateAttachment,
   type ComposerAttachment,
   type PromptFileInput,
@@ -67,8 +70,8 @@ import {
   writeThreadScroll,
 } from "../lib/threadScroll";
 import { useActiveSession } from "../lib/activeSession";
-import { copyText } from "../lib/clipboard";
-import { maskSecrets } from "../lib/maskSecrets";
+import { copyText, readClipboardImageFile } from "../lib/clipboard";
+import { safeDisplayText } from "../lib/displayEscape";
 import { downloadTextFile } from "../lib/exportSession";
 import {
   actionErrorMessage,
@@ -111,11 +114,16 @@ import {
   type ModelVariantChoice,
 } from "../lib/modelVariants";
 import {
+  addContextChips,
+  buildSelectionChip,
+  cleanQuoteText,
+  PENDING_CHIP_LIMIT,
   CONTEXT_CHIP_EVENT,
   drainPendingContextChips,
   formatChipsForPrompt,
   type ContextChip,
 } from "../lib/contextChips";
+import { splitQuoteBlocks } from "../lib/quoteBlocks";
 import {
   addStashEntry,
   DRAFT_PRIVACY_NOTE,
@@ -191,6 +199,7 @@ import {
   nestedToolCalls,
   normalizeToolPart,
   parseSyntheticImage,
+  parseSyntheticShell,
   parseSyntheticSubagent,
   planTurnBlocks,
   pruneLiveFragments,
@@ -211,12 +220,15 @@ import {
   type LiveFragmentOverlay,
   type NormalizedTool,
   type SyntheticImageResult,
+  type SyntheticShellResult,
   type AssistantGroupEntry,
   type TurnBlock,
   type SyntheticState,
   type ToolStatus,
 } from "../lib/toolpart";
 import { Icon, type IconName } from "./icons";
+import { providerDisplayName } from "../lib/format";
+import { ProviderLogo } from "./ProviderLogo";
 import { PromptQueue, type QueuedPrompt } from "./PromptQueue";
 import { QuotaWaitBanner } from "./QuotaWaitBanner";
 import {
@@ -249,12 +261,12 @@ import {
 } from "../lib/voice";
 import { BidiText, Markdown } from "./Markdown";
 import {
-  buildSelectionInsertion,
   SelectionToolbar,
   SELECTION_INSERT_EVENT,
   type SelectionInsertDetail,
 } from "./selectionToolbar";
 import { showLocalToast } from "./Notifications";
+import { QuoteChipCard } from "./quoteChip";
 
 export function Hero({ projectName }: { projectName?: string } = {}) {
   return (
@@ -398,23 +410,6 @@ interface ModelGroup {
   id: string;
   name: string;
   models: ModelOption[];
-}
-
-/** Static Tailwind classes, cycled per provider so each keeps a stable dot. */
-const PROVIDER_DOT_CLASSES = [
-  "bg-accent",
-  "bg-success",
-  "bg-warning",
-  "bg-danger",
-  "bg-muted",
-  "bg-primary",
-] as const;
-
-function providerDotClass(id: string): string {
-  if (id.length === 0) return "bg-muted";
-  let hash = 0;
-  for (const char of id) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
-  return PROVIDER_DOT_CLASSES[hash % PROVIDER_DOT_CLASSES.length] ?? "bg-muted";
 }
 
 function toModelOption(model: ModelInfo): ModelOption {
@@ -1162,24 +1157,29 @@ export function Composer({
   );
   const healthActionable = selectedHealth !== undefined && !selectedHealth.available;
 
-  // Vision warning: only when the selected model's declared input kinds
-  // are known and an attached image/PDF is not among them. Unknown
-  // capabilities (including the Default model) never warn. Sending stays
-  // allowed — the server substitutes an error placeholder for the file.
+  // Modality warning: only when the selected model's declared input
+  // kinds are known and an attached image/PDF/audio is not among them.
+  // Unknown capabilities (including the Default model) never warn.
+  // Image/PDF reach the model as an error placeholder; audio still
+  // reaches the agent as a file reference it can process with tools.
   const modelInputKinds = modelId === "" ? undefined : selectedModelOption?.capabilitiesInput;
+  const modelAccepts = (kind: string) =>
+    modelInputKinds === undefined ||
+    modelInputKinds.some((entry) => entry === kind || entry.startsWith(`${kind}/`));
   const unsupportedAttachmentKinds =
     modelInputKinds === undefined
       ? []
       : [...new Set(attachments.map((attachment) => attachment.kind))].filter(
-          (kind) =>
-            (kind === "image" || kind === "pdf") && !modelInputKinds.includes(kind),
+          (kind) => (kind === "image" || kind === "pdf") && !modelAccepts(kind),
         );
   const visionWarning =
     unsupportedAttachmentKinds.length > 0
       ? `${selectedModelName} does not accept ${unsupportedAttachmentKinds
           .map((kind) => (kind === "pdf" ? "PDF" : "image"))
           .join(" or ")} input — the attachment will reach the model as an error placeholder, not the file itself.`
-      : null;
+      : attachments.some((attachment) => attachment.kind === "audio") && !modelAccepts("audio")
+        ? `${selectedModelName} does not accept audio input directly — the audio will be sent as a file reference the agent can process with its tools.`
+        : null;
 
   // Token search: every whitespace-separated token must appear somewhere in
   // the model's name/id/provider, so name and version match in either
@@ -1562,16 +1562,15 @@ export function Composer({
   };
 
   /**
-   * Attach picked/pasted/dropped files. Each file is validated; image and
-   * PDF files also get a token (e.g. `[Image 1]`) inserted at the caret so
-   * the prompt can refer to them inline. Rejections surface inline and as
-   * a toast; valid files in the same batch still attach.
+   * Attach picked/pasted/dropped files. Each file is validated; the
+   * chip (with preview for images) is the only placeholder — no literal
+   * "[Image 1]" text is inserted into the composer. Rejections surface
+   * once, inline; valid files in the same batch still attach.
    */
   const addFilesNow = async (incoming: File[]) => {
     if (incoming.length === 0) return;
     const errors: string[] = [];
     const added: ComposerAttachment[] = [];
-    const tokens: string[] = [];
     for (const original of incoming) {
       // Clipboard images can arrive nameless; give them a usable name.
       const fallbackExt = original.type.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "bin";
@@ -1583,20 +1582,13 @@ export function Composer({
         errors.push(problem);
         continue;
       }
-      const kind = classifyAttachment(file.name, file.type);
-      const token =
-        kind === "image" || kind === "pdf"
-          ? nextToken(kind, [...attachmentsRef.current, ...added])
-          : undefined;
       try {
-        const attachment = await fileToAttachment(file, token);
+        const attachment = await fileToAttachment(file);
         attachmentSeqRef.current += 1;
         added.push({
           ...attachment,
           id: attachment.id || `attachment-${attachmentSeqRef.current}`,
-          token: attachment.token ?? token,
         });
-        if (token) tokens.push(token);
       } catch {
         errors.push(`Could not read “${file.name}”.`);
       }
@@ -1606,37 +1598,33 @@ export function Composer({
       attachmentsRef.current = nextAttachments;
       setAttachments(nextAttachments);
     }
-    if (tokens.length > 0) {
-      const base = textRef.current;
-      const at = Math.min(
-        areaRef.current?.selectionStart ?? caretRef.current,
-        base.length,
-      );
-      const before = base.slice(0, at);
-      const after = base.slice(at);
-      const insertion = tokens.join(" ");
-      const prefix = before.length > 0 && !/\s$/.test(before) ? " " : "";
-      const suffix = after.length === 0 || !/^\s/.test(after) ? " " : "";
-      const nextText = before + prefix + insertion + suffix + after;
-      const nextCaret = before.length + prefix.length + insertion.length + suffix.length;
-      textRef.current = nextText;
-      caretRef.current = nextCaret;
-      setText(nextText);
-      setCaret(nextCaret);
-      setDismissed(true);
-      placeCaret(nextCaret);
-    }
     if (errors.length > 0) {
-      const message = errors.join(" ");
-      setComposerError(message);
-      showLocalToast({
-        title: "Some files could not be attached",
-        body: message,
-        tone: "warning",
-      });
+      // One surface only: the inline composer error. A toast repeating
+      // the same text is noise (owner report, 2026-12-31).
+      setComposerError(errors.join(" "));
     } else if (added.length > 0) {
       setComposerError(null);
     }
+  };
+
+  /** Attach `file://` clipboard entries (copied files) by reference. */
+  const addUriAttachments = (entries: ReturnType<typeof uriListAttachments>) => {
+    if (entries.length === 0) return;
+    const added = entries.map((entry) => {
+      attachmentSeqRef.current += 1;
+      return {
+        id: `attachment-${attachmentSeqRef.current}`,
+        name: entry.name,
+        mime: entry.mime,
+        size: 0,
+        kind: entry.kind,
+        fileUri: entry.fileUri,
+      } satisfies ComposerAttachment;
+    });
+    const nextAttachments = [...attachmentsRef.current, ...added];
+    attachmentsRef.current = nextAttachments;
+    setAttachments(nextAttachments);
+    setComposerError(null);
   };
 
   const addFiles = (incoming: File[]) => {
@@ -1667,10 +1655,75 @@ export function Composer({
   };
 
   const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = Array.from(event.clipboardData.files);
+    // WebKitGTK can carry a clipboard image in `items` only, with
+    // `files` empty; clipboardFiles merges both (see lib/attachments).
+    const files = clipboardFiles(event.clipboardData);
+    const types = Array.from(event.clipboardData.types);
+    const uriList = event.clipboardData.getData("text/uri-list");
+    const uriEntries = uriListAttachments(uriList);
+    const pastedText = event.clipboardData.getData("text/plain");
+    // Native fallback: WebKitGTK delivers screenshot pastes with an
+    // empty clipboardData, some apps advertise an image beside text,
+    // and BMP/HEIC files need GTK conversion to PNG. The desktop
+    // shell reads the system clipboard; copied-file URIs are the
+    // fallback when no image target exists. Text is never lost: if
+    // no image materializes, the pasted text is inserted as-is.
+    const nativeImagePaste = (fallbackFiles: File[]) => {
+      event.preventDefault();
+      void readClipboardImageFile().then((file) => {
+        if (file) {
+          addFiles([file]);
+          // Mixed copied-file paste (image + MP3/PDF): the native read
+          // only yields the image; attach the rest by reference too.
+          addUriAttachments(uriEntries.filter((entry) => entry.kind !== "image"));
+          return;
+        }
+        if (uriEntries.length > 0) {
+          addUriAttachments(uriEntries);
+          return;
+        }
+        if (fallbackFiles.length > 0) {
+          addFiles(fallbackFiles);
+          return;
+        }
+        if (pastedText && !uriList) {
+          const base = textRef.current;
+          const start = Math.min(areaRef.current?.selectionStart ?? caretRef.current, base.length);
+          const end = Math.min(areaRef.current?.selectionEnd ?? start, base.length);
+          const nextText = base.slice(0, start) + pastedText + base.slice(end);
+          textRef.current = nextText;
+          setText(nextText);
+          placeCaret(start + pastedText.length);
+          return;
+        }
+        if (types.length > 0) {
+          showLocalToast({
+            title: "Could not paste the image",
+            body: "The clipboard advertised an image but Rally could not read it. Attach it with the paperclip button instead.",
+            tone: "warning",
+          });
+        }
+      });
+    };
     if (files.length > 0) {
+      if (files.some((file) => isUnsupportedImageFile(file))) {
+        const supported = files.filter((file) => !isUnsupportedImageFile(file));
+        if (supported.length > 0) addFiles(supported);
+        nativeImagePaste(files.filter((file) => isUnsupportedImageFile(file)));
+        return;
+      }
       event.preventDefault();
       addFiles(files);
+      return;
+    }
+    if (pasteNeedsNativeImage(types, uriList)) {
+      nativeImagePaste([]);
+      return;
+    }
+    // Copied audio/PDF files arrive as uri-list with no image target.
+    if (uriEntries.length > 0) {
+      event.preventDefault();
+      addUriAttachments(uriEntries);
       return;
     }
     // A huge plain-text paste would make the composer crawl; attach it
@@ -1734,7 +1787,7 @@ export function Composer({
     event.preventDefault();
     dragDepthRef.current = 0;
     setDragActive(false);
-    addFiles(Array.from(event.dataTransfer.files));
+    addFiles(clipboardFiles(event.dataTransfer));
   };
 
   const onFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -1744,52 +1797,53 @@ export function Composer({
     addFiles(files);
   };
 
-  // A reply's "Quote in reply" action inserts the quoted text at the caret.
-  // Only the interactive composer answers: an inert one under Settings
-  // must not swallow the quote (or try to focus through the modal).
+  // Quoting (a reply's "Quote in reply", or the transcript selection
+  // toolbar's Ask/Quote) attaches a removable Selection chip above the
+  // draft — never raw `> ` markdown inside the editable text. The
+  // blockquote is folded into the prompt only at send time
+  // (formatChipsForPrompt), and quoting the same text twice dedupes to
+  // one chip. Only the interactive, visible composer answers: an inert
+  // one under Settings or a hidden preview must not swallow the quote.
   useEffect(() => {
     if (!interactive) return;
+    const attachQuote = (text: string, source: "selection" | "comment") => {
+      if (!formRef.current || formRef.current.getClientRects().length === 0) return;
+      const chip = buildSelectionChip(text, {
+        preformatted: source === "comment",
+        source,
+      });
+      if (!chip) return;
+      const current = contextChipsRef.current;
+      const duplicate = current.some(
+        (entry) => entry.kind === chip.kind && entry.detail === chip.detail,
+      );
+      if (!duplicate && current.length >= PENDING_CHIP_LIMIT) {
+        showLocalToast({
+          title: "Context limit reached",
+          body: `Remove an attached chip first — at most ${PENDING_CHIP_LIMIT} can ride along.`,
+          tone: "warning",
+        });
+        return;
+      }
+      setContextChips((entries) => addContextChips(entries, [chip]));
+      setDismissed(true);
+      placeCaret(caretRef.current);
+    };
     const onQuote = (event: Event) => {
       const detail = (event as CustomEvent<string>).detail ?? "";
-      if (!detail) return;
-      const quoted = `${detail
-        .split("\n")
-        .map((line) => `> ${line}`)
-        .join("\n")}\n\n`;
-      const position = Math.min(caret, text.length);
-      const next = text.slice(0, position) + quoted + text.slice(position);
-      setText(next);
-      setCaret(position + quoted.length);
-      placeCaret(position + quoted.length);
+      if (detail) attachQuote(detail, "selection");
     };
-    window.addEventListener("rally:quote", onQuote);
-    return () => window.removeEventListener("rally:quote", onQuote);
-    // The listener reads the latest draft and caret through this closure.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [interactive, caret, text]);
-
-  // Transcript selection toolbar: Ask/Quote appends the quoted selection
-  // to this draft (never clobbering it) and focuses the textarea with the
-  // caret at the end, ready for the follow-up. Only the visible composer
-  // answers, so a hidden preview composer cannot swallow the insert.
-  useEffect(() => {
-    if (!interactive) return;
     const onSelectionInsert = (event: Event) => {
       const detail = (event as CustomEvent<SelectionInsertDetail>).detail;
-      if (!detail?.text) return;
-      if (!formRef.current || formRef.current.getClientRects().length === 0) return;
-      const inserted = buildSelectionInsertion(textRef.current, detail.text, detail.mode);
-      textRef.current = inserted.text;
-      caretRef.current = inserted.caret;
-      setText(inserted.text);
-      setCaret(inserted.caret);
-      setDismissed(true);
-      placeCaret(inserted.caret);
+      if (detail?.text) attachQuote(detail.text, detail.kind ?? "selection");
     };
+    window.addEventListener("rally:quote", onQuote);
     window.addEventListener(SELECTION_INSERT_EVENT, onSelectionInsert);
-    return () => window.removeEventListener(SELECTION_INSERT_EVENT, onSelectionInsert);
-    // Reads the latest draft through textRef; placeCaret is stable enough
-    // through its closure over refs.
+    return () => {
+      window.removeEventListener("rally:quote", onQuote);
+      window.removeEventListener(SELECTION_INSERT_EVENT, onSelectionInsert);
+    };
+    // placeCaret is stable enough through its closure over refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [interactive]);
 
@@ -1865,7 +1919,7 @@ export function Composer({
       if (formRef.current && formRef.current.getClientRects().length === 0) return;
       const pending = drainPendingContextChips();
       if (pending.length > 0) {
-        setContextChips((current) => [...current, ...pending].slice(-10));
+        setContextChips((current) => addContextChips(current, pending));
       }
     };
     drain();
@@ -2709,40 +2763,62 @@ export function Composer({
         )}
         <div data-chat-composer-body="true" className={`relative pb-2 pt-3.5 ${layout.density === "tight" ? "px-2.5" : "px-4"}`}>
           {contextChips.length > 0 && (
-            <ul aria-label="Attached context" className="mb-2 flex flex-wrap gap-1.5">
-              {contextChips.map((chip) => (
-                <li
-                  key={chip.id}
-                  title={chip.detail}
-                  className="flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-canvas py-1 pl-2 pr-1.5 text-xs text-foreground"
-                >
-                  <Icon
-                    name={chip.kind === "terminal" ? "terminal" : "globe"}
-                    className="size-3.5 shrink-0 text-muted"
-                  />
-                  <span dir="ltr" className="bidi-isolate max-w-56 truncate font-medium">
-                    {chip.label}
-                  </span>
-                  {chip.kind === "browser-element" && (
-                    <span className="shrink-0 rounded bg-raised px-1 py-px text-3xs text-muted">
-                      untrusted
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setContextChips((current) =>
-                        current.filter((entry) => entry.id !== chip.id),
-                      )
-                    }
-                    aria-label={`Remove ${chip.label}`}
-                    title={`Remove ${chip.label}`}
-                    className="grid size-5 shrink-0 place-items-center rounded text-muted outline-none hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary"
+            <ul aria-label="Attached context" className="mb-2 flex max-h-44 flex-wrap items-start gap-1.5 overflow-y-auto">
+              {contextChips.map((chip) => {
+                const remove = () =>
+                  setContextChips((current) =>
+                    current.filter((entry) => entry.id !== chip.id),
+                  );
+                if (chip.kind === "selection") {
+                  const selections = contextChips.filter(
+                    (entry) => entry.kind === "selection" && entry.source !== "comment",
+                  );
+                  const number = selections.findIndex((entry) => entry.id === chip.id) + 1;
+                  const title =
+                    chip.source === "comment"
+                      ? "Comment"
+                      : selections.length > 1
+                        ? `Selection ${number}`
+                        : "Selection";
+                  return (
+                    <QuoteChipCard
+                      key={chip.id}
+                      snippet={chip.snippet ?? chip.label}
+                      title={title}
+                      onRemove={remove}
+                    />
+                  );
+                }
+                return (
+                  <li
+                    key={chip.id}
+                    title={chip.detail}
+                    className="flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-canvas py-1 pl-2 pr-1.5 text-xs text-foreground"
                   >
-                    <Icon name="x" className="size-3.5" />
-                  </button>
-                </li>
-              ))}
+                    <Icon
+                      name={chip.kind === "terminal" ? "terminal" : "globe"}
+                      className="size-3.5 shrink-0 text-muted"
+                    />
+                    <span dir="ltr" className="bidi-isolate max-w-56 truncate font-medium">
+                      {chip.label}
+                    </span>
+                    {chip.kind === "browser-element" && (
+                      <span className="shrink-0 rounded bg-raised px-1 py-px text-3xs text-muted">
+                        untrusted
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={remove}
+                      aria-label={`Remove ${chip.label}`}
+                      title={`Remove ${chip.label}`}
+                      className="grid size-5 shrink-0 place-items-center rounded text-muted outline-none hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary"
+                    >
+                      <Icon name="x" className="size-3.5" />
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           )}
           {attachments.length > 0 && (
@@ -2764,7 +2840,7 @@ export function Composer({
                     ) : (
                       <span className="grid size-8 shrink-0 place-items-center rounded bg-raised text-muted">
                         <Icon
-                          name={attachment.kind === "image" ? "image" : "file"}
+                          name={attachment.kind === "image" ? "image" : attachment.kind === "audio" ? "volume" : "file"}
                           className="size-4"
                         />
                       </span>
@@ -2920,12 +2996,19 @@ export function Composer({
               type="button"
               onClick={() => (modelOpen ? setModelOpen(false) : openModelPicker())}
               onKeyDown={onModelTriggerKeyDown}
-              aria-label={`Model: ${modelQuotaDetail(selectedModelName, selectedQuotaBadge)}`}
+              aria-label={`Model: ${modelQuotaDetail(selectedModelName, selectedQuotaBadge)} via ${providerDisplayName(selectedModelOption?.providerID ?? modelProviderId)}`}
               title={modelQuotaDetail(selectedModelName, selectedQuotaBadge)}
               aria-haspopup="dialog"
               aria-expanded={modelOpen}
               className="flex h-8 min-w-0 max-w-64 flex-[0_1_auto] items-center gap-1.5 rounded-lg border border-border bg-canvas px-2.5 text-2xs whitespace-nowrap text-muted outline-none transition-colors hover:bg-raised hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary"
             >
+              <ProviderLogo
+                providerId={selectedModelOption?.providerID ?? modelProviderId}
+                displayName={providerDisplayName(
+                  selectedModelOption?.providerID ?? modelProviderId,
+                )}
+                size={16}
+              />
               <span dir="ltr" className="bidi-isolate min-w-0 truncate">{selectedModelName}</span>
               {layout.showQuotaBadge && selectedQuotaBadge && quotaBadgeVisible(selectedQuotaBadge) && (
                 <QuotaBadgeChip badge={selectedQuotaBadge} />
@@ -3021,9 +3104,9 @@ export function Composer({
                   aria-expanded={healthOpen}
                   aria-label={`Provider health: ${healthStateLabel(selectedHealth.state)}${retryLabel(selectedHealth.retryAt, healthNow) ? `, ${retryLabel(selectedHealth.retryAt, healthNow)}` : ""}`}
                   title="Provider health"
-                  className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 text-2xs text-amber-600 outline-none transition-colors hover:bg-amber-500/15 focus-visible:ring-1 focus-visible:ring-primary dark:text-amber-400"
+                  className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-warning/40 bg-warning/10 px-2.5 text-2xs text-warning outline-none transition-colors hover:bg-warning/15 focus-visible:ring-1 focus-visible:ring-primary"
                 >
-                  <span aria-hidden="true" className="size-2 rounded-full bg-amber-500" />
+                  <span aria-hidden="true" className="size-2 rounded-full bg-warning" />
                   {healthStateLabel(selectedHealth.state)}
                   {layout.density !== "tight" && retryLabel(selectedHealth.retryAt, healthNow)
                     ? ` · ${retryLabel(selectedHealth.retryAt, healthNow)}`
@@ -3263,9 +3346,7 @@ export function Composer({
                         active ? "bg-accent/15 text-accent" : "text-foreground hover:bg-raised"
                       }`}
                     >
-                      <span
-                        className={`size-2 shrink-0 rounded-full ${providerDotClass(group.id)}`}
-                      />
+                      <ProviderLogo providerId={group.id} displayName={providerDisplayName(group.id)} />
                       <span dir="ltr" className="bidi-isolate min-w-0 flex-1 truncate">{group.name}</span>
                       <span className="shrink-0 text-3xs text-muted">{group.models.length}</span>
                     </button>
@@ -3304,6 +3385,11 @@ export function Composer({
                         active ? "bg-accent/15 text-accent" : "text-foreground hover:bg-raised"
                       }`}
                     >
+                      <ProviderLogo
+                        providerId={option.providerID}
+                        displayName={providerDisplayName(option.providerID)}
+                        size={16}
+                      />
                       <span dir="ltr" className="bidi-isolate min-w-0 flex-1 truncate">
                         {option.name}
                         {activeGroup?.id === FREE_GROUP_ID && option.providerID && (
@@ -3344,7 +3430,7 @@ function MessageTime({ ms }: { ms: number | undefined }) {
   const label = clock(ms);
   if (!label) return null;
   return (
-    <time dateTime={new Date(ms!).toISOString()} dir="ltr" className="bidi-isolate text-3xs text-muted/80">
+    <time dateTime={new Date(ms!).toISOString()} dir="ltr" className="bidi-isolate text-3xs text-muted">
       {label}
     </time>
   );
@@ -3432,11 +3518,14 @@ function MessageActions({
   message,
   text,
   metrics,
+  hideElapsed = false,
 }: {
   message: MessageInfo;
   text: string;
   /** Whole-turn metrics (elapsed, tok/s, tokens, cost); see lib/turnMetrics. */
   metrics?: TurnMetrics;
+  /** The Worked-for header already shows elapsed; don't repeat it here. */
+  hideElapsed?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const [metricsOpen, setMetricsOpen] = useState(false);
@@ -3509,7 +3598,7 @@ function MessageActions({
         else setShareFeedback("failed");
       });
   };
-  const metricsSummary = metrics ? turnMetricsSummary(metrics) : "";
+  const metricsSummary = metrics ? turnMetricsSummary(metrics, { hideElapsed }) : "";
   const metricsDetailLines = metrics ? turnMetricsDetails(metrics) : [];
 
   return (
@@ -4692,7 +4781,7 @@ function ToolGroup({
                     />
                   </summary>
                   <div className="py-1.5 ps-6">
-                    {entry.text ? <Markdown text={entry.text} /> : <p>Thinking…</p>}
+                    {entry.text ? <Markdown text={entry.text} size="compact" /> : <p>Thinking…</p>}
                   </div>
                 </details>
               );
@@ -4931,7 +5020,7 @@ function FailoverNoticeCard({ event }: { event: ProviderFailover }) {
         onClick={() => setOpen((value) => !value)}
         className="flex w-full items-center gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent"
       >
-        <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-amber-500" />
+        <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-warning" />
         <span className="min-w-0 flex-1 truncate">{failoverLine(event, now)}</span>
         <span aria-hidden="true">{open ? "▾" : "▸"}</span>
       </button>
@@ -5026,7 +5115,7 @@ function SyntheticResultCard({
         {results.map(({ message, body }) =>
           body ? (
             <div key={message.id} dir="auto" className="min-w-0 text-sm leading-relaxed text-foreground">
-              <Markdown text={body} />
+              <Markdown text={body} size="compact" />
             </div>
           ) : (
             <p key={message.id} className="text-xs text-muted">
@@ -5159,6 +5248,108 @@ function ImageResultCard({
   );
 }
 
+/**
+ * A finished shell command (synthetic `<shell>` notice): one collapsed
+ * tool-card row — command, outcome chips (timeout / exit code / signal /
+ * cancelled / truncated) — with the output behind an expand toggle.
+ * The raw wrapper the model saw must never render as chat text.
+ * Command and output go through safeDisplayText so credentials stay
+ * masked and control/bidi characters show as visible notation.
+ */
+export function ShellResultCard({
+  result,
+  message,
+}: {
+  result: SyntheticShellResult;
+  message: MessageInfo;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const failed =
+    result.state === "error" ||
+    result.timedOut ||
+    (result.exit !== undefined && result.exit !== 0);
+  const chips: string[] = [];
+  if (result.timedOut)
+    chips.push(
+      result.timeoutSeconds !== undefined
+        ? `Timed out after ${result.timeoutSeconds}s`
+        : "Timed out",
+    );
+  if (result.exit !== undefined)
+    chips.push(`Exit ${result.exit}${result.signal ? ` (${result.signal})` : ""}`);
+  else if (result.signal) chips.push(result.signal);
+  if (result.state === "cancelled" || result.killed) chips.push("Cancelled");
+  if (result.truncated) chips.push("Output truncated");
+  const command = result.command ? safeDisplayText(result.command) : undefined;
+  const lines = result.body ? result.body.split("\n").length : 0;
+  return (
+    <article
+      className={`min-w-0 overflow-hidden rounded-lg border bg-canvas/60 ${
+        failed ? "border-danger/40" : "border-border/60"
+      }`}
+    >
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-label={`${result.byUser ? "You ran" : "Ran command"}${command ? `: ${command}` : ""}. ${expanded ? "Collapse" : "Expand"} output`}
+        onClick={() => setExpanded(!expanded)}
+        className="flex min-h-7 w-full cursor-pointer items-center gap-2 px-2 py-1 text-start text-3xs text-muted outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary"
+      >
+        <Icon name="terminal" className="size-3.5 shrink-0 text-accent" />
+        <span className="shrink-0 font-medium text-foreground/90">
+          {result.byUser ? "You ran" : "Ran command"}
+        </span>
+        {command && (
+          <span
+            dir="ltr"
+            title={command}
+            className="bidi-isolate min-w-0 truncate font-mono text-11"
+          >
+            {command}
+          </span>
+        )}
+        <span className="flex-1" />
+        {chips.map((chip) => (
+          <span
+            key={chip}
+            className={`shrink-0 rounded border px-1.5 py-px ${
+              failed
+                ? "border-danger/40 text-danger"
+                : "border-border/60 text-muted"
+            }`}
+          >
+            {chip}
+          </span>
+        ))}
+        <MessageTime ms={message.time?.created} />
+        <Icon
+          name="chevronRight"
+          className={`size-3.5 shrink-0 opacity-70 transition-transform ${expanded ? "rotate-90" : ""}`}
+        />
+      </button>
+      {expanded && (
+        <div className="border-t border-border/50 px-3 py-2">
+          {result.body ? (
+            <pre
+              dir="ltr"
+              className="max-h-80 overflow-auto whitespace-pre-wrap break-words font-mono text-11 leading-relaxed text-foreground/90"
+            >
+              {safeDisplayText(result.body)}
+            </pre>
+          ) : (
+            <p className="text-xs text-muted">No output recorded.</p>
+          )}
+          {lines > 0 && (
+            <p className="mt-1 text-3xs text-muted">
+              {lines} line{lines === 1 ? "" : "s"} of output
+            </p>
+          )}
+        </div>
+      )}
+    </article>
+  );
+}
+
 interface TranscriptStores {
   childStore: ChildStore;
   progressStore: ProgressStore;
@@ -5192,7 +5383,7 @@ function AssistantPartBlock({
           />
         </summary>
         <div className="py-1.5 ps-6">
-          <Markdown text={part.text} />
+          <Markdown text={part.text} size="compact" />
         </div>
       </details>
     );
@@ -5589,6 +5780,7 @@ function AssistantTurn({
             message={block.message}
             text={assistantText(block.message)}
             metrics={metrics}
+            hideElapsed={hasWork}
           />
         );
       case "assistant-error":
@@ -5981,9 +6173,23 @@ const MessageRow = memo(function MessageRow({
           ) : (
             text.length > 0 && (
               <div className="relative">
-                <p className={`whitespace-pre-wrap ${long && !expanded ? "line-clamp-6" : ""}`}>
-                  <BidiText text={text} />
-                </p>
+                <div className={long && !expanded ? "line-clamp-6" : ""}>
+                  {splitQuoteBlocks(text).map((segment, index) =>
+                    segment.kind === "quote" ? (
+                      <blockquote
+                        key={index}
+                        dir="auto"
+                        className="my-1.5 whitespace-pre-wrap rounded-lg border-s-2 border-accent/60 bg-canvas/60 px-3 py-2 text-muted"
+                      >
+                        <BidiText text={cleanQuoteText(segment.text)} />
+                      </blockquote>
+                    ) : (
+                      <p key={index} className="whitespace-pre-wrap">
+                        <BidiText text={segment.text} />
+                      </p>
+                    ),
+                  )}
+                </div>
                 {long && !expanded && (
                   <span
                     aria-hidden="true"
@@ -6158,6 +6364,8 @@ const MessageRow = memo(function MessageRow({
         />
       );
     }
+    const shell = parseSyntheticShell(message);
+    if (shell) return <ShellResultCard result={shell} message={message} />;
     const image = parseSyntheticImage(message);
     if (image)
       return (
@@ -6174,7 +6382,7 @@ const MessageRow = memo(function MessageRow({
     if (!text) return null;
     return (
       <div dir="auto" className="rounded-lg px-3 py-2 text-xs text-muted">
-        <Markdown text={text} />
+        <Markdown text={text} size="compact" />
       </div>
     );
   }
@@ -6185,7 +6393,7 @@ const MessageRow = memo(function MessageRow({
       <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border/60 bg-canvas/60 px-3 py-2 text-xs text-muted [overflow-wrap:anywhere]">
         <p className="mb-1 text-3xs font-medium uppercase tracking-wide">{message.type}</p>
         <div dir="auto">
-          <Markdown text={text} />
+          <Markdown text={text} size="compact" />
         </div>
       </div>
     );
@@ -6268,21 +6476,26 @@ const PERMISSION_VERBS: Record<string, string> = {
 };
 
 function permissionSentence(request: PermissionRequest): string {
-  const verb = PERMISSION_VERBS[request.action] ?? `Use the “${request.action}” tool`;
+  const verb =
+    PERMISSION_VERBS[request.action] ?? `Use the “${safeDisplayText(request.action)}” tool`;
   const [first, ...rest] = request.resources;
   if (!first || first === "*") return `${verb}.`;
   // Commands read best whole (truncated); paths read best as the file name,
   // with the full path one click away in Details.
   const isCommand = request.action === "shell" || request.action === "bash";
-  // Display-only masking: a command carrying a credential must not leak
-  // it into the card (or a screenshot of it); the reply still approves
-  // the original request.
-  const shown = maskSecrets(first);
+  // Display-only masking + escaping: a command carrying a credential
+  // must not leak it into the card (or a screenshot of it), and
+  // control/bidi/zero-width characters must show as visible notation
+  // instead of silently reordering or hiding text; the reply still
+  // approves the original request.
+  // safeDisplayText (not mask-then-escape): masking must not be evadable
+  // by an unsafe character inside the key name (API<U+202E>_KEY=...).
+  const shown = safeDisplayText(first);
   const target = isCommand
     ? shown.length > 80
       ? `${shown.slice(0, 80)}…`
       : shown
-    : (shown.split(/[\\/]/).pop() ?? shown);
+    : safeDisplayText(first.split(/[\\/]/).pop() ?? first);
   const more = rest.length > 0 ? ` and ${rest.length} more` : "";
   return `${verb}: ${target}${more}.`;
 }
@@ -6315,7 +6528,7 @@ function PermissionCard({
           </p>
           <p className="mt-0.5 text-xs text-muted">
             {fromSubagent ? "A subagent is waiting for your OK." : "The agent is waiting for your OK."}
-            {request.message ? ` ${maskSecrets(request.message)}` : ""}
+            {request.message ? ` ${safeDisplayText(request.message)}` : ""}
           </p>
           <details className="mt-1.5 text-xs text-muted">
             <summary className="cursor-pointer select-none outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-primary">
@@ -6324,7 +6537,7 @@ function PermissionCard({
             <dl className="mt-1.5 flex flex-col gap-1">
               <div className="flex gap-2">
                 <dt className="shrink-0 font-medium">Action</dt>
-                <dd dir="ltr" className="bidi-isolate font-mono text-11">{request.action}</dd>
+                <dd dir="ltr" className="bidi-isolate font-mono text-11">{safeDisplayText(request.action)}</dd>
               </div>
               {request.resources.length > 0 && (
                 <div className="flex gap-2">
@@ -6334,10 +6547,10 @@ function PermissionCard({
                       <span
                         key={resource}
                         dir="ltr"
-                        title={maskSecrets(resource)}
+                        title={safeDisplayText(resource)}
                         className="bidi-isolate block truncate font-mono text-11"
                       >
-                        {maskSecrets(resource)}
+                        {safeDisplayText(resource)}
                       </span>
                     ))}
                   </dd>
@@ -6350,7 +6563,7 @@ function PermissionCard({
                     remembers{" "}
                     {request.save?.map((pattern) => (
                       <span key={pattern} dir="ltr" className="bidi-isolate font-mono text-11">
-                        {maskSecrets(pattern)}{" "}
+                        {safeDisplayText(pattern)}{" "}
                       </span>
                     ))}
                   </dd>
@@ -6374,7 +6587,7 @@ function PermissionCard({
             type="button"
             disabled={busy}
             onClick={() => onReply(request, "always")}
-            title={`Always allow: ${maskSecrets(request.save?.join(", ") ?? "")}`}
+            title={`Always allow: ${safeDisplayText(request.save?.join(", ") ?? "")}`}
             className="h-7 rounded-md border border-border bg-canvas px-2.5 text-xs font-medium text-foreground outline-none hover:bg-raised focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40"
           >
             Always allow
@@ -7168,7 +7381,7 @@ export function Transcript({
         )}
       </div>
       {showScrollBottom && (
-        <div className="pointer-events-none sticky bottom-4 z-10 flex h-0 justify-center">
+        <div className="pointer-events-none sticky bottom-4 z-10 flex h-0 justify-end pe-4 sm:pe-6">
           <button
             type="button"
             aria-label="Scroll to bottom"

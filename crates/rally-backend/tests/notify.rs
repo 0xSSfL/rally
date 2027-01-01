@@ -44,6 +44,7 @@ async fn wait_for(rx: &mut Rx, kind: &str) -> Vec<String> {
 #[tokio::test]
 async fn reloads_announce_only_changed_domains() {
     unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_WORKSPACE_TRUST", "1") }; // owner-authored fixtures
     let root = tempfile::tempdir().unwrap();
     let root_path = rally_util::fs::canonicalize(root.path()).unwrap();
     let project = root_path.join("project");
@@ -139,8 +140,17 @@ async fn mcp_servers_start_before_the_boot_burst() {
         } },
     });
     std::fs::write(project.join("rally.json"), config.to_string()).unwrap();
+    // Workspace trust: the owner approved this project's local MCP definitions, so they start.
+    let global = global(&root_path);
+    let loader = rally_config::load::Loader::new(&global, project.clone(), rally_config::discovery::Options::default());
+    // A sibling test may have set the process-wide CI opt-in; then there is no prompt.
+    if let Some(prompt) = loader.trust_prompt(&loader.discover()).unwrap() {
+        let mut store = rally_config::trust::Store::load(&global.config);
+        store.trust(&project, prompt.fingerprint);
+        store.save(&global.config).unwrap();
+    }
     let db = rally_storage::Database::memory().unwrap();
-    let app = rally_core::app::App::new(global(&root_path), db, "1.2.3");
+    let app = rally_core::app::App::new(global, db, "1.2.3");
     let runner = rally_core::runner::Engine::new(app.clone(), &rally_core::services::default_services(&app));
     let opts = rally_server::ServerOptions { cwd: Some(project.display().to_string()), version: "1.2.3".into(), ready: true, ..Default::default() };
     let (router, _) = rally_backend::router(app.clone(), Some(runner), &opts).unwrap();

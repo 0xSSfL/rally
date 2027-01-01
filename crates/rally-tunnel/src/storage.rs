@@ -232,7 +232,7 @@ impl Storage {
     }
 
     pub fn remove(&self, profile: &str) -> Result<(), Error> {
-        match std::fs::remove_dir_all(self.profile(profile)) {
+        match rally_util::fs::remove_dir_all_guarded(&self.profile(profile)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::storage(format!("Failed to remove tunnel identity for {profile}"), e.to_string())),
@@ -338,5 +338,22 @@ mod tests {
         assert_eq!(store.load("default").unwrap_err().to_string(), "Incomplete tunnel identity for default");
         store.remove("default").unwrap();
         assert_eq!(store.load("default").unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_never_follows_a_symlinked_profile_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let external = tmp.path().join("external");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("keep.txt"), "keep").unwrap();
+        let root = tmp.path().join("opentunnel");
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&external, root.join("default")).unwrap();
+
+        Storage::at(&root).remove("default").unwrap();
+
+        assert!(!root.join("default").exists(), "the link itself is removed");
+        assert_eq!(std::fs::read_to_string(external.join("keep.txt")).unwrap(), "keep", "target intact");
     }
 }

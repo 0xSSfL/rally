@@ -1,87 +1,41 @@
 /**
  * Settings → Updates: current vs latest rally desktop version from
- * GitHub releases, "Check now", release notes, and the install path for
- * this copy — in-app for AppImage (download, SHA256SUMS verification,
- * rollback copy kept, restart prompt), a copyable verified command for
- * .deb/.rpm (rally never runs sudo itself), manual guidance otherwise.
- * Nothing installs without the explicit confirm step here.
+ * GitHub releases and "Check now". The update flow itself — confirm,
+ * download progress, SHA256SUMS verification, restart prompt, or the
+ * copyable verified command for .deb/.rpm — lives in the centered
+ * update-flow popup (components/UpdateFlowPopup.tsx); this page only
+ * shows status and opens it. Nothing installs without the explicit
+ * explicit "Download & install" click in the popup.
  */
 import { useEffect, useState } from "react";
 
-import { copyText } from "../../lib/clipboard";
 import {
   checkForUpdates,
   formatBytes,
   installKindLabel,
-  installUpdate,
+  openUpdateFlow,
   restartIntoUpdate,
   updatesNativeAvailable,
+  useUpdateFlowInstalling,
   useUpdateCheck,
-  type UpdateProgress,
 } from "../../lib/updates";
 import { Icon } from "../icons";
 import { Badge, Button, Card, Row } from "../ui";
-
-type Phase = "idle" | "confirm" | "installing";
-
-function phaseLabel(progress: UpdateProgress | null): string {
-  switch (progress?.phase) {
-    case "verifying":
-      return "Verifying checksum…";
-    case "installing":
-      return "Installing (keeping a rollback copy)…";
-    case "done":
-      return "Installed.";
-    default: {
-      const done = formatBytes(progress?.downloaded);
-      const total = formatBytes(progress?.total);
-      return done && total ? `Downloading… ${done} of ${total}` : "Downloading…";
-    }
-  }
-}
 
 export function UpdatesSettings() {
   // `installed` lives in the shared store: it survives this page
   // remounting, hides the banner, and blocks a second install this
   // session while keeping the restart path here.
   const { status, error, checking, checkedAt, installed: outcome } = useUpdateCheck();
-  const [phase, setPhase] = useState<Phase>("idle");
-  const [progress, setProgress] = useState<UpdateProgress | null>(null);
   const [restartLater, setRestartLater] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
   const native = updatesNativeAvailable();
+  const flowInstalling = useUpdateFlowInstalling();
 
   // Show the shared launch check; only fetch here if nobody has yet.
   useEffect(() => {
     void checkForUpdates();
   }, []);
-
-  const install = async () => {
-    setPhase("installing");
-    setInstallError(null);
-    setProgress(null);
-    try {
-      await installUpdate(setProgress);
-      setPhase("idle");
-    } catch (caught) {
-      setInstallError(caught instanceof Error ? caught.message : String(caught));
-      setPhase("idle");
-    }
-  };
-
-  const copyCommand = async () => {
-    if (!status?.installCommand) return;
-    if (await copyText(status.installCommand)) {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    }
-  };
-
-  const percent =
-    progress && progress.total > 0
-      ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100))
-      : null;
 
   return (
     <div className="flex flex-col gap-6">
@@ -91,7 +45,7 @@ export function UpdatesSettings() {
         actions={
           <Button
             variant="outline"
-            disabled={checking || phase === "installing"}
+            disabled={checking || flowInstalling}
             onClick={() => void checkForUpdates(true)}
           >
             <Icon name="refresh" className={`size-3.5 ${checking ? "animate-spin" : ""}`} />
@@ -176,118 +130,16 @@ export function UpdatesSettings() {
               : undefined
           }
         >
-          {status.message && <p className="pb-3 text-sm text-muted">{status.message}</p>}
-
-          {status.canInstallInApp && phase === "idle" && (
-            <div className="flex flex-wrap items-center gap-3">
-              <Button variant="primary" onClick={() => setPhase("confirm")}>
-                <Icon name="download" className="size-3.5" />
-                Download &amp; install {status.latestVersion}
-              </Button>
-              <span className="text-sm text-muted">
-                Verified against SHA256SUMS; your current version is kept next to it as a
-                rollback copy.
-              </span>
-            </div>
-          )}
-
-          {status.canInstallInApp && phase === "confirm" && (
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="text-sm text-foreground">
-                Replace {status.installPath ?? "the running AppImage"} with rally{" "}
-                {status.latestVersion}? The current file stays as a rollback copy, and
-                you&apos;ll be asked before restarting.
-              </span>
-              <Button variant="primary" onClick={() => void install()}>
-                Yes, install it
-              </Button>
-              <Button variant="ghost" onClick={() => setPhase("idle")}>
-                Cancel
-              </Button>
-            </div>
-          )}
-
-          {phase === "installing" && (
-            <div aria-live="polite">
-              <p className="text-sm text-foreground">{phaseLabel(progress)}</p>
-              <div
-                role="progressbar"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={percent ?? undefined}
-                className="mt-2 h-1.5 overflow-hidden rounded-full bg-canvas"
-              >
-                <div
-                  className="h-full rounded-full bg-accent transition-[width] duration-200"
-                  style={{ width: `${percent ?? 4}%` }}
-                />
-              </div>
-              <p className="mt-2 text-sm text-muted">
-                Nothing is replaced until the checksum matches.
-              </p>
-            </div>
-          )}
-
-          {!status.canInstallInApp && status.installCommand && (
-            <div>
-              <p className="pb-2 text-sm text-foreground">
-                Run this in your terminal — it downloads the package, verifies it
-                against SHA256SUMS, then installs it:
-              </p>
-              <div className="flex items-start gap-2">
-                <code className="min-w-0 flex-1 whitespace-pre-wrap break-all rounded-lg bg-canvas px-3 py-2 font-mono text-xs leading-relaxed text-foreground">
-                  {status.installCommand}
-                </code>
-                <Button variant="outline" onClick={() => void copyCommand()}>
-                  {copied ? "Copied" : "Copy"}
-                </Button>
-              </div>
-              {status.assetUrl && (
-                <p className="pt-3 text-sm text-muted">
-                  Or download{" "}
-                  <a
-                    href={status.assetUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-accent hover:underline"
-                  >
-                    {status.assetName}
-                  </a>{" "}
-                  yourself and check it against the release SHA256SUMS.
-                </p>
-              )}
-            </div>
-          )}
-
-          {!status.canInstallInApp && !status.installCommand && status.releaseUrl && (
-            <p className="text-sm text-muted">
-              Get it from the{" "}
-              <a
-                href={status.releaseUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="text-accent hover:underline"
-              >
-                release page
-              </a>{" "}
-              and check the download against SHA256SUMS.
-            </p>
-          )}
-
-          {installError && (
-            <p role="alert" className="pt-3 text-sm text-danger">
-              {installError}
-            </p>
-          )}
-
-          {status.releaseNotes && (
-            <div className="mt-4 border-t border-border pt-4">
-              <h3 className="pb-2 text-sm font-medium text-foreground">Release notes</h3>
-              <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap font-sans text-sm leading-relaxed text-muted">
-                {status.releaseNotes}
-              </pre>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-3">
+            <Button variant="primary" onClick={openUpdateFlow}>
+              <Icon name="download" className="size-3.5" />
+              Update…
+            </Button>
+            <span className="text-sm text-muted">
+              Opens the update popup: release notes, download progress, and checksum
+              verification in one place.
+            </span>
+          </div>
         </Card>
       )}
 

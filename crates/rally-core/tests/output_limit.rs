@@ -309,7 +309,7 @@ async fn continues_after_output_limits() {
     );
     assert_eq!(
         failed.unwrap().message,
-        "Response still truncated after two output token limit continuations"
+        "The response kept hitting the output token limit, even after two continuations. Split the task into smaller pieces, switch to a model with a larger output limit, or raise this model's output limit if your provider allows it, then try again."
     );
     // New input breaks the streak.
     h.push(vec![text("Partial", "length"), text("Finished", "stop")]);

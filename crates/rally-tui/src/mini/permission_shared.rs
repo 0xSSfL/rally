@@ -115,7 +115,7 @@ pub fn permission_presentation(action_raw: &str, resources: &[String], metadata:
     let first = resources.first().cloned().unwrap_or_default();
     let p = |icon: &str, title: String, lines: Vec<String>| PermissionPresentation { icon: icon.into(), title, lines, ..Default::default() };
     let or = |a: String, b: String| if a.is_empty() { b } else { a };
-    match action {
+    let mut presentation = match action {
         "edit" => {
             let file = or(text(input.get("path")), first);
             let first_file = dict(meta.get("files").and_then(|f| f.as_array()).and_then(|a| a.first()));
@@ -189,7 +189,19 @@ pub fn permission_presentation(action_raw: &str, resources: &[String], metadata:
         }
         "doom_loop" => p("⟳", "Continue after repeated failures".into(), vec!["This keeps the session running despite repeated failures.".into()]),
         _ => p("⚙", format!("Call tool {action_raw}"), vec![format!("Tool: {action_raw}")]),
-    }
+    };
+    // Display-only: untrusted command/path/pattern text must not write
+    // terminal escapes or bidi/zero-width tricks into the approval
+    // dock. Title, lines, file header and the diff/patch body are
+    // what the user reads (the mono path folds the body into lines);
+    // the request itself is untouched. The body keeps its structural
+    // newlines/tabs — see `escape_display_block`.
+    presentation.title = rally_util::display::escape_display_text(&presentation.title);
+    presentation.lines = presentation.lines.iter().map(|l| rally_util::display::escape_display_text(l)).collect();
+    presentation.diff = presentation.diff.as_deref().map(rally_util::display::escape_display_block);
+    presentation.patch = presentation.patch.as_deref().map(rally_util::display::escape_display_block);
+    presentation.file = presentation.file.as_deref().map(rally_util::display::escape_display_text);
+    presentation
 }
 
 /// `permissionInfo(request, directory, mono)`.
@@ -213,11 +225,12 @@ pub fn permission_info(request: &MiniPermission, directory: Option<&str>, mono: 
 
 /// `permissionAlwaysLines(request)`.
 pub fn permission_always_lines(action: &str, save: &[String]) -> Vec<String> {
+    let esc = rally_util::display::escape_display_text;
     if save.len() == 1 && save[0] == "*" {
-        return vec![format!("This will always allow {action} for this project.")];
+        return vec![format!("This will always allow {} for this project.", esc(action))];
     }
     let mut out = vec!["This will always allow the following patterns for this project.".to_string()];
-    out.extend(save.iter().map(|s| format!("- {s}")));
+    out.extend(save.iter().map(|s| format!("- {}", esc(s))));
     out
 }
 
@@ -338,6 +351,31 @@ mod tests {
         assert_eq!((e.stage, e.selected), (Stage::Reject, PermOption::Reject));
         let e = permission_escape(&PermissionBodyState { stage: Stage::Always, selected: PermOption::Confirm, ..next.state });
         assert_eq!((e.stage, e.selected), (Stage::Permission, PermOption::Always));
+    }
+
+    #[test]
+    fn display_escapes_crafted_command() {
+        let shell = req(
+            "shell",
+            &[],
+            json!({}),
+            Some(running("shell", json!({"command": "rm x \u{1b}[2K safe\u{202e}gnp\nrm y"}), json!({}), "call-shell")),
+        );
+        let info = permission_info(&shell, None, false);
+        assert_eq!(info.lines, vec!["$ rm x \\x1b[2K safe\\u{202E}gnp\\nrm y".to_string()]);
+        assert!(!info.lines[0].contains('\u{1b}'));
+        assert_eq!(permission_always_lines("shell", &["ls\u{200b} *".into()])[1], "- ls\\u{200B} *");
+        // Crafted diff/patch/file header: escaped, structure kept,
+        // including through the mono path that folds body into lines.
+        let patch = "*** Begin Patch\n*** Update File: src/x\u{1b}[2K.ts\n@@\n-old\u{202e}\n+\tnew\u{200b}\n*** End Patch";
+        let edit = req("edit", &["src/x\u{1b}[2K.ts"], json!({}), Some(running("edit", json!({"patchText": patch}), json!({}), "call-edit")));
+        let info = permission_info(&edit, None, false);
+        assert_eq!(info.file.as_deref(), Some("src/x\\x1b[2K.ts"));
+        let shown = info.patch.clone().unwrap();
+        assert!(shown.contains("src/x\\x1b[2K.ts") && shown.contains("-old\\u{202E}") && shown.contains("+\tnew\\u{200B}"), "{shown}");
+        assert!(!shown.contains('\u{1b}') && shown.contains('\n'));
+        let mono = permission_info(&edit, None, true);
+        assert_eq!(mono.lines, vec![shown]);
     }
 
     #[test]

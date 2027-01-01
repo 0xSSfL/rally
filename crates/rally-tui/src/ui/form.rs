@@ -221,7 +221,7 @@ pub fn permission_presentation(action: &str, resources: &[String], metadata: Opt
     let meta = metadata.cloned().unwrap_or(Value::Null);
     let text = |k: &str| meta.get(k).and_then(|v| v.as_str()).map(|s| s.to_string()).or_else(|| meta.pointer(&format!("/input/{k}")).and_then(|v| v.as_str()).map(|s| s.to_string()));
     let first = resources.first().cloned().unwrap_or_default();
-    match canonical {
+    let (icon, title, lines, diff) = match canonical {
         "edit" => {
             let file = text("path").or(text("filepath")).unwrap_or(first);
             let diff = meta.pointer("/files/0/patch").and_then(|v| v.as_str()).map(|s| s.to_string()).or_else(|| text("diff"));
@@ -272,15 +272,22 @@ pub fn permission_presentation(action: &str, resources: &[String], metadata: Opt
         }
         "doom_loop" => ("⟳".into(), "Continue after repeated failures".into(), vec!["This keeps the session running despite repeated failures.".into()], None),
         _ => ("⚙".into(), format!("Call tool {action}"), vec![format!("Tool: {action}")], None),
-    }
+    };
+    // Display-only escaping, as in the mini permission dock: no raw
+    // terminal escapes or bidi/zero-width tricks in the approval text.
+    // The diff body keeps its structural newlines/tabs
+    // (`escape_display_block`); the request itself is untouched.
+    let esc = rally_util::display::escape_display_text;
+    (icon, esc(&title), lines.iter().map(|l| esc(l)).collect(), diff.as_deref().map(rally_util::display::escape_display_block))
 }
 
 pub fn always_lines(action: &str, save: &[String]) -> Vec<String> {
+    let esc = rally_util::display::escape_display_text;
     if save.len() == 1 && save[0] == "*" {
-        return vec![format!("This will always allow {action} for this project.")];
+        return vec![format!("This will always allow {} for this project.", esc(action))];
     }
     let mut v = vec!["This will always allow the following patterns for this project.".to_string()];
-    v.extend(save.iter().map(|s| format!("- {s}")));
+    v.extend(save.iter().map(|s| format!("- {}", esc(s))));
     v
 }
 
@@ -320,5 +327,25 @@ mod tests {
         assert_eq!((icon.as_str(), title.as_str()), ("#", "Shell command"));
         assert_eq!(lines, vec!["$ ls -la"]);
         assert_eq!(always_lines("edit", &["*".into()]), vec!["This will always allow edit for this project."]);
+        // Crafted command: no raw escape/bidi reaches the approval text.
+        let (_, _, lines, _) = permission_presentation(
+            "bash",
+            &["ls".into()],
+            Some(&json!({"command":"rm x \u{1b}[2K safe\u{202e}gnp\t-y"})),
+            &|s| s.to_string(),
+        );
+        assert_eq!(lines, vec!["$ rm x \\x1b[2K safe\\u{202E}gnp\\t-y"]);
+        assert_eq!(always_lines("shell", &["ls\u{feff} *".into()])[1], "- ls\\u{FEFF} *");
+        // Crafted diff: escaped, structural newlines/tabs kept.
+        let (_, title, _, diff) = permission_presentation(
+            "edit",
+            &["src/x\u{1b}[2K.ts".into()],
+            Some(&json!({"path":"src/x\u{1b}[2K.ts","diff":"--- a/x\u{1b}[2K\n+++ b/x\n@@ -1 +1 @@\n-old\u{202e}\n+\tnew\u{200b}\n"})),
+            &|s| s.to_string(),
+        );
+        assert_eq!(title, "Edit src/x\\x1b[2K.ts");
+        let diff = diff.unwrap();
+        assert!(diff.contains("--- a/x\\x1b[2K\n") && diff.contains("-old\\u{202E}\n") && diff.contains("+\tnew\\u{200B}\n"), "{diff}");
+        assert!(!diff.contains('\u{1b}'));
     }
 }

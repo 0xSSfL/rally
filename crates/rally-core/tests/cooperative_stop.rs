@@ -133,6 +133,9 @@ impl rally_tools::websearch::WebSearchStore for NoStore {
 
 fn config(port: u16, permissions: Option<serde_json::Value>) -> String {
     let mut config = json!({
+        // Stop semantics are under test, not the jail: under bubblewrap the wrapper itself
+        // dies on SIGTERM, so a TERM-ignoring command would not still be stopping.
+        "features": {"sandbox": false},
         "model": "mock/m1",
         "providers": {"mock": {
             "name": "Mock",

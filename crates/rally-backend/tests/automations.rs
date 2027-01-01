@@ -25,6 +25,7 @@ fn write(dir: &std::path::Path, config: Value) {
 
 fn api() -> Api {
     unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_WORKSPACE_TRUST", "1") }; // owner-authored fixtures
     let tmp = tempfile::tempdir().unwrap();
     let root = rally_util::fs::canonicalize(tmp.path()).unwrap();
     let cwd = root.join("enabled");

@@ -912,6 +912,92 @@ export function parseSyntheticImage(message: MessageLike): SyntheticImageResult 
   };
 }
 
+export interface SyntheticShellResult {
+  state: SyntheticState;
+  rawState: string;
+  /** Command from the wrapper tag (metadata carries no command). */
+  command?: string;
+  /** Output with the `<shell …>` wrapper stripped; never contains the tags. */
+  body: string;
+  exit?: number;
+  signal?: string;
+  /** True when the command was killed by a timeout (metadata is boolean). */
+  timedOut: boolean;
+  /** Timeout limit in seconds, when the body notice records it. */
+  timeoutSeconds?: number;
+  killed: boolean;
+  truncated: boolean;
+  /** True for commands the user ran themselves (`userNotification`). */
+  byUser: boolean;
+}
+
+/**
+ * Parse a synthetic shell-result notice, or null when the message is not
+ * one. The backend (`ShellResult.notification`) wraps output in
+ * `<shell id state command>…</shell>` for the model and stamps
+ * `source: "shell"` metadata with exit/signal/timeout; the GUI must turn
+ * that into a tool card, never render the raw wrapper as markdown.
+ * Detection is by metadata with the wrapper tag as a fallback for older
+ * payloads. The command attribute is not escaped by the backend, so it is
+ * read greedily up to the closing `">` of the opening tag.
+ */
+export function parseSyntheticShell(message: MessageLike): SyntheticShellResult | null {
+  if (message.type !== "synthetic") return null;
+  const meta = isRecord(message.metadata) ? message.metadata : {};
+  const text = messageText(message);
+  const byUser = text.startsWith("The following shell command was executed by the user:");
+  // The opening tag ends at the first `">\n` after `command="` — the
+  // command itself may contain `>` (redirects) and quotes, so the body
+  // is sliced from that match end, never from a `[^>]*>` tag scan.
+  const opening = text.match(/<shell\b([\s\S]*?)">\n/);
+  if (meta.source !== "shell" && !opening && !/<shell\b/.test(text)) return null;
+  const command = opening?.[1]?.match(/\bcommand="([\s\S]*)$/)?.[1];
+  const tagState = opening?.[1]?.match(/\bstate="([^"]*)"/)?.[1];
+  const rawState = str(meta.state) ?? tagState ?? "";
+  const state: SyntheticState =
+    rawState === "completed" || rawState === "error" || rawState === "cancelled"
+      ? rawState
+      : "unknown";
+  let body: string;
+  if (opening?.index !== undefined) {
+    const rest = text.slice(opening.index + opening[0].length);
+    // Last closing tag wins: output may contain a literal `</shell>`.
+    const close = rest.lastIndexOf("</shell>");
+    body = (close >= 0 ? rest.slice(0, close) : rest).trim();
+  } else {
+    body = text
+      .replace(/^The following shell command was executed by the user:\n?/, "")
+      .replace(/<\/?shell\b[^>]*>/g, "")
+      .trim();
+  }
+  const num = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  // The backend appends its notice at the END of the body
+  // ("Command timed out after 120 seconds…\nExit code: 143 (SIGTERM)"),
+  // so body fallback matches are anchored to the tail — output that
+  // merely echoes "Exit code: 1" must not fake a failure chip.
+  // Metadata wins when both exist; metadata `timeout` is a boolean.
+  const tail = body.slice(-400);
+  const bodyExit = tail.match(/Exit code:\s*(-?\d+)(?:\s*\(([^)]+)\))?\s*$/);
+  const bodyTimeout = tail.match(
+    /Command timed out(?: after\s+([\d.]+)\s+seconds)?\. If it needs longer and isn't waiting for input, rerun with a larger timeout\.(?:\n+Exit code:\s*(?:-?\d+(?:\s*\([^)]+\))?|unknown))?\s*$/,
+  );
+  const timedOut = meta.timeout === true || bodyTimeout !== null;
+  return {
+    state,
+    rawState,
+    command: command?.trim() || undefined,
+    body,
+    exit: num(meta.exit) ?? (bodyExit ? Number(bodyExit[1]) : undefined),
+    signal: str(meta.signal) ?? bodyExit?.[2],
+    timedOut,
+    timeoutSeconds: bodyTimeout?.[1] ? Number(bodyTimeout[1]) : undefined,
+    killed: meta.killed === true,
+    truncated: meta.truncated === true,
+    byUser,
+  };
+}
+
 export type TranscriptRow<T extends MessageLike> =
   | { kind: "message"; message: T }
   | {

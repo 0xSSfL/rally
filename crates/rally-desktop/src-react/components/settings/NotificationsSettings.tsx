@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 import { Button, Card, Row, Toggle } from "../ui";
 import {
   setNotificationPrivacy,
@@ -5,7 +7,7 @@ import {
   useNotificationPrivacy,
   usePrefs,
 } from "../../lib/prefs";
-import { previewSound, type SoundWhen } from "../../lib/sounds";
+import { previewSound, type SoundKind, type SoundWhen } from "../../lib/sounds";
 
 const SOUND_WHEN_OPTIONS: ReadonlyArray<{
   id: SoundWhen;
@@ -41,6 +43,7 @@ const SOUND_WHEN_OPTIONS: ReadonlyArray<{
  */
 export function NotificationsSettings() {
   const prefs = usePrefs();
+  const [previewFailed, setPreviewFailed] = useState<SoundKind | null>(null);
   const notificationPrivacy = useNotificationPrivacy();
 
   return (
@@ -171,7 +174,11 @@ export function NotificationsSettings() {
             <Button
               variant="ghost"
               aria-label={`Preview ${label.toLowerCase()} sound`}
-              onClick={() => void previewSound(kind, prefs)}
+              onClick={() => {
+                void previewSound(kind, prefs).then((played) =>
+                  setPreviewFailed(played || prefs.soundVolume <= 0 ? null : kind),
+                );
+              }}
             >
               Preview
             </Button>
@@ -182,6 +189,12 @@ export function NotificationsSettings() {
             />
           </Row>
         ))}
+        {previewFailed !== null && (
+          <p role="alert" className="px-4 pb-4 text-sm text-red-400">
+            Couldn&apos;t play the preview sound. Check your output device
+            and volume, or install a system player (pw-play / paplay).
+          </p>
+        )}
       </Card>
     </div>
   );

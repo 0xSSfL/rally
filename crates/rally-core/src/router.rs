@@ -95,6 +95,7 @@ pub fn classify(error: &rally_ai::AIError) -> Reason {
         ErrorKind::Authentication => Reason::Auth,
         ErrorKind::ProviderInternal { .. } => Reason::Overloaded,
         ErrorKind::Timeout { .. } => Reason::Timeout,
+        ErrorKind::Transport { code: Some(code), .. } if code == "Timeout" => Reason::Timeout,
         ErrorKind::Transport { .. } | ErrorKind::NoRoute { .. } => Reason::Unreachable,
         _ => Reason::Other,
     }
@@ -340,8 +341,10 @@ pub const DEFAULT_ENABLED: bool = true;
 pub const DEFAULT_COOLDOWN_MS: f64 = 60_000.0;
 /// Cap of the exponential cooldown, in milliseconds.
 pub const DEFAULT_MAX_COOLDOWN_MS: f64 = 900_000.0;
-/// Default maximum legitimate reset wait (two hours).
-pub const DEFAULT_MAX_WAIT_MS: f64 = 7_200_000.0;
+/// Default maximum legitimate reset wait (15 minutes). A longer provider reset (the anonymous
+/// free tier declares ~62 minutes) fails honestly with its retry time instead of parking a
+/// turn — silently in `rally run` — for an hour. Raise `router.max_wait_ms` to queue longer.
+pub const DEFAULT_MAX_WAIT_MS: f64 = 900_000.0;
 
 /// Most policy-tier candidates one turn will walk. A generic quota/rate failure must not sweep
 /// the whole catalog model by model; the explicit chain is the user's instruction and is not capped.
@@ -606,6 +609,13 @@ impl Router {
     }
 
     pub fn on_failure_with_health(&mut self, reason: Reason, health: &health::Health, now_ms: f64) -> Switch {
+        self.on_failure_with_health_scoped(reason, health, now_ms, true, None)
+    }
+
+    /// [`Router::on_failure_with_health`] with the provider-wide guard: when the failure
+    /// pools across the integration, chain entries on the current provider are skipped
+    /// even without a catalog to rank candidates.
+    pub fn on_failure_with_health_scoped(&mut self, reason: Reason, health: &health::Health, now_ms: f64, credential_scoped: bool, current_provider: Option<&str>) -> Switch {
         if !self.config.triggers(reason) || !self.failed_here.insert(reason) {
             return Switch::No;
         }
@@ -617,6 +627,7 @@ impl Router {
         for entry in &self.config.chain {
             let Some(target) = entry.fixed() else { continue };
             if !target_allowed(&self.config, &target.provider_id, None) { continue; }
+            if !credential_scoped && current_provider == Some(target.provider_id.as_str()) { continue; }
             if reason == Reason::RateLimit && self.config.wait_for_reset && !health.available(&key_of(&target), now_ms) { continue; }
             walked = true;
             if self.tried.insert(target.key()) {
@@ -702,8 +713,18 @@ impl Router {
         if arena.health.available(&key, arena.now_ms) {
             return None;
         }
+        // A provider-wide limit on the current model pools across the integration (see
+        // `credential_scoped`): preflight must not sweep same-provider models either.
+        let provider_wide = arena.health.get(&key).is_some_and(|record| {
+            matches!(record.kind.as_str(), "provider.free-limit" | "provider.budget-limit")
+        });
         for target in arena.rank(&current, &self.config) {
             if self.config.wait_for_reset && !arena.health.available(&key_of(&target), arena.now_ms) {
+                continue;
+            }
+            if provider_wide
+                && arena.catalog.integration_id(&target.provider_id) == arena.catalog.integration_id(&current.provider_id)
+            {
                 continue;
             }
             if self.tried.insert(target.key()) {
@@ -804,13 +825,21 @@ impl Router {
         // report what was actually walked. `tried` also holds the user's own starting model.
         let walked = self.tried.len().saturating_sub(1);
         let entries = self.config.chain.len().max(walked);
+        let retry = error.retry_after_ms.filter(|ms| *ms > 0).map(|ms| {
+            let secs = ms.div_ceil(1000);
+            if secs >= 120 {
+                format!(" Retry in about {} min.", secs.div_ceil(60))
+            } else {
+                format!(" Retry in about {secs}s.")
+            }
+        }).unwrap_or_default();
+        let tried = if walked > 0 {
+            format!(" (provider router tried all {entries} fallback entries for {})", reason.as_str())
+        } else {
+            " (no eligible fallback is available)".to_string()
+        };
         SessionError {
-            message: format!(
-                "{} (provider router tried all {} fallback entries for {})",
-                error.message,
-                entries,
-                reason.as_str()
-            ),
+            message: format!("{}{retry}{tried}", error.message),
             ..error.clone()
         }
     }
@@ -1175,9 +1204,23 @@ pub fn cooldown_for(config: &Config, retry_after_ms: Option<f64>, failures: u32)
 /// Only explicit credential/quota evidence warrants trying another key. Generic 429s and
 /// overloaded/unreachable endpoints can share a provider-wide limit: do not multiply traffic
 /// by the number of stored credentials when the scope is unknown.
+/// Limits that pool across every model on the integration, so same-provider failover
+/// cannot help: the anonymous free tier (per client/IP) and a workspace budget.
+/// Go/model-budget limits are per-model — switching models is their documented remedy.
+pub fn provider_wide(error: &SessionError) -> bool {
+    matches!(error.kind.as_str(), "provider.free-limit" | "provider.budget-limit")
+}
+
 pub fn credential_scoped(error: &SessionError) -> bool {
     if classify_session(error) == Reason::Auth { return true; }
     if classify_session(error) != Reason::RateLimit { return false; }
+    // Provider-wide limits pool across every model on the integration: the anonymous free
+    // tier's allowance is per client/IP, Go and budget limits per workspace. Another model
+    // on the same provider hits the identical refusal, so these are never credential-scoped
+    // and must not fail over within the integration.
+    if matches!(error.kind.as_str(), "provider.free-limit" | "provider.budget-limit") {
+        return false;
+    }
     let message = error.message.to_lowercase();
     error.kind.contains("quota") || ["quota", "credit", "session_limit_reached", "per-key", "per key", "per credential", "rpm"]
         .iter().any(|needle| message.contains(needle))
@@ -1529,13 +1572,36 @@ mod tests {
     }
 
     #[test]
+    fn provider_wide_limits_are_not_credential_scoped() {
+        // The anonymous free tier pools per client/IP: another model on the same
+        // integration hits the identical refusal, so it must never rotate within it.
+        for kind in ["provider.free-limit", "provider.budget-limit"] {
+            let error = SessionError::new(kind, "Free usage limit reached");
+            assert!(!credential_scoped(&error), "{kind}");
+        }
+        let quota = SessionError::new("provider.quota", "quota exceeded for this key");
+        assert!(credential_scoped(&quota), "per-key quota still rotates");
+        assert_eq!(Config::default().max_wait_ms, 900_000.0, "queue wait capped at 15m by default");
+    }
+
+    #[test]
+    fn exhausted_names_the_retry_wait() {
+        let router = Router::new(config(true, &[], &["rate_limit"]));
+        let mut error = SessionError::new("provider.free-limit", "Free usage limit reached.");
+        error.retry_after_ms = Some(3_759_000);
+        let annotated = router.exhausted(&error, Reason::RateLimit);
+        assert!(annotated.message.contains("Retry in about 63 min."), "{}", annotated.message);
+        assert!(annotated.message.contains("no eligible fallback"), "{}", annotated.message);
+    }
+
+    #[test]
     fn exhausted_keeps_the_original_error_kind() {
         let router = Router::new(config(true, &["a/m1"], &["rate_limit"]));
         let error = SessionError::new("provider.rate-limit", "Rate limit exceeded");
         let annotated = router.exhausted(&error, Reason::RateLimit);
         assert_eq!(annotated.kind, error.kind);
         assert!(annotated.message.starts_with("Rate limit exceeded"));
-        assert!(annotated.message.contains("tried all 1 fallback entries for rate_limit"));
+        assert!(annotated.message.contains("no eligible fallback"), "configured-but-untried chain must not claim tried: {}", annotated.message);
     }
 
     /// Labels are unique per integration, not globally, so `a/personal` and `b/personal` can both

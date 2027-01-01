@@ -1688,10 +1688,21 @@ impl Shared {
                     Some(v) => v.to_string(),
                     None => "undefined".into(),
                 };
+                // Name the wait, not just the retry: a queued-until-reset turn must never
+                // look like a silent hang in a non-interactive run.
+                let at = data.get("at").and_then(Value::as_i64).unwrap_or(0);
+                let remaining = (at - rally_schema::id::now_ms() as i64).max(0);
+                let wait = if remaining >= 120_000 {
+                    format!(" in about {} min", (remaining + 59_999) / 60_000)
+                } else if remaining > 0 {
+                    format!(" in {}s", (remaining + 999) / 1000)
+                } else {
+                    String::new()
+                };
                 ui::println(&[
                     &format!("{}!", ui::TEXT_WARNING_BOLD),
                     &format!(
-                        "{}retrying (attempt {attempt}): {}",
+                        "{}retrying{wait} (attempt {attempt}): {}",
                         ui::TEXT_NORMAL,
                         data.pointer("/error/message").and_then(Value::as_str).unwrap_or("undefined")
                     ),

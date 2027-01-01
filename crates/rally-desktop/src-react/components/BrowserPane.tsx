@@ -3921,7 +3921,7 @@ export function BrowserPane({ visible = true }: { visible?: boolean } = {}) {
               <h2 className="min-w-0 truncate text-12 font-medium text-muted">
                 Local servers
                 {listeners.length > 0 && (
-                  <span className="ml-1.5 text-3xs font-normal text-muted/70">
+                  <span className="ml-1.5 text-3xs font-normal text-muted">
                     {listeners.length} listening
                   </span>
                 )}

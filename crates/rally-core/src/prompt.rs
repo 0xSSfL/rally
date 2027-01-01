@@ -175,7 +175,19 @@ const XAI_IMAGE_MIMES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
 fn unsupported_media(mime: &str, name: Option<&str>, capabilities_input: &[String], provider: &str) -> Option<String> {
     let md = modality(mime)?;
     let normalized = normalize_mime(mime);
-    let input = if !capabilities_input.iter().any(|c| admits(c, md, &normalized)) {
+    // Audio native encoding is protocol+format limited: OpenAI Chat and
+    // Responses input_audio carry mp3/wav only, Anthropic/Bedrock/Cohere/
+    // Mistral protocols cannot encode audio at all, and catalog modality
+    // collapse ("audio") hides per-format limits. Degrade those to the
+    // file reference instead of failing every later turn at lowering.
+    // Google/Gemini inlineData carries every audio format.
+    let audio_native_blocked = md == "audio"
+        && !matches!(provider, "google" | "gemini" | "vertex" | "google-vertex")
+        && (!matches!(normalized.as_str(), "audio/mpeg" | "audio/wav" | "audio/x-wav")
+            || ["anthropic", "bedrock", "cohere", "mistral"]
+                .iter()
+                .any(|p| provider.contains(p)));
+    let input = if !capabilities_input.iter().any(|c| admits(c, md, &normalized)) || audio_native_blocked {
         md.to_string()
     } else if provider == "xai" && md == "image" && !XAI_IMAGE_MIMES.contains(&normalized.as_str()) {
         mime.to_string()
@@ -183,6 +195,13 @@ fn unsupported_media(mime: &str, name: Option<&str>, capabilities_input: &[Strin
         return None;
     };
     let what = name.map(|n| format!("\"{n}\"")).unwrap_or_else(|| md.to_string());
+    if md == "audio" {
+        // Audio attachments also carry a file reference the agent can
+        // process with tools; do not tell it the file is unreadable.
+        return Some(format!(
+            "Note: {what} was not sent as audio because this model/provider cannot consume it directly. If this message carries an attached audio file reference, process that file with your tools (for example transcribe or probe it); otherwise tell the user the audio could not be read."
+        ));
+    }
     Some(format!("ERROR: Cannot read {what} (this model does not support {input} input). Inform the user."))
 }
 

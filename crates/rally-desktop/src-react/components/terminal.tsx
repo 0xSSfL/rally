@@ -33,6 +33,11 @@ import {
   terminalCloseKeyAction,
   type TerminalCloseKind,
 } from "../lib/terminalClose";
+import {
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_TRANSITION_VAR,
+  SIDEBAR_WIDTH_VAR,
+} from "../lib/sidebarWidth";
 import { Icon } from "./icons";
 
 export interface TerminalDrawerProps {
@@ -617,11 +622,20 @@ export function TerminalDrawer({ open, onClose, directory }: TerminalDrawerProps
         if (!event.currentTarget.contains(event.relatedTarget as Node | null))
           setDrawerFocused(false);
       }}
-      style={{ height }}
+      // Dock flush against the sidebar's real width (published by
+      // shell.tsx): resized, collapsed, or 70vw-capped. Hardcoding
+      // 56px/240px from the 900px breakpoint left the drawer floating
+      // over the sidebar or gapped from it whenever they differed.
+      // The left transition matches the sidebar's collapse animation.
+      style={{
+        height,
+        left: `var(${SIDEBAR_WIDTH_VAR}, ${SIDEBAR_DEFAULT_WIDTH}px)`,
+        transitionDuration: `var(${SIDEBAR_TRANSITION_VAR}, var(--panel-animation-ms, 150ms))`,
+      }}
       // pr-16 reserves the floating action dock's gutter (52px card + 10px
       // offset, details.tsx) so the right pane, its header and the header
       // buttons are never clipped underneath it.
-      className={`fixed bottom-0 left-14 right-0 z-[35] flex-col overflow-hidden border-t border-border bg-surface pr-16 shadow-2xl min-[900px]:left-60 ${
+      className={`fixed bottom-0 right-0 z-[35] flex-col overflow-hidden border-t border-border bg-surface pr-16 shadow-2xl transition-[left] motion-reduce:transition-none ${
         open ? "flex" : "hidden"
       }`}
     >
@@ -961,7 +975,7 @@ Split side by side <span className="ml-auto text-muted">Ctrl+Shift+D</span>
                 type="button"
                 ref={confirmCloseButtonRef}
                 onClick={doConfirmClose}
-                className="rounded-md bg-danger px-3.5 py-1.5 text-sm font-medium text-onaccent outline-none hover:opacity-90 focus-visible:ring-1 focus-visible:ring-primary"
+                className="rounded-md bg-danger-fill px-3.5 py-1.5 text-sm font-medium text-onaccent outline-none hover:opacity-90 focus-visible:ring-1 focus-visible:ring-primary"
               >
                 Yes
               </button>

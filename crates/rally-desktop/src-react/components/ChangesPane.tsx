@@ -30,6 +30,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useActiveSession } from "../lib/activeSession";
 import { maskSecretLines, maskSecrets } from "../lib/maskSecrets";
+import { safeDisplayText } from "../lib/displayEscape";
 import { activeProjectDirectory, errorMessage, listMessages } from "../lib/api";
 import {
   CHANGES_POLL_MS,
@@ -187,14 +188,24 @@ export function InlineCommentBox({
   }, [key]);
 
   const range = formatLineRange(target);
-  const preview = target.snippet ? truncateSnippet(target.snippet) : null;
+  // Mask before truncating, exactly as formatCommentForComposer does,
+  // so the preview shows what will actually land in the composer.
+  // Memoized on the snippet: masking re-scans the whole patch, and
+  // this box re-renders on every draft keystroke.
+  const preview = useMemo(
+    () => (target.snippet ? truncateSnippet(maskSecrets(target.snippet)) : null),
+    [target.snippet],
+  );
   const canConfirm = draft.trim().length > 0;
 
   const confirm = () => {
     if (!canConfirm) return;
     window.dispatchEvent(
       new CustomEvent<SelectionInsertDetail>(SELECTION_INSERT_EVENT, {
-        detail: { text: formatCommentForComposer(target, draft), mode: "ask" },
+        detail: {
+          text: formatCommentForComposer(target, draft),
+          kind: "comment",
+        },
       }),
     );
     commentDrafts.clearDraft(key);
@@ -245,7 +256,7 @@ export function InlineCommentBox({
           dir="ltr"
           className="mt-1.5 max-h-28 overflow-auto rounded-md border border-border bg-canvas px-2 py-1.5 font-mono text-3xs leading-[1.5] whitespace-pre text-muted"
         >
-          {maskSecrets(preview.text)}
+          {preview.text}
           {preview.truncated ? "\n…" : ""}
         </pre>
       )}
@@ -415,7 +426,7 @@ function lineClass(kind: DiffLineKind): string {
     case "hunk":
       return "text-muted";
     case "meta":
-      return "text-muted/70";
+      return "text-muted";
     case "context":
       return "text-muted";
   }
@@ -473,10 +484,10 @@ function HunkView({
       <div className="flex items-center gap-1 bg-raised/40 pr-1 pl-2">
         <span
           dir="ltr"
-          title={maskSecrets(hunk.header.text)}
+          title={safeDisplayText(hunk.header.text)}
           className="min-w-0 flex-1 truncate py-1 font-mono text-11 text-muted"
         >
-          {maskSecrets(hunk.header.text)}
+          {safeDisplayText(hunk.header.text)}
         </span>
         <CommentButton
           labelled

@@ -3,6 +3,7 @@ import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, type ReactNode } from "react";
 
 import { readSettingsReturn, resolveSettingsCloseTarget } from "../lib/settingsReturn";
+import { useFocusTrap } from "../lib/useFocusTrap";
 
 /**
  * Return to whatever was on screen before settings opened — the thread
@@ -26,17 +27,21 @@ export function useCloseSettings() {
 
 export function SettingsModal({ children }: { children: ReactNode }) {
   const close = useCloseSettings();
+  const dialogRef = useFocusTrap<HTMLDivElement>();
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        // A nested dialog (model picker, confirm) owns Escape first.
+        const dialogs = document.querySelectorAll('[aria-modal="true"]');
+        if (dialogs[dialogs.length - 1] !== dialogRef.current) return;
         event.preventDefault();
         close();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [close]);
+  }, [close, dialogRef]);
 
   return (
     <div className="fixed inset-0 z-40">
@@ -49,6 +54,8 @@ export function SettingsModal({ children }: { children: ReactNode }) {
       />
       <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4 sm:p-6">
         <div
+          ref={dialogRef}
+          tabIndex={-1}
           role="dialog"
           aria-modal="true"
           aria-label="Settings"

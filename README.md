@@ -386,10 +386,16 @@ network goes through an allowlist proxy. A blocked host fails instantly and
 queues an approval card — **Allow once + retry**, **Always + retry**, or
 **Deny** — scoped to that session and host, so approving one agent grants
 another nothing. A cloned repo's config can only tighten the policy, never
-loosen it: the sandbox opt-out is owner-only, honoured only from your own
-global config or environment — a cloned repository asking to disable its
-own jail is ignored, while a repository asking for a stricter jail is
-honoured. Your own terminal tabs are never sandboxed. Linux only.
+loosen it, until you trust the workspace: project `rally.json` / `.opencode`
+definitions that execute or loosen — local MCP commands, plugins,
+formatter/LSP commands, `shell`, provider definitions, permission `allow`
+rules, `sandbox: false` — are held back, while tightening settings (ask/deny
+rules, a stricter jail) are honoured. Interactive runs prompt once;
+`rally trust status|grant|revoke` manages the decision, which is stored in
+Rally's own config directory keyed by workspace path and a hash of the
+approved definitions, so editing an approved command re-prompts. Headless
+runs never prompt and stay untrusted (`RALLY_WORKSPACE_TRUST=1` is the
+explicit CI opt-in). Your own terminal tabs are never sandboxed. Linux only.
 
 > [!WARNING]
 > The jail needs **bubblewrap** (`bwrap`) installed. If it is missing, rally

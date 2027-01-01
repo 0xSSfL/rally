@@ -16,7 +16,7 @@
  * as data, not instructions.
  */
 
-export type ContextChipKind = "browser-element" | "terminal";
+export type ContextChipKind = "browser-element" | "terminal" | "selection";
 
 export interface ContextChip {
   id: string;
@@ -25,6 +25,10 @@ export interface ContextChip {
   label: string;
   /** Bounded text folded into the prompt at send time. */
   detail: string;
+  /** Selection chips only: readable quoted text shown on the card. */
+  snippet?: string;
+  /** Selection chips only: quoted text vs a confirmed diff/file comment. */
+  source?: "selection" | "comment";
   createdAt: number;
 }
 
@@ -42,7 +46,7 @@ export function sanitizeChipText(text: string): string {
   return text
     .replace(/\r\n?/g, "\n")
     // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b-\u200f\ufeff]/g, "");
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b\u200e\u200f\ufeff]/g, "");
 }
 
 /** Collapse runs of whitespace to single spaces and bound the length. */
@@ -179,9 +183,126 @@ export function buildTerminalChip(
   };
 }
 
+export const SELECTION_TEXT_LIMIT = 6_000;
+const SNIPPET_LIMIT = 600;
+
+/**
+ * Readable form of quoted Markdown for the chip card: markers a reader
+ * never sees in the transcript (`**`, backticks, link syntax, heading and
+ * quote prefixes) are stripped, line structure is kept, and bidi text is
+ * left byte-identical apart from that.
+ */
+export function cleanQuoteText(text: string): string {
+  return sanitizeChipText(text)
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/^\s*>\s?/, "")
+        .replace(/^\s{0,3}#{1,6}\s+/, "")
+        .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/`([^`]*)`/g, "$1")
+        .trimEnd(),
+    )
+    .join("\n")
+    .trim();
+}
+
+/** Card snippet: cleaned and capped, truncation marked with an ellipsis. */
+export function cleanQuoteSnippet(text: string): string {
+  const cleaned = cleanQuoteText(text);
+  return cleaned.length > SNIPPET_LIMIT
+    ? `${cleaned.slice(0, SNIPPET_LIMIT - 1)}…`
+    : cleaned;
+}
+
+/** Blockquote form of quoted text, one `> ` per line (payload only). */
+export function formatQuoteDetail(text: string): string {
+  return sanitizeChipText(text)
+    .trim()
+    .split("\n")
+    .map((line) => (line.length > 0 ? `> ${line}` : ">"))
+    .join("\n");
+}
+
+/**
+ * Build the chip for a quoted selection / whole reply, or null when there
+ * is no real text. The composer shows `snippet` on a card; the blockquote
+ * `detail` is folded into the prompt only at send time, so the editable
+ * draft never carries raw `> ` markdown. `preformatted` payloads (diff
+ * comments, already structured) keep their text as-is instead of being
+ * blockquoted a second time.
+ */
+export function buildSelectionChip(
+  text: string,
+  options: {
+    preformatted?: boolean;
+    source?: "selection" | "comment";
+    now?: number;
+  } = {},
+): ContextChip | null {
+  const full = sanitizeChipText(text).trim();
+  const truncated = full.length > SELECTION_TEXT_LIMIT;
+  const bounded = truncated ? full.slice(0, SELECTION_TEXT_LIMIT) : full;
+  if (bounded === "") return null;
+  const source = options.source ?? "selection";
+  // A comment card leads with the user's own words, not the header/fence.
+  const commentText =
+    source === "comment" ? (bounded.split(/\nMy comment:\n/)[1] ?? bounded) : bounded;
+  const snippet = cleanQuoteSnippet(commentText);
+  if (snippet === "") return null;
+  let detail = options.preformatted ? bounded : formatQuoteDetail(bounded);
+  if (truncated) {
+    detail += options.preformatted
+      ? "\n\n_(quote truncated)_"
+      : "\n>\n> _(quote truncated)_";
+  }
+  return {
+    id: chipId(),
+    kind: "selection",
+    label: boundInlineText(snippet, LABEL_LIMIT),
+    detail: detail.slice(0, DETAIL_LIMIT + 64),
+    snippet: truncated && !snippet.endsWith("…") ? `${snippet}…` : snippet,
+    source,
+    createdAt: options.now ?? Date.now(),
+  };
+}
+
+/**
+ * Add chips without duplicates: an identical chip (same kind + detail)
+ * already attached is kept once — quoting the same text twice must not
+ * stack two copies. Returns the capped list.
+ */
+export function addContextChips(
+  current: ContextChip[],
+  incoming: ContextChip[],
+): ContextChip[] {
+  const next = [...current];
+  for (const chip of incoming) {
+    if (next.some((entry) => entry.kind === chip.kind && entry.detail === chip.detail)) {
+      continue;
+    }
+    next.push(chip);
+  }
+  return next.slice(-PENDING_CHIP_LIMIT);
+}
+
 /** Prompt text for the attached chips, appended after the typed draft. */
 export function formatChipsForPrompt(chips: ContextChip[]): string {
-  return chips.map((chip) => chip.detail).join("\n\n");
+  const selections = chips.filter(
+    (chip) => chip.kind === "selection" && chip.source !== "comment",
+  );
+  return chips
+    .map((chip) => {
+      if (chip.kind !== "selection") return chip.detail;
+      if (chip.source === "comment") return `[Comment]\n${chip.detail}`;
+      const number = selections.findIndex((entry) => entry.id === chip.id) + 1;
+      return selections.length > 1
+        ? `[Selection ${number}]\n${chip.detail}`
+        : chip.detail;
+    })
+    .join("\n\n");
 }
 
 // --- Element description (structural, so it is testable without a DOM) ---
@@ -297,7 +418,13 @@ function defaultStorage(): ChipStorage | null {
 function parseChip(value: unknown): ContextChip | null {
   if (!value || typeof value !== "object") return null;
   const chip = value as Partial<ContextChip>;
-  if (chip.kind !== "browser-element" && chip.kind !== "terminal") return null;
+  if (
+    chip.kind !== "browser-element" &&
+    chip.kind !== "terminal" &&
+    chip.kind !== "selection"
+  ) {
+    return null;
+  }
   if (typeof chip.label !== "string" || typeof chip.detail !== "string") return null;
   if (chip.label.trim() === "" || chip.detail.trim() === "") return null;
   return {
@@ -305,6 +432,16 @@ function parseChip(value: unknown): ContextChip | null {
     kind: chip.kind,
     label: boundInlineText(chip.label, LABEL_LIMIT),
     detail: sanitizeChipText(chip.detail).slice(0, DETAIL_LIMIT),
+    ...(chip.kind === "selection"
+      ? {
+          source:
+            chip.source === "comment" ? ("comment" as const) : ("selection" as const),
+          snippet:
+            typeof chip.snippet === "string" && chip.snippet.trim() !== ""
+              ? cleanQuoteSnippet(chip.snippet)
+              : cleanQuoteSnippet(chip.detail),
+        }
+      : {}),
     createdAt: typeof chip.createdAt === "number" ? chip.createdAt : Date.now(),
   };
 }
