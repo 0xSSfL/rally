@@ -301,7 +301,7 @@ fn png_uri() -> String {
 fn png_hash() -> String {
     use sha2::Digest;
     let bytes = base64::engine::general_purpose::STANDARD.decode(PNG).unwrap();
-    format!("{:x}", sha2::Sha256::digest(bytes))
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// "stores media once and refs it from inbox, message, and tool rows when experimental.media_blob is on" (the tool
