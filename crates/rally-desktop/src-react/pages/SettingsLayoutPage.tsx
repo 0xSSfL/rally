@@ -60,7 +60,7 @@ export default function SettingsLayoutPage() {
                 onChange={(event) => setQuery(event.currentTarget.value)}
                 placeholder="Search settings..."
                 aria-label="Search settings"
-                className="h-8 min-w-0 flex-1 bg-transparent text-sm text-sidebar-foreground outline-none placeholder:text-sidebar-muted-foreground"
+                className="h-8 min-w-0 flex-1 rounded-md bg-transparent px-1 text-sm text-sidebar-foreground outline-none placeholder:text-sidebar-muted-foreground focus-visible:ring-2 focus-visible:ring-accent"
               />
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto p-2">
@@ -69,7 +69,7 @@ export default function SettingsLayoutPage() {
                 if (items.length === 0) return null;
                 return (
                   <div key={group} className="mb-4">
-                    <h3 className="px-2 pb-1 text-sm font-medium text-sidebar-muted-foreground/80">
+                    <h3 className="px-2 pb-1 text-sm font-medium text-sidebar-muted-foreground">
                       {group}
                     </h3>
                     <div className="flex flex-col gap-0.5">
@@ -82,7 +82,7 @@ export default function SettingsLayoutPage() {
                           className={`flex h-8 items-center gap-2 rounded-md px-2 text-sm outline-none ${
                             activeSlug === section.slug
                               ? "bg-sidebar-row-active text-sidebar-foreground"
-                              : "text-sidebar-muted-foreground/75 hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+                              : "text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
                           }`}
                         >
                           <Icon name={section.icon} className="size-4 shrink-0" />
@@ -98,7 +98,7 @@ export default function SettingsLayoutPage() {
               )}
             </div>
             <div className="shrink-0 border-t border-sidebar-border p-2">
-              <div className="flex items-center gap-2 px-2 py-1 text-xs text-sidebar-muted-foreground/70">
+              <div className="flex items-center gap-2 px-2 py-1 text-xs text-sidebar-muted-foreground">
                 <span className="size-1.5 shrink-0 rounded-full bg-muted" />
                 <span className="truncate">Local device · settings saved here</span>
               </div>

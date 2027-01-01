@@ -13,6 +13,7 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as AboutRouteImport } from './routes/about'
 import { Route as AgentsRouteImport } from './routes/agents'
 import { Route as ApproveAgentRouteImport } from './routes/approve-agent'
+import { Route as BotsRouteImport } from './routes/bots'
 import { Route as ConnectRouteImport } from './routes/connect'
 import { Route as ConnectAgentRouteImport } from './routes/connect-agent'
 import { Route as GuestRouteImport } from './routes/guest'
@@ -47,6 +48,11 @@ const AgentsRoute = AgentsRouteImport.update({
 const ApproveAgentRoute = ApproveAgentRouteImport.update({
   id: '/approve-agent',
   path: '/approve-agent',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const BotsRoute = BotsRouteImport.update({
+  id: '/bots',
+  path: '/bots',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ConnectRoute = ConnectRouteImport.update({
@@ -130,6 +136,7 @@ export interface FileRoutesByFullPath {
   '/about': typeof AboutRoute
   '/agents': typeof AgentsRoute
   '/approve-agent': typeof ApproveAgentRoute
+  '/bots': typeof BotsRoute
   '/connect': typeof ConnectRoute
   '/connect-agent': typeof ConnectAgentRoute
   '/guest': typeof GuestRoute
@@ -151,6 +158,7 @@ export interface FileRoutesByTo {
   '/about': typeof AboutRoute
   '/agents': typeof AgentsRoute
   '/approve-agent': typeof ApproveAgentRoute
+  '/bots': typeof BotsRoute
   '/connect': typeof ConnectRoute
   '/connect-agent': typeof ConnectAgentRoute
   '/guest': typeof GuestRoute
@@ -173,6 +181,7 @@ export interface FileRoutesById {
   '/about': typeof AboutRoute
   '/agents': typeof AgentsRoute
   '/approve-agent': typeof ApproveAgentRoute
+  '/bots': typeof BotsRoute
   '/connect': typeof ConnectRoute
   '/connect-agent': typeof ConnectAgentRoute
   '/guest': typeof GuestRoute
@@ -196,6 +205,7 @@ export interface FileRouteTypes {
     | '/about'
     | '/agents'
     | '/approve-agent'
+    | '/bots'
     | '/connect'
     | '/connect-agent'
     | '/guest'
@@ -217,6 +227,7 @@ export interface FileRouteTypes {
     | '/about'
     | '/agents'
     | '/approve-agent'
+    | '/bots'
     | '/connect'
     | '/connect-agent'
     | '/guest'
@@ -238,6 +249,7 @@ export interface FileRouteTypes {
     | '/about'
     | '/agents'
     | '/approve-agent'
+    | '/bots'
     | '/connect'
     | '/connect-agent'
     | '/guest'
@@ -260,6 +272,7 @@ export interface RootRouteChildren {
   AboutRoute: typeof AboutRoute
   AgentsRoute: typeof AgentsRoute
   ApproveAgentRoute: typeof ApproveAgentRoute
+  BotsRoute: typeof BotsRoute
   ConnectRoute: typeof ConnectRoute
   ConnectAgentRoute: typeof ConnectAgentRoute
   GuestRoute: typeof GuestRoute
@@ -304,6 +317,13 @@ declare module '@tanstack/react-router' {
       path: '/approve-agent'
       fullPath: '/approve-agent'
       preLoaderRoute: typeof ApproveAgentRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/bots': {
+      id: '/bots'
+      path: '/bots'
+      fullPath: '/bots'
+      preLoaderRoute: typeof BotsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/connect': {
@@ -431,6 +451,7 @@ const rootRouteChildren: RootRouteChildren = {
   AboutRoute: AboutRoute,
   AgentsRoute: AgentsRoute,
   ApproveAgentRoute: ApproveAgentRoute,
+  BotsRoute: BotsRoute,
   ConnectRoute: ConnectRoute,
   ConnectAgentRoute: ConnectAgentRoute,
   GuestRoute: GuestRoute,

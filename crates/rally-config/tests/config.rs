@@ -43,6 +43,9 @@ impl Drop for Tmp {
 }
 
 fn loader(_tmp: &Tmp, directory: &Path, global: &Path, options: Options) -> Loader {
+    // Fixtures here are owner-authored; workspace trust would otherwise hold
+    // their executable definitions (covered by trust unit/bench tests).
+    unsafe { std::env::set_var("RALLY_WORKSPACE_TRUST", "1") };
     Loader {
         global_config: global.to_path_buf(),
         home: global.join("home"),

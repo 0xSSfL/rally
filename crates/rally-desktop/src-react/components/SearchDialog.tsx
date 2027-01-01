@@ -2,7 +2,8 @@
  * Unified Search dialog (Ctrl/Cmd+K): one surface for threads, projects,
  * models and commands — replacing the old command-palette-only list.
  *
- * Tabs scope the search (Tab / Shift+Tab cycles them), a project filter
+ * Scope buttons filter the search (Tab moves through the dialog normally;
+ * it is never hijacked), a project filter
  * narrows threads, and a non-empty query ranks title-first across kinds
  * (see `scoreMatch` in lib/sessionPrefs). With an empty query the All tab
  * leads with recent threads. Hidden threads stay findable here — dimmed
@@ -18,9 +19,9 @@ import {
 } from "react";
 
 import {
-  listModels,
-  listPlugins,
-  listSkills,
+  api,
+  listPluginsOrThrow,
+  listSkillsOrThrow,
   openProjectDialog,
   setActiveProjectId,
   type ModelInfo,
@@ -45,7 +46,8 @@ import { resolvedAppearanceMode, updateAppearance } from "../lib/appearance";
 import { THEMES } from "../lib/theme";
 import { Icon, type IconName } from "./icons";
 import { requestNewThread } from "../lib/newThread";
-import { Kbd, Select } from "./ui";
+import { ErrorState, Kbd, Select, Skeleton } from "./ui";
+import { useFocusTrap } from "../lib/useFocusTrap";
 
 type SearchTab = "all" | "threads" | "projects" | "models" | "commands";
 
@@ -113,6 +115,11 @@ export function SearchDialog({
   const [models, setModels] = useState<ModelInfo[] | null>(null);
   const [skills, setSkills] = useState<SkillInfo[] | null>(null);
   const [plugins, setPlugins] = useState<PluginInfo[] | null>(null);
+  // Sources that failed to load, by name. A failed source must read as
+  // "results may be incomplete" with Retry — never as "no matching…".
+  const [sourceErrors, setSourceErrors] = useState<ReadonlySet<string>>(new Set());
+  const [loadNonce, setLoadNonce] = useState(0);
+  const dialogRef = useFocusTrap<HTMLDivElement>(open);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [sessionPrefs, updateSessionPrefs] = useSessionPrefs();
@@ -127,38 +134,77 @@ export function SearchDialog({
     return () => cancelAnimationFrame(frame);
   }, [open ]);
 
-  // Models load lazily on first open and are cached for the app session;
-  // listModels degrades to [] when the server cannot answer.
+  const markSource = (source: string, failed: boolean) =>
+    setSourceErrors((previous) => {
+      if (previous.has(source) === failed) return previous;
+      const next = new Set(previous);
+      if (failed) next.add(source);
+      else next.delete(source);
+      return next;
+    });
+
+  // Models load lazily on first open and are cached for the app session.
+  // listModels degrades to [] when the server cannot answer, so load
+  // through api(): a failure is an error state, not "no models".
   useEffect(() => {
     if (!open || models !== null) return;
     let cancelled = false;
-    void listModels().then((loaded) => {
-      if (!cancelled) setModels(loaded);
-    });
+    void api<unknown>("/model")
+      .then((value) => {
+        if (cancelled) return;
+        setModels(Array.isArray(value) ? (value as ModelInfo[]) : []);
+        markSource("models", false);
+      })
+      .catch(() => {
+        if (!cancelled) markSource("models", true);
+      });
     return () => {
       cancelled = true;
     };
-  }, [open, models]);
+    // loadNonce is the Retry trigger: after a failure models stays null,
+    // so bumping it re-runs this loader.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, models, loadNonce]);
 
   // Skills/plugins refetch on every open: installing, disabling or
   // updating an extension (or restarting the server) must not leave
   // Ctrl+K indexing a stale set for the rest of the app session. The
-  // previous rows stay visible while the refetch is in flight; a server
-  // that cannot answer degrades to [] via the safe list helpers.
+  // previous rows stay visible while the refetch is in flight; the
+  // throwing helpers keep a failed load distinct from "none installed".
   // Opening one lands on its Settings section, where it can be managed.
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    void listSkills().then((loaded) => {
-      if (!cancelled) setSkills(loaded);
-    });
-    void listPlugins().then((loaded) => {
-      if (!cancelled) setPlugins(loaded);
-    });
+    void listSkillsOrThrow()
+      .then((loaded) => {
+        if (cancelled) return;
+        setSkills(loaded);
+        markSource("skills", false);
+      })
+      .catch(() => {
+        if (!cancelled) markSource("skills", true);
+      });
+    void listPluginsOrThrow()
+      .then((loaded) => {
+        if (cancelled) return;
+        setPlugins(loaded);
+        markSource("plugins", false);
+      })
+      .catch(() => {
+        if (!cancelled) markSource("plugins", true);
+      });
     return () => {
       cancelled = true;
     };
-  }, [open]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, loadNonce]);
+
+  const retrySources = () => {
+    setSourceErrors(new Set());
+    setLoadNonce((value) => value + 1);
+    onRefresh();
+    inputRef.current?.focus();
+  };
 
   const projectNameById = useMemo(
     () => new Map(projects.map((project) => [project.id, project.name ?? project.id])),
@@ -321,8 +367,8 @@ export function SearchDialog({
       command("plugins", "Plugins", "Quick actions", "plug", () => void navigate({ to: "/settings/$section", params: { section: "plugins" } })),
       command("view-conversation", "Conversation", "Views", "chat", () => void navigate({ to: "/" })),
       command("view-usage", "Usage", "Views", "chart", () => void navigate({ to: "/usage" })),
-      command("view-pulls", "Pull requests", "Views", "pull", () => void navigate({ to: "/pull-requests" })),
-      command("view-issues", "Issues", "Views", "info", () => void navigate({ to: "/issues" })),
+      command("view-pulls", "Branches & threads", "Views", "branch", () => void navigate({ to: "/pull-requests" })),
+      command("view-issues", "Working tree", "Views", "info", () => void navigate({ to: "/issues" })),
       command("view-agents", "Agents", "Views", "bot", () => void navigate({ to: "/agents" })),
       command("view-mcp", "MCP", "Views", "plug", () => void navigate({ to: "/mcp" })),
       command("view-projects", "Projects", "Views", "folder", () => void navigate({ to: "/projects" })),
@@ -460,13 +506,6 @@ export function SearchDialog({
     else result.run();
   };
 
-  const cycleTab = (direction: 1 | -1) => {
-    const index = TABS.findIndex((entry) => entry.id === tab);
-    const next = TABS[(index + direction + TABS.length) % TABS.length]!;
-    setTab(next.id);
-    setHighlight(0);
-  };
-
   const onKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Escape") {
       event.preventDefault();
@@ -482,29 +521,110 @@ export function SearchDialog({
     } else if (event.key === "Enter") {
       event.preventDefault();
       execute(results[highlight], event.altKey);
-    } else if (event.key === "Tab") {
-      event.preventDefault();
-      cycleTab(event.shiftKey ? -1 : 1);
     }
+    // Tab is deliberately not handled: it moves to the scope buttons,
+    // project filter and row actions, trapped inside the dialog.
   };
 
   const showSections = !query.trim();
-  let lastSection = "";
+  const failedSources = [...sourceErrors];
+  const sourcesLoading =
+    (models === null && !sourceErrors.has("models")) ||
+    (skills === null && !sourceErrors.has("skills")) ||
+    (plugins === null && !sourceErrors.has("plugins"));
+  // Group consecutive results under their section for role="group"
+  // labelling; a ranked (queried) list is one flat group.
+  const groups: Array<{
+    section: string;
+    entries: Array<{ result: SearchResult; index: number }>;
+  }> = [];
+  results.forEach((result, index) => {
+    const section = showSections ? result.section : "";
+    const last = groups[groups.length - 1];
+    if (last && last.section === section) last.entries.push({ result, index });
+    else groups.push({ section, entries: [{ result, index }] });
+  });
+
+  const renderRow = (result: SearchResult, index: number) => (
+    <div
+      key={result.id}
+      onMouseMove={() => setHighlight(index)}
+      className={`flex w-full items-center gap-2 rounded-md pe-1.5 ${
+        index === highlight ? "bg-canvas" : ""
+      }`}
+    >
+      {/* The option itself contains no interactive elements; Unarchive is
+          a sibling button, reachable by Tab, not nested in the option. */}
+      <div
+        id={`search-result-${index}`}
+        data-search-index={index}
+        role="option"
+        aria-selected={index === highlight}
+        aria-label={result.dimmed ? `${result.label} (archived)` : undefined}
+        onClick={(event) => execute(result, event.altKey)}
+        className="flex min-h-9 min-w-0 flex-1 cursor-pointer items-center gap-2.5 px-2.5 text-start text-sm"
+      >
+        <Icon name={result.icon} className="size-4 shrink-0 text-muted" />
+        <span
+          className={`min-w-0 flex-1 truncate ${result.dimmed ? "text-muted" : "text-foreground"}`}
+          title={result.label}
+        >
+          {result.label}
+        </span>
+        {result.badges?.map((badge) => (
+          <span
+            key={badge}
+            className="shrink-0 rounded border border-border px-1 text-11 uppercase tracking-wide text-muted"
+          >
+            {badge}
+          </span>
+        ))}
+        {result.running && (
+          <span
+            role="img"
+            aria-label="Running"
+            title="Running"
+            className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent motion-reduce:animate-none"
+          />
+        )}
+        {!showSections && (
+          <span className="shrink-0 text-11 uppercase tracking-wide text-muted">
+            {KIND_LABEL[result.kind]}
+          </span>
+        )}
+        {result.hint && (
+          <span className="max-w-40 shrink-0 truncate text-11 text-muted">{result.hint}</span>
+        )}
+      </div>
+      {result.unhide && (
+        <button
+          type="button"
+          aria-label={`Unarchive ${result.label}`}
+          onClick={() => result.unhide?.()}
+          className="shrink-0 rounded border border-border px-1.5 py-0.5 text-11 text-muted outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+        >
+          Unarchive
+        </button>
+      )}
+    </div>
+  );
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 pt-[10vh]"
+      className="fixed inset-0 z-modal flex items-start justify-center bg-black/60 pt-[10vh]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Search"
-        className="w-full max-w-xl overflow-hidden rounded-xl border border-border bg-surface shadow-2xl"
+        tabIndex={-1}
+        className="w-full max-w-xl overflow-hidden rounded-xl border border-border bg-surface shadow-2xl outline-none"
       >
-        <div className="flex items-center gap-2 border-b border-border px-3">
+        <div className="flex items-center gap-2 border-b border-border px-3 focus-within:ring-2 focus-within:ring-inset focus-within:ring-accent">
           <Icon name="search" className="size-4 shrink-0 text-muted" />
           <input
             ref={inputRef}
@@ -514,9 +634,12 @@ export function SearchDialog({
               setHighlight(0);
             }}
             onKeyDown={onKeyDown}
-            placeholder="Search threads, projects, models, skills, plugins, commands"
+            placeholder="Search threads, projects, models, commands"
+            role="combobox"
             aria-label="Search threads, projects, models, skills, plugins, or commands"
+            aria-expanded={results.length > 0}
             aria-controls="search-results"
+            aria-autocomplete="list"
             aria-activedescendant={results[highlight] ? `search-result-${highlight}` : undefined}
             className="h-11 min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted"
           />
@@ -524,13 +647,12 @@ export function SearchDialog({
         </div>
 
         <div className="flex items-center gap-1 border-b border-border px-2 py-1.5">
-          <div role="tablist" aria-label="Search scope" className="flex items-center gap-1">
+          <div role="group" aria-label="Search scope" className="flex items-center gap-1">
             {TABS.map((entry) => (
               <button
                 key={entry.id}
                 type="button"
-                role="tab"
-                aria-selected={tab === entry.id}
+                aria-pressed={tab === entry.id}
                 onClick={() => {
                   setTab(entry.id);
                   setHighlight(0);
@@ -555,7 +677,7 @@ export function SearchDialog({
                 inputRef.current?.focus();
               }}
               aria-label="Filter threads by project"
-              className="ms-auto min-w-0 max-w-44"
+              className="ms-auto min-w-0 max-w-44 truncate"
             >
               <option value="">All projects</option>
               {projects.map((project) => (
@@ -567,99 +689,66 @@ export function SearchDialog({
           )}
         </div>
 
-        <div ref={listRef} id="search-results" role="listbox" aria-label="Search results" className="max-h-[52vh] overflow-y-auto p-1">
-          {results.length === 0 ? (
-            <div className="py-10 text-center text-sm text-muted">
-              {tab === "models" && models === null
-                ? "Loading models…"
-                : tab === "models" && models?.length === 0
-                  ? "No models reported by the server."
-                  : "No matching threads, projects, models, skills, plugins, or commands."}
-            </div>
-          ) : (
-            results.map((result, index) => {
-              const showSection = showSections && result.section !== lastSection;
-              lastSection = result.section;
-              return (
-                <div key={result.id}>
-                  {showSection && (
-                    <div className="px-2.5 pt-3 pb-1 text-11 font-medium uppercase tracking-wide text-muted">
-                      {result.section}
-                    </div>
-                  )}
+        {failedSources.length > 0 && (
+          <div className="border-b border-border px-2 py-2">
+            <ErrorState
+              compact
+              title={`Could not load ${failedSources.join(", ")} — results may be incomplete.`}
+              onRetry={retrySources}
+            />
+          </div>
+        )}
+
+        <div ref={listRef} className="max-h-[52vh] overflow-y-auto p-1" aria-busy={sourcesLoading}>
+          <div id="search-results" role="listbox" aria-label="Search results">
+            {groups.map((group) =>
+              showSections ? (
+                <div key={`${group.section}-${group.entries[0]?.index ?? 0}`} role="group" aria-label={group.section}>
                   <div
-                    id={`search-result-${index}`}
-                    data-search-index={index}
-                    role="option"
-                    aria-selected={index === highlight}
-                    onMouseMove={() => setHighlight(index)}
-                    onClick={(event) => execute(result, event.altKey)}
-                    className={`flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm outline-none ${
-                      index === highlight
-                        ? "bg-canvas text-foreground"
-                        : "text-muted hover:text-foreground"
-                    } ${result.dimmed ? "opacity-55" : ""}`}
+                    aria-hidden="true"
+                    className="px-2.5 pt-3 pb-1 text-11 font-medium uppercase tracking-wide text-muted"
                   >
-                    <Icon name={result.icon} className="size-4 shrink-0" />
-                    <span className="min-w-0 flex-1 truncate" title={result.label}>
-                      {result.label}
-                    </span>
-                    {result.badges?.map((badge) => (
-                      <span
-                        key={badge}
-                        className="shrink-0 rounded border border-border px-1 text-3xs uppercase tracking-wide text-muted"
-                      >
-                        {badge}
-                      </span>
-                    ))}
-                    {result.running && (
-                      <span
-                        role="img"
-                        aria-label="Running"
-                        title="Running"
-                        className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent"
-                      />
-                    )}
-                    {!showSections && (
-                      <span className="shrink-0 text-3xs uppercase tracking-wide text-muted/70">
-                        {KIND_LABEL[result.kind]}
-                      </span>
-                    )}
-                    {result.hint && (
-                      <span className="max-w-40 shrink-0 truncate text-11 text-muted">
-                        {result.hint}
-                      </span>
-                    )}
-                    {result.unhide && (
-                      <button
-                        type="button"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          result.unhide?.();
-                        }}
-                        className="shrink-0 rounded border border-border px-1.5 py-0.5 text-11 text-muted outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
-                      >
-                        Unarchive
-                      </button>
-                    )}
+                    {group.section}
                   </div>
+                  {group.entries.map(({ result, index }) => renderRow(result, index))}
                 </div>
-              );
-            })
-          )}
+              ) : (
+                group.entries.map(({ result, index }) => renderRow(result, index))
+              ),
+            )}
+          </div>
+          {results.length === 0 &&
+            (sourcesLoading ? (
+              <div className="space-y-1 px-1.5 py-2">
+                <span role="status" className="sr-only">Loading search results…</span>
+                {[0, 1, 2, 3].map((row) => (
+                  <div key={row} className="flex min-h-9 items-center gap-2.5 px-1">
+                    <Skeleton className="size-4 shrink-0" />
+                    <Skeleton className="h-3.5 w-56 max-w-full" />
+                    <Skeleton className="ms-auto h-3 w-16 shrink-0" />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="py-10 text-center text-sm text-muted">
+                {failedSources.length > 0
+                  ? "Some sources could not load, so matching results may be missing."
+                  : tab === "models" && models?.length === 0
+                    ? "No models reported by the server."
+                    : "No matching threads, projects, models, skills, plugins, or commands."}
+              </p>
+            ))}
           {truncated > 0 && (
-            <div className="px-2.5 py-2 text-center text-11 text-muted">
+            <p className="px-2.5 py-2 text-center text-11 text-muted">
               {truncated} more — keep typing to narrow down.
-            </div>
+            </p>
           )}
         </div>
 
-        <div className="flex items-center gap-3 border-t border-border px-3 py-1.5 text-3xs text-muted">
+        <div className="flex items-center gap-3 border-t border-border px-3 py-1.5 text-11 text-muted">
           <span>↑↓ navigate</span>
           <span>↵ open</span>
           <span>Alt+↵ open thread in tile</span>
-          <span>Tab scope</span>
-          <span className="ml-auto">esc close</span>
         </div>
       </div>
     </div>

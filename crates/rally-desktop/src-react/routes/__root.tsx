@@ -87,8 +87,8 @@ const STANDALONE = new Set([
 const CRUMBS: Record<string, string> = {
   "/": "Conversation",
   "/usage": "Usage",
-  "/issues": "Issues",
-  "/pull-requests": "Pull requests",
+  "/issues": "Working tree",
+  "/pull-requests": "Branches & threads",
   "/agents": "Agents",
   "/mcp": "MCP",
   "/projects": "Projects",

@@ -49,6 +49,7 @@ import {
   environmentStatusLabel,
   selectedEnvironment,
 } from "../lib/environments";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { Icon } from "./icons";
 import { Button, Select, TextInput } from "./ui";
 
@@ -113,6 +114,7 @@ export interface AddProjectDialogProps {
 
 export default function AddProjectDialog({ request, onClose }: AddProjectDialogProps) {
   const open = request !== null;
+  const dialogRef = useFocusTrap<HTMLDivElement>(open);
   const [tab, setTab] = useState<Tab>("open");
   const [items, setItems] = useState<ExistingItem[]>([]);
   const [query, setQuery] = useState("");
@@ -491,6 +493,8 @@ export default function AddProjectDialog({ request, onClose }: AddProjectDialogP
           />
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
             <div
+              ref={dialogRef}
+              tabIndex={-1}
               role="dialog"
               aria-modal="true"
               aria-label={tab === "create" ? "Create project" : tab === "add" ? "Add project" : "Open project"}

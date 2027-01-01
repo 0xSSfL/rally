@@ -290,7 +290,7 @@ function TaskRow({
         <ul className="mt-1 space-y-0.5">
           {task.writeScopes.map((scope) => (
             <li key={scope} className="truncate font-mono text-3xs text-muted" title={scope}>
-              <span className="text-muted/70">scope </span>
+              <span className="text-muted">scope </span>
               {middleTruncate(scope, 56)}
             </li>
           ))}

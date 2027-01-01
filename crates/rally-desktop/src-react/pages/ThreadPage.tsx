@@ -6,20 +6,21 @@ import { Icon } from "../components/icons";
 import { SubagentStatusChip } from "../components/SubagentStatus";
 import { showLocalToast } from "../components/Notifications";
 import { SandboxBadge } from "../components/SandboxBadge";
+import { Button, ErrorState, Skeleton } from "../components/ui";
 import { useSessionQueue } from "../hooks/useSessionQueue";
 import {
+  api,
   errorMessage,
-  getSession,
   inboxItemText,
   interruptSession,
   listAllMessages,
   listMessages,
-  listModels,
   renameSession,
   runSessionCommand,
   sendPrompt,
   setSessionModel,
   type MessageInfo,
+  type ModelInfo,
   type SessionInfo,
 } from "../lib/api";
 import {
@@ -63,24 +64,54 @@ export function ThreadPageView({
    */
   interactive?: boolean;
 }) {
-  const { data: session, reload: reloadSession } = useRemote<SessionInfo | null>(
-    () => getSession(id),
+  // getSession/listModels degrade to null/[] on failure, which rendered
+  // as a generic "Thread" title and a silently empty model picker. Load
+  // through api() so failure is an error state with Retry.
+  const {
+    data: session,
+    loading: sessionLoading,
+    error: sessionError,
+    reload: reloadSession,
+  } = useRemote<SessionInfo | null>(
+    () => api<SessionInfo | null>(`/session/${encodeURIComponent(id)}`),
     null,
     [id],
   );
-  const { data: models } = useRemote(listModels, [], []);
+  const {
+    data: models,
+    error: modelsError,
+    reload: reloadModels,
+  } = useRemote<ModelInfo[]>(
+    async () => {
+      const value = await api<unknown>("/model");
+      return Array.isArray(value) ? (value as ModelInfo[]) : [];
+    },
+    [],
+    [],
+  );
   const {
     data: messages,
+    loading: messagesLoading,
     error: messagesError,
     reload,
   } = useRemote<MessageInfo[]>(() => listMessages(id), [], [id]);
   // A subagent child knows its parent: fetch it for the banner/back link.
   const parentID = session?.parentID ?? null;
-  const { data: parent } = useRemote<SessionInfo | null>(
-    () => (parentID ? getSession(parentID) : Promise.resolve(null)),
+  const {
+    data: parent,
+    error: parentError,
+    reload: reloadParent,
+  } = useRemote<SessionInfo | null>(
+    () =>
+      parentID
+        ? api<SessionInfo | null>(`/session/${encodeURIComponent(parentID)}`)
+        : Promise.resolve(null),
     null,
     [parentID],
   );
+  // Gate composer on first load only: SSE refreshes reload the session
+  // during streaming and must never disable typing/focus.
+  const sessionReady = session !== null;
   const queue = useSessionQueue(id);
   const [error, setError] = useState("");
   // Optimistic "a reply is on its way" flag, cleared once the turn settles.
@@ -187,12 +218,27 @@ export function ThreadPageView({
 
   const [exporting, setExporting] = useState(false);
   const [titleMenuOpen, setTitleMenuOpen] = useState(false);
+  const titleMenuTriggerRef = useRef<HTMLButtonElement>(null);
+  const titleMenuRef = useRef<HTMLDivElement>(null);
+  const closeTitleMenu = useCallback((restoreFocus = true) => {
+    setTitleMenuOpen(false);
+    if (restoreFocus) titleMenuTriggerRef.current?.focus();
+  }, []);
+  // Menu keyboard contract: focus lands on the first item, arrows/Home/
+  // End move, Escape (handled below) closes and restores focus.
+  useEffect(() => {
+    if (titleMenuOpen) {
+      titleMenuRef.current
+        ?.querySelector<HTMLElement>('[role="menuitem"]')
+        ?.focus();
+    }
+  }, [titleMenuOpen]);
   const [sessionPrefs, updateSessionPrefs] = useSessionPrefs();
   useEffect(() => {
     if (!interactive || !titleMenuOpen) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        setTitleMenuOpen(false);
+        closeTitleMenu();
         return;
       }
       if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -206,7 +252,7 @@ export function ThreadPageView({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [interactive, titleMenuOpen, id, session?.title, updateSessionPrefs]);
+  }, [interactive, titleMenuOpen, id, session?.title, updateSessionPrefs, closeTitleMenu]);
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const renameCancelledRef = useRef(false);
@@ -261,7 +307,7 @@ export function ThreadPageView({
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
-      <header className="relative z-20 flex h-12 min-w-0 shrink-0 items-center gap-2 border-b border-border px-3">
+      <header className="relative z-20 flex min-h-12 min-w-0 shrink-0 items-center gap-2 border-b border-border px-3">
         {parentID ? (
           <Link
             to="/thread/$id"
@@ -270,7 +316,7 @@ export function ThreadPageView({
             title={parentTitle ? `Back to ${parentTitle}` : "Back to parent thread"}
             className="grid size-8 shrink-0 place-items-center rounded-md text-muted outline-none hover:bg-surface hover:text-foreground"
           >
-            <Icon name="arrowLeft" className="size-4" />
+            <Icon name="arrowLeft" className="size-4 rtl:-scale-x-100" />
           </Link>
         ) : (
           <Link
@@ -278,7 +324,7 @@ export function ThreadPageView({
             aria-label="Back to conversation"
             className="grid size-8 shrink-0 place-items-center rounded-md text-muted outline-none hover:bg-surface hover:text-foreground"
           >
-            <Icon name="arrowLeft" className="size-4" />
+            <Icon name="arrowLeft" className="size-4 rtl:-scale-x-100" />
           </Link>
         )}
         {renaming ? (
@@ -298,6 +344,7 @@ export function ThreadPageView({
           <div className="relative min-w-0 flex-1">
             <h1 className="flex min-w-0 items-center">
               <button
+                ref={titleMenuTriggerRef}
                 type="button"
                 aria-haspopup="menu"
                 aria-expanded={titleMenuOpen}
@@ -305,22 +352,49 @@ export function ThreadPageView({
                 onClick={() => setTitleMenuOpen((value) => !value)}
                 className="flex min-w-0 items-center gap-1 rounded-full px-2.5 py-1 text-sm font-medium text-foreground outline-none hover:bg-surface focus-visible:ring-2 focus-visible:ring-accent"
               >
-                <span className="min-w-0 truncate">{session?.title ?? "Thread"}</span>
+                {sessionLoading && !session ? (
+                  <>
+                    <span role="status" className="sr-only">Loading thread…</span>
+                    <Skeleton className="h-3.5 w-40 max-w-full" />
+                  </>
+                ) : (
+                  <span className="min-w-0 truncate">
+                    {session?.title ?? (sessionLoading ? "Thread" : "Thread unavailable")}
+                  </span>
+                )}
                 <Icon name="chevronDown" className="size-3.5 shrink-0 text-muted" />
               </button>
             </h1>
             {titleMenuOpen && (
               <>
-                <div aria-hidden="true" className="fixed inset-0 z-30" onClick={() => setTitleMenuOpen(false)} />
+                <div aria-hidden="true" className="fixed inset-0 z-menu" onClick={() => closeTitleMenu(false)} />
                 <div
+                  ref={titleMenuRef}
                   role="menu"
                   aria-label="Thread actions"
-                  className="absolute left-0 top-full z-40 mt-1 w-64 rounded-2xl border border-border bg-surface py-1.5 shadow-2xl"
+                  onKeyDown={(event) => {
+                    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+                    event.preventDefault();
+                    const items = Array.from(
+                      titleMenuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [],
+                    );
+                    if (items.length === 0) return;
+                    const current = items.indexOf(document.activeElement as HTMLElement);
+                    const next =
+                      event.key === "Home"
+                        ? 0
+                        : event.key === "End"
+                          ? items.length - 1
+                          : event.key === "ArrowDown"
+                            ? (current + 1) % items.length
+                            : (current - 1 + items.length) % items.length;
+                    items[next]?.focus();
+                  }}
+                  className="absolute start-0 top-full z-popover mt-1 w-64 rounded-2xl border border-border bg-surface py-1.5 shadow-2xl"
                 >
                   {([
                     { icon: "pin", label: sessionPrefs.pinned.has(id) ? "Unpin" : "Pin", shortcut: "P", action: () => updateSessionPrefs((prefs) => togglePinned(prefs, id)) },
                     { icon: "edit", label: "Rename", shortcut: "R", action: () => { renameCancelledRef.current = false; setTitleDraft(session?.title ?? ""); setRenaming(true); } },
-                    { icon: "share", label: "Share / export Markdown", shortcut: "", action: () => void onExport() },
                     { icon: "copy", label: "Copy title", shortcut: "", action: () => void navigator.clipboard?.writeText(session?.title ?? "") },
                     { icon: "external", label: "Open in new window", shortcut: "W", action: () => window.open(`/thread/${id}`, "_blank") },
                     { icon: "archive", label: sessionPrefs.hidden.has(id) ? "Unarchive (show in sidebar)" : "Archive (hide from sidebar)", shortcut: "A", action: () => updateSessionPrefs((prefs) => toggleHidden(prefs, id)) },
@@ -330,7 +404,7 @@ export function ThreadPageView({
                       type="button"
                       role="menuitem"
                       onClick={() => { item.action(); setTitleMenuOpen(false); }}
-                      className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-13 text-foreground outline-none hover:bg-raised focus-visible:bg-raised"
+                      className="flex w-full items-center gap-2.5 px-3 py-2 text-start text-13 text-foreground outline-none hover:bg-raised focus-visible:bg-raised"
                     >
                       <Icon name={item.icon} className="size-4 shrink-0 text-muted" />
                       <span className="min-w-0 flex-1 truncate">{item.label}</span>
@@ -354,7 +428,6 @@ export function ThreadPageView({
           <Icon name={selectedEnvironment().id === "local" ? "monitor" : "globe"} className="size-3.5" />
           {selectedEnvironment().id === "local" ? <span className="sr-only">Local</span> : selectedEnvironment().name}
         </span>
-        {session?.agent && <span className="hidden shrink-0 whitespace-nowrap text-xs text-muted min-[900px]:block">{session.agent}</span>}
         <button
           type="button"
           onClick={() => void onExport()}
@@ -373,19 +446,76 @@ export function ThreadPageView({
             Subagent{agentName ? <span className="font-normal text-muted">· {agentName}</span> : null}
           </span>
           <SubagentStatusChip status={childStatus} />
-          <Link
-            to="/thread/$id"
-            params={{ id: parentID }}
-            className="min-w-0 truncate rounded outline-none hover:text-foreground hover:underline focus-visible:ring-1 focus-visible:ring-primary"
-          >
-            {parentTitle ? `Parent: ${parentTitle}` : "Parent thread"}
-          </Link>
+          <span className="min-w-0 truncate">
+            {parentError
+              ? "Parent thread unavailable"
+              : parentTitle
+                ? `Parent: ${parentTitle}`
+                : "Parent thread"}
+          </span>
+          {parentError && (
+            <button
+              type="button"
+              onClick={reloadParent}
+              className="shrink-0 rounded px-1.5 py-0.5 font-medium text-foreground outline-none hover:bg-raised focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              Retry
+            </button>
+          )}
           <span className="w-full text-muted sm:w-auto sm:flex-1 sm:text-right">
             {subagentBannerHint(childStatus)}
           </span>
         </div>
       )}
-      <Transcript key={id} messages={messages} sessionID={id} onChildSettled={reload} directory={session?.location?.directory} busy={busy} interactive={interactive} />
+      {!session && !sessionLoading ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6">
+          <ErrorState
+            title="Could not load this thread"
+            description={
+              sessionError
+                ? "The server did not answer, so this thread is unavailable — not empty."
+                : "The server returned no session for this thread."
+            }
+            onRetry={reloadAll}
+          />
+        </div>
+      ) : messagesLoading && messages.length === 0 ? (
+        <div aria-busy="true" className="min-h-0 flex-1 overflow-y-auto px-6 py-8">
+          <span role="status" className="sr-only">Loading messages…</span>
+          <div className="mx-auto flex w-full max-w-2xl flex-col gap-6">
+            {[0, 1, 2].map((row) => (
+              <div key={row} className="flex flex-col gap-2">
+                <Skeleton className="h-3.5 w-24" />
+                <Skeleton className="h-3.5 w-full" />
+                <Skeleton className="h-3.5 w-3/4" />
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : messagesError && messages.length === 0 ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6">
+          <ErrorState
+            title="Could not load this thread's messages"
+            description="The server did not answer, so the transcript is unknown — not empty."
+            onRetry={reloadAll}
+          />
+        </div>
+      ) : messages.length === 0 ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6">
+          <div className="text-center">
+            <p className="text-sm font-medium text-foreground">No messages yet</p>
+            <p className="mt-1 text-sm text-muted">
+              {busy
+                ? "Waiting for the reply…"
+                : sessionReady
+                  ? "Send the first message below to start this thread."
+                  : "Waiting for the session to load…"}
+            </p>
+          </div>
+        </div>
+      ) : (
+        <Transcript key={id} messages={messages} sessionID={id} onChildSettled={reload} directory={session?.location?.directory} busy={busy} interactive={interactive} />
+      )}
       {/* The root font is 13px, so max-w-2xl is 546px and the composer's own
           --chat-content-max-width cap (46rem) is 598px — both below the
           composer's 600px "wide" density threshold, so wide (send hint, full
@@ -395,7 +525,17 @@ export function ThreadPageView({
           available width still shrinks the composer into compact/tight. */}
       <div className="min-w-0 shrink-0 px-3 pb-5 pt-2 min-[900px]:px-6 min-[900px]:[--chat-content-max-width:720px]">
         <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-2 min-[900px]:max-w-[720px]">
+          {modelsError && (
+            <div className="w-full">
+              <ErrorState
+                compact
+                title="Could not load models — the model picker is unavailable."
+                onRetry={reloadModels}
+              />
+            </div>
+          )}
           <Composer
+            disabled={!sessionReady}
             voiceEnabled={interactive}
             interactive={interactive}
             contextKey={id}
@@ -408,13 +548,25 @@ export function ThreadPageView({
             deliveredPromptIds={deliveredPromptIds}
             onCancelQueued={queue.cancel}
           />
-          {error && <p className="text-sm text-muted">{error}</p>}
-          {messagesError && (
-            <p className="text-sm text-muted" role="status">
-              {messages.length > 0
-                ? "Could not refresh — showing the last loaded transcript."
-                : "Could not load this thread. Check the server connection."}
-            </p>
+          {error && (
+            <div
+              role="alert"
+              className="flex w-full flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-danger/40 bg-surface px-3 py-2"
+            >
+              <p className="min-w-0 flex-1 text-sm text-foreground">{error}</p>
+              <Button size="xs" variant="outline" onClick={() => setError("")}>
+                Dismiss
+              </Button>
+            </div>
+          )}
+          {messagesError && messages.length > 0 && (
+            <div className="w-full">
+              <ErrorState
+                compact
+                title="Could not refresh — showing the last loaded transcript."
+                onRetry={reloadAll}
+              />
+            </div>
           )}
         </div>
       </div>

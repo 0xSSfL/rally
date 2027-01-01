@@ -52,6 +52,7 @@ impl Env {
             // `HOME` is a temporary directory here, so a `SHELL` that resolves its binary relative to `HOME` (a
             // wrapper script such as `~/.local/bin/zsh`) would fail to start. Tests get a plain system shell.
             .env("SHELL", system_shell())
+            .env("RALLY_WORKSPACE_TRUST", "1") // fixtures author their own project config
             .env("RALLY_DISABLE_MODELS_FETCH", "1")
             .env("RALLY_DISABLE_AUTOUPDATE", "1")
             // Test-only: the local model discovery plugins ask a dead port, never a real LM Studio, Ollama or vLLM.

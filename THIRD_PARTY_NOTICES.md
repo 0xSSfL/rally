@@ -17,5 +17,15 @@ Other bundled material:
 - `crates/rally-desktop/assets/fonts/OpenMono-*.woff2` — OpenMono, licensed
   under the SIL Open Font License 1.1 (see `OpenMono-OFL.txt` beside it).
 
+- Provider logo marks in
+  `crates/rally-desktop/src-react/lib/providerLogo.ts` — path data from
+  Simple Icons 16.35.0 (CC0-1.0) and Lobe Icons
+  (`@lobehub/icons-static-svg`) 1.94.0 (MIT, Copyright (c) LobeHub;
+  permission is granted to use, copy, modify, merge, publish, distribute,
+  sublicense, and/or sell copies, provided this notice is included; the
+  software is provided "as is", without warranty of any kind). See
+  `docs/PROVIDER-LOGOS.md` for the per-mark provenance table. Brand marks
+  remain trademarks of their owners.
+
 Rust and JavaScript dependencies are declared in `Cargo.toml`/`Cargo.lock`
 and the desktop package manifests; each dependency retains its own license.

@@ -189,6 +189,7 @@ async fn setup_with(plugins: Value, turns: Vec<Turn>, extra: Value) -> Setup {
     let mock = mock(turns).await;
     // SAFETY: tests only ever set this to the same value.
     unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_WORKSPACE_TRUST", "1") }; // owner-authored fixtures
     let root = tempfile::tempdir().unwrap();
     let root_path = rally_util::fs::canonicalize(root.path()).unwrap();
     let cwd = root_path.join("work");

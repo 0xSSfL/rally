@@ -975,7 +975,7 @@ Split side by side <span className="ml-auto text-muted">Ctrl+Shift+D</span>
                 type="button"
                 ref={confirmCloseButtonRef}
                 onClick={doConfirmClose}
-                className="rounded-md bg-danger px-3.5 py-1.5 text-sm font-medium text-onaccent outline-none hover:opacity-90 focus-visible:ring-1 focus-visible:ring-primary"
+                className="rounded-md bg-danger-fill px-3.5 py-1.5 text-sm font-medium text-onaccent outline-none hover:opacity-90 focus-visible:ring-1 focus-visible:ring-primary"
               >
                 Yes
               </button>
