@@ -1,6 +1,6 @@
 [package]
 name = "rally-desktop"
-version = "0.4.1"
+version = "0.5.0"
 description = "Rally desktop GUI (Tauri 2)"
 edition = "2021"
 license = "MIT"
