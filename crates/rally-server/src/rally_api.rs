@@ -1178,6 +1178,77 @@ pub struct SchedulerDirectory {
     pub exists: bool,
 }
 
+/// One held-back executable/loosening definition in a workspace-trust
+/// prompt. `detail` is display-safe and secret-masked by the backend
+/// (local MCP command contents never appear, remote URLs reduce to
+/// scheme+host); the client still renders it as inert text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTrustHeld {
+    /// `mcp | plugin | skill | agent | command | permission | features | shell | …`
+    pub kind: String,
+    pub detail: String,
+}
+
+/// An unapproved workspace's trust prompt: what would run/loosen if the
+/// owner trusts it, bound to the exact `fingerprint` of those
+/// definitions. Granting must send this fingerprint back; a changed
+/// definition set re-prompts instead of inheriting the approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTrustPrompt {
+    /// Display-safe workspace path (control/bidi characters stripped).
+    pub workspace: String,
+    pub fingerprint: String,
+    pub held: Vec<WorkspaceTrustHeld>,
+    /// Hashing bound hit: cannot be approved, stays held. The GUI must
+    /// say so instead of offering a Trust button that loops.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// `GET /api/rally/workspace-trust?directory=` and the answer of
+/// grant/revoke: `trusted: true` with no prompt when the current
+/// definitions are approved (or nothing executable exists), otherwise
+/// the prompt the GUI must show before anything held can run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTrustState {
+    pub directory: String,
+    pub trusted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<WorkspaceTrustPrompt>,
+}
+
+/// Body of `POST /api/rally/workspace-trust/grant`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTrustGrantRequest {
+    pub directory: String,
+    /// The fingerprint from the prompt the owner reviewed.
+    pub fingerprint: String,
+}
+
+/// Body of `POST /api/rally/workspace-trust/revoke`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTrustRevokeRequest {
+    pub directory: String,
+}
+
+/// One trusted workspace in `GET /api/rally/workspace-trust/list`
+/// (Settings → Permissions revoke list).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTrustListEntry {
+    /// Display-safe workspace path.
+    pub workspace: String,
+    /// Canonical directory, for the revoke call.
+    pub directory: String,
+    /// First 12 chars of the approved fingerprint (display only).
+    pub fingerprint_prefix: String,
+}
+
 /// The operations, implemented by the binary (`rally-backend`), not by the generated [`crate::Backend`].
 ///
 /// Errors are plain strings: the handler serves them as `500 ImportFailed{message}`, which the TUI shows as the
@@ -1418,6 +1489,34 @@ pub trait RallyApi: Send + Sync + 'static {
     async fn scheduler_run(&self, _id: &str) -> Result<serde_json::Value, ApiError> { Err(unsupported(UNSUPPORTED_SCHEDULER)) }
     async fn scheduler_history(&self, _id: &str) -> Result<Vec<serde_json::Value>, ApiError> { Err(unsupported(UNSUPPORTED_SCHEDULER)) }
     async fn scheduler_delete(&self, _id: &str) -> Result<(), ApiError> { Err(unsupported(UNSUPPORTED_SCHEDULER)) }
+
+    /// Workspace-trust prompt/state for one directory
+    /// (`GET /api/rally/workspace-trust?directory=`). Default `501`.
+    async fn workspace_trust_status(&self, _directory: &str) -> Result<WorkspaceTrustState, ApiError> {
+        Err(unsupported(UNSUPPORTED_WORKSPACE_TRUST))
+    }
+    /// Approve exactly the fingerprint the owner reviewed
+    /// (`POST /api/rally/workspace-trust/grant`); `409` when the
+    /// definitions changed since the prompt. Default `501`.
+    async fn workspace_trust_grant(
+        &self,
+        _request: WorkspaceTrustGrantRequest,
+    ) -> Result<WorkspaceTrustState, ApiError> {
+        Err(unsupported(UNSUPPORTED_WORKSPACE_TRUST))
+    }
+    /// Stop trusting a workspace (`POST /api/rally/workspace-trust/revoke`).
+    /// Default `501`.
+    async fn workspace_trust_revoke(
+        &self,
+        _request: WorkspaceTrustRevokeRequest,
+    ) -> Result<WorkspaceTrustState, ApiError> {
+        Err(unsupported(UNSUPPORTED_WORKSPACE_TRUST))
+    }
+    /// Every trusted workspace (`GET /api/rally/workspace-trust/list`).
+    /// Default `501`.
+    async fn workspace_trust_list(&self) -> Result<Vec<WorkspaceTrustListEntry>, ApiError> {
+        Err(unsupported(UNSUPPORTED_WORKSPACE_TRUST))
+    }
 }
 
 /// `{"sources": [...]}` — the envelope of `GET /api/rally/import/sources`.
@@ -1703,6 +1802,10 @@ struct ImportBody {
 /// Message of a `501` for the import endpoints.
 pub const UNSUPPORTED: &str = "This rally server has no import support registered; the import must run on a \
                                 server built with rally's chat-history importer";
+
+/// Message of a `501` for `/api/rally/workspace-trust*`.
+pub const UNSUPPORTED_WORKSPACE_TRUST: &str = "This rally server cannot manage workspace trust; it must be \
+                                       managed on a server built with rally's trust store";
 
 /// Message of a `501` for `/api/rally/usage/records`.
 pub const UNSUPPORTED_USAGE: &str = "This rally server has no usage support registered; recorded usage must be \
@@ -2114,6 +2217,91 @@ async fn extensions_update(
     let Some(rally) = app.rally().cloned() else { return unsupported(UNSUPPORTED_EXTENSIONS).into_response() };
     match rally.extensions_update(body).await {
         Ok(outcome) => crate::router::respond::json(StatusCode::OK, &outcome),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// The query of `GET /api/rally/workspace-trust`.
+#[derive(Debug, Deserialize)]
+struct WorkspaceTrustQuery {
+    #[serde(default)]
+    directory: Option<String>,
+}
+
+/// `GET /api/rally/workspace-trust?directory=` — the trust prompt for
+/// one workspace, or `trusted: true` when nothing is held.
+async fn workspace_trust_status(
+    State(app): State<Arc<App>>,
+    query: Result<axum::extract::Query<WorkspaceTrustQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let axum::extract::Query(query) = match query {
+        Ok(query) => query,
+        Err(rejection) => return ApiError::invalid_request(rejection.body_text()).into_response(),
+    };
+    let Some(directory) = query.directory.filter(|p| !p.trim().is_empty()) else {
+        return ApiError::invalid_request("Missing query parameter: directory").into_response();
+    };
+    let Some(rally) = app.rally().cloned() else {
+        return unsupported(UNSUPPORTED_WORKSPACE_TRUST).into_response();
+    };
+    match rally.workspace_trust_status(&directory).await {
+        Ok(state) => crate::router::respond::json(StatusCode::OK, &state),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `POST /api/rally/workspace-trust/grant` — approve the reviewed
+/// fingerprint; `409` when definitions changed since the prompt.
+async fn workspace_trust_grant(
+    State(app): State<Arc<App>>,
+    body: Result<axum::Json<WorkspaceTrustGrantRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let axum::Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return ApiError::invalid_request(rejection.body_text()).into_response(),
+    };
+    let Some(rally) = app.rally().cloned() else {
+        return unsupported(UNSUPPORTED_WORKSPACE_TRUST).into_response();
+    };
+    match rally.workspace_trust_grant(body).await {
+        Ok(state) => crate::router::respond::json(StatusCode::OK, &state),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `POST /api/rally/workspace-trust/revoke`.
+async fn workspace_trust_revoke(
+    State(app): State<Arc<App>>,
+    body: Result<axum::Json<WorkspaceTrustRevokeRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let axum::Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return ApiError::invalid_request(rejection.body_text()).into_response(),
+    };
+    let Some(rally) = app.rally().cloned() else {
+        return unsupported(UNSUPPORTED_WORKSPACE_TRUST).into_response();
+    };
+    match rally.workspace_trust_revoke(body).await {
+        Ok(state) => crate::router::respond::json(StatusCode::OK, &state),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `{"trusted": [...]}` — the envelope of `GET /api/rally/workspace-trust/list`.
+#[derive(Debug, Serialize)]
+struct WorkspaceTrustListBody {
+    trusted: Vec<WorkspaceTrustListEntry>,
+}
+
+/// `GET /api/rally/workspace-trust/list` — Settings revoke list.
+async fn workspace_trust_list(State(app): State<Arc<App>>) -> Response {
+    let Some(rally) = app.rally().cloned() else {
+        return unsupported(UNSUPPORTED_WORKSPACE_TRUST).into_response();
+    };
+    match rally.workspace_trust_list().await {
+        Ok(trusted) => {
+            crate::router::respond::json(StatusCode::OK, &WorkspaceTrustListBody { trusted })
+        }
         Err(error) => error.into_response(),
     }
 }
@@ -3198,6 +3386,10 @@ pub(crate) fn routes() -> Router<Arc<App>> {
         .route("/api/rally/scheduler/{id}", put(scheduler_update).delete(scheduler_delete).fallback(not_found))
         .route("/api/rally/scheduler/{id}/history", get(scheduler_history).fallback(not_found))
         .route("/api/rally/scheduler/{id}/{action}", post(scheduler_action).fallback(not_found))
+        .route("/api/rally/workspace-trust", get(workspace_trust_status).fallback(not_found))
+        .route("/api/rally/workspace-trust/grant", post(workspace_trust_grant).fallback(not_found))
+        .route("/api/rally/workspace-trust/revoke", post(workspace_trust_revoke).fallback(not_found))
+        .route("/api/rally/workspace-trust/list", get(workspace_trust_list).fallback(not_found))
         .route("/api/rally/github/status", get(github_status).fallback(not_found))
         .route("/api/rally/github/push", post(github_push).fallback(not_found))
         .route("/api/rally/github/pr", post(github_pr_create).fallback(not_found))

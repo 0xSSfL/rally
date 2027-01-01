@@ -41,6 +41,8 @@ pub use rally_api::{
     MemorySessionEndRequest, MemorySessionEndResult, MemoryVaultStatus, ImportSummary, ProjectCreateMode, ProjectCreateOutcome, ProjectCreateRequest, ProjectDeleteOutcome, ProjectDeleteRequest, RallyApi, UsageCacheRow,
     UsageRecordRow, UsageTokensRow, SchedulerDirectory, SchedulerList, ProviderFailover, ProviderHealth,
     ProviderHealthActionOutcome, ProviderHealthActionRequest, ProviderHealthRow, ProviderQuotaWindow, ProviderSlots,
+    WorkspaceTrustGrantRequest, WorkspaceTrustHeld, WorkspaceTrustListEntry, WorkspaceTrustPrompt,
+    WorkspaceTrustRevokeRequest, WorkspaceTrustState,
 };
 pub use server::{RallyApiRef, RouterHandle, RunningServer, ServerOptions, router, serve};
 

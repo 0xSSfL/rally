@@ -5,6 +5,7 @@ import { Notifications, showLocalToast } from "../components/Notifications";
 import { ServiceVersionBanner } from "../components/ServiceVersionBanner";
 import { UpdateFlowPopup } from "../components/UpdateFlowPopup";
 import { UpdatePopup } from "../components/UpdatePopup";
+import { WorkspaceTrustGate } from "../components/WorkspaceTrustModal";
 import { StartupGate, startupComplete } from "../components/StartupGate";
 import { CommandPalette, Sidebar, Topbar } from "../components/shell";
 import { RallyLogo } from "../components/icons";
@@ -17,7 +18,9 @@ import {
   threadIdFromPath,
 } from "../lib/settingsReturn";
 import {
+  isAbsolutePath,
   listProjects,
+  projectPathKey,
   listSessions,
   PROJECTS_CHANGED_EVENT,
   retryConnection,
@@ -435,6 +438,21 @@ function RootLayout() {
         <ServiceVersionBanner />
         <UpdatePopup />
         <UpdateFlowPopup />
+        {!showGate && !standalone && (
+          <WorkspaceTrustGate
+            directories={[
+              ...new Map(
+                projects
+                  .map((project) => project.canonical ?? project.worktree)
+                  .filter(
+                    (directory): directory is string =>
+                      typeof directory === "string" && isAbsolutePath(directory),
+                  )
+                  .map((directory) => [projectPathKey(directory), directory]),
+              ).values(),
+            ]}
+          />
+        )}
         {!standalone && (
           <Topbar
             breadcrumb={breadcrumbFor(pathname)}

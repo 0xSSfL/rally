@@ -7,6 +7,7 @@ import { SandboxSettings } from "../components/SandboxSettings";
 import { EnvironmentsSettings } from "../components/settings/EnvironmentsSettings";
 import { MemorySettings } from "../components/settings/MemorySettings";
 import { PolicySettings } from "../components/settings/PolicySettings";
+import { WorkspaceTrustSettings } from "../components/settings/WorkspaceTrustSettings";
 import { ProviderHealthSettings } from "../components/settings/ProviderHealthSettings";
 import { SkillsPluginsSettings } from "../components/settings/SkillsPluginsSettings";
 import AddModelDialog, { AccountRow } from "../components/settings/AddModelDialog";
@@ -376,7 +377,10 @@ export default function SettingsSectionPage() {
         break;
 
       case "permissions":
-        cards.push(<PolicySettings key="permissions" />);
+        cards.push(
+          <PolicySettings key="permissions" />,
+          <WorkspaceTrustSettings key="workspace-trust" />,
+        );
         break;
 
       case "projects":

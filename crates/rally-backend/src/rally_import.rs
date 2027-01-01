@@ -190,6 +190,52 @@ impl rally_server::RallyApi for Engine {
         crate::rally_extensions::update(&crate::rally_extensions::config_dir(), &request)
     }
 
+    /// Workspace trust for the GUI modal + Settings revoke list
+    /// (see [`crate::rally_workspace_trust`]). Fingerprint-bound grant.
+    async fn workspace_trust_status(
+        &self,
+        directory: &str,
+    ) -> Result<rally_server::WorkspaceTrustState, rally_server::ApiError> {
+        let directory = directory.to_string();
+        tokio::task::spawn_blocking(move || crate::rally_workspace_trust::status(&directory))
+            .await
+            .map_err(|e| rally_server::ApiError::invalid_request(format!("trust check failed: {e}")))?
+    }
+
+    async fn workspace_trust_grant(
+        &self,
+        request: rally_server::WorkspaceTrustGrantRequest,
+    ) -> Result<rally_server::WorkspaceTrustState, rally_server::ApiError> {
+        let directory = request.directory.clone();
+        let state = tokio::task::spawn_blocking(move || crate::rally_workspace_trust::grant(&request))
+            .await
+            .map_err(|e| rally_server::ApiError::invalid_request(format!("trust grant failed: {e}")))??;
+        self.reload_trust_locations(&directory).await;
+        Ok(state)
+    }
+
+    async fn workspace_trust_revoke(
+        &self,
+        request: rally_server::WorkspaceTrustRevokeRequest,
+    ) -> Result<rally_server::WorkspaceTrustState, rally_server::ApiError> {
+        let directory = request.directory.clone();
+        let state = tokio::task::spawn_blocking(move || crate::rally_workspace_trust::revoke(&request))
+            .await
+            .map_err(|e| rally_server::ApiError::invalid_request(format!("trust revoke failed: {e}")))??;
+        // Revoke is security-relevant: a cached location must not keep
+        // running previously trusted definitions for new threads.
+        self.reload_trust_locations(&directory).await;
+        Ok(state)
+    }
+
+    async fn workspace_trust_list(
+        &self,
+    ) -> Result<Vec<rally_server::WorkspaceTrustListEntry>, rally_server::ApiError> {
+        tokio::task::spawn_blocking(crate::rally_workspace_trust::list)
+            .await
+            .map_err(|e| rally_server::ApiError::invalid_request(format!("trust list failed: {e}")))?
+    }
+
     /// Read-only Obsidian vault check on this (control) machine
     /// (see [`crate::rally_memory`]).
     async fn memory_vault_status(
@@ -415,5 +461,56 @@ mod tests {
         }))
         .unwrap();
         assert!(json.get("reason").is_none(), "{json}");
+    }
+}
+
+impl Engine {
+    /// Drop/reload cached locations at or under a workspace whose trust
+    /// decision just changed, so new threads load config under the new
+    /// decision instead of the cached one. Running sessions keep the
+    /// services they already hold. Matching is by fs-canonical path
+    /// components, so symlink/verbatim forms of the same workspace
+    /// match; backend (including still-booting) and runner locations
+    /// are both covered, and a failed reload closes the runner
+    /// location rather than leaving stale trusted definitions live.
+    async fn reload_trust_locations(&self, directory: &str) {
+        let root = rally_util::fs::canonicalize(directory).unwrap_or_else(|_| {
+            rally_util::fs::simplified(std::path::PathBuf::from(directory))
+        });
+        let mut keys = self.locations.all_keys();
+        if let Some(runner) = &self.runner {
+            keys.extend(runner.loaded_locations());
+        }
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            let key_path = rally_util::fs::canonicalize(&key).unwrap_or_else(|_| {
+                rally_util::fs::simplified(std::path::PathBuf::from(&key))
+            });
+            if key_path != root && !key_path.starts_with(&root) {
+                continue;
+            }
+            match &self.runner {
+                Some(runner) => {
+                    // Close first: drops the runner cache, plugin
+                    // activation and MCP manager built under the old
+                    // decision, and bumps the backend generation so a
+                    // still-booting build cannot activate stale config.
+                    // Then reload fresh under the new decision and
+                    // forget the backend cache synchronously (the async
+                    // config.updated listener can lag/drop).
+                    self.locations.forget(&key);
+                    runner.close_location(&key).await;
+                    // Fresh load (not reload_location) so config and
+                    // console watches restart after the close.
+                    if let Err(e) = runner.location(&key).await {
+                        tracing::warn!(location = key, error = %e, "trust reload failed; location stays closed");
+                        runner.close_location(&key).await;
+                    }
+                    self.locations.forget(&key);
+                }
+                None => self.locations.forget(&key),
+            }
+        }
     }
 }
