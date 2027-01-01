@@ -5,11 +5,23 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    groups:
+      minor-and-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: cargo
     directory: /crates/rally-desktop/src-tauri
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    groups:
+      minor-and-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
     # glib/cairo-rs are pinned to the 0.18 generation by gtk 0.18 / webkit2gtk 2.0
     # (see PRs #1 and #12: piecemeal bumps put two generations in one graph and
     # fail to compile). Hold them until a coordinated gtk-stack upgrade; 0.18.x
@@ -29,6 +41,12 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    groups:
+      minor-and-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
     # JS/Rust plugin versions must match minor-for-minor or `tauri build`
     # rejects the pair; Rust tauri-plugin-dialog is held at 2.8.x by the
     # gtk 0.18 stack (see cargo ignore above), so hold the JS side too.
@@ -40,3 +58,9 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    groups:
+      minor-and-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
