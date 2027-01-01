@@ -20,7 +20,6 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
-json5 = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip", "brotli", "http2"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
@@ -45,9 +44,9 @@ similar = "3"
 pulldown-cmark = "0.13"
 html2md = "0.2"
 regex = "1"
-rand = "0.9"
-base64 = "0.22"
-sha2 = "0.10"
+rand = "0.10"
+base64 = "0.23"
+sha2 = "0.11"
 hex = "0.4"
 url = "2"
 portable-pty = "0.9"

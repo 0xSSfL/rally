@@ -520,7 +520,7 @@ const PNG: &[u8] = b"\x89PNG fake bytes";
 
 fn hash(bytes: &[u8]) -> String {
     use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(bytes))
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn insert_blob(db: &Database, bytes: &[u8], mime: &str) -> String {

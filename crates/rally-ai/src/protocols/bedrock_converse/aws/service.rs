@@ -6,7 +6,7 @@
 
 use super::ini::{self, Preferred};
 use crate::protocols::cloud_env::Env;
-use rand::Rng;
+use rand::RngExt;
 use std::time::Duration;
 
 /// The partition a region belongs to (`partitionsInfo` of `@aws-sdk/core/client`).

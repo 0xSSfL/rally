@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use rand::RngCore;
+use rand::Rng;
 
 use crate::interp::coerce::coerce_to_string;
 use crate::interp::errors::{ErrorType, JsResult, range_error, type_error};
