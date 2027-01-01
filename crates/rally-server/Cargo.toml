@@ -44,6 +44,6 @@ libc = "0.2"
 tower = { workspace = true, features = ["util"] }
 jsonschema = { version = "0.33", default-features = false }
 reqwest.workspace = true
-tokio-tungstenite = "0.28"
+tokio-tungstenite = "0.29"
 brotli = "8"
 tempfile = "3"
