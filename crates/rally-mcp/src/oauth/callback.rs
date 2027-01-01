@@ -12,7 +12,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Response, StatusCode, Uri};
 use base64::Engine;
 use parking_lot::Mutex;
-use rand::RngCore;
+use rand::Rng;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;

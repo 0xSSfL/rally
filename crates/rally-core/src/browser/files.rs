@@ -300,7 +300,7 @@ fn tmpdir() -> PathBuf {
 
 /// `fs.mkdtemp(prefix)`: `prefix` + six random alphanumerics, created with mode 0700.
 fn mkdtemp(prefix: &Path) -> Result<PathBuf, NodeError> {
-    use rand::Rng;
+    use rand::RngExt;
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut rng = rand::rng();
     loop {
