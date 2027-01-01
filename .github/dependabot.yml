@@ -10,6 +10,15 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # glib/cairo-rs are pinned to the 0.18 generation by gtk 0.18 / webkit2gtk 2.0
+    # (see PRs #1 and #12: piecemeal bumps put two generations in one graph and
+    # fail to compile). Hold them until a coordinated gtk-stack upgrade; 0.18.x
+    # patches are still proposed.
+    ignore:
+      - dependency-name: glib
+        versions: [">= 0.19"]
+      - dependency-name: cairo-rs
+        versions: [">= 0.19"]
   - package-ecosystem: npm
     directory: /crates/rally-desktop
     schedule:
