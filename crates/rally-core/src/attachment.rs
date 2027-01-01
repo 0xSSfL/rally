@@ -291,7 +291,7 @@ pub fn persist_audio_reference(
         .decode(&file.data)
         .map_err(|_| err(format!("Invalid attachment data: {label}")))?;
     use sha2::Digest;
-    let hash = format!("{:x}", sha2::Sha256::digest(&bytes));
+    let hash = hex::encode(sha2::Sha256::digest(&bytes));
     std::fs::create_dir_all(directory)
         .map_err(|e| err(format!("Could not store audio attachment {label}: {e}")))?;
     #[cfg(unix)]
@@ -306,7 +306,7 @@ pub fn persist_audio_reference(
         .map(|m| m.file_type().is_file())
         .unwrap_or(false)
         && std::fs::read(&path)
-            .map(|existing| format!("{:x}", sha2::Sha256::digest(&existing)) == hash)
+            .map(|existing| hex::encode(sha2::Sha256::digest(&existing)) == hash)
             .unwrap_or(false);
     if !existing_ok {
         // Unique tmp per writer: concurrent prompts with the same audio

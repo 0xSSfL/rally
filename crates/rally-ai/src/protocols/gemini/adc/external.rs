@@ -7,7 +7,7 @@
 use super::{Cached, Ctx, Request, js_string, now_ms, oauth_error, opt, opt_str, send};
 use crate::protocols::bedrock_converse::sigv4::encode_uri_component;
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;

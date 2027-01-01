@@ -718,7 +718,7 @@ fn download_to_file(
     }
     file.sync_all()
         .map_err(|e| format!("Could not finish writing {}: {e}. Nothing was installed.", staged.display()))?;
-    Ok((total, format!("{:x}", hasher.finalize()), head))
+    Ok((total, hasher.finalize().iter().map(|b| format!("{b:02x}")).collect(), head))
 }
 
 /// A rollback path next to `target` that does not exist yet: an earlier
@@ -1304,7 +1304,9 @@ mod tests {
         let dir = temp_dir("verify");
         std::fs::write(dir.join(name), b"package-bytes").unwrap();
         std::fs::write(dir.join("other.txt"), b"other").unwrap();
-        let hash = |bytes: &[u8]| format!("{:x}", sha2::Sha256::digest(bytes));
+        let hash = |bytes: &[u8]| {
+            sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
         let run = || {
             std::process::Command::new("sh")
                 .arg("-c")

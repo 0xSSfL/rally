@@ -136,7 +136,7 @@ async fn service_account_assertion() {
     assert_eq!(claims["aud"], "https://oauth2.googleapis.com/token");
     assert_eq!(claims["scope"], SCOPE);
     use rsa::signature::Verifier;
-    let verifier = rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(public);
+    let verifier = rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(public);
     let signature = rsa::pkcs1v15::Signature::try_from(b64.decode(parts[2]).unwrap().as_slice()).unwrap();
     verifier.verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature).unwrap();
 }

@@ -157,7 +157,7 @@ function attachmentId(): string {
  * so the first keystroke after a window/panel resize silently snapped the
  * PTY back to its opening 80×24 and `stty size` never changed.
  */
-export function encodeTerminalFrame(type: 0 | 1, cols: number, rows: number, data = ""): Uint8Array {
+export function encodeTerminalFrame(type: 0 | 1, cols: number, rows: number, data = ""): Uint8Array<ArrayBuffer> {
   const payload = new TextEncoder().encode(data);
   const frame = new Uint8Array(5 + payload.length);
   frame[0] = type;

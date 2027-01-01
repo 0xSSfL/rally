@@ -4,7 +4,7 @@
 //! `user-agent`, `presigned-expires`, `expect`, `x-amzn-trace-id`, `range`, `connection` are not signed.
 
 use crate::route::Headers;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;

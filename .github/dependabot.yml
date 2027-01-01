@@ -10,11 +10,31 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # glib/cairo-rs are pinned to the 0.18 generation by gtk 0.18 / webkit2gtk 2.0
+    # (see PRs #1 and #12: piecemeal bumps put two generations in one graph and
+    # fail to compile). Hold them until a coordinated gtk-stack upgrade; 0.18.x
+    # patches are still proposed.
+    ignore:
+      - dependency-name: glib
+        versions: [">= 0.19"]
+      - dependency-name: cairo-rs
+        versions: [">= 0.19"]
+      # tauri-plugin-dialog 2.9 pulls rfd 0.18 -> gtk-sys 0.19, which conflicts
+      # with the held gtk 0.18 stack (links = "gtk-3" clash). Hold until the
+      # same coordinated gtk-stack upgrade; the JS package is held to match.
+      - dependency-name: tauri-plugin-dialog
+        versions: [">= 2.9"]
   - package-ecosystem: npm
     directory: /crates/rally-desktop
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # JS/Rust plugin versions must match minor-for-minor or `tauri build`
+    # rejects the pair; Rust tauri-plugin-dialog is held at 2.8.x by the
+    # gtk 0.18 stack (see cargo ignore above), so hold the JS side too.
+    ignore:
+      - dependency-name: "@tauri-apps/plugin-dialog"
+        versions: [">= 2.9"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

@@ -29,7 +29,7 @@ pub struct RelayState {
 pub type Shared = Arc<Mutex<RelayState>>;
 
 fn make_token() -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let mut bytes = [0u8; 24];
     rand::rng().fill_bytes(&mut bytes);
     base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes)
