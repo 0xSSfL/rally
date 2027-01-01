@@ -1,4 +1,5 @@
 use sha1::Digest as _;
+use sha2::Digest as _;
 
 /// `Hash.fast`: SHA-1 hex digest.
 pub fn fast(input: impl AsRef<[u8]>) -> String {
