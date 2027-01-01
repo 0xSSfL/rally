@@ -14,7 +14,7 @@
     "lint": "oxlint src src-react lint"
   },
   "dependencies": {
-    "@tanstack/react-router": "^1.160.0",
+    "@tanstack/react-router": "^1.172.1",
     "@tauri-apps/api": "~2.12.0",
     "@tauri-apps/plugin-dialog": "~2.8.4",
     "@xterm/addon-fit": "^0.10.0",
