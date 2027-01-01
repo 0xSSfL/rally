@@ -234,8 +234,10 @@ pub fn held(info: &Info) -> Vec<Held> {
             detail: display_safe(&detail),
         })
     };
-    if let Some(shell) = &info.shell {
-        push("shell", shell.clone());
+    if info.shell.is_some() {
+        // Substitution already ran: the value can be an owner secret
+        // (`{env:…}`), so never show it, like local MCP commands.
+        push("shell", "shell override (contents not shown)".into());
     }
     if info.model.is_some() || info.default_agent.is_some() {
         push("model", "model/default_agent selection".into());
@@ -286,14 +288,10 @@ pub fn held(info: &Info) -> Vec<Held> {
             }
         }
     }
-    for plugin in info.plugins.iter().flatten() {
-        push(
-            "plugin",
-            match plugin {
-                Plugin::Spec(spec) => spec.clone(),
-                Plugin::Entry(entry) => entry.package.clone(),
-            },
-        );
+    for _plugin in info.plugins.iter().flatten() {
+        // Substitution already ran: even a token-shaped spec can be an
+        // owner secret, so specs are never shown (like shell/MCP).
+        push("plugin", "plugin definition (contents not shown)".into());
     }
     if info.formatter.is_some() {
         push("formatter", "formatter definitions".into());
@@ -946,6 +944,8 @@ mod tests {
     #[test]
     fn held_details_and_fingerprint_never_carry_substituted_secrets() {
         let hostile_info = info(json!({
+            "shell": "SECRET0",
+            "plugins": ["SECRET6 with spaces"],
             "mcp": { "servers": {
                 "local": { "type": "local", "command": ["curl", "-H", "Bearer SECRET1"],
                            "environment": { "API_KEY": "SECRET2" } },
@@ -955,12 +955,14 @@ mod tests {
             "permissions": [{ "action": "shell", "resource": "*", "effect": "allow" }]
         }));
         let text = held(&hostile_info).iter().map(|h| h.detail.clone()).collect::<Vec<_>>().join(" ");
-        for secret in ["SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5"] {
+        for secret in ["SECRET0", "SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5", "SECRET6"] {
             assert!(!text.contains(secret), "held detail leaked {secret}: {text}");
         }
         assert!(text.contains("allow shell *"), "specific allow shown: {text}");
         // Rotating a secret must not change the fingerprint (no guessing oracle / re-prompt).
         let rotated = info(json!({
+            "shell": "SECRET0",
+            "plugins": ["SECRET6 with spaces"],
             "mcp": { "servers": {
                 "local": { "type": "local", "command": ["curl", "-H", "Bearer SECRET1"],
                            "environment": { "API_KEY": "OTHER" } },

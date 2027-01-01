@@ -63,6 +63,9 @@ pub struct Engine {
     pub registry: Registry,
     pub shell: Arc<rally_tools::shell::service::ShellService>,
     locations: Mutex<HashMap<String, Arc<Location>>>,
+    /// Bumped by `close_location`: a load that started before the
+    /// close must not re-insert its stale location afterwards.
+    location_generations: Mutex<HashMap<String, u64>>,
     snapshots: Mutex<HashMap<String, Arc<rally_git::Snapshots>>>,
     mcps: tokio::sync::Mutex<HashMap<String, Arc<rally_mcp::manager::McpManager>>>,
     titles: Mutex<std::collections::HashSet<String>>,
@@ -143,6 +146,7 @@ impl Engine {
             registry,
             shell: services.shell.clone(),
             locations: Mutex::new(HashMap::new()),
+            location_generations: Mutex::new(HashMap::new()),
             snapshots: Mutex::new(HashMap::new()),
             mcps: tokio::sync::Mutex::new(HashMap::new()),
             titles: Mutex::new(Default::default()),
@@ -231,6 +235,12 @@ impl Engine {
         if let Some(l) = self.locations.lock().get(directory).cloned() {
             return Ok(l);
         }
+        let generation = self
+            .location_generations
+            .lock()
+            .get(directory)
+            .copied()
+            .unwrap_or(0);
         // `FileSystem.node` refuses to build a Location for a directory that is gone (a session whose folder was
         // deleted still admits input since 2.2.7, and its execution then fails with this).
         if !std::path::Path::new(directory).is_dir() {
@@ -249,14 +259,37 @@ impl Engine {
         let (loc, inserted) = {
             let mut locations = self.locations.lock();
             // A concurrent load may have won; keep one location per key.
+            // A close during our load invalidates it: never re-insert
+            // or activate the stale location.
+            let stale = self
+                .location_generations
+                .lock()
+                .get(directory)
+                .copied()
+                .unwrap_or(0)
+                != generation;
             match locations.get(directory) {
                 Some(existing) => (existing.clone(), false),
+                None if stale => (loc, false),
                 None => {
                     locations.insert(directory.to_string(), loc.clone());
                     (loc, true)
                 }
             }
         };
+        if self
+            .location_generations
+            .lock()
+            .get(directory)
+            .copied()
+            .unwrap_or(0)
+            != generation
+            && !inserted
+        {
+            // Closed while loading and no fresh location replaced it:
+            // fail so the caller rebuilds under current state.
+            anyhow::bail!("location invalidated during boot");
+        }
         self.app.plugins.ensure(&loc);
         // The goal plugin's activation pauses goals an earlier process left active.
         if inserted && self.app.plugins.builtin_enabled(&loc.key, crate::goal::PLUGIN_ID) {
@@ -530,6 +563,11 @@ impl Engine {
     pub async fn close_location(&self, directory: &str) {
         let directory = crate::location::canonical_directory(directory);
         let directory = directory.as_str();
+        *self
+            .location_generations
+            .lock()
+            .entry(directory.to_string())
+            .or_default() += 1;
         let location = self.locations.lock().remove(directory);
         // Mark it closed before rejecting its interactions, so a step whose permission ask or question is
         // cancelled here sees the shutdown (and continues on a fresh load) rather than a user decline.

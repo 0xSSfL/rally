@@ -83,6 +83,10 @@ pub struct Locations {
     /// Locations built by [`Locations::get_activating`] whose boot burst waits for [`Locations::finish_boot`],
     /// with their pending notifications.
     deferred: Mutex<HashMap<String, Option<DeferredBoot>>>,
+    /// Bumped by `forget`: a build that started before an invalidation
+    /// (e.g. trust revoke) must not activate plugins/MCP or hand out
+    /// its stale location when it finishes.
+    generations: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 /// A boot burst that has not been published yet.
@@ -90,6 +94,7 @@ struct DeferredBoot {
     loc: Arc<Loc>,
     at: rally_schema::types::LocationRef,
     notify: Notify,
+    generation: u64,
 }
 
 fn is_dir(p: &str) -> bool {
@@ -134,6 +139,7 @@ impl Locations {
             reloading,
             projector: Mutex::new(None),
             deferred: Mutex::new(HashMap::new()),
+            generations: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -166,6 +172,12 @@ impl Locations {
         self.map.lock().iter().filter(|(_, c)| c.initialized()).map(|(k, _)| k.clone()).collect()
     }
 
+    /// Every location key, including ones still booting (trust reload
+    /// must not miss a location loading under the old decision).
+    pub fn all_keys(&self) -> Vec<String> {
+        self.map.lock().keys().cloned().collect()
+    }
+
     /// Get or build the services for `directory`.
     pub async fn get(&self, directory: &str) -> Result<Arc<Loc>, ApiError> {
         self.get_booting(directory).await.map(|(loc, _)| loc)
@@ -176,23 +188,40 @@ impl Locations {
     pub async fn get_booting(&self, directory: &str) -> Result<(Arc<Loc>, bool), ApiError> {
         let canonical = rally_core::location::canonical_directory(directory);
         let directory = canonical.as_str();
-        let cell = self.map.lock().entry(directory.to_string()).or_default().clone();
-        let booted = std::sync::atomic::AtomicBool::new(false);
-        let result = cell
-            .get_or_try_init(|| {
-                let reload = self.reloading.lock().contains_key(directory);
-                booted.store(!reload, std::sync::atomic::Ordering::Relaxed);
-                self.build(directory)
-            })
-            .await
-            .cloned();
-        if result.is_err() {
-            let mut map = self.map.lock();
-            if map.get(directory).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
-                map.shift_remove(directory);
+        // A build invalidated mid-boot (trust revoke/grant) is dropped
+        // and rebuilt under the new decision, bounded so a flapping
+        // invalidation cannot loop forever.
+        for _ in 0..3 {
+            let generation = self.generation(directory);
+            let cell = self.map.lock().entry(directory.to_string()).or_default().clone();
+            let booted = std::sync::atomic::AtomicBool::new(false);
+            let result = cell
+                .get_or_try_init(|| {
+                    let reload = self.reloading.lock().contains_key(directory);
+                    booted.store(!reload, std::sync::atomic::Ordering::Relaxed);
+                    self.build(directory, generation)
+                })
+                .await
+                .cloned();
+            let invalidated = result.as_ref().is_err_and(|e| {
+                format!("{e:?}").contains("location invalidated during boot")
+            });
+            if invalidated || self.generation(directory) != generation {
+                let mut map = self.map.lock();
+                if map.get(directory).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+                    map.shift_remove(directory);
+                }
+                continue;
             }
+            if result.is_err() {
+                let mut map = self.map.lock();
+                if map.get(directory).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+                    map.shift_remove(directory);
+                }
+            }
+            return result.map(|loc| (loc, booted.load(std::sync::atomic::Ordering::Relaxed)));
         }
-        result.map(|loc| (loc, booted.load(std::sync::atomic::Ordering::Relaxed)))
+        Err(ApiError::defect("location kept changing during boot"))
     }
 
     /// [`Locations::get`] for a request that does not wait for the location's plugins (credential creation at the
@@ -220,8 +249,10 @@ impl Locations {
     /// Publishes the boot burst [`Locations::get_activating`] held back.
     pub async fn finish_boot(&self, directory: &str) {
         let pending = self.deferred.lock().remove(&rally_core::location::canonical_directory(directory)).flatten();
-        if let Some(DeferredBoot { loc, at, notify }) = pending {
-            boot_notifications(&self.app, &self.git, &loc, &at, notify).await;
+        if let Some(DeferredBoot { loc, at, notify, generation }) = pending {
+            if self.generation(&loc.key) == generation {
+                boot_notifications(&self.app, &self.git, &loc, &at, notify).await;
+            }
         }
     }
 
@@ -230,7 +261,7 @@ impl Locations {
         *self.on_build.lock() = Some(f);
     }
 
-    async fn build(&self, directory: &str) -> Result<Arc<Loc>, ApiError> {
+    async fn build(&self, directory: &str, generation: u64) -> Result<Arc<Loc>, ApiError> {
         if !is_dir(directory) {
             return Err(ApiError::location_not_found(directory));
         }
@@ -245,6 +276,11 @@ impl Locations {
         let location = loaded.map_err(|e| {
             if is_dir(directory) { ApiError::defect(format!("location load failed: {e:#}")) } else { ApiError::location_not_found(directory) }
         })?;
+        if self.generation(directory) != generation {
+            // Invalidated while loading (e.g. trust revoked): do not
+            // activate plugins/MCP from the stale configuration.
+            return Err(ApiError::defect("location invalidated during boot"));
+        }
         // Plugins activate asynchronously (`PluginSupervisor`); the runner already started them
         // for its own location load.
         self.app.plugins.ensure(&location);
@@ -274,6 +310,8 @@ impl Locations {
             previous: reload.flatten(),
             projector: self.projector.lock().clone(),
             runner: self.runner.clone(),
+            generation,
+            generations: self.generations.clone(),
         };
         // `LocationLifecycle` activates the project inside the location's service scope, so the
         // event carries the location (core/src/location-lifecycle.ts:32, bus.ts publish).
@@ -281,15 +319,20 @@ impl Locations {
         if rally_core::plugins::Plugins::has_operations(&loc.location) && !self.app.plugins.activated(&loc.key) {
             // Configured plugins: the boot batch ends when their activation settles.
             let (app, git, loc2, at2) = (self.app.clone(), self.git.clone(), loc.clone(), at.clone());
+            let generations = self.generations.clone();
+            let key = loc.key.clone();
             tokio::spawn(async move {
                 app.plugins.await_activation(&loc2.key).await;
+                if generations.lock().get(&key).copied().unwrap_or(0) != generation {
+                    return;
+                }
                 boot_notifications(&app, &git, &loc2, &at2, notify).await;
                 app.plugins.rebuild(&loc2.location).await;
             });
             return Ok(loc);
         }
         if let Some(slot) = self.deferred.lock().get_mut(directory) {
-            *slot = Some(DeferredBoot { loc: loc.clone(), at, notify });
+            *slot = Some(DeferredBoot { loc: loc.clone(), at, notify, generation });
             return Ok(loc);
         }
         boot_notifications(&self.app, &self.git, &loc, &at, notify).await;
@@ -306,6 +349,10 @@ struct Notify {
     projector: Option<LocProjector>,
     /// Owns the location's MCP servers, which a boot starts.
     runner: Option<Arc<rally_core::runner::Engine>>,
+    /// Generation at build time; boot notifications (MCP creation)
+    /// are skipped when an invalidation landed since.
+    generation: u64,
+    generations: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 /// A configuration reload's notifications (upstream reloads each domain State in place): provider and model
@@ -363,6 +410,9 @@ async fn boot_notifications(app: &Arc<App>, git: &Git, loc: &Arc<Loc>, at: &rall
     // (`opencode.config.mcp` is the first plugin to touch a State that notifies): it registers the
     // configured servers and starts connecting them, announcing each `pending` (or `disabled`) before
     // the burst (core/src/mcp/index.ts `reconcile`).
+    if notify.generations.lock().get(&loc.key).copied().unwrap_or(0) != notify.generation {
+        return;
+    }
     if let Some(runner) = &notify.runner {
         runner.mcp(&loc.location).await;
     }
@@ -433,7 +483,13 @@ impl Locations {
 
     /// Drop the cached services of a location without announcing a shutdown (configuration reload).
     pub fn forget(&self, directory: &str) {
-        self.map.lock().shift_remove(&rally_core::location::canonical_directory(directory));
+        let key = rally_core::location::canonical_directory(directory);
+        *self.generations.lock().entry(key.clone()).or_default() += 1;
+        self.map.lock().shift_remove(&key);
+    }
+
+    fn generation(&self, directory: &str) -> u64 {
+        self.generations.lock().get(directory).copied().unwrap_or(0)
     }
 
     /// `Instance.live`: whether the location is loaded or being built, without booting it.

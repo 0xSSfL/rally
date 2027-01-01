@@ -203,6 +203,10 @@ pub struct TrustPrompt {
     pub workspace: PathBuf,
     pub fingerprint: String,
     pub held: Vec<crate::trust::Held>,
+    /// Directory hashing hit its bound: the fingerprint does not cover
+    /// everything, so this workspace can never be trusted as-is and
+    /// stays held however often the owner approves.
+    pub truncated: bool,
 }
 
 /// Location config loader.
@@ -449,6 +453,7 @@ impl Loader {
             workspace: self.directory.clone(),
             fingerprint,
             held,
+            truncated,
         }))
     }
 

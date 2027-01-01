@@ -25,6 +25,7 @@ pub mod rally_provider_health;
 pub mod rally_skill_candidates;
 pub mod rally_sandbox;
 pub mod rally_usage;
+pub mod rally_workspace_trust;
 pub mod sessions;
 pub mod shells;
 pub mod stats;
