@@ -27,6 +27,7 @@ pub fn from_ai(e: &AIError) -> SessionError {
         ErrorKind::Authentication => "provider.auth",
         ErrorKind::QuotaExceeded { .. } => "provider.quota",
         ErrorKind::ContentPolicy => "provider.content-filter",
+        ErrorKind::Transport { code: Some(code), .. } if code == "Timeout" => "provider.timeout",
         ErrorKind::Transport { .. } => "provider.transport",
         ErrorKind::ProviderInternal { .. } => "provider.internal",
         ErrorKind::InvalidProviderOutput { .. } => "provider.invalid-output",
@@ -83,6 +84,15 @@ pub fn from_ai(e: &AIError) -> SessionError {
         let host = url.as_deref().and_then(|u| url::Url::parse(u).ok()).and_then(|u| u.host_str().map(String::from)).filter(|h| !h.is_empty());
         let host = host.as_deref().unwrap_or("the provider");
         return SessionError { message: format!("Can't reach {host}. Check the network connection. ({})", e.message), ..error };
+    }
+    if body.contains("RegionError") {
+        return SessionError {
+            message: format!(
+                "{}. Switch to a model available in your region.",
+                error.message.trim_end_matches(['.', ' '])
+            ),
+            ..error
+        };
     }
     if !matches!(e.kind, ErrorKind::QuotaExceeded { .. }) {
         return error;

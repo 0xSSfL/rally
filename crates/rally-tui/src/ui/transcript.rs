@@ -1458,7 +1458,17 @@ fn render_footer(ctx: &RCtx, id: &str) -> Vec<SLine> {
     }
     if let Some(r) = &m.retry {
         let secs = retry_secs(r.at, ctx.now);
-        let head = if secs > 0 { format!("Retrying in {secs}s") } else { "Retry due".into() };
+        // Human countdown, never raw seconds: a 62-minute free-limit reset read as
+        // "Retrying in 3720s" is indistinguishable from a hang.
+        let head = if secs >= 3600 {
+            format!("Retrying in {}h {:02}m", secs / 3600, (secs % 3600) / 60)
+        } else if secs >= 120 {
+            format!("Retrying in {}m {:02}s", secs / 60, secs % 60)
+        } else if secs > 0 {
+            format!("Retrying in {secs}s")
+        } else {
+            "Retry due".into()
+        };
         let text = format!("⚠ {head} · attempt {} · {}", r.attempt, r.error.message);
         for l in wrap(&[s(text, th.text.feedback.warning.base)], ctx.width.saturating_sub(3), Wrap::Word) {
             out.push(SLine::new(l).prefixed(&[pad(3)]));

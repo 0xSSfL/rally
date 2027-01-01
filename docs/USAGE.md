@@ -195,7 +195,7 @@ Everything else is optional tuning. The block below shows every key, and each on
     "free_only": true,
     "max_cost_per_million": 0,
     "wait_for_reset": true,
-    "max_wait_ms": 7200000,
+    "max_wait_ms": 900000,
     "cooldown_ms": 60000,
     "max_cooldown_ms": 900000
   }
@@ -230,7 +230,7 @@ Everything else is optional tuning. The block below shows every key, and each on
 - **Spending boundary.** `free_only: true` applies the known-zero rule under every policy. `max_cost_per_million`
   rejects candidates above the cap and every candidate whose pricing is unknown.
 - **Reset queue.** When no approved fallback is available after a quota/free-limit failure, `wait_for_reset`
-  (default on, `max_wait_ms` default two hours total per turn) queues the same step until a known
+  (default on, `max_wait_ms` default 15 minutes total per turn; longer resets surface immediately with their retry time) queues the same step until a known
   provider-declared/recorded reset (or an approved fallback's earlier reset), publishes the retry countdown,
   then auto-continues. Unknown reset times are not invented. It never rotates IPs to bypass a limit; account
   rotation/scheduling remain separate explicit opt-ins for legitimately owned credentials and stay inside the

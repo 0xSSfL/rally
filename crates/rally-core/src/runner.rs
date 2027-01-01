@@ -1645,7 +1645,23 @@ impl Engine {
         // target's label, so reading it afterwards misattributes the failure (and loses retry_at).
         let from_account = router.current_account().map(str::to_string);
         let mut credential_scoped = router::credential_scoped(error);
-        if !credential_scoped && reason == RouterReason::RateLimit && router.account_scheduler() {
+        // An anonymous Zen timeout is the gateway stalling the free tier, not one model:
+        // another model on the same integration stalls identically and multiplies the wait.
+        if reason == RouterReason::Timeout
+            && router.current_account().is_none()
+            && from.is_some_and(|m| matches!(m.provider_id.as_str(), "opencode" | "opencode-go"))
+        {
+            credential_scoped = false;
+        }
+        // Anonymous = no stored credential and no env key; an env-key paid user keeps
+        // normal retry/failover. (A provider-config apiKey still reads as anonymous
+        // here — bounded by the same 15s/120s clamp evidence at the transport.)
+        let anon_zen_timeout = reason == RouterReason::Timeout
+            && router.current_account().is_none()
+            && std::env::var_os("RALLY_API_KEY").is_none()
+            && std::env::var_os("OPENCODE_API_KEY").is_none()
+            && from.is_some_and(|m| matches!(m.provider_id.as_str(), "opencode" | "opencode-go"));
+        if !credential_scoped && !router::provider_wide(error) && reason == RouterReason::RateLimit && router.account_scheduler() {
             if let (Some(model), Some(label), Some(catalog)) = (from, router.current_account(), self.app.plugins.catalog(location_key)) {
                 let delay = router::cooldown_for(router.config(), error.retry_after_ms.map(|ms| ms as f64), 0);
                 credential_scoped = self.app.scheduler.pool().ambiguous_rate_limit(
@@ -1693,16 +1709,18 @@ impl Engine {
                     current_account: current_account.as_deref(),
                     schedule: None,
                 };
-                if router.account_scheduler() {
-                    router.on_failure_scoped(reason, &arena, credential_scoped)
-                } else {
-                    // Model routing without the credential pool retains its configured chain,
-                    // including another model on the same provider.
-                    router.on_failure_with(reason, &arena)
-                }
+                // Provider-wide limits and anonymous Zen stalls must not fail over to
+                // another model on the same integration, scheduler or not — identical
+                // refusal/stall. Everything else keeps the configured chain, including
+                // explicit same-provider entries and per-model limit switches.
+                let scoped = credential_scoped || !(router::provider_wide(error) || anon_zen_timeout);
+                router.on_failure_scoped(reason, &arena, scoped)
             }
             // No catalog yet: the chain still works, wildcards and the policy tier cannot.
-            None => router.on_failure_with_health(reason, &health::Health::load(&self.app.global), health::now_ms()),
+            None => {
+                let scoped = credential_scoped || !(router::provider_wide(error) || anon_zen_timeout);
+                router.on_failure_with_health_scoped(reason, &health::Health::load(&self.app.global), health::now_ms(), scoped, from.map(|m| m.provider_id.as_str()))
+            }
         };
         match switch {
             // The reactive router had nothing to offer. The account scheduler may still have another
@@ -1726,7 +1744,13 @@ impl Engine {
                     self.reset_wait_plan(router, reason, error, from, from_account.as_deref(), earliest)
                 } {
                     Ok(wait)
-                } else if matches!(switch, Switch::Exhausted) {
+                } else if matches!(switch, Switch::Exhausted)
+                    || anon_zen_timeout
+                    || error.retry_after_ms.is_some_and(|ms| ms as f64 > router.wait_budget_remaining_ms())
+                {
+                    // No fallback + a reset beyond the queue cap (or an anonymous stall
+                    // that would otherwise retry the same model for minutes): surface
+                    // the error now, annotated with the retry wait.
                     Ok(router::SwitchPlan::Exhausted(router.exhausted(error, reason)))
                 } else {
                     Ok(scheduled)
