@@ -282,7 +282,11 @@ impl SmallAccumulator {
                 self.inf = ivalue;
             } else if self.inf != ivalue {
                 let f = f64::from_bits(ivalue as u64);
-                self.inf = (f - f).to_bits() as i64;
+                // Opposite infinities sum to NaN; keep the exact bits the subtraction produces.
+                #[allow(clippy::eq_op)]
+                {
+                    self.inf = (f - f).to_bits() as i64;
+                }
             }
         } else if (self.nan & MANTISSA_MASK) <= mantissa {
             self.nan = ivalue & !SIGN_MASK;
