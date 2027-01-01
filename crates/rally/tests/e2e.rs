@@ -201,7 +201,7 @@ fn wizard_builds_runs_cancels_and_validates() {
     // the end of input ends the wizard like a quit key
     let out = wizard(&env, &["--wizard"], &[]);
     assert_eq!(out.status.code(), Some(0));
-    assert!(common::text(&out.stdout).ends_with("↓ stats \x1b[?25h\nWizard cancelled.\n"));
+    assert!(common::text(&out.stdout).ends_with("↓ models \x1b[?25h\nWizard cancelled.\n"));
 }
 
 #[test]

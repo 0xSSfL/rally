@@ -440,13 +440,50 @@ pub fn interactive() -> bool {
     crate::term::stdin_is_tty() && crate::term::stdout_is_tty()
 }
 
-/// Open a URL in the default browser (best effort).
-pub fn open_url(url: &str) {
+/// Only http(s) links may reach the platform opener: the URL can be
+/// server-supplied (an MCP OAuth authorization URL, an external auth
+/// step), and `xdg-open`/`open`/`explorer` would happily launch a
+/// `file://` path or a registered protocol handler instead. Same guard
+/// as the TUI's opener (`rally-tui` `app/integration.rs`).
+fn openable_url(input: &str) -> Option<url::Url> {
+    url::Url::parse(input).ok().filter(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+/// Open a URL in the default browser (best effort, http/https only).
+pub fn open_url(input: &str) {
+    let Some(url) = openable_url(input) else { return };
+    if cfg!(test) {
+        return;
+    }
     let cmd = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" };
     let _ = std::process::Command::new(cmd)
-        .arg(url)
+        .arg(url.as_str())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::openable_url;
+
+    #[test]
+    fn opener_allows_only_http_and_https() {
+        assert!(openable_url("https://auth.example.com/authorize?x=1").is_some());
+        assert!(openable_url("http://127.0.0.1:8080/callback").is_some());
+        for blocked in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>1</script>",
+            "vbscript:msgbox",
+            "ms-msdt:/id PCWDiagnostic",
+            "vscode://file/etc/passwd",
+            "//auth.example.com/authorize",
+            "auth.example.com/authorize",
+            "",
+        ] {
+            assert!(openable_url(blocked).is_none(), "must not open: {blocked}");
+        }
+    }
 }

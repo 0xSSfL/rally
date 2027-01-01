@@ -45,6 +45,7 @@ export function SandboxBadge() {
   return (
     <span
       role="status"
+      aria-label={badge.label}
       title={badge.title}
       className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-11 font-medium ${
         badge.kind === "sandboxed"
@@ -56,7 +57,7 @@ export function SandboxBadge() {
         name={badge.kind === "sandboxed" ? "shield" : "alertTriangle"}
         className="size-3"
       />
-      {badge.label}
+      {badge.kind === "sandboxed" ? <span className="sr-only">{badge.label}</span> : badge.label}
     </span>
   );
 }

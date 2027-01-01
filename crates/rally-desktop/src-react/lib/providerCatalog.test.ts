@@ -8,6 +8,7 @@ import {
   buildAccountSavePayload,
   buildRenameCustomAccountPayload,
   customAccountProviderId,
+  customProviderId,
   defaultSelectedModelIds,
   mergeDiscoveredModels,
   mergeProviders,
@@ -274,6 +275,38 @@ describe("account labels and provider ids", () => {
     expect(customAccountProviderId("My Gateway", "Account 1", ["my-gateway-account-1"])).toBe(
       "my-gateway-account-1-2",
     );
+  });
+
+  it("auto-generates a custom provider id from the name alone", () => {
+    expect(customProviderId("Inferway", [])).toBe("inferway");
+    expect(customProviderId("Inferway", ["inferway"])).toBe("inferway-2");
+    expect(customProviderId("My Gateway!", ["my-gateway", "my-gateway-2"])).toBe(
+      "my-gateway-3",
+    );
+  });
+
+  it("saves a custom provider under its name only, no account label", () => {
+    const payload = buildAccountSavePayload({
+      customProviderName: "Inferway",
+      providerId: customProviderId("Inferway", []),
+      accountLabel: "",
+      baseUrl: "https://api.inferway.example/v1",
+      apiKey: "sk-test",
+      models: [
+        {
+          modelId: "m1",
+          name: "M1",
+          tools: false,
+          imageInput: false,
+          imageOutput: false,
+          disabled: false,
+        },
+      ],
+    });
+    expect(payload.providerId).toBe("inferway");
+    expect(payload.providerName).toBe("Inferway");
+    expect(payload.accountLabel).toBeUndefined();
+    expect(payload.canonicalProviderId).toBeUndefined();
   });
 
   it("lists account labels for the next-label computation", () => {

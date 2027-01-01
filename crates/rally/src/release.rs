@@ -572,8 +572,8 @@ pub fn check_writable(exe: &Path, page: &str) -> Result<(), UpgradeError> {
     }
 }
 
-/// Where a Windows upgrade moves the running executable.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Where an upgrade keeps the outgoing executable: on Windows the running
+/// exe is renamed here, elsewhere it is hardlinked here as a rollback copy.
 pub fn old_path(exe: &Path) -> PathBuf {
     exe.with_file_name(format!("{}.old", file_name(exe)))
 }
@@ -670,6 +670,18 @@ async fn sanity_check(bin: &Path, version: &Version) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn swap(staged: &Path, exe: &Path) -> std::io::Result<()> {
+    // Keep the outgoing binary as `rally.old` (a hardlink, so no extra
+    // copy and a running process keeps its inode) until the next upgrade
+    // supersedes it: if the new build misbehaves, the old one is still
+    // there to rename back. Best effort — a filesystem that refuses the
+    // link must not block the upgrade itself.
+    let old = old_path(exe);
+    let linked = exe.with_file_name(format!("{}.old-{}", file_name(exe), std::process::id()));
+    if std::fs::hard_link(exe, &linked).is_ok() {
+        // Atomically supersede the previous rollback only once the new
+        // link exists, so a failed link never leaves no backup at all.
+        let _ = std::fs::rename(&linked, &old);
+    }
     std::fs::rename(staged, exe)
 }
 
@@ -954,7 +966,9 @@ mod replacement {
         opened.read_to_end(&mut seen).unwrap();
         assert_eq!(seen.as_slice(), old, "the opened inode is untouched");
         assert_eq!(opened.metadata().unwrap().ino(), old_inode);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no staged file left");
+        // Only the new binary and its `rally.old` rollback copy remain.
+        assert_eq!(std::fs::read(dir.path().join("rally.old")).unwrap().as_slice(), old);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "no staged file left");
 
         // Close the old handle before running the new path.
         drop(opened);

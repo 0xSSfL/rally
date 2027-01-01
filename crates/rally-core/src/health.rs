@@ -157,18 +157,48 @@ impl Record {
     }
 }
 
+/// One structured failover switch, persisted so the desktop/TUI can show the last switch and the
+/// transcript line can be rebuilt. Sanitized by construction: provider/model/account labels, the
+/// router reason and the error *kind* only — never a raw provider error, URL or credential.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FailoverEvent {
+    /// Epoch ms of the switch.
+    pub at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub from_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_account: Option<String>,
+    pub from_model: String,
+    pub to_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_account: Option<String>,
+    pub to_model: String,
+    /// Router reason: `rate_limit`, `auth`, `overloaded`, `unreachable`, `timeout`, `quota`.
+    pub reason: String,
+    /// The `SessionError.kind` that triggered the switch.
+    #[serde(default)]
+    pub error_kind: String,
+    /// Epoch ms when the failed entry may be retried; 0 = unknown/no cooldown.
+    #[serde(default)]
+    pub retry_at: f64,
+}
+
 /// The on-disk envelope. Kept separate from [`Health`] so the map stays the in-memory index.
 #[derive(Debug, Serialize, Deserialize)]
 struct FileBody {
     version: u32,
     #[serde(default)]
     records: Vec<Record>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_failover: Option<FailoverEvent>,
 }
 
 /// The in-memory registry: one [`Record`] per [`Key`], ordered by that key.
 #[derive(Debug, Clone, Default)]
 pub struct Health {
     records: BTreeMap<Key, Record>,
+    last_failover: Option<FailoverEvent>,
 }
 
 impl Health {
@@ -189,7 +219,7 @@ impl Health {
             let key = Key::new(record.provider.clone(), record.account.clone(), record.model.clone());
             records.insert(key, record);
         }
-        Health { records }
+        Health { records, last_failover: body.last_failover }
     }
 
     pub fn get(&self, key: &Key) -> Option<&Record> {
@@ -234,6 +264,22 @@ impl Health {
         record.kind.clear();
     }
 
+    /// The most recent structured failover switch, if any was recorded.
+    pub fn last_failover(&self) -> Option<&FailoverEvent> {
+        self.last_failover.as_ref()
+    }
+
+    pub fn record_failover(&mut self, event: FailoverEvent) {
+        self.last_failover = Some(event);
+    }
+
+    /// Clear one entry's cooldown (owner action: Retry now / Clear cooldown). The record is
+    /// removed entirely so the next request is tried immediately and re-observed from scratch.
+    /// Returns whether a record existed.
+    pub fn clear(&mut self, key: &Key) -> bool {
+        self.records.remove(key).is_some()
+    }
+
     /// Drop entries that carry no information: `Ok` older than 24 h, and failed entries whose
     /// cooldown expired more than 1 h ago (so a recovered provider is not remembered forever). A
     /// failure recorded without a cooldown is measured from its `last_error`.
@@ -250,7 +296,11 @@ impl Health {
     /// Atomic, unlocked write of the whole registry. Use [`Health::update`] when another process may
     /// be writing too.
     pub fn save(&self, global: &Global) -> io::Result<()> {
-        let body = FileBody { version: VERSION, records: self.records.values().cloned().collect() };
+        let body = FileBody {
+            version: VERSION,
+            records: self.records.values().cloned().collect(),
+            last_failover: self.last_failover.clone(),
+        };
         let text = serde_json::to_string_pretty(&body).map_err(io::Error::other)?;
         persist(&Self::path(global), &format!("{text}\n"))
     }
@@ -666,6 +716,38 @@ mod tests {
             let key = Key::new("opencode", None, format!("model-{i}"));
             assert_eq!(health.get(&key).unwrap().state, State::RateLimited, "model-{i} survived");
         }
+    }
+
+    #[test]
+    fn clear_and_last_failover_round_trip() {
+        let (_tmp, global) = fixture();
+        let k = key("opencode", None, "deepseek");
+        let mut health = Health::default();
+        health.record_failure(k.clone(), State::QuotaExhausted, "provider.free-limit", NOW + 60_000.0, NOW);
+        health.record_failover(FailoverEvent {
+            at: NOW,
+            session_id: Some("ses_1".into()),
+            from_provider: "opencode".into(),
+            from_account: None,
+            from_model: "deepseek".into(),
+            to_provider: "nara".into(),
+            to_account: Some("Account 1".into()),
+            to_model: "glm".into(),
+            reason: "rate_limit".into(),
+            error_kind: "provider.free-limit".into(),
+            retry_at: NOW + 60_000.0,
+        });
+        health.save(&global).unwrap();
+
+        let mut loaded = Health::load(&global);
+        assert_eq!(loaded.last_failover().map(|e| e.to_model.as_str()), Some("glm"));
+        assert!(loaded.clear(&k), "clearing a cooling entry reports it existed");
+        assert!(!loaded.clear(&k), "clearing twice is a no-op");
+        assert!(loaded.available(&k, NOW));
+        loaded.save(&global).unwrap();
+        let reloaded = Health::load(&global);
+        assert_eq!(reloaded.records().count(), 0);
+        assert_eq!(reloaded.last_failover().map(|e| e.reason.as_str()), Some("rate_limit"));
     }
 
     #[test]

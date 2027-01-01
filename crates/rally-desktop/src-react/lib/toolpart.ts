@@ -111,22 +111,22 @@ export function isToolActive(status: ToolStatus): boolean {
 }
 
 const LABELS: Record<string, string> = {
-  shell: "Shell",
-  bash: "Shell",
-  read: "Read",
-  write: "Write",
-  edit: "Edit",
-  patch: "Patch",
-  apply_patch: "Patch",
-  grep: "Grep",
-  glob: "Glob",
-  list: "List",
-  webfetch: "Web fetch",
-  websearch: "Web search",
+  shell: "Ran command",
+  bash: "Ran command",
+  read: "Read file",
+  write: "Wrote file",
+  edit: "Edited file",
+  patch: "Edited file",
+  apply_patch: "Edited file",
+  grep: "Searched files",
+  glob: "Listed files",
+  list: "Listed files",
+  webfetch: "Read web page",
+  websearch: "Searched web",
   question: "Question",
   todowrite: "Todo list",
   todo: "Todo list",
-  execute: "Execute",
+  execute: "Ran code",
   skill: "Skill",
   subagent: "Subagent",
   task: "Subagent",
@@ -384,6 +384,25 @@ export interface NestedToolCall {
   input?: unknown;
 }
 
+/**
+ * Human one-liner for a nested call's input: only fields a person reads
+ * (url, query, path, title…). Raw code, JSON and internal IDs (tabID…)
+ * never show in the activity list; the raw modal has the full payload.
+ */
+export function nestedInputSummary(input: unknown): string {
+  if (typeof input === "string") {
+    const text = input.trim();
+    if (!text || /[=;{}]/.test(text) || /\b\w*ID\b/.test(text)) return "";
+    return text.split("\n")[0] ?? "";
+  }
+  if (!isRecord(input)) return "";
+  for (const key of ["url", "query", "title", "path", "filePath", "pattern", "name", "description"]) {
+    const value = str(input[key]);
+    if (value) return value;
+  }
+  return "";
+}
+
 /** `execute` metadata: the nested calls it made, with honest statuses. */
 export function nestedToolCalls(tool: NormalizedTool): NestedToolCall[] {
   const raw = tool.metadata.toolCalls;
@@ -544,15 +563,24 @@ export function toolSummary(tool: NormalizedTool): string {
       return `${done}/${todos.length} done`;
     }
     case "execute": {
+      // Human label only: a model-written description, or what the code
+      // touches ("browser code"). Raw code/IDs never leak into the row —
+      // the raw modal still shows the full payload on demand.
       const calls = nestedToolCalls(tool);
-      const code = inputString(tool, ["description", "code"]);
-      const firstLine = code?.split("\n")[0]?.trim() ?? "";
+      const rawDescription = inputString(tool, ["description"])?.split("\n")[0]?.trim();
+      // A model-written description must not leak code/IDs into the row.
+      const description =
+        rawDescription && !/[=;{}]|\btabID\b|\bconst\b|=>/.test(rawDescription)
+          ? rawDescription
+          : undefined;
+      const code = inputString(tool, ["code"]) ?? "";
+      const subject = description || (/\bbrowser\b/.test(code) ? "browser code" : "");
       if (calls.length > 0) {
-        return firstLine
-          ? `${firstLine} · ${calls.length} call${calls.length === 1 ? "" : "s"}`
+        return subject
+          ? `${subject} · ${calls.length} call${calls.length === 1 ? "" : "s"}`
           : `${calls.length} nested call${calls.length === 1 ? "" : "s"}`;
       }
-      return firstLine;
+      return subject;
     }
     case "skill":
       return inputString(tool, ["id", "name", "skill"]) ?? "";
@@ -598,6 +626,39 @@ export function toolOutputText(tool: NormalizedTool): string {
 
 export function toolOutputFiles(tool: NormalizedTool): ToolContentEntry[] {
   return tool.content.filter((entry) => entry.type === "file" && entry.uri);
+}
+
+const IMAGE_PATH = /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i;
+
+/** Image files this tool viewed (read of an image), for thumbnail rows. */
+export function viewedImageFiles(
+  tool: Pick<NormalizedTool, "name" | "input" | "content">,
+): ToolContentEntry[] {
+  if (splitToolName(tool.name).base !== "read") return [];
+  return tool.content.filter(
+    (entry) =>
+      entry.type === "file" &&
+      entry.uri &&
+      ((entry.mime ?? "").startsWith("image/") || IMAGE_PATH.test(entry.name ?? entry.uri)),
+  );
+}
+
+/** True when a read tool viewed an image (output file or image path). */
+export function isImageViewTool(
+  tool: Pick<NormalizedTool, "name" | "input" | "content"> &
+    Partial<Pick<NormalizedTool, "status">>,
+): boolean {
+  if (splitToolName(tool.name).base !== "read") return false;
+  // A failed/running read has not viewed anything yet.
+  if (tool.status && tool.status !== "completed") return false;
+  if (viewedImageFiles(tool).length > 0) return true;
+  const path =
+    typeof tool.input?.filePath === "string"
+      ? tool.input.filePath
+      : typeof tool.input?.path === "string"
+        ? tool.input.path
+        : "";
+  return IMAGE_PATH.test(path);
 }
 
 export interface ExitInfo {
@@ -758,8 +819,9 @@ interface MessageLike {
   id?: string;
   type?: string;
   text?: string;
-  content?: Array<{ type?: string; text?: string }>;
+  content?: Array<{ type?: string; text?: string; id?: string }>;
   metadata?: Record<string, unknown>;
+  error?: { type?: string; message?: string };
   time?: { created?: number; completed?: number };
   [key: string]: unknown;
 }
@@ -847,6 +909,92 @@ export function parseSyntheticImage(message: MessageLike): SyntheticImageResult 
         : "No image result text was recorded."),
     path: saved?.[1]?.trim() ?? str(meta.path),
     model: saved?.[2]?.trim(),
+  };
+}
+
+export interface SyntheticShellResult {
+  state: SyntheticState;
+  rawState: string;
+  /** Command from the wrapper tag (metadata carries no command). */
+  command?: string;
+  /** Output with the `<shell …>` wrapper stripped; never contains the tags. */
+  body: string;
+  exit?: number;
+  signal?: string;
+  /** True when the command was killed by a timeout (metadata is boolean). */
+  timedOut: boolean;
+  /** Timeout limit in seconds, when the body notice records it. */
+  timeoutSeconds?: number;
+  killed: boolean;
+  truncated: boolean;
+  /** True for commands the user ran themselves (`userNotification`). */
+  byUser: boolean;
+}
+
+/**
+ * Parse a synthetic shell-result notice, or null when the message is not
+ * one. The backend (`ShellResult.notification`) wraps output in
+ * `<shell id state command>…</shell>` for the model and stamps
+ * `source: "shell"` metadata with exit/signal/timeout; the GUI must turn
+ * that into a tool card, never render the raw wrapper as markdown.
+ * Detection is by metadata with the wrapper tag as a fallback for older
+ * payloads. The command attribute is not escaped by the backend, so it is
+ * read greedily up to the closing `">` of the opening tag.
+ */
+export function parseSyntheticShell(message: MessageLike): SyntheticShellResult | null {
+  if (message.type !== "synthetic") return null;
+  const meta = isRecord(message.metadata) ? message.metadata : {};
+  const text = messageText(message);
+  const byUser = text.startsWith("The following shell command was executed by the user:");
+  // The opening tag ends at the first `">\n` after `command="` — the
+  // command itself may contain `>` (redirects) and quotes, so the body
+  // is sliced from that match end, never from a `[^>]*>` tag scan.
+  const opening = text.match(/<shell\b([\s\S]*?)">\n/);
+  if (meta.source !== "shell" && !opening && !/<shell\b/.test(text)) return null;
+  const command = opening?.[1]?.match(/\bcommand="([\s\S]*)$/)?.[1];
+  const tagState = opening?.[1]?.match(/\bstate="([^"]*)"/)?.[1];
+  const rawState = str(meta.state) ?? tagState ?? "";
+  const state: SyntheticState =
+    rawState === "completed" || rawState === "error" || rawState === "cancelled"
+      ? rawState
+      : "unknown";
+  let body: string;
+  if (opening?.index !== undefined) {
+    const rest = text.slice(opening.index + opening[0].length);
+    // Last closing tag wins: output may contain a literal `</shell>`.
+    const close = rest.lastIndexOf("</shell>");
+    body = (close >= 0 ? rest.slice(0, close) : rest).trim();
+  } else {
+    body = text
+      .replace(/^The following shell command was executed by the user:\n?/, "")
+      .replace(/<\/?shell\b[^>]*>/g, "")
+      .trim();
+  }
+  const num = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  // The backend appends its notice at the END of the body
+  // ("Command timed out after 120 seconds…\nExit code: 143 (SIGTERM)"),
+  // so body fallback matches are anchored to the tail — output that
+  // merely echoes "Exit code: 1" must not fake a failure chip.
+  // Metadata wins when both exist; metadata `timeout` is a boolean.
+  const tail = body.slice(-400);
+  const bodyExit = tail.match(/Exit code:\s*(-?\d+)(?:\s*\(([^)]+)\))?\s*$/);
+  const bodyTimeout = tail.match(
+    /Command timed out(?: after\s+([\d.]+)\s+seconds)?\. If it needs longer and isn't waiting for input, rerun with a larger timeout\.(?:\n+Exit code:\s*(?:-?\d+(?:\s*\([^)]+\))?|unknown))?\s*$/,
+  );
+  const timedOut = meta.timeout === true || bodyTimeout !== null;
+  return {
+    state,
+    rawState,
+    command: command?.trim() || undefined,
+    body,
+    exit: num(meta.exit) ?? (bodyExit ? Number(bodyExit[1]) : undefined),
+    signal: str(meta.signal) ?? bodyExit?.[2],
+    timedOut,
+    timeoutSeconds: bodyTimeout?.[1] ? Number(bodyTimeout[1]) : undefined,
+    killed: meta.killed === true,
+    truncated: meta.truncated === true,
+    byUser,
   };
 }
 
@@ -1014,6 +1162,197 @@ export function planAssistantParts<T extends { type?: string; id?: string; text?
   return plan;
 }
 
+export type TurnBlock<M extends MessageLike> =
+  | { kind: "message"; key: string; message: M }
+  | Extract<TranscriptRow<M>, { kind: "synthetic-group" }>
+  | {
+      kind: "assistant-part";
+      key: string;
+      message: M;
+      part: NonNullable<M["content"]>[number];
+      index: number;
+      streaming: boolean;
+      /** Last text part of its message (streaming caret anchor). */
+      lastText: boolean;
+    }
+  | {
+      kind: "tool-group";
+      key: string;
+      entries: Array<
+        AssistantGroupEntry<NonNullable<M["content"]>[number]> & { messageId: string }
+      >;
+    }
+  | { kind: "assistant-actions"; key: string; message: M }
+  | { kind: "assistant-working"; key: string; message: M }
+  | { kind: "assistant-error"; key: string; message: M; errorText: string };
+
+/**
+ * Plan a whole transcript into render blocks, aggregating tool/thought
+ * runs ACROSS assistant step messages within one turn. The server stores
+ * each agent step as its own assistant message (thought + one tool), so
+ * grouping per message explodes one turn into a row per step
+ * (`1 command · 1 thought` × 7) where the TUI shows one summary
+ * (`4 commands · 6 thoughts · 2 reads`). Adjacent tool-groups from
+ * consecutive step messages merge here; narration, user messages,
+ * synthetic results and visible cards (subagent/image/file) break the
+ * run, so narration always stays before the tools it introduces and
+ * between the runs it separates. Empty text placeholders never break a
+ * run. Message actions are deferred until the run they follow ends, so
+ * they cannot split a group either.
+ */
+export function planTurnBlocks<M extends MessageLike>(
+  messages: readonly M[],
+  options: { includeReasoning?: boolean } = {},
+): Array<TurnBlock<M>> {
+  const includeReasoning = options.includeReasoning ?? true;
+  // A failed step that the router recovered from is followed by a
+  // provider-failover notice; its red "Turn failed" card would contradict
+  // the fallback answer, so the notice alone carries that story.
+  const recoveredErrorIds = new Set<string>();
+  messages.forEach((message, index) => {
+    const next = messages[index + 1];
+    if (
+      message.id &&
+      next?.type === "synthetic" &&
+      next.metadata?.notice === "provider-failover"
+    ) {
+      recoveredErrorIds.add(message.id);
+    }
+  });
+  const blocks: Array<TurnBlock<M>> = [];
+  let pendingActions: Array<TurnBlock<M>> = [];
+  const flushActions = () => {
+    blocks.push(...pendingActions);
+    pendingActions = [];
+  };
+  for (const row of planTranscriptRows(messages)) {
+    if (row.kind === "synthetic-group") {
+      flushActions();
+      blocks.push(row);
+      continue;
+    }
+    const message = row.message;
+    // Internal system notices (environment/context injections) are for
+    // the model, never the transcript.
+    if (message.type === "system") continue;
+    if (message.type !== "assistant") {
+      // Rows that render nothing (empty synthetic/other notes) must not
+      // break a tool run or leave a spacing gap.
+      const text = messageText(message);
+      if (
+        message.type !== "user" &&
+        !text.trim() &&
+        !parseSyntheticSubagent(message) &&
+        !parseSyntheticImage(message)
+      ) {
+        continue;
+      }
+      flushActions();
+      blocks.push({ kind: "message", key: message.id ?? `message-${blocks.length}`, message });
+      continue;
+    }
+    const parts = message.content ?? [];
+    const streaming = message.time?.completed === undefined;
+    const renderable = parts.some(
+      (part) =>
+        part.type === "tool" ||
+        part.type === "file" ||
+        (part.type === "text" && typeof part.text === "string" && part.text.trim().length > 0) ||
+        (includeReasoning &&
+          part.type === "reasoning" &&
+          typeof part.text === "string" &&
+          part.text.trim().length > 0),
+    );
+    if (!renderable) {
+      // A failed step (provider limit, auth, …) often has empty content:
+      // surface its error instead of silently dropping the turn.
+      const errorText = message.error?.message?.trim();
+      if (errorText && !(message.id && recoveredErrorIds.has(message.id))) {
+        flushActions();
+        blocks.push({
+          kind: "assistant-error",
+          key: `${message.id ?? "assistant"}:error`,
+          message,
+          errorText,
+        });
+        continue;
+      }
+      if (streaming) {
+        flushActions();
+        blocks.push({
+          kind: "assistant-working",
+          key: `${message.id ?? "assistant"}:working`,
+          message,
+        });
+      }
+      continue;
+    }
+    let lastTextIndex = -1;
+    parts.forEach((part, index) => {
+      if (part.type === "text" && part.text) lastTextIndex = index;
+    });
+    for (const entry of planAssistantParts(parts, { includeReasoning })) {
+      if (entry.kind === "tool-group") {
+        const entries = entry.entries.map((groupEntry) => ({
+          ...groupEntry,
+          messageId: message.id ?? "",
+        }));
+        const last = blocks[blocks.length - 1];
+        if (last?.kind === "tool-group") {
+          // Pending actions from an earlier narration land after the
+          // merged run; they never split it.
+          last.entries.push(...entries);
+        } else {
+          blocks.push({
+            kind: "tool-group",
+            key: `${message.id ?? "assistant"}:${entry.key}`,
+            entries,
+          });
+        }
+        continue;
+      }
+      const { part, index } = entry;
+      // Empty placeholders render nothing and must not split a run.
+      if (part.type === "text" && !(part.text ?? "").trim()) continue;
+      if (part.type === "reasoning" && !(part.text ?? "").trim()) continue;
+      blocks.push({
+        kind: "assistant-part",
+        key: `${message.id ?? "assistant"}:${part.id ?? index}`,
+        message,
+        part,
+        index,
+        streaming,
+        lastText: index === lastTextIndex,
+      });
+    }
+    const errorText = message.error?.message?.trim();
+    if (errorText && !(message.id && recoveredErrorIds.has(message.id))) {
+      flushActions();
+      blocks.push({
+        kind: "assistant-error",
+        key: `${message.id ?? "assistant"}:error`,
+        message,
+        errorText,
+      });
+    }
+    const text = parts
+      .filter((part) => part.type === "text" && typeof part.text === "string")
+      .map((part) => part.text ?? "")
+      .join("\n");
+    if (text.trim().length > 0 && !streaming) {
+      // One actions row per turn, for the latest narration/answer: a row
+      // under every step narration is spacing noise between tool runs.
+      pendingActions = [{
+        kind: "assistant-actions",
+        key: `${message.id ?? "assistant"}:actions`,
+        message,
+      }];
+    }
+  }
+  flushActions();
+  return blocks;
+}
+
 /** Coarse category for the collapsed summary breakdown. */
 export function toolCategory(name: string): string {
   const { base } = splitToolName(name);
@@ -1044,7 +1383,7 @@ export function toolCategory(name: string): string {
   }
 }
 
-const CATEGORY_ORDER = ["command", "edit", "read", "search", "web", "subagent", "thought", "tool"] as const;
+const CATEGORY_ORDER = ["image", "command", "edit", "read", "search", "web", "subagent", "thought", "tool"] as const;
 const CATEGORY_PLURALS: Record<string, string> = {
   command: "commands",
   edit: "edits",
@@ -1075,7 +1414,8 @@ export interface ToolGroupSummary {
 
 /** Summary for a collapsed group: category breakdown and honest statuses. */
 export function summarizeToolGroup(
-  tools: readonly Pick<NormalizedTool, "name" | "label" | "status">[],
+  tools: readonly Pick<NormalizedTool, "name" | "label" | "status">[] &
+    readonly Partial<Pick<NormalizedTool, "input" | "content">>[],
   thoughts = 0,
 ): ToolGroupSummary {
   const active = tools.filter((tool) => isToolActive(tool.status)).length;
@@ -1100,13 +1440,18 @@ export function summarizeToolGroup(
   if (unknown > 0) statusParts.push(`${unknown} unknown`);
   const counts = new Map<string, number>();
   for (const tool of tools) {
-    const category = toolCategory(tool.name);
+    const category =
+      tool.input !== undefined && tool.content !== undefined &&
+      isImageViewTool({ name: tool.name, input: tool.input, content: tool.content, status: tool.status })
+        ? "image"
+        : toolCategory(tool.name);
     counts.set(category, (counts.get(category) ?? 0) + 1);
   }
   if (thoughts > 0) counts.set("thought", thoughts);
   const title = CATEGORY_ORDER.filter((category) => counts.has(category))
     .map((category) => {
       const count = counts.get(category)!;
+      if (category === "image") return `Viewed ${count} image${count === 1 ? "" : "s"}`;
       return `${count} ${count === 1 ? category : CATEGORY_PLURALS[category]}`;
     })
     .join(" · ");

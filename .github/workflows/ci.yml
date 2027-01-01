@@ -155,7 +155,10 @@ jobs:
       # run still leaves a warm cache for the fix push instead of recompiling the world.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: rust
+          # Shared with release.yml's verify job (same command/toolchain/lock):
+          # a release tag then restores main CI's warm cache. Changing this
+          # invalidates the old entry once.
+          shared-key: workspace-tests
           cache-on-failure: true
 
       # NON-BLOCKING, deliberately: `cargo fmt --check` is not clean on the current tree

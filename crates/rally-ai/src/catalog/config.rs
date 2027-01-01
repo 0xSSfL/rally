@@ -632,8 +632,8 @@ pub fn apply_model_variants(model: &mut ModelInfo, config: &ConfigModel) {
                 input: c.input,
                 output: c.output,
                 cache: CostCache {
-                    read: c.cache.as_ref().and_then(|c| c.read).unwrap_or(0.0),
-                    write: c.cache.as_ref().and_then(|c| c.write).unwrap_or(0.0),
+                    read: c.cache.as_ref().and_then(|c| c.read).unwrap_or(-1.0),
+                    write: c.cache.as_ref().and_then(|c| c.write).unwrap_or(-1.0),
                 },
             })
             .collect();

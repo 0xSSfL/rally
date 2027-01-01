@@ -131,6 +131,44 @@ describe("formatCommentForComposer", () => {
     expect(fenceFor("a ```` b")).toBe("`````");
   });
 
+  it("masks secret assignments in the snippet before it reaches the composer", () => {
+    const out = formatCommentForComposer(
+      diffFileTarget("src/app.ts", '+API_KEY = "hunter2secretvalue"\n+const a = 1;'),
+      "why?",
+    );
+    expect(out).not.toContain("hunter2secretvalue");
+    expect(out).toContain('+API_KEY = "••••"');
+    expect(out).toContain("+const a = 1;");
+  });
+
+  it("masks a PEM body in the snippet", () => {
+    const patch = [
+      "+-----BEGIN OPENSSH PRIVATE KEY-----",
+      "+MIIEvQIBADANBgSECRETbody123456",
+      "+-----END OPENSSH PRIVATE KEY-----",
+    ].join("\n");
+    const out = formatCommentForComposer(diffFileTarget("key.pem", patch), "why?");
+    expect(out).not.toContain("SECRETbody");
+    expect(out).toContain("••••");
+  });
+
+  it("masks before truncating, so a secret straddling the 240-char line cap cannot leak its head", () => {
+    // The secret value starts at char 228 and runs past the 240 cap:
+    // truncating first would keep "hunter2secre…" in the composer.
+    const line = `+${"x".repeat(215)} API_KEY = "hunter2secretvalue"`;
+    const out = formatCommentForComposer(diffFileTarget("src/app.ts", line), "why?");
+    expect(out).not.toContain("hunter2secre");
+    expect(out).toContain('API_KEY = "••••"');
+  });
+
+  it("leaves benign snippet lines byte-identical", () => {
+    const out = formatCommentForComposer(
+      diffFileTarget("src/app.ts", "+const tokenCount = messages.length;"),
+      "why?",
+    );
+    expect(out).toContain("+const tokenCount = messages.length;");
+  });
+
   it("omits the fence when there is no snippet", () => {
     expect(formatCommentForComposer(diffFileTarget("a.ts"), "hi")).toBe(
       "Comment on `a.ts`:\n\nMy comment:\nhi",

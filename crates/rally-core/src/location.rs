@@ -105,7 +105,13 @@ impl Location {
         if let Some(wellknown) = wellknown {
             loader = loader.with_wellknown(wellknown);
         }
-        let (sources, entries) = loader.entries().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (mut sources, entries) = loader.entries().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        // Workspace trust: project compatibility skill roots (.claude/.agents beyond the
+        // global first entry) are held until the workspace is trusted.
+        if loader.trust_prompt(&sources).map_err(|e| anyhow::anyhow!("{e}"))?.is_some() {
+            sources.claude.retain(|root| *root == global.home.join(".claude"));
+            sources.agents.retain(|root| *root == global.home.join(".agents"));
+        }
         let media = rally_config::flag::enabled(&entries, "media_blob");
         bus.set_media_blob(&[&key, &directory.display().to_string()], media);
         // Per-part rows are on by default; `features.part_rows: false` (legacy

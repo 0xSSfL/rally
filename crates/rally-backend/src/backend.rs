@@ -23,6 +23,23 @@ fn unavailable(service: &str) -> ApiError {
     ApiError::service_unavailable(format!("{service} is not available in this server yet"), Some(service.to_string()))
 }
 
+/// Owner GUI terminals are unsandboxed: agent-sandbox env scrubbing
+/// (`HOME`/`ZDOTDIR` pointed at the sandbox home) must never break the
+/// owner's shell startup if the server itself was launched with those
+/// sentinel values inherited. Returns env corrections to apply over the
+/// inherited environment; a real user-set `ZDOTDIR` is left untouched.
+fn sandbox_env_corrections(provided: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let effective = |name: &str| provided(name).or_else(|| std::env::var(name).ok());
+    let sandbox_home = rally_tools::shell::sandbox::SANDBOX_HOME;
+    let mut out = Vec::new();
+    if effective("ZDOTDIR").as_deref() == Some(sandbox_home) {
+        if let Some(home) = effective("HOME").filter(|h| h != sandbox_home && !h.is_empty()) {
+            out.push(("ZDOTDIR".to_string(), home));
+        }
+    }
+    out
+}
+
 #[async_trait]
 impl Backend for Engine {
     // ---- location / agent ---------------------------------------------------------------------
@@ -1372,12 +1389,17 @@ impl Backend for Engine {
         let loc = self.locations.get(&ctx.location.directory).await?;
         let b = req.body;
         // `{...body.env, ...PtyEnvironment.get()}` — the PTY environment contributes nothing locally.
+        let mut env: std::collections::HashMap<String, String> =
+            b.env.map(|e| e.into_iter().collect()).unwrap_or_default();
+        for (k, v) in sandbox_env_corrections(&|name| env.get(name).cloned()) {
+            env.insert(k, v);
+        }
         let input = rally_core::pty::CreateInput {
             command: b.command,
             args: b.args,
             cwd: b.cwd.filter(|c| !c.is_empty()),
             title: b.title,
-            env: b.env.map(|e| e.into_iter().collect()),
+            env: Some(env),
         };
         let shell = rally_tools::shell::select::resolve(
             rally_tools::shell::select::Priority::Config,
@@ -1469,11 +1491,43 @@ impl Backend for Engine {
 
     async fn experimental_persistent_pty_create(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         req: ExperimentalPersistentPtyCreateRequest,
     ) -> Result<PersistentPtyInfo, ApiError> {
         let pty = self.persistent().await;
-        let input: rally_persistent_pty::types::CreateInput = conv(req.body)?;
+        let mut input: rally_persistent_pty::types::CreateInput = conv(req.body)?;
+        // Session/project cwd, never the daemon's "/" fallback.
+        let cwd = input
+            .cwd
+            .clone()
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| ctx.location.directory.clone());
+        input.cwd = Some(cwd.clone());
+        // Configured shell (rally config `shell`, then $SHELL) like the
+        // ephemeral path — the daemon default alone ignores config and a
+        // GUI-launched server may have no usable $SHELL at all.
+        if input.command.as_deref().is_none_or(|c| c.is_empty()) {
+            if let Ok(loc) = self.locations.get(&cwd).await {
+                input.command = Some(rally_tools::shell::select::resolve(
+                    rally_tools::shell::select::Priority::Config,
+                    rally_config::fold::shell(&loc.location.entries),
+                    Some(&self.app.global.bin),
+                ));
+            }
+        }
+        // Login shell like the ephemeral path, so the owner's profile
+        // (PATH incl. ~/.local/bin, ZDOTDIR setup) applies.
+        if input.args.is_empty()
+            && input
+                .command
+                .as_deref()
+                .is_some_and(rally_tools::shell::select::login)
+        {
+            input.args.push("-l".to_string());
+        }
+        for (k, v) in sandbox_env_corrections(&|name| input.env.get(name).cloned()) {
+            input.env.insert(k, v);
+        }
         conv(pty.create(&req.session_id, input).await.map_err(persistent_error)?)
     }
 

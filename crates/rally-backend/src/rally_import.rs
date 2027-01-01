@@ -53,8 +53,59 @@ impl rally_server::RallyApi for Engine {
         crate::rally_usage::records(self, from, to).await
     }
 
+    async fn provider_health(&self) -> Result<rally_server::ProviderHealth, rally_server::ApiError> {
+        Ok(self.health_snapshot())
+    }
+
+    async fn provider_health_action(
+        &self,
+        request: rally_server::ProviderHealthActionRequest,
+    ) -> Result<rally_server::ProviderHealthActionOutcome, rally_server::ApiError> {
+        self.health_action(request).await
+    }
+
     /// The read-only factory floor of this machine's database: task worktrees and live path claims
     /// (see [`crate::rally_factory`]).
+    /// Local-model presets (see [`crate::rally_local_presets`]): stored beside
+    /// the owner's config; local providers only, never cloud/paid routing.
+    async fn local_presets(&self) -> Result<rally_server::rally_api::LocalPresetsState, rally_server::ApiError> {
+        crate::rally_local_presets::list(&crate::rally_local_presets::config_dir())
+    }
+
+    async fn local_preset_save(
+        &self,
+        request: rally_server::rally_api::LocalPresetSaveRequest,
+    ) -> Result<rally_server::rally_api::LocalPresetsState, rally_server::ApiError> {
+        crate::rally_local_presets::save(&crate::rally_local_presets::config_dir(), request)
+    }
+
+    async fn local_preset_delete(
+        &self,
+        id: &str,
+    ) -> Result<rally_server::rally_api::LocalPresetsState, rally_server::ApiError> {
+        crate::rally_local_presets::delete(&crate::rally_local_presets::config_dir(), id)
+    }
+
+    async fn local_preset_apply(
+        &self,
+        request: rally_server::rally_api::LocalPresetApplyRequest,
+    ) -> Result<rally_server::rally_api::LocalPresetsState, rally_server::ApiError> {
+        crate::rally_local_presets::apply(&crate::rally_local_presets::config_dir(), request)
+    }
+
+    async fn local_preset_revert(
+        &self,
+    ) -> Result<rally_server::rally_api::LocalPresetsState, rally_server::ApiError> {
+        crate::rally_local_presets::revert(&crate::rally_local_presets::config_dir())
+    }
+
+    async fn local_preset_probe(
+        &self,
+        request: rally_server::rally_api::LocalPresetProbeRequest,
+    ) -> Result<rally_server::rally_api::LocalPresetProbeResult, rally_server::ApiError> {
+        crate::rally_local_presets::probe(&crate::rally_local_presets::config_dir(), request).await
+    }
+
     async fn factory_snapshot(&self) -> Result<rally_server::rally_api::FactorySnapshot, String> {
         crate::rally_factory::read(self).await
     }
@@ -65,6 +116,15 @@ impl rally_server::RallyApi for Engine {
         request: rally_server::ProjectCreateRequest,
     ) -> Result<rally_server::ProjectCreateOutcome, rally_server::ApiError> {
         crate::rally_project::create(&self.app.bus, request).await
+    }
+
+    /// Delete a project and every thread it owns (see [`crate::rally_project`]).
+    async fn delete_project(
+        &self,
+        id: &str,
+        request: rally_server::ProjectDeleteRequest,
+    ) -> Result<rally_server::ProjectDeleteOutcome, rally_server::ApiError> {
+        crate::rally_project::delete(self, id, request).await
     }
 
     /// Local plus this machine's saved `machines.json` entries

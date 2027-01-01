@@ -63,7 +63,7 @@ fn model(id: &str, name: &str, input: f64) -> ModelInfo {
         name: name.into(),
         status: "active".into(),
         enabled: true,
-        cost: vec![ModelCost { input, output: input * 5.0 }],
+        cost: vec![ModelCost { input, output: input * 5.0, cache: Default::default() }],
         limit: ModelLimit { context: 1_000_000.0, output: 64_000.0 },
         ..Default::default()
     }
@@ -424,7 +424,7 @@ fn an_unpriced_model_makes_the_cache_saving_unknown_not_zero() {
         id: "gpt-5.6-sol".into(),
         provider_id: "opencode".into(),
         name: "GPT 5.6 Sol".into(),
-        cost: vec![ModelCost { input: 0.0, output: 0.0 }],
+        cost: vec![ModelCost { input: 0.0, output: 0.0, cache: Default::default() }],
         ..Default::default()
     }]);
     a.refresh_usage_dialog();

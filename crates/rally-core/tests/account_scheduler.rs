@@ -4,7 +4,7 @@
 //! narrated in the transcript (see the note at the end of the test).
 //!
 //! The quota source is injected, so the test never touches the network for a quota reading. The HTTP
-//! shape of the real probe (`GET {baseURL}/models`, `User-Agent: curl/8.5.0`) is covered by the unit
+//! shape of the real probe (`GET {baseURL}/models`, `User-Agent: rally/<version>`) is covered by the unit
 //! test in `rally_core::scheduler`.
 
 use std::collections::HashMap;

@@ -644,9 +644,11 @@ pub fn released(date: &str) -> f64 {
     0.0
 }
 
-fn zero_cost() -> Cost {
-    Cost { tier: None, input: 0.0, output: 0.0, cache: CostCache { read: 0.0, write: 0.0 } }
-}
+/// Unknown price dimension sentinel. Negative prices are never valid charges; router
+/// spending checks reject them as unknown instead of treating missing cache pricing as free.
+/// Catalog listing is weaker (`ModelInfo::catalog_free`): known-zero input/output with unknown
+/// cache pricing stays selectable, but never passes free-only failover.
+const UNKNOWN_PRICE: f64 = -1.0;
 
 /// `{context: {gt | gte}}` as the only condition: a context tier of that size.
 fn context_size(when: &Object) -> Option<f64> {
@@ -671,18 +673,18 @@ fn context_size(when: &Object) -> Option<f64> {
 fn cost(input: Option<&SourceCost>) -> Vec<Cost> {
     let per_token = |unit: &Option<String>| unit.as_deref().is_none_or(|u| u == "token");
     let (Some(text_input), Some(text_output)) = (input.and_then(|c| c.input.as_ref()), input.and_then(|c| c.output.as_ref())) else {
-        return vec![zero_cost()];
+        return Vec::new();
     };
     if !per_token(&text_input.unit) || !per_token(&text_output.unit) {
-        return vec![zero_cost()];
+        return Vec::new();
     }
     let base = Cost {
         tier: None,
         input: text_input.price,
         output: text_output.price,
         cache: CostCache {
-            read: text_input.cache.as_ref().and_then(|c| c.read).unwrap_or(0.0),
-            write: cache_write(text_input.cache.as_ref()).unwrap_or(0.0),
+            read: text_input.cache.as_ref().and_then(|c| c.read).unwrap_or(UNKNOWN_PRICE),
+            write: cache_write(text_input.cache.as_ref()).unwrap_or(UNKNOWN_PRICE),
         },
     };
     // An override merges field by field, so a tier keeps every base price it doesn't set.
@@ -758,7 +760,9 @@ fn tier_factor(model: &SourceModel, tier: &str) -> f64 {
 fn mode_cost(model: &SourceModel, base: &[Cost], name: &str, mode: &SourceMode) -> Vec<Cost> {
     let tiers = base.iter().skip(1).cloned();
     if let Some(cost_) = &mode.cost {
-        return std::iter::once(cost(Some(cost_)).remove(0)).chain(tiers).collect();
+        let mut costs = cost(Some(cost_));
+        if costs.is_empty() { return Vec::new(); }
+        return std::iter::once(costs.remove(0)).chain(tiers).collect();
     }
     let tier = mode.service_tier.as_deref().unwrap_or(name);
     let factor = model.cost.as_ref().and_then(|c| {
@@ -771,7 +775,7 @@ fn mode_cost(model: &SourceModel, base: &[Cost], name: &str, mode: &SourceMode) 
         })
     });
     let (Some((_, factor)), Some(default)) = (factor, base.first()) else { return base.to_vec() };
-    let scale = |price: f64, path: &[&str]| js_round(price * factor_at(factor, path) * 1e10) / 1e10;
+    let scale = |price: f64, path: &[&str]| if price < 0.0 { UNKNOWN_PRICE } else { js_round(price * factor_at(factor, path) * 1e10) / 1e10 };
     let scaled = Cost {
         tier: None,
         input: scale(default.input, &["text", "input", "price"]),

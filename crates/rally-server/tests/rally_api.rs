@@ -17,7 +17,9 @@ use axum::http::{Request, StatusCode};
 use common::*;
 use rally_server::rally_api::{FactoryClaimRow, FactorySnapshot, FactoryTaskRow};
 use rally_server::{
-    ApiError, ImportSource, ImportSummary, ProjectCreateMode, ProjectCreateOutcome, ProjectCreateRequest, RallyApi,
+    ApiError, ImportSource, ImportSummary, ProjectCreateMode, ProjectCreateOutcome, ProjectCreateRequest,
+    ProjectDeleteOutcome, ProjectDeleteRequest,
+    ProviderHealth, ProviderHealthActionOutcome, ProviderHealthActionRequest, ProviderHealthRow, RallyApi,
     RallyApiRef, ServerOptions, UsageCacheRow, UsageRecordRow, UsageTokensRow,
 };
 use serde_json::json;
@@ -79,6 +81,41 @@ impl RallyApi for Fake {
         }])
     }
 
+    async fn provider_health(&self) -> Result<ProviderHealth, ApiError> {
+        self.asked.lock().push("provider-health".into());
+        Ok(ProviderHealth {
+            generated_at: 1_700_000_000_000.0,
+            records: vec![ProviderHealthRow {
+                provider_id: "opencode".into(),
+                account: None,
+                model_id: "deepseek".into(),
+                state: "quota_exhausted".into(),
+                available: false,
+                retry_at: Some(1_700_003_600_000.0),
+                remaining_ms: Some(3_600_000.0),
+                failures: 1,
+                last_ok: None,
+                last_error: Some(1_700_000_000_000.0),
+                error_kind: Some("provider.free-limit".into()),
+                quota: None,
+                slots: None,
+                next_fallback: Some("nara/glm".into()),
+            }],
+            next_change_at: Some(1_700_003_600_000.0),
+            last_failover: None,
+            chain: vec!["nara/glm".into()],
+            failover_enabled: true, exclusive_chain: true, allowed_providers: vec![], free_only: false, max_cost_per_million: None, wait_for_reset: true, max_wait_ms: 7_200_000.0,
+        })
+    }
+
+    async fn provider_health_action(
+        &self,
+        request: ProviderHealthActionRequest,
+    ) -> Result<ProviderHealthActionOutcome, ApiError> {
+        self.asked.lock().push(format!("health-action:{}:{}/{}", request.action, request.provider_id, request.model_id));
+        Ok(ProviderHealthActionOutcome { ok: true, message: "done".into(), health: self.provider_health().await? })
+    }
+
     async fn factory_snapshot(&self) -> Result<FactorySnapshot, String> {
         self.asked.lock().push("factory:snapshot".into());
         Ok(FactorySnapshot {
@@ -124,6 +161,21 @@ impl RallyApi for Fake {
             directory: request.path,
         })
     }
+
+    async fn delete_project(
+        &self,
+        id: &str,
+        request: ProjectDeleteRequest,
+    ) -> Result<ProjectDeleteOutcome, ApiError> {
+        self.asked
+            .lock()
+            .push(format!("project-delete:{id}:{}", request.exclude_folders.join(",")));
+        match id {
+            "global" => Err(ApiError::invalid_request("The global project cannot be deleted.")),
+            "missing" => Err(ApiError::project_not_found(id)),
+            _ => Ok(ProjectDeleteOutcome { deleted_sessions: 3 }),
+        }
+    }
 }
 
 /// A harness whose server registered `fake`.
@@ -166,6 +218,10 @@ async fn unregistered_import_endpoints_answer_501_not_404() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(r.json()["_tag"], "ServiceUnavailable");
+    // Project deletion too — a 404 here would read as "already gone".
+    let r = h.req("DELETE", "/api/rally/project/proj_1", None).await;
+    assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(r.json()["_tag"], "ServiceUnavailable");
 }
 
 #[tokio::test]
@@ -178,6 +234,7 @@ async fn import_endpoints_require_auth() {
         ("GET", "/api/rally/usage/records?to=1"),
         ("GET", "/api/rally/factory/snapshot"),
         ("POST", "/api/rally/project"),
+        ("DELETE", "/api/rally/project/proj_1"),
     ] {
         let r = h.send(Request::builder().method(method).uri(path).body(Body::empty()).unwrap()).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{method} {path}");
@@ -389,4 +446,84 @@ async fn project_creation_errors_are_typed_and_malformed_bodies_are_400() {
         assert_eq!(r.json()["_tag"], "InvalidRequestError", "{body}");
     }
     assert_eq!(fake.asked.lock().as_slice(), ["project:Existing:/missing"]);
+}
+
+#[tokio::test]
+async fn provider_health_answers_sanitized_camel_case_and_requires_auth() {
+    // Unregistered: 501, never 404. Registered: sanitized rows only — no quota object when
+    // unknown, no credentials/URLs anywhere in the payload.
+    let h = harness(Some(PASSWORD));
+    let r = h.get("/api/rally/provider-health").await;
+    assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED);
+    let r = h.send(Request::builder().method("GET").uri("/api/rally/provider-health").body(Body::empty()).unwrap()).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    let fake = Arc::new(Fake { asked: parking_lot::Mutex::new(Vec::new()) });
+    let h = harness_with(fake.clone());
+    let r = h.get("/api/rally/provider-health").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let v = r.json();
+    assert_eq!(v["records"][0]["providerID"], "opencode");
+    assert_eq!(v["records"][0]["state"], "quota_exhausted");
+    assert_eq!(v["records"][0]["nextFallback"], "nara/glm");
+    assert!(v["records"][0].get("quota").is_none(), "unknown quota stays absent: {v}");
+    assert!(!v.to_string().contains("apiKey") && !v.to_string().contains("baseUrl"), "{v}");
+
+    let r = h
+        .req(
+            "POST",
+            "/api/rally/provider-health/action",
+            Some(json!({ "action": "clear_cooldown", "providerID": "opencode", "modelID": "deepseek" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["ok"], true);
+    assert!(fake.asked.lock().iter().any(|a| a == "health-action:clear_cooldown:opencode/deepseek"));
+}
+
+#[tokio::test]
+async fn deleting_a_project_answers_the_deleted_thread_count() {
+    // The GUI confirm dialog promises "N threads will be deleted"; the
+    // answer carries that count in camelCase, and refusals stay typed:
+    // `global` is a 400, an unknown id a 404 — never a silent success.
+    let fake = Arc::new(Fake { asked: parking_lot::Mutex::new(Vec::new()) });
+    let h = harness_with(fake.clone());
+
+    let r = h.req("DELETE", "/api/rally/project/proj_1", None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json(), json!({ "deletedSessions": 3 }));
+
+    let r = h.req("DELETE", "/api/rally/project/global", None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.json()["message"].as_str().unwrap().contains("global"), "{}", r.json());
+
+    let r = h.req("DELETE", "/api/rally/project/missing", None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.json()["_tag"], "ProjectNotFoundError");
+
+    // The optional excludeFolders body reaches the implementation (local
+    // projects nested in the target keep their threads), and a malformed
+    // body is a 400 — never silently treated as "exclude nothing".
+    let r = h
+        .req(
+            "DELETE",
+            "/api/rally/project/proj_1",
+            Some(json!({ "excludeFolders": ["/home/me/app/local"] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = h
+        .req("DELETE", "/api/rally/project/proj_1", Some(json!({ "excludeFolders": "oops" })))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+
+    assert_eq!(
+        fake.asked.lock().as_slice(),
+        [
+            "project-delete:proj_1:",
+            "project-delete:global:",
+            "project-delete:missing:",
+            "project-delete:proj_1:/home/me/app/local"
+        ]
+    );
 }

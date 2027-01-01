@@ -7,7 +7,7 @@ describe("composerLayout", () => {
     const layout = composerLayout(322);
     expect(layout.density).toBe("tight");
     expect(layout.showQuotaBadge).toBe(false);
-    expect(layout.effortLabel).toBe("short");
+    expect(layout.effortLabel).toBe("icon");
     expect(layout.pickerWidth).toBe(322);
     expect(layout.providerColumnWidth).toBe(112);
   });

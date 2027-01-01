@@ -66,7 +66,7 @@ fn fixture_snapshot() -> Value {
             "settings": {"provider": "acme"},
             "capabilities": {"tools": true, "input": ["text"], "output": ["text"], "temperature": true},
             "variants": [], "time": {"released": 1767225600000i64},
-            "cost": zero_cost(),
+            "cost": [],
             "status": "active", "enabled": true, "limit": {"context": 128000, "output": 8192}
         }],
         "environment": ["ACME_API_KEY"]
@@ -96,7 +96,7 @@ fn fixture2_snapshot() -> Value {
             "settings": {"provider": "beta"},
             "capabilities": {"tools": false, "input": ["text"], "output": ["text"], "temperature": false},
             "variants": [], "time": {"released": 1769904000000i64},
-            "cost": zero_cost(),
+            "cost": [],
             "status": "active", "enabled": true, "limit": {"context": 64000, "output": 4096}
         }],
         "environment": ["BETA_API_KEY"]
@@ -977,7 +977,6 @@ fn bundled_snapshot_normalizes() {
     for snapshot in data.iter() {
         for model in &snapshot.models {
             assert_eq!(model.provider_id, snapshot.info.id);
-            assert!(!model.cost.is_empty());
         }
     }
     // Every Anthropic model with reasoning options gets Messages variants.

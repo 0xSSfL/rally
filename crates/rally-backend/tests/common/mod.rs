@@ -54,6 +54,9 @@ pub fn global(root: &Path) -> rally_util::Global {
 pub fn harness() -> Harness {
     // SAFETY: tests only ever set this to the same value.
     unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
+    // Test fixtures are owner-authored project configs; workspace trust is exercised
+    // explicitly in workspace_trust_bench.rs, which removes this again.
+    unsafe { std::env::set_var("RALLY_WORKSPACE_TRUST", "1") };
     // Test-only: the local model discovery plugins (when a test enables them) ask a dead port, never a real server.
     unsafe { std::env::set_var("RALLY_TEST_LOCAL_PROVIDER_ORIGIN", "http://127.0.0.1:9") };
     let root = tempfile::tempdir().unwrap();

@@ -29,6 +29,8 @@ import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useActiveSession } from "../lib/activeSession";
+import { maskSecretLines, maskSecrets } from "../lib/maskSecrets";
+import { safeDisplayText } from "../lib/displayEscape";
 import { activeProjectDirectory, errorMessage, listMessages } from "../lib/api";
 import {
   CHANGES_POLL_MS,
@@ -186,14 +188,24 @@ export function InlineCommentBox({
   }, [key]);
 
   const range = formatLineRange(target);
-  const preview = target.snippet ? truncateSnippet(target.snippet) : null;
+  // Mask before truncating, exactly as formatCommentForComposer does,
+  // so the preview shows what will actually land in the composer.
+  // Memoized on the snippet: masking re-scans the whole patch, and
+  // this box re-renders on every draft keystroke.
+  const preview = useMemo(
+    () => (target.snippet ? truncateSnippet(maskSecrets(target.snippet)) : null),
+    [target.snippet],
+  );
   const canConfirm = draft.trim().length > 0;
 
   const confirm = () => {
     if (!canConfirm) return;
     window.dispatchEvent(
       new CustomEvent<SelectionInsertDetail>(SELECTION_INSERT_EVENT, {
-        detail: { text: formatCommentForComposer(target, draft), mode: "ask" },
+        detail: {
+          text: formatCommentForComposer(target, draft),
+          kind: "comment",
+        },
       }),
     );
     commentDrafts.clearDraft(key);
@@ -414,7 +426,7 @@ function lineClass(kind: DiffLineKind): string {
     case "hunk":
       return "text-muted";
     case "meta":
-      return "text-muted/70";
+      return "text-muted";
     case "context":
       return "text-muted";
   }
@@ -422,6 +434,8 @@ function lineClass(kind: DiffLineKind): string {
 
 /** One run of diff lines with the sticky old/new line-number gutter. */
 function DiffLines({ lines }: { lines: readonly DiffLine[] }) {
+  // Masked as a run so PEM private-key bodies (not just the header) hide.
+  const masked = maskSecretLines(lines.map((line) => line.text));
   if (lines.length === 0) return null;
   return (
     <div className="min-h-0 overflow-x-auto">
@@ -432,7 +446,7 @@ function DiffLines({ lines }: { lines: readonly DiffLine[] }) {
               <span className="w-10 shrink-0 pr-2 pl-2 text-right">{line.oldLine ?? ""}</span>
               <span className="w-10 shrink-0 pr-2 text-right">{line.newLine ?? ""}</span>
             </span>
-            <span className="whitespace-pre pr-4 pl-2">{line.text}</span>
+            <span className="whitespace-pre pr-4 pl-2">{masked[index]}</span>
           </span>
         ))}
       </pre>
@@ -470,10 +484,10 @@ function HunkView({
       <div className="flex items-center gap-1 bg-raised/40 pr-1 pl-2">
         <span
           dir="ltr"
-          title={hunk.header.text}
+          title={safeDisplayText(hunk.header.text)}
           className="min-w-0 flex-1 truncate py-1 font-mono text-11 text-muted"
         >
-          {hunk.header.text}
+          {safeDisplayText(hunk.header.text)}
         </span>
         <CommentButton
           labelled

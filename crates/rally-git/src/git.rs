@@ -1654,24 +1654,34 @@ impl Git {
         if loose.len() < LOOSE_OBJECT_LIMIT && !combine {
             return Ok(());
         }
-        let lock = repository.git_directory.join("opencode-pack.lock");
-        let stale = std::fs::metadata(&lock).map(|m| mtime_ms(&m) < now_ms().saturating_sub(HOUR_MS)).unwrap_or(false);
-        if stale {
-            let _ = std::fs::remove_file(&lock);
-        }
-        let acquired = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock)
-            .and_then(|mut f| {
-                use std::io::Write;
-                f.write_all(std::process::id().to_string().as_bytes())
-            })
-            .is_ok();
-        if !acquired {
+        // Hold both the rally lock and the legacy opencode lock: older
+        // rally/opencode builds only honour the legacy name, so taking
+        // only the new one would lose cross-tool pack exclusion.
+        let acquire = |lock: &Path| {
+            let stale = std::fs::metadata(lock).map(|m| mtime_ms(&m) < now_ms().saturating_sub(HOUR_MS)).unwrap_or(false);
+            if stale {
+                let _ = std::fs::remove_file(lock);
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(lock)
+                .and_then(|mut f| {
+                    use std::io::Write;
+                    f.write_all(std::process::id().to_string().as_bytes())
+                })
+                .is_ok()
+        };
+        let lock = repository.git_directory.join("rally-pack.lock");
+        if !acquire(&lock) {
             return Ok(());
         }
         let _guard = TempGuard(lock);
+        let legacy_lock = repository.git_directory.join("opencode-pack.lock");
+        if !acquire(&legacy_lock) {
+            return Ok(());
+        }
+        let _legacy_guard = TempGuard(legacy_lock);
         sweep_temporary_packs(&pack_directory);
         let mut combined: Vec<(String, Vec<String>)> = Vec::new();
         if combine {

@@ -11,6 +11,7 @@ use rally_schema::types::{AttachmentSource, FileAttachment, Metadata, ModelRef};
 use rally_schema::Message as SessionMessage;
 
 const IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+const AUDIO_MIMES: &[&str] = crate::attachment::AUDIO_MIMES;
 
 fn b64(data: &str) -> String {
     use base64::Engine;
@@ -76,10 +77,19 @@ fn attachment_content(f: &FileAttachment) -> Vec<ContentPart> {
         }
         return vec![text_part(format!("\n\n{}", lines.join("\n")), Some(attachment_meta(f)))];
     }
-    if IMAGE_MIMES.contains(&f.mime.as_str()) || f.mime == "application/pdf" {
+    if IMAGE_MIMES.contains(&f.mime.as_str()) || AUDIO_MIMES.contains(&f.mime.as_str()) || f.mime == "application/pdf" {
         let mut out = Vec::new();
         if let Some(loc) = location(f) {
-            out.push(ContentPart::text(format!("Attached file: {loc}")));
+            // The file reference rides beside the native media part: a
+            // model without this modality gets the media replaced by the
+            // gate, and the agent can still process the file with tools.
+            if AUDIO_MIMES.contains(&f.mime.as_str()) {
+                out.push(ContentPart::text(format!(
+                    "Attached audio file: {loc}. If you cannot listen to it directly, process this file with your tools (for example transcribe or probe it) instead of telling the user you cannot read it."
+                )));
+            } else {
+                out.push(ContentPart::text(format!("Attached file: {loc}")));
+            }
         }
         out.push(ContentPart::Media(MediaPart {
             media: MediaAsset::base64(f.data.clone(), f.mime.clone()),
@@ -94,7 +104,7 @@ fn attachment_content(f: &FileAttachment) -> Vec<ContentPart> {
         }));
         return out;
     }
-    // Any other type (HEIC/AVIF/BMP, audio/video, docx/zip, octet-stream, …) cannot be sent to the
+    // Any other type (HEIC/AVIF/BMP, video, docx/zip, octet-stream, …) cannot be sent to the
     // provider. Say so in the prompt — same wording as the modality gate in `prompt.rs` — instead of
     // silently dropping an attachment admission already accepted.
     let name = f.name.clone().or_else(|| uri_of(f).map(str::to_string)).unwrap_or_else(|| "inline attachment".into());
@@ -365,6 +375,15 @@ pub fn to_llm_message(message: &SessionMessage, model: &ModelRef, key: &str) -> 
             }
             vec![Message { id: Some(id.clone()), role: Role::User, content, metadata: None, provider_metadata: None, native: None }]
         }
+        // Owner-facing notices (provider failover lines) are transcript-only: never model context.
+        SessionMessage::Synthetic { metadata, .. }
+            if metadata
+                .as_ref()
+                .and_then(|m| m.get("notice"))
+                .is_some_and(|notice| notice == "provider-failover") =>
+        {
+            vec![]
+        }
         SessionMessage::Synthetic { id, text, .. } => vec![msg(id, Role::User, text.clone())],
         SessionMessage::Skill { id, text, .. } => vec![msg(id, Role::User, text.clone())],
         SessionMessage::System { text, .. } => vec![Message::system(text.clone())],
@@ -453,6 +472,30 @@ mod tests {
     }
 
     #[test]
+    fn failover_notice_never_enters_model_context() {
+        let mut metadata = rally_schema::types::Metadata::new();
+        metadata.insert("notice".into(), serde_json::json!("provider-failover"));
+        let notice = SessionMessage::Synthetic {
+            id: "msg_1".into(),
+            metadata: Some(metadata),
+            time: rally_schema::message::Created { created: 1 },
+            text: "Switched a/m1 → b/m2 · rate limit".into(),
+            description: Some("Provider failover".into()),
+        };
+        let model = ModelRef { provider_id: "b".into(), id: "m2".into(), variant: None };
+        assert!(to_llm_message(&notice, &model, "b").is_empty());
+        // A plain synthetic still lowers as before.
+        let plain = SessionMessage::Synthetic {
+            id: "msg_2".into(),
+            metadata: None,
+            time: rally_schema::message::Created { created: 2 },
+            text: "hello".into(),
+            description: None,
+        };
+        assert_eq!(to_llm_message(&plain, &model, "b").len(), 1);
+    }
+
+    #[test]
     fn unsupported_mime_lowers_to_placeholder_not_silence() {
         let text = only_text(attachment_content(&attachment("application/zip", Some("archive.zip"), AttachmentSource::Inline)));
         assert!(text.contains("archive.zip"), "{text}");
@@ -466,6 +509,20 @@ mod tests {
         let text = only_text(attachment_content(&f));
         assert!(text.contains("file:///tmp/photo.heic"), "{text}");
         assert!(text.contains("image/heic"), "{text}");
+    }
+
+    #[test]
+    fn audio_lowers_to_media_part_with_file_reference() {
+        let parts = attachment_content(&attachment(
+            "audio/mpeg",
+            Some("song.mp3"),
+            AttachmentSource::Uri { uri: "file:///data/rally/attachments/abc.mp3".into() },
+        ));
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        let ContentPart::Text(t) = &parts[0] else { panic!("{parts:?}") };
+        assert!(t.text.contains("/data/rally/attachments/abc.mp3"), "{}", t.text);
+        assert!(t.text.contains("process this file with your tools"), "{}", t.text);
+        assert!(matches!(parts[1], ContentPart::Media(_)), "{parts:?}");
     }
 
     #[test]

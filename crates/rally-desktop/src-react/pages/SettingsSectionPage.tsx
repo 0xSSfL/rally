@@ -1,18 +1,23 @@
 import { Link, useParams } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
 
-import { Icon } from "../components/icons";
+import { Icon, RallyLogo } from "../components/icons";
 import { OpenAiImageGenerationNote } from "../components/OpenAiImageGenerationNote";
 import { SandboxSettings } from "../components/SandboxSettings";
 import { EnvironmentsSettings } from "../components/settings/EnvironmentsSettings";
 import { MemorySettings } from "../components/settings/MemorySettings";
 import { PolicySettings } from "../components/settings/PolicySettings";
+import { ProviderHealthSettings } from "../components/settings/ProviderHealthSettings";
 import { SkillsPluginsSettings } from "../components/settings/SkillsPluginsSettings";
 import AddModelDialog, { AccountRow } from "../components/settings/AddModelDialog";
 import ModelsPage from "./ModelsPage";
 import SchedulerPage from "./SchedulerPage";
 import { KeybindingsSettings } from "../components/settings/KeybindingsSettings";
+import { LocalPresetsSettings } from "../components/settings/LocalPresetsSettings";
 import { AppearanceSettings } from "../components/settings/AppearanceSettings";
+import { DormantSettings } from "../components/settings/DormantSettings";
+import { NotificationsSettings } from "../components/settings/NotificationsSettings";
+import { UpdatesSettings } from "../components/settings/UpdatesSettings";
 import { ThemeImportSettings } from "../components/settings/ThemeImportSettings";
 import { Badge, Button, Card, Row, Select, TextInput, Toggle } from "../components/ui";
 import {
@@ -48,13 +53,17 @@ import {
   type MergedProvider,
 } from "../lib/providerCatalog";
 import { useRemote } from "../lib/hooks";
+import { assessService, GUI_BUILD, GUI_VERSION } from "../lib/serviceVersion";
 import { isOpenAiProvider } from "../lib/imageGeneration";
 import { formatChord } from "../lib/keymap";
 import {
-  setNotificationPrivacy,
+  decodeModelSelection,
+  encodeModelSelection,
+} from "../lib/modelSelection";
+import {
   setPref,
   setSubmitMode,
-  useNotificationPrivacy,
+  updatePrefs,
   usePrefs,
   useSubmitMode,
   type SubmitMode,
@@ -101,7 +110,6 @@ export default function SettingsSectionPage() {
   const label = sectionLabel(section);
   const prefs = usePrefs();
   const submitMode = useSubmitMode();
-  const notificationPrivacy = useNotificationPrivacy();
   const { data: providers, reload: reloadProviders } = useRemote(listProviders, [], [section]);
   const { data: sessions } = useRemote(listSessions, [], [section]);
   const { data: models, reload: reloadModels } = useRemote(listModels, [], [section]);
@@ -129,10 +137,17 @@ export default function SettingsSectionPage() {
         <Badge tone="muted">{info.version ?? "unknown"}</Badge>
       </Row>
       <Row
-        label="Automatic updates"
-        hint="Not available yet — needs updater support in the desktop shell."
+        label="Desktop updates"
+        hint="Checked against GitHub releases; downloads verified against SHA256SUMS."
       >
-        <Badge tone="muted">Not available yet</Badge>
+        <Link
+          to="/settings/$section"
+          params={{ section: "updates" }}
+          replace
+          className="text-sm text-accent hover:underline"
+        >
+          Check for updates
+        </Link>
       </Row>
     </Card>
   );
@@ -161,46 +176,7 @@ export default function SettingsSectionPage() {
     switch (section) {
       case "general":
         cards.push(
-          <Card title="Notifications" description="Choose what rally tells you about.">
-            <Row
-              label="In-app notifications"
-              hint="Toast (and desktop notice when unfocused) when an agent needs input."
-            >
-              <Toggle
-                label="In-app notifications"
-                checked={prefs.notifications}
-                onChange={(value) => setPref("notifications", value)}
-              />
-            </Row>
-            <Row
-              label="Completion alerts"
-              hint={
-                prefs.notifications
-                  ? "Notify when a thread finishes work."
-                  : "Needs in-app notifications to be on."
-              }
-            >
-              <Toggle
-                label="Completion alerts"
-                checked={prefs.completionAlerts}
-                onChange={(value) => setPref("completionAlerts", value)}
-              />
-            </Row>
-            <Row
-              label="Hide message previews in notifications"
-              hint={
-                prefs.notifications
-                  ? "Notifications still say a reply arrived, but without showing its text — so message text stays off your lock screen and out of pop-ups other people might see."
-                  : "Needs in-app notifications to be on. When they are, notifications say a reply arrived without showing its text."
-              }
-            >
-              <Toggle
-                label="Hide message previews in notifications"
-                checked={notificationPrivacy}
-                onChange={(value) => setNotificationPrivacy(value)}
-              />
-            </Row>
-          </Card>,
+          <DormantSettings key="dormant" />,
           <Card title="Sidebar" description="How the thread list looks and sorts.">
             <Row label="Show sidebar" hint="Start with the thread sidebar expanded.">
               <Toggle
@@ -225,6 +201,10 @@ export default function SettingsSectionPage() {
           </Card>,
           connectionCard,
         );
+        break;
+
+      case "notifications":
+        cards.push(<NotificationsSettings key="notifications" />);
         break;
 
       case "appearance":
@@ -264,18 +244,54 @@ export default function SettingsSectionPage() {
               />
             </Row>
             <Row label="Default model" hint="Used for new threads on this device.">
+              {/* Provider+model persist together: ids repeat across
+                  providers, so each option encodes the pair. */}
               <Select
-                value={prefs.defaultModel}
-                onChange={(event) => setPref("defaultModel", event.currentTarget.value)}
+                value={encodeModelSelection({
+                  modelId: prefs.defaultModel,
+                  providerId: prefs.defaultModelProvider,
+                })}
+                onChange={(event) => {
+                  const selection = decodeModelSelection(event.currentTarget.value);
+                  updatePrefs({
+                    defaultModel: selection.modelId,
+                    defaultModelProvider: selection.providerId,
+                  });
+                }}
                 aria-label="Default model"
               >
-                <option value="">Server default</option>
+                <option value={encodeModelSelection({ modelId: "", providerId: "" })}>
+                  Server default
+                </option>
                 {prefs.defaultModel &&
-                  !models.some((model) => model.id === prefs.defaultModel) && (
-                    <option value={prefs.defaultModel}>{prefs.defaultModel}</option>
+                  !models.some(
+                    (model) =>
+                      model.id === prefs.defaultModel &&
+                      (model.providerID ?? "") === prefs.defaultModelProvider,
+                  ) && (
+                    <option
+                      value={encodeModelSelection({
+                        modelId: prefs.defaultModel,
+                        providerId: prefs.defaultModelProvider,
+                      })}
+                    >
+                      {prefs.defaultModel}
+                      {prefs.defaultModelProvider
+                        ? ` (${prefs.defaultModelProvider})`
+                        : ""}
+                    </option>
                   )}
                 {models.map((model) => (
-                  <option key={model.id} value={model.id}>{model.name ?? model.id}</option>
+                  <option
+                    key={`${model.providerID ?? ""}\0${model.id}`}
+                    value={encodeModelSelection({
+                      modelId: model.id,
+                      providerId: model.providerID ?? "",
+                    })}
+                  >
+                    {model.name ?? model.id}
+                    {model.providerID ? ` (${model.providerID})` : ""}
+                  </option>
                 ))}
               </Select>
             </Row>
@@ -299,11 +315,12 @@ export default function SettingsSectionPage() {
         cards.push(
           <Card
             key="models"
-            title="Model catalog"
-            description="Every model your configured providers offer — search, sort, pin, or add a custom model. Accounts and keys live in Providers."
+            title="Models"
+            description="Search your models, pin favourites, add a custom provider."
           >
             <ModelsPage embedded />
           </Card>,
+          <LocalPresetsSettings key="local-presets" />,
         );
         break;
 
@@ -386,14 +403,35 @@ export default function SettingsSectionPage() {
         );
         break;
 
+      case "updates":
+        cards.push(<UpdatesSettings key="updates" />);
+        break;
+
       case "about":
         cards.push(
           connectionCard,
-          <Card title="About rally" description="Build information.">
-            <Row label="Application"><span className="text-sm text-foreground">rally.</span></Row>
+          <Card title="About rally" description="Build and connection information.">
+            <div className="flex items-center gap-4 border-b border-border py-3">
+              <RallyLogo className="size-12 shrink-0" />
+              <div className="min-w-0">
+                <p className="text-lg font-semibold tracking-tight text-foreground">rally.</p>
+                <p className="text-sm text-muted">One fast TUI and GUI for all your coding agents.</p>
+              </div>
+            </div>
+            <Row label="GUI build"><Badge tone="muted">{GUI_BUILD ?? GUI_VERSION}</Badge></Row>
+            <Row label="Service build"><Badge tone="muted">{info.rally?.build ?? "unknown (old service)"}</Badge></Row>
+            <Row label="Service status">
+              <span className="text-sm text-foreground">
+                {assessService(info).status === "ok"
+                  ? "Up to date for this GUI"
+                  : assessService(info).status === "mismatch"
+                    ? "Out of date — run `rally upgrade`"
+                    : "Unknown"}
+              </span>
+            </Row>
             <Row label="Hostname"><span className="text-sm text-foreground">{info.hostname ?? "unknown"}</span></Row>
             <Row label="Process ID"><span className="text-sm text-foreground">{info.pid ?? "—"}</span></Row>
-            <Row label="Details"><Link to="/about" className="text-sm text-accent hover:underline">Open About</Link></Row>
+            <Row label="Connect"><Link to="/connect" className="text-sm text-accent hover:underline">Connect to a server</Link></Row>
           </Card>,
         );
         break;
@@ -412,15 +450,19 @@ export default function SettingsSectionPage() {
   }
 
   return (
-    <div className="mx-auto max-w-3xl space-y-5">
+    <div className="mx-auto flex max-w-3xl flex-col gap-6">
       <div>
         <h1 className="text-lg font-semibold tracking-tight text-foreground">{label}</h1>
         <p className="mt-1 text-sm text-muted">
           {section === "skills"
             ? "Skills are instruction packs agents can load. Changes save to rally's config and apply after a restart."
-            : section === "plugins"
+            : section === "notifications"
+              ? "Everything rally tells you about — toasts, desktop notices and sounds — in one place."
+              : section === "plugins"
               ? "Plugins are code extensions loaded by the server. Config changes apply after a restart; updating a package plugin reloads it immediately."
-              : "Manage how rally behaves on this device. Preferences are saved here, not on the server."}
+              : section === "updates"
+                ? "Desktop updates from rally's GitHub releases, verified against the release SHA256SUMS. Nothing installs without your confirmation."
+                : "Manage how rally behaves on this device. Preferences are saved here, not on the server."}
         </p>
       </div>
       {cards.map((card, index) => (
@@ -560,14 +602,21 @@ function ProvidersSection({ providers }: { providers: ProviderInfo[] }) {
   const hasAccounts = data.groups.length > 0 || data.standalone.length > 0;
 
   return (
+    <div className="flex flex-col gap-4">
     <Card
       title="Providers"
       description="Service accounts and keys. Add a provider to connect a service — its models are added automatically; multiple accounts stay separate."
       actions={
-        <Button variant="primary" onClick={() => setDialog({})}>
-          <Icon name="plus" className="size-4" />
-          Add provider
-        </Button>
+        <span className="flex flex-wrap gap-2">
+          <Button onClick={() => setDialog({ forceCustom: true })}>
+            <Icon name="plus" className="size-4" />
+            Add custom provider
+          </Button>
+          <Button variant="primary" onClick={() => setDialog({})}>
+            <Icon name="plus" className="size-4" />
+            Add provider
+          </Button>
+        </span>
       }
     >
       {dialog && (
@@ -636,11 +685,11 @@ function ProvidersSection({ providers }: { providers: ProviderInfo[] }) {
                   +
                 </span>
                 <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
-                  Custom OpenAI-compatible
+                  Custom providers
                 </span>
                 <Button size="xs" onClick={() => setDialog({ forceCustom: true })}>
                   <Icon name="plus" className="size-3.5" />
-                  Add custom
+                  Add custom provider
                 </Button>
               </div>
               <div className="divide-y divide-border rounded-lg border border-border">
@@ -662,21 +711,6 @@ function ProvidersSection({ providers }: { providers: ProviderInfo[] }) {
                         <span className="truncate font-mono text-11 text-muted">
                           {provider.baseUrl}
                         </span>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          onClick={() =>
-                            setDialog({
-                              forceCustom: true,
-                              initialCustom: {
-                                name: baseName,
-                                baseUrl: provider.baseUrl,
-                              },
-                            })
-                          }
-                        >
-                          Add account
-                        </Button>
                       </div>
                       {accountRow(customAccount(provider))}
                     </div>
@@ -721,6 +755,8 @@ function ProvidersSection({ providers }: { providers: ProviderInfo[] }) {
         </Link>
       </p>
     </Card>
+    <ProviderHealthSettings />
+    </div>
   );
 }
 
@@ -796,8 +832,16 @@ function VoiceSettings() {
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<{
-    action: "install" | "remove";
+    action: "remove";
     model: VoiceModelInfo;
+  } | null>(null);
+  const [installError, setInstallError] = useState<{
+    modelId: string;
+    message: string;
+  } | null>(null);
+  const [installNotice, setInstallNotice] = useState<{
+    modelId: string;
+    message: string;
   } | null>(null);
   const [progress, setProgress] = useState<VoiceDownloadProgress | null>(null);
   const [catalogQuery, setCatalogQuery] = useState("");
@@ -848,7 +892,12 @@ function VoiceSettings() {
     );
   }
 
-  async function run(action: string, work: () => Promise<void>) {
+  async function run(
+    action: string,
+    work: () => Promise<void>,
+    onError?: (message: string) => void,
+    onCancelled?: () => void,
+  ) {
     setBusy(action);
     setError("");
     setStatus("");
@@ -857,7 +906,10 @@ function VoiceSettings() {
     } catch (caught) {
       const voiceError = parseVoiceError(caught);
       if (voiceError.kind === "cancelled") {
-        setStatus("Download cancelled. Nothing was installed.");
+        if (onCancelled) onCancelled();
+        else setStatus("Download cancelled. Nothing was installed.");
+      } else if (onError) {
+        onError(voiceError.message);
       } else {
         setError(voiceError.message);
       }
@@ -866,19 +918,38 @@ function VoiceSettings() {
     }
   }
 
+  // Install is reversible and low-risk, so it never interrupts with a
+  // confirmation popup: the row itself morphs through downloading,
+  // verifying and installed states while the catalog stays browsable.
   function install(model: VoiceModelInfo) {
     setConfirm(null);
+    setInstallError(null);
+    setInstallNotice(null);
     setProgress(null);
-    void run(`install:${model.id}`, async () => {
-      const next = await downloadVoiceModel(model.id);
-      setState(next);
-      setProgress(null);
-      setStatus(
-        next.selectedModel === model.id && next.backend === "native"
-          ? `${model.name} installed and selected for dictation.`
-          : `${model.name} installed. Select it to use it for dictation.`,
-      );
-    });
+    void run(
+      `install:${model.id}`,
+      async () => {
+        const next = await downloadVoiceModel(model.id);
+        setState(next);
+        setProgress(null);
+        setStatus(
+          next.selectedModel === model.id && next.backend === "native"
+            ? `${model.name} installed and selected for dictation.`
+            : `${model.name} installed. Select it to use it for dictation.`,
+        );
+      },
+      (message) => {
+        setProgress(null);
+        setInstallError({ modelId: model.id, message });
+      },
+      () => {
+        setProgress(null);
+        setInstallNotice({
+          modelId: model.id,
+          message: "Download cancelled. Nothing was installed.",
+        });
+      },
+    );
   }
 
   function remove(model: VoiceModelInfo) {
@@ -914,6 +985,8 @@ function VoiceSettings() {
     [
       state?.downloading,
       confirm?.model.id,
+      installError?.modelId,
+      installNotice?.modelId,
       busy?.startsWith("install:") ? busy.slice("install:".length) : null,
     ].filter(
       (id): id is string => Boolean(id),
@@ -940,7 +1013,7 @@ function VoiceSettings() {
       <VoiceStatusRows />
       <VoiceSubsection
         title="Speech models"
-        description="Browse local speech models by language, accuracy, speed and size. Each model lists its exact download size and RAM use; nothing is downloaded until you confirm that size — never automatically."
+        description="Browse local speech models by language, accuracy, speed and size. Each model lists its exact download size and RAM use; installs run inline in the row and can be cancelled — nothing downloads automatically."
       >
         {state?.configError && (
           <p role="alert" className="mb-3 text-sm text-warning">
@@ -1109,32 +1182,52 @@ function VoiceSettings() {
                     )}
                 </div>
                 {model.selected && <Badge tone="accent">Selected</Badge>}
-                <Badge tone="muted">
-                  {model.installed ? "Installed" : "Not installed"}
+                <Badge tone={downloading ? "accent" : "muted"}>
+                  {downloading
+                    ? downloadProgress?.kind === "verifying"
+                      ? "Verifying"
+                      : "Downloading"
+                    : model.installed
+                      ? "Installed"
+                      : "Not installed"}
                 </Badge>
-                {downloading ? (
+                {!model.installed ? (
+                  // One morphing button node: Install → Cancel → Retry,
+                  // so keyboard focus survives state transitions.
                   <Button
                     size="xs"
-                    variant="ghost"
+                    variant={downloading ? "ghost" : "primary"}
+                    disabled={!downloading && busy !== null}
+                    aria-disabled={
+                      downloading &&
+                      downloadProgress?.kind === "verifying"
+                        ? true
+                        : undefined
+                    }
+                    className={
+                      downloading &&
+                      downloadProgress?.kind === "verifying"
+                        ? "opacity-50"
+                        : ""
+                    }
                     onClick={() =>
-                      void cancelVoiceModelDownload().catch((caught) =>
-                        setError(parseVoiceError(caught).message),
-                      )
+                      downloading
+                        ? downloadProgress?.kind === "verifying"
+                          ? undefined
+                          : void cancelVoiceModelDownload().catch((caught) =>
+                              setError(parseVoiceError(caught).message),
+                            )
+                        : install(model)
                     }
                   >
-                    Cancel download
+                    {downloading
+                      ? "Cancel download"
+                      : installError?.modelId === model.id
+                        ? "Retry install"
+                        : `Install ${formatModelSize(model.bytes)}`}
                   </Button>
                 ) : (
                   <>
-                    {!model.installed && (
-                      <Button
-                        size="xs"
-                        disabled={busy !== null}
-                        onClick={() => setConfirm({ action: "install", model })}
-                      >
-                        Install
-                      </Button>
-                    )}
                     {model.installed && !model.selected && (
                       <Button
                         size="xs"
@@ -1161,7 +1254,14 @@ function VoiceSettings() {
                 downloadProgress.received !== null &&
                 downloadProgress.total !== null && (
                   <div className="mt-3">
-                    <div className="h-1.5 overflow-hidden rounded-full bg-canvas">
+                    <div
+                      role="progressbar"
+                      aria-label={`Downloading ${model.name}`}
+                      aria-valuemin={0}
+                      aria-valuemax={downloadProgress.total}
+                      aria-valuenow={downloadProgress.received}
+                      className="h-1.5 overflow-hidden rounded-full bg-canvas"
+                    >
                       <div
                         className="h-full bg-accent transition-all"
                         style={{
@@ -1177,35 +1277,39 @@ function VoiceSettings() {
                       />
                     </div>
                     <p className="mt-1 text-11 text-muted">
-                      Downloading {formatModelSize(downloadProgress.received)}{" "}
-                      of {formatModelSize(downloadProgress.total)}…
+                      {formatModelSize(downloadProgress.received)} of{" "}
+                      {formatModelSize(downloadProgress.total)} ·{" "}
+                      {Math.min(
+                        100,
+                        Math.round(
+                          (downloadProgress.received /
+                            downloadProgress.total) *
+                            100,
+                        ),
+                      )}
+                      %
                     </p>
                   </div>
                 )}
-              {downloading && downloadProgress?.kind === "verifying" && (
-                <p className="mt-3 text-sm text-muted">
-                  Verifying the downloaded model…
+              {downloading && !downloadProgress && (
+                <p className="mt-3 text-sm text-muted" aria-live="polite">
+                  Starting download…
                 </p>
               )}
-              {confirming && confirm.action === "install" && (
-                <div className="mt-3 rounded-lg border border-border bg-canvas p-2.5">
-                  <p className="text-xs text-foreground">
-                    Download the {model.name} speech model? The download is{" "}
-                    {formatModelSize(model.bytes)} (
-                    {model.bytes.toLocaleString()} bytes) and it takes about{" "}
-                    {model.estimatedRamMb} MB of RAM when loaded. The file is
-                    stored in rally's data directory and checked against its
-                    pinned SHA-256 before it is installed.
-                  </p>
-                  <div className="mt-2 flex gap-2">
-                    <Button size="xs" variant="ghost" onClick={() => setConfirm(null)}>
-                      Cancel
-                    </Button>
-                    <Button size="xs" onClick={() => install(model)}>
-                      Install {formatModelSize(model.bytes)}
-                    </Button>
-                  </div>
-                </div>
+              {downloading && downloadProgress?.kind === "verifying" && (
+                <p className="mt-3 text-sm text-muted" aria-live="polite">
+                  Verifying checksum…
+                </p>
+              )}
+              {installError?.modelId === model.id && !downloading && (
+                <p role="alert" className="mt-3 text-sm text-danger">
+                  {installError.message}
+                </p>
+              )}
+              {installNotice?.modelId === model.id && !downloading && (
+                <p className="mt-3 text-sm text-muted" aria-live="polite">
+                  {installNotice.message}
+                </p>
               )}
               {confirming && confirm.action === "remove" && (
                 <div className="mt-3 rounded-lg border border-border bg-canvas p-2.5">
@@ -1217,10 +1321,10 @@ function VoiceSettings() {
                       : " You can install it again here."}
                   </p>
                   <div className="mt-2 flex gap-2">
-                    <Button size="xs" variant="ghost" onClick={() => setConfirm(null)}>
+                    <Button size="xs" variant="ghost" disabled={busy !== null} onClick={() => setConfirm(null)}>
                       Cancel
                     </Button>
-                    <Button size="xs" variant="secondary" onClick={() => remove(model)}>
+                    <Button size="xs" variant="secondary" disabled={busy !== null} onClick={() => remove(model)}>
                       Remove model
                     </Button>
                   </div>

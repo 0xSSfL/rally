@@ -469,6 +469,30 @@ pub fn root() -> Cmd {
                 )]),
             ],
         ),
+        group(
+            "trust",
+            "Manage workspace trust for project configuration",
+            vec![
+                cmd("status", "Show whether this workspace's project configuration is trusted", vec![arg(
+                    "path",
+                    "path",
+                    "Workspace directory; defaults to the current directory",
+                    ArgMode::Optional,
+                )]),
+                cmd("grant", "Trust this workspace's executable project configuration", vec![arg(
+                    "path",
+                    "path",
+                    "Workspace directory; defaults to the current directory",
+                    ArgMode::Optional,
+                )]),
+                cmd("revoke", "Stop trusting this workspace's project configuration", vec![arg(
+                    "path",
+                    "path",
+                    "Workspace directory; defaults to the current directory",
+                    ArgMode::Optional,
+                )]),
+            ],
+        ),
         cmd("models", "List all available models", vec![]).globals(server_flags()),
         cmd(
             "stats",

@@ -480,7 +480,7 @@ export function AppearanceSettings() {
   };
 
   return (
-    <div className="space-y-5">
+    <div className="flex flex-col gap-6">
       <Card
         title="Theme"
         description="Pick a family — each one pairs a light and a dark palette. Saved on this device."
