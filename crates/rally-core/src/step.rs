@@ -67,6 +67,10 @@ pub trait Snapshotter: Send + Sync {
 
 pub enum Outcome {
     Completed { needs_continuation: bool },
+    /// The step ended cleanly but produced no visible text and no local tool call to continue
+    /// from (reasoning-only, whitespace-only, or an empty stream). The turn must not end in
+    /// silence: the runner asks once more for a final answer, then surfaces an honest error.
+    EmptyFinal,
     /// Retry the step after the decision's delay. `fresh_assistant`: output had started, so that message stays as is
     /// (history replays it cut at its last local call that ran) and the retry streams into a new one.
     Retry { error: SessionError, decision: Decision, fresh_assistant: bool },
@@ -107,6 +111,9 @@ pub struct Input<'a> {
     pub recover_continuation: bool,
     pub retry: &'a mut Policy,
     pub cancel: CancellationToken,
+    /// The owner's Retry-now signal for this execution, so a request parked on a credential
+    /// cooldown (slot pool) can be resumed manually like a retry wait can.
+    pub resume: Option<Arc<crate::coordinator::RetrySignal>>,
     pub location_closed: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Why the execution is being interrupted, once it is (`input.interruption`): `User` when someone stopped it.
     pub interruption: Option<Arc<dyn Fn() -> Option<crate::coordinator::Reason> + Send + Sync>>,
@@ -147,6 +154,46 @@ pub fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Settles when a call's execution finishes (or panics), releasing later
+/// calls that depend on it (`tool_schedule`).
+#[derive(Default)]
+struct DoneSignal {
+    done: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl DoneSignal {
+    fn settle(&self) {
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait(&self) {
+        loop {
+            if self.done.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register before re-checking so a settle between the check and
+            // the await is not missed.
+            notified.as_mut().enable();
+            if self.done.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Releases dependents on drop, including when the tool panics.
+struct DoneGuard(Arc<DoneSignal>);
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.settle();
+    }
+}
+
 struct Run {
     /// The execution, until it is started (`start_tools`).
     task: Option<futures::future::BoxFuture<'static, ToolRun>>,
@@ -156,6 +203,8 @@ struct Run {
     cancel: CancellationToken,
     /// The call's cooperative stop (`makeCancel`).
     stop: rally_tools::Stop,
+    /// Settled when this call finishes; later dependent calls wait on it.
+    done: Arc<DoneSignal>,
 }
 
 /// How long a user's stop waits for the tools it asked to stop before interrupting them (`COOPERATIVE_STOP`).
@@ -230,6 +279,10 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         },
     );
     let mut runs: Vec<Run> = Vec::new();
+    // Scheduling view of `runs`, same order: a new call waits only for the
+    // earlier calls it conflicts with (dependency-aware tool scheduling).
+    let mut scheduled: Vec<rally_tools::tool_schedule::Call> = Vec::new();
+    let schedule_mode = rally_tools::tool_schedule::Mode::from_env();
     let mut overflow: Option<LLMEvent> = None;
     let stream_cancel = input.cancel.child_token();
 
@@ -243,7 +296,7 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         // the whole stream, not the whole step, is what keeps it "one in-flight request" rather than
         // "one request plus everything the model's tools then do".
         let _slot = match &input.slots {
-            Some(slots) => match slots.acquire(stream_cancel.clone()).await {
+            Some(slots) => match slots.acquire_resumable(stream_cancel.clone(), input.resume.clone()).await {
                 Some(permit) => Some(permit),
                 // Cancelled while queued: the step is over, and the caller reads this as an interruption.
                 None => return Err(AIError::unknown_provider("Request cancelled while waiting for a credential slot")),
@@ -317,8 +370,64 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                 let st = stop.clone();
                 let none = input.tool_choice_none;
                 let p = publisher.clone();
+                // Dependency gate: wait for earlier conflicting calls to
+                // settle before starting (permissions included, so prompts
+                // keep call order). Independent calls have no gate and keep
+                // today's streaming parallelism. Waiting holds no lock and
+                // dependencies only point backwards, so it cannot deadlock;
+                // cancel/cooperative stop ends the wait at once.
+                let sched_call = rally_tools::tool_schedule::Call::from_args(name.clone(), args);
+                let prerequisites: Vec<Arc<DoneSignal>> = if schedule_mode == rally_tools::tool_schedule::Mode::Barriers {
+                    scheduled
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, earlier)| sched_call.depends_on(earlier))
+                        .map(|(j, _)| runs[j].done.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !prerequisites.is_empty() {
+                    tracing::debug!(
+                        sessionID = %input.session_id,
+                        callID = %id,
+                        tool = %name,
+                        waitsFor = prerequisites.len(),
+                        "tool call waits for earlier conflicting calls"
+                    );
+                }
+                scheduled.push(sched_call);
+                let done = Arc::new(DoneSignal::default());
+                let done_guard = DoneGuard(done.clone());
                 // Each tool publishes its terminal event as soon as it settles, concurrently with the stream.
                 let task = async move {
+                    let _done_guard = done_guard;
+                    if !prerequisites.is_empty() {
+                        let listener = st.listen();
+                        let gate = async {
+                            for prerequisite in &prerequisites {
+                                prerequisite.wait().await;
+                            }
+                        };
+                        let stopped = async {
+                            match &listener {
+                                Some(listener) => listener.stopped().await,
+                                None => std::future::pending().await,
+                            }
+                        };
+                        // Biased: if the prerequisite settles because it was interrupted,
+                        // cancel/stop must win over the gate opening, or the dependent
+                        // call starts after the user already cancelled the step.
+                        tokio::select! {
+                            biased;
+                            _ = c.cancelled() => return ToolRun::Interrupted,
+                            _ = stopped => return ToolRun::Interrupted,
+                            _ = gate => {}
+                        }
+                        if c.is_cancelled() || st.is_triggered() {
+                            return ToolRun::Interrupted;
+                        }
+                    }
                     let run = if none {
                         ToolRun::Failed {
                             error: SessionError::new("tool.execution", "Tools are disabled after the maximum agent steps"),
@@ -340,7 +449,7 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                     }
                 }
                 .boxed();
-                runs.push(Run { task: Some(task), handle: None, id: id.clone(), cancel, stop });
+                runs.push(Run { task: Some(task), handle: None, id: id.clone(), cancel, stop, done });
             }
         }
         Ok(())
@@ -474,7 +583,9 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                 (Some((d, ok)), Some(hook), Some(error)) => {
                     let proposed = if ok { serde_json::json!({ "retry": true, "delay": d.delay }) } else { serde_json::json!({ "retry": false }) };
                     let decided = hook(error.clone(), d.attempt, proposed).await;
-                    if decided.get("retry").and_then(serde_json::Value::as_bool) == Some(true) {
+                    // A hook may tune transient recovery, but it cannot turn a hard stop
+                    // (auth/quota/content/invalid) into a same-credential retry loop.
+                    if !f.is_hard_stop() && decided.get("retry").and_then(serde_json::Value::as_bool) == Some(true) {
                         let delay = decided
                             .get("delay")
                             .and_then(serde_json::Value::as_f64)
@@ -574,6 +685,11 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         if stream_interrupted {
             return Err(StepError::Interrupted);
         }
+        // A mapped provider failure (quota/auth/overload, or retries exhausted) is the router's
+        // input, not a defect: `Failed` lets the runner record health and switch models.
+        if let Some(error) = llm_error {
+            return Err(StepError::Failed(StepFailed(error)));
+        }
         return Err(StepError::Defect(f.into()));
     }
     if !declines.is_empty() {
@@ -597,6 +713,9 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     let needs_continuation = !input.tool_choice_none && record.needs_continuation;
     if record.finish.as_ref().is_some_and(|f| f.finish == rally_schema::types::FinishReason::Length) {
         return Ok(Outcome::OutputLimit { needs_continuation });
+    }
+    if !needs_continuation && !record.visible_text {
+        return Ok(Outcome::EmptyFinal);
     }
     Ok(Outcome::Completed { needs_continuation })
 }

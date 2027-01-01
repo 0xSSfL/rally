@@ -209,6 +209,23 @@ export async function listSessionQuestions(
   return normalizeQuestions(rows);
 }
 
+/**
+ * Count of pending question forms in this location (`GET /api/form`, the
+ * global pending-form list; the server only lists `pending` forms).
+ * Fail-closed: throws on transport failure, HTTP error, or a malformed
+ * payload, so a caller gating on "nothing is waiting on the user" (the
+ * dormant sweep) never mistakes a failed check for zero. Counts raw rows,
+ * including forms the card cannot render (external fields) — those still
+ * block work.
+ */
+export async function pendingQuestionCount(): Promise<number> {
+  const rows = await api<unknown>("/form");
+  if (!Array.isArray(rows)) {
+    throw new Error("Malformed pending-form list response");
+  }
+  return rows.length;
+}
+
 /** `POST /api/session/{id}/form/{formID}/reply` with `{answer}`. */
 export async function replyToQuestion(
   sessionId: string,

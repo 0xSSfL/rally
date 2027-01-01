@@ -15,7 +15,7 @@ rally reports version 2.3.1.
 > the upstream surface rally stays compatible with — the legacy spelling is
 > still read — not a switch rally users must flip. Exceptions
 > (`video_generate`, `full_codemode`, `subagent_claim_enforce`,
-> `tool_schedule`, peer secrets, warming) are listed in the
+> peer secrets, warming) are listed in the
 > [README](../README.md#features-on-by-default).
 
 - [How it is compared](#how-it-is-compared)

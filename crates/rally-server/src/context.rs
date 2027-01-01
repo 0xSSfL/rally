@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::http::HeaderMap;
 use parking_lot::RwLock;
 
-use crate::generated::{Scope, ServerInfo, ServerInfoCapabilities, ServerInfoPaths};
+use crate::generated::{Scope, ServerInfo, ServerInfoCapabilities, ServerInfoPaths, ServerInfoRally};
 
 /// A requested location (`Location.Ref`): the directory string exactly as the client sent it
 /// (no normalisation, spec 06 §3 / Q11).
@@ -69,11 +69,24 @@ impl RequestContext {
     }
 }
 
+/// Handshake revision reported in the `rally` block of `GET /api/info`.
+/// Bump when a GUI must refuse/warn on services speaking an older shape.
+pub const RALLY_HANDSHAKE: u32 = 1;
+
+/// Feature capabilities this service build provides, reported in the
+/// `rally` block of `GET /api/info` so the GUI can detect an old
+/// background service (whose upstream-compatible `version` looks the
+/// same) instead of silently degrading. Keep in sync with
+/// `REQUIRED_CAPABILITIES` in the desktop's `lib/serviceVersion.ts`.
+pub const RALLY_CAPABILITIES: &[&str] = &["browser-fast-path", "browser-default-attach", "turn-metrics"];
+
 /// Server identity shared by every request.
 #[derive(Debug)]
 pub struct ServerMeta {
     /// App version (`"unknown"` when not configured).
     pub version: String,
+    /// Rally build stamp (`0.3.0+abc1234`), when the binary recorded one.
+    pub rally_build: Option<String>,
     /// OS process id.
     pub pid: u32,
     /// Global tmp directory (`paths.tmp`).
@@ -88,6 +101,7 @@ impl ServerMeta {
     pub fn new(version: impl Into<String>, tmp: impl Into<String>) -> Self {
         Self {
             version: version.into(),
+            rally_build: None,
             pid: std::process::id(),
             tmp: tmp.into(),
             cwd: std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -99,6 +113,25 @@ impl ServerMeta {
     pub(crate) fn with_cwd(mut self, cwd: impl Into<String>) -> Self {
         self.cwd = cwd.into();
         self
+    }
+
+    pub(crate) fn with_rally_build(mut self, build: Option<String>) -> Self {
+        self.rally_build = build.filter(|b| !b.is_empty());
+        self
+    }
+
+    /// Rally's own identity block, merged into `GET /api/info` beside the
+    /// upstream-compatible fields (which cannot distinguish rally builds:
+    /// a v0.3.0 service and a current one both report the same upstream
+    /// version). Absence of this block is how clients detect a service
+    /// that predates the handshake.
+    pub fn rally_info(&self) -> ServerInfoRally {
+        ServerInfoRally {
+            version: self.version.clone(),
+            build: self.rally_build.clone(),
+            handshake: i64::from(RALLY_HANDSHAKE),
+            capabilities: RALLY_CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+        }
     }
 
     /// Connection URLs: bound URLs followed by any extra (e.g. remote tunnel) URLs.
@@ -132,6 +165,7 @@ impl ServerMeta {
             urls: self.urls(),
             paths: ServerInfoPaths { tmp: self.tmp.clone() },
             capabilities: persistent_pty.map(|p| ServerInfoCapabilities { persistent_pty: Some(p) }),
+            rally: Some(self.rally_info()),
         }
     }
 }
@@ -167,5 +201,19 @@ mod tests {
         assert_eq!(meta.info(None).urls, vec!["http://127.0.0.1:4096", "https://example.opentunnel.xyz"]);
         meta.set_extra_urls(vec![]);
         assert_eq!(meta.info(None).urls, vec!["http://127.0.0.1:4096"]);
+    }
+
+    #[test]
+    fn rally_info_reports_build_handshake_and_capabilities() {
+        let meta = ServerMeta::new("2.3.1", "/tmp").with_rally_build(Some("0.3.0+abc1234".into()));
+        let block = meta.rally_info();
+        assert_eq!(block.build.as_deref(), Some("0.3.0+abc1234"));
+        assert_eq!(block.version, "2.3.1");
+        assert_eq!(block.handshake, i64::from(RALLY_HANDSHAKE));
+        assert_eq!(block.capabilities, RALLY_CAPABILITIES);
+
+        // Unstamped dev build: no build key, handshake/capabilities still prove newness.
+        let meta = ServerMeta::new("2.3.1", "/tmp").with_rally_build(Some(String::new()));
+        assert!(meta.rally_info().build.is_none());
     }
 }

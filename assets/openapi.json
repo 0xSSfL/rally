@@ -23568,6 +23568,30 @@
                 "type": "null"
               }
             ]
+          },
+          "rally": {
+            "type": "object",
+            "description": "Rally extension (not upstream): build/handshake/capabilities identity so clients can detect a stale background service. Absent on services that predate the handshake.",
+            "properties": {
+              "version": {
+                "type": "string"
+              },
+              "build": {
+                "type": "string"
+              },
+              "handshake": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "capabilities": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": ["version", "handshake", "capabilities"],
+            "additionalProperties": false
           }
         },
         "required": ["version", "pid", "urls", "paths"],

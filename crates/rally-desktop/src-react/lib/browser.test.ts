@@ -9,7 +9,9 @@ import {
   browserListenerUrl,
   browserZoomAction,
   clampBrowserZoom,
+  migrateStoredBrowserZoom,
   EMPTY_BROWSER_HISTORY,
+  isHttpUrl,
   isLoopbackListenerAddress,
   normalizeBrowserListeners,
   normalizeBrowserUrl,
@@ -109,7 +111,16 @@ describe("zoom and shell actions", () => {
     expect(stepBrowserZoom(3, "in")).toBe(3);
     expect(stepBrowserZoom(0.5, "out")).toBe(0.5);
     expect(clampBrowserZoom(Number.NaN)).toBe(1);
+    // Unset storage (Number(null) === 0) defaults to 100%, never 50%.
+    expect(clampBrowserZoom(0)).toBe(1);
     expect(clampBrowserZoom(99)).toBe(3);
+  });
+
+  it("migrates the pre-fix stored 50% zoom to 100% once, then respects user choice", () => {
+    expect(migrateStoredBrowserZoom(0.5, false)).toBe(1);
+    expect(migrateStoredBrowserZoom(0.5, true)).toBe(0.5);
+    expect(migrateStoredBrowserZoom(1.25, false)).toBe(1.25);
+    expect(migrateStoredBrowserZoom(0, false)).toBe(1);
   });
 
   it("builds validated action strings for the shell", () => {
@@ -155,6 +166,22 @@ describe("local listeners (start page)", () => {
     expect(listeners[0]?.inProject).toBe(false);
     expect(normalizeBrowserListeners("nope")).toEqual([]);
     expect(normalizeBrowserListeners(null)).toEqual([]);
+  });
+
+  it("only http/https URLs may render as clickable links", () => {
+    expect(isHttpUrl("https://auth.example.com/authorize")).toBe(true);
+    expect(isHttpUrl("http://127.0.0.1:8080/callback")).toBe(true);
+    for (const blocked of [
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "data:text/html,x",
+      "vscode://file/etc/passwd",
+      "//auth.example.com/authorize",
+      "not a url",
+      "",
+    ]) {
+      expect(isHttpUrl(blocked), blocked).toBe(false);
+    }
   });
 
   it("loopback and wildcard binds answer on localhost", () => {

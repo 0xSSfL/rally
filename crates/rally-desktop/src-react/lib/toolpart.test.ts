@@ -8,15 +8,19 @@ import {
   exitInfo,
   formatDuration,
   humanizeToolName,
+  isImageViewTool,
   isBackgroundAck,
   inputRows,
   mergeLiveFragments,
+  nestedInputSummary,
   nestedToolCalls,
   normalizeToolPart,
   parseSyntheticImage,
+  parseSyntheticShell,
   parseSyntheticSubagent,
   planAssistantParts,
   planTranscriptRows,
+  planTurnBlocks,
   pruneLiveFragments,
   questionAnswers,
   statusLabel,
@@ -29,6 +33,7 @@ import {
   toolOutputText,
   toolSummary,
   toolTodos,
+  viewedImageFiles,
   withProgressMetadata,
   type NormalizedTool,
 } from "./toolpart";
@@ -142,7 +147,7 @@ describe("normalizeToolPart", () => {
 
 describe("labels and icons", () => {
   it("humanizes known, team and MCP-namespaced names", () => {
-    expect(humanizeToolName("websearch")).toBe("Web search");
+    expect(humanizeToolName("websearch")).toBe("Searched web");
     expect(humanizeToolName("todowrite")).toBe("Todo list");
     expect(humanizeToolName("team_claim_task")).toBe("Team claim task");
     expect(humanizeToolName("mcp__github__create_issue")).toBe("Github · Create issue");
@@ -247,8 +252,26 @@ describe("execute nested calls", () => {
     });
     const calls = nestedToolCalls(execute);
     expect(calls.map((c) => c.status)).toEqual(["completed", "error", "unknown"]);
-    expect(calls[0]?.label).toBe("Read");
-    expect(toolSummary(execute)).toContain("3 calls");
+    expect(calls[0]?.label).toBe("Read file");
+    expect(toolSummary(execute)).toBe("3 nested calls");
+  });
+
+  it("never leaks raw code or IDs into the activity label", () => {
+    const execute = tool({
+      name: "execute",
+      state: {
+        status: "completed",
+        input: { code: "const tabID = await tools.browser.tabs.open({url:'https://www.youtube.com/'})" },
+        content: [{ type: "text", text: "done" }],
+        metadata: {},
+      },
+    });
+    expect(toolSummary(execute)).toBe("browser code");
+    expect(nestedInputSummary({ tabID: "abc", url: "https://www.youtube.com/" })).toBe(
+      "https://www.youtube.com/",
+    );
+    expect(nestedInputSummary({ tabID: "abc" })).toBe("");
+    expect(nestedInputSummary("const tabID = 1;")).toBe("");
   });
 });
 
@@ -484,6 +507,115 @@ describe("synthetic image results", () => {
   });
 });
 
+describe("synthetic shell results", () => {
+  // Fixture from ahmed's screenshot: AppImage launch, 120s timeout, exit 143.
+  const message = {
+    id: "msg-shell-1",
+    type: "synthetic",
+    text:
+      '<shell id="sh_2cbd419af001bmaWAn4gJwXmg7" state="completed" ' +
+      'command="/home/souaib/.local/opt/rally-desktop/rally-desktop-0.4.0.AppImage">\n' +
+      "rally desktop: using server at http://<redacted>@127.0.0.1:18107\n" +
+      "Command timed out after 120 seconds. If it needs longer and isn't waiting for input, rerun with a larger timeout.\n\n" +
+      "Exit code: 143 (SIGTERM)\n</shell>",
+    metadata: { source: "shell", shellID: "sh_2cbd419af001bmaWAn4gJwXmg7", state: "completed" },
+  };
+
+  it("strips the wrapper and reads command, timeout and exit from the body", () => {
+    const result = parseSyntheticShell(message);
+    expect(result?.command).toBe(
+      "/home/souaib/.local/opt/rally-desktop/rally-desktop-0.4.0.AppImage",
+    );
+    expect(result?.body).not.toContain("<shell");
+    expect(result?.body).not.toContain("</shell>");
+    expect(result?.body).toContain("<redacted>@127.0.0.1:18107");
+    expect(result?.timedOut).toBe(true);
+    expect(result?.timeoutSeconds).toBe(120);
+    expect(result?.exit).toBe(143);
+    expect(result?.signal).toBe("SIGTERM");
+    expect(result?.byUser).toBe(false);
+  });
+
+  it("prefers metadata exit/signal/timeout and handles quoted commands", () => {
+    const result = parseSyntheticShell({
+      type: "synthetic",
+      text: '<shell id="sh_1" state="completed" command="echo "hi there"">\nhi there\n</shell>',
+      metadata: {
+        source: "shell",
+        state: "completed",
+        exit: 0,
+        truncated: true,
+      },
+    });
+    expect(result?.command).toBe('echo "hi there"');
+    expect(result?.exit).toBe(0);
+    expect(result?.timedOut).toBe(false);
+    expect(result?.truncated).toBe(true);
+  });
+
+  it("marks user-run commands and ignores unrelated messages", () => {
+    const byUser = parseSyntheticShell({
+      type: "synthetic",
+      text: 'The following shell command was executed by the user:\n<shell id="sh_2" state="cancelled" command="sleep 100">\nCancelled\n</shell>',
+      metadata: { source: "shell", state: "cancelled", killed: true },
+    });
+    expect(byUser?.byUser).toBe(true);
+    expect(byUser?.state).toBe("cancelled");
+    expect(byUser?.killed).toBe(true);
+    expect(parseSyntheticShell({ type: "assistant", text: "<shell>hi</shell>" })).toBeNull();
+  });
+
+  it("keeps redirects and literal closing tags in the body intact", () => {
+    const redirect = parseSyntheticShell({
+      type: "synthetic",
+      text: '<shell id="sh_3" state="completed" command="echo hi > out.txt">\ndone\n</shell>',
+      metadata: { source: "shell", state: "completed", exit: 0 },
+    });
+    expect(redirect?.command).toBe("echo hi > out.txt");
+    expect(redirect?.body).toBe("done");
+    const literal = parseSyntheticShell({
+      type: "synthetic",
+      text: '<shell id="sh_4" state="completed" command="cat x">\n</shell> inside\n</shell>',
+      metadata: { source: "shell", state: "completed", exit: 0 },
+    });
+    expect(literal?.body).toBe("</shell> inside");
+  });
+
+  it("reads boolean timeout metadata and anchors body notices to the tail", () => {
+    const timedOut = parseSyntheticShell({
+      type: "synthetic",
+      text:
+        '<shell id="sh_5" state="completed" command="sleep 999">\n' +
+        "Command timed out. If it needs longer and isn't waiting for input, rerun with a larger timeout.\n" +
+        "Exit code: unknown\n</shell>",
+      metadata: { source: "shell", state: "completed", timeout: true },
+    });
+    expect(timedOut?.timedOut).toBe(true);
+    expect(timedOut?.timeoutSeconds).toBeUndefined();
+    // Output echoing "Exit code: 1" mid-body is not a failure notice.
+    const echo = parseSyntheticShell({
+      type: "synthetic",
+      text: '<shell id="sh_6" state="completed" command="run-tests">\nExit code: 1\nall good\n</shell>',
+      metadata: { source: "shell", state: "completed" },
+    });
+    expect(echo?.exit).toBeUndefined();
+    expect(echo?.timedOut).toBe(false);
+    // Same for an echoed timeout sentence that is not the tail notice.
+    const echoTimeout = parseSyntheticShell({
+      type: "synthetic",
+      text:
+        '<shell id="sh_7" state="completed" command="grep log">\n' +
+        "Command timed out after 5 seconds. If it needs longer and isn't waiting for input, rerun with a larger timeout.\n" +
+        "found in log, command itself finished fine\n</shell>",
+      metadata: { source: "shell", state: "completed", exit: 0 },
+    });
+    expect(echoTimeout?.timedOut).toBe(false);
+    expect(
+      parseSyntheticShell({ type: "synthetic", text: "note", metadata: { source: "system" } }),
+    ).toBeNull();
+  });
+});
+
 describe("deriveChildStatus", () => {
   it("live signals win over historical results", () => {
     expect(deriveChildStatus({ syntheticState: "completed", active: true })).toBe("working");
@@ -507,7 +639,7 @@ describe("deriveChildStatus", () => {
 describe("childEventUpdate", () => {
   it("maps tool, text, execution and permission events", () => {
     expect(childEventUpdate("session.tool.called", { name: "grep" })?.activity).toBe(
-      "Running Grep",
+      "Running Searched files",
     );
     expect(childEventUpdate("session.text.delta", { delta: "hello" })?.snippet).toBe("hello");
     // Real wire names are `session.execution.*`; bare spellings are legacy.
@@ -767,7 +899,7 @@ describe("collapsed tool groups", () => {
       failed: 1,
       status: "error",
       title: "1 command · 2 searches",
-      labels: "Grep · Shell",
+      labels: "Searched files · Ran command",
       statusText: "1 running · 1 failed · 1 completed",
     });
   });
@@ -780,7 +912,7 @@ describe("collapsed tool groups", () => {
     expect(summarizeToolGroup([done])).toMatchObject({
       status: "completed",
       title: "1 read",
-      labels: "Read",
+      labels: "Read file",
       statusText: "1 completed",
     });
   });
@@ -951,5 +1083,237 @@ describe("review fixes: visible spawn cards, empty thoughts, preparing", () => {
   it("streaming tools read as preparing, not running", () => {
     const streaming = tool({ name: "read", state: { status: "streaming", input: "{}" } });
     expect(summarizeToolGroup([streaming]).statusText).toBe("1 preparing");
+  });
+});
+
+describe("planTurnBlocks: one summary per turn across step messages", () => {
+  const toolPart = (id: string, name: string, status = "completed") => ({
+    type: "tool",
+    id,
+    name,
+    state: { status, input: {}, content: [], metadata: {} },
+  });
+  const step = (id: string, name: string, status = "completed") => ({
+    id,
+    type: "assistant",
+    time: { created: 1, completed: 2 },
+    content: [
+      { type: "reasoning", text: `thinking about ${name}` },
+      toolPart(`${id}-call`, name, status),
+    ],
+  });
+  const user = (id: string, text: string) => ({ id, type: "user", text, content: [] });
+  const answer = (id: string, text: string) => ({
+    id,
+    type: "assistant",
+    time: { created: 3, completed: 4 },
+    content: [{ type: "text", text }],
+  });
+
+  it("aggregates the owner-evidence turn into ONE collapsed summary", () => {
+    // GUI v0.3.0 exploded this into 7 rows (1 command · 1 thought, …);
+    // the TUI showed one summary for the same turn.
+    const blocks = planTurnBlocks([
+      user("u1", "can yu open please the browser"),
+      step("s1", "shell"),
+      step("s2", "read"),
+      step("s3", "shell"),
+      step("s4", "read"),
+      step("s5", "shell"),
+      step("s6", "shell"),
+      step("s7", "read"),
+      answer("a1", "Opened it for you."),
+    ]);
+    expect(blocks.map((block) => block.kind)).toEqual([
+      "message",
+      "tool-group",
+      "assistant-part",
+      "assistant-actions",
+    ]);
+    const group = blocks[1]!;
+    if (group.kind !== "tool-group") throw new Error("expected group");
+    expect(group.entries).toHaveLength(14);
+    const summary = summarizeToolGroup(
+      group.entries.flatMap((entry) => (entry.kind === "tool" ? [entry.tool] : [])),
+      group.entries.filter((entry) => entry.kind === "thought").length,
+    );
+    expect(summary.title).toBe("4 commands · 3 reads · 7 thoughts");
+    expect(summary.statusText).toBe("7 completed");
+    // Entries keep chronological order across messages for expansion.
+    expect(group.entries.map((entry) => entry.messageId)).toEqual([
+      "s1", "s1", "s2", "s2", "s3", "s3", "s4", "s4",
+      "s5", "s5", "s6", "s6", "s7", "s7",
+    ]);
+  });
+
+  it("narration stays before its tools and breaks runs between narrations", () => {
+    const blocks = planTurnBlocks([
+      user("u1", "check the project"),
+      {
+        id: "s1",
+        type: "assistant",
+        time: { created: 1, completed: 2 },
+        content: [
+          { type: "reasoning", text: "plan" },
+          { type: "text", text: "Checking the project first." },
+          toolPart("c1", "shell"),
+        ],
+      },
+      step("s2", "read"),
+      {
+        id: "s3",
+        type: "assistant",
+        time: { created: 3, completed: 4 },
+        content: [
+          { type: "text", text: "Now the config:" },
+          toolPart("c3", "grep"),
+        ],
+      },
+      answer("a1", "All good."),
+    ]);
+    expect(blocks.map((block) => block.kind)).toEqual([
+      "message",
+      "assistant-part", // narration first
+      "tool-group", // s1 thought+shell merged with s2 thought+read
+      "assistant-part", // second narration breaks the run
+      "tool-group",
+      "assistant-part",
+      "assistant-actions",
+    ]);
+    const first = blocks[2]!;
+    if (first.kind !== "tool-group") throw new Error("expected group");
+    expect(first.entries).toHaveLength(4);
+    const narration = blocks[1]!;
+    if (narration.kind !== "assistant-part") throw new Error("expected part");
+    expect((narration.part as { text?: string }).text).toBe("Checking the project first.");
+  });
+
+  it("user messages break aggregation; empty placeholders do not", () => {
+    const blocks = planTurnBlocks([
+      user("u1", "one"),
+      step("s1", "shell"),
+      {
+        id: "s2",
+        type: "assistant",
+        time: { created: 1, completed: 2 },
+        content: [{ type: "text", text: "" }, toolPart("c2", "read")],
+      },
+      user("u2", "two"),
+      step("s3", "shell"),
+    ]);
+    expect(blocks.map((block) => block.kind)).toEqual([
+      "message",
+      "tool-group",
+      "message",
+      "tool-group",
+    ]);
+    const merged = blocks[1]!;
+    if (merged.kind !== "tool-group") throw new Error("expected group");
+    expect(merged.entries).toHaveLength(3); // thought + shell + read
+  });
+
+  it("failed and running tools stay visible in the merged summary", () => {
+    const blocks = planTurnBlocks([
+      user("u1", "go"),
+      step("s1", "shell", "error"),
+      step("s2", "read", "running"),
+    ]);
+    const group = blocks[1]!;
+    if (group.kind !== "tool-group") throw new Error("expected group");
+    const summary = summarizeToolGroup(
+      group.entries.flatMap((entry) => (entry.kind === "tool" ? [entry.tool] : [])),
+      group.entries.filter((entry) => entry.kind === "thought").length,
+    );
+    expect(summary.failed).toBe(1);
+    expect(summary.active).toBe(1);
+    expect(summary.status).toBe("error");
+    expect(summary.statusText).toContain("1 failed");
+    expect(summary.statusText).toContain("1 running");
+  });
+
+  it("whitespace-only text never hijacks the turn actions row", () => {
+    const blocks = planTurnBlocks([
+      user("u1", "go"),
+      answer("a1", "Real narration."),
+      {
+        id: "s1",
+        type: "assistant",
+        time: { created: 1, completed: 2 },
+        content: [{ type: "text", text: "  \n " }, toolPart("c1", "shell")],
+      },
+    ]);
+    const actions = blocks.filter((block) => block.kind === "assistant-actions");
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({ message: { id: "a1" } });
+  });
+
+  it("failed assistant step with empty content surfaces its error", () => {
+    const blocks = planTurnBlocks([
+      user("u1", "go"),
+      {
+        id: "s1",
+        type: "assistant",
+        time: { created: 1, completed: 2 },
+        content: [],
+        error: { type: "provider.free-limit", message: "Free usage limit reached." },
+      },
+      { id: "i1", type: "idle", content: [], error: { message: "Free usage limit reached." } },
+    ]);
+    expect(blocks.map((block) => block.kind)).toEqual(["message", "assistant-error"]);
+    const err = blocks[1]!;
+    if (err.kind !== "assistant-error") throw new Error("expected error block");
+    expect(err.errorText).toBe("Free usage limit reached.");
+  });
+
+  it("error also surfaces when the message has renderable content", () => {
+    const blocks = planTurnBlocks([
+      user("u1", "go"),
+      {
+        id: "s1",
+        type: "assistant",
+        time: { created: 1, completed: 2 },
+        content: [{ type: "text", text: "Partial answer." }],
+        error: { type: "provider", message: "Stream cut." },
+      },
+    ]);
+    expect(blocks.some((b) => b.kind === "assistant-error")).toBe(true);
+    expect(blocks.some((b) => b.kind === "assistant-part")).toBe(true);
+  });
+
+  it("internal system messages never render", () => {
+    const blocks = planTurnBlocks([
+      user("u1", "go"),
+      answer("a1", "Done."),
+      { id: "sys1", type: "system", content: [{ type: "text", text: "The environment you are running in is now: x" }] },
+    ]);
+    expect(blocks.some((b) => b.kind === "message" && b.message.id === "sys1")).toBe(false);
+  });
+});
+
+describe("viewed images activity", () => {
+  const imageRead = (name: string) =>
+    tool({
+      name: "read",
+      state: {
+        status: "completed",
+        input: { filePath: `/tmp/${name}` },
+        content: [{ type: "file", uri: `data:image/png;base64,AA==`, mime: "image/png", name }],
+      },
+    });
+
+  it("labels image reads as Viewed N images", () => {
+    const tools = [imageRead("a.png"), imageRead("b.png")];
+    expect(isImageViewTool(tools[0]!)).toBe(true);
+    expect(viewedImageFiles(tools[0]!)).toHaveLength(1);
+    expect(summarizeToolGroup(tools).title).toBe("Viewed 2 images");
+  });
+
+  it("keeps plain file reads as reads", () => {
+    const plain = tool({
+      name: "read",
+      state: { status: "completed", input: { filePath: "/tmp/a.ts" }, content: [{ type: "text", text: "x" }] },
+    });
+    expect(isImageViewTool(plain)).toBe(false);
+    expect(summarizeToolGroup([plain]).title).toBe("1 read");
   });
 });

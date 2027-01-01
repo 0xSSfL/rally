@@ -2,9 +2,8 @@ import { Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 
 import { Icon } from "../components/icons";
-import { OpenAiImageGenerationNote } from "../components/OpenAiImageGenerationNote";
 import AddModelDialog from "../components/settings/AddModelDialog";
-import { Badge, Button, EmptyState, Page, Select, TextInput } from "../components/ui";
+import { Badge, Button, EmptyState, Page, TextInput } from "../components/ui";
 import {
   deleteCustomModel,
   errorMessage,
@@ -24,11 +23,10 @@ import {
   notifyCustomModelsChanged,
 } from "../lib/customModels";
 import { formatContextTokens, providerDisplayName } from "../lib/format";
-import { PINNED_MODELS_KEY } from "../lib/providerCatalog";
+import { PINNED_MODELS_KEY, providerInitials } from "../lib/providerCatalog";
 import { useConnection, useRemote } from "../lib/hooks";
-import { isImageGenerationModel, isOpenAiProvider } from "../lib/imageGeneration";
-
-type ModelSort = "provider" | "name" | "context";
+import { isImageGenerationModel } from "../lib/imageGeneration";
+import { isFreeModel, type ModelCostTier } from "../lib/usage";
 
 /** Stable identity across providers: the same model id can exist twice. */
 function modelKey(model: ModelInfo): string {
@@ -37,6 +35,16 @@ function modelKey(model: ModelInfo): string {
 
 function contextOf(model: ModelInfo): number | undefined {
   return model.limit?.context ?? model.contextLength;
+}
+
+function freeOf(model: ModelInfo): boolean {
+  return isFreeModel({
+    id: model.id,
+    modelID: model.modelID,
+    providerID: model.providerID,
+    name: model.name,
+    cost: Array.isArray(model.cost) ? (model.cost as ModelCostTier[]) : undefined,
+  });
 }
 
 /** Pins are a local client preference (the server has no favourite flag). */
@@ -56,6 +64,45 @@ interface CustomRow {
   model: CustomModel;
 }
 
+/** Small switch. Custom models: on/off on the server. Catalog models:
+ *  pinned first in this list (stored locally) — the server has no
+ *  per-model disable for catalog entries, so the toggle never fakes one. */
+function Toggle({
+  checked,
+  disabled,
+  label,
+  title,
+  onClick,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  label: string;
+  title: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      title={title}
+      disabled={disabled}
+      onClick={onClick}
+      className={`relative h-5 w-9 shrink-0 rounded-full outline-none transition-colors focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50 ${
+        checked ? "bg-accent" : "bg-border"
+      }`}
+    >
+      <span
+        aria-hidden="true"
+        className={`absolute top-0.5 size-4 rounded-full bg-white transition-all ${
+          checked ? "left-[18px]" : "left-0.5"
+        }`}
+      />
+    </button>
+  );
+}
+
 export default function ModelsPage({ embedded = false }: { embedded?: boolean } = {}) {
   const { data: models, loading, reload: reloadModels } = useRemote(listModels, [], []);
   const connection = useConnection();
@@ -68,9 +115,8 @@ export default function ModelsPage({ embedded = false }: { embedded?: boolean } 
     [],
   );
   const [query, setQuery] = useState("");
-  const [sort, setSort] = useState<ModelSort>("provider");
   const [pinned, setPinned] = useState<Set<string>>(() => readPinnedModels());
-  const [dialog, setDialog] = useState<{ edit?: CustomRow } | null>(null);
+  const [dialog, setDialog] = useState<{ edit?: CustomRow; forceCustom?: boolean } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [actionError, setActionError] = useState("");
@@ -172,7 +218,8 @@ export default function ModelsPage({ embedded = false }: { embedded?: boolean } 
     });
   };
 
-  const visible = useMemo(() => {
+  // Search, then group by provider. Pinned models lead their group.
+  const groups = useMemo(() => {
     const needle = query.trim().toLowerCase();
     const matches = needle
       ? allModels.filter((model) =>
@@ -180,46 +227,77 @@ export default function ModelsPage({ embedded = false }: { embedded?: boolean } 
             .filter(Boolean)
             .some((field) => field!.toLowerCase().includes(needle)),
         )
-      : [...allModels];
-    const byName = (a: ModelInfo, b: ModelInfo) =>
-      (a.name ?? a.id).localeCompare(b.name ?? b.id);
-    matches.sort((a, b) => {
-      // Locally pinned models always lead, whatever the sort.
-      const pinnedDelta = Number(pinned.has(modelKey(b))) - Number(pinned.has(modelKey(a)));
-      if (pinnedDelta !== 0) return pinnedDelta;
-      if (sort === "context") return (contextOf(b) ?? 0) - (contextOf(a) ?? 0) || byName(a, b);
-      if (sort === "name") return byName(a, b);
-      return (
-        providerName(a.providerID).localeCompare(providerName(b.providerID)) || byName(a, b)
-      );
-    });
-    return matches;
-  }, [allModels, query, sort, pinned, providerName]);
+      : allModels;
+    const byProvider = new Map<string, ModelInfo[]>();
+    for (const model of matches) {
+      const name = providerName(model.providerID);
+      const rows = byProvider.get(name) ?? [];
+      rows.push(model);
+      byProvider.set(name, rows);
+    }
+    return [...byProvider.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, rows]) => ({
+        name,
+        rows: rows.sort((a, b) => {
+          const pinnedDelta =
+            Number(pinned.has(modelKey(b))) - Number(pinned.has(modelKey(a)));
+          if (pinnedDelta !== 0) return pinnedDelta;
+          return (a.name ?? a.id).localeCompare(b.name ?? b.id);
+        }),
+      }));
+  }, [allModels, query, pinned, providerName]);
+
+  const visibleCount = groups.reduce((sum, group) => sum + group.rows.length, 0);
+
+  const addButtons = (
+    <span className="flex flex-wrap gap-2">
+      <Button onClick={() => setDialog({})}>
+        <Icon name="plus" className="size-4" />
+        Add provider
+      </Button>
+      <Button variant="primary" onClick={() => setDialog({ forceCustom: true })}>
+        <Icon name="plus" className="size-4" />
+        Add custom provider
+      </Button>
+    </span>
+  );
 
   const content = (
-    <>
-      <div className="mx-auto mb-3 flex max-w-4xl flex-wrap items-center gap-3">
-        <p className="min-w-48 flex-1 text-sm text-muted">
-          Add a provider to connect a service account — its models are added
-          automatically. Multiple accounts of one service stay separate, each
-          with its own key and models.
-        </p>
-        <Button variant="primary" onClick={() => setDialog({})}>
-          <Icon name="plus" className="size-4" />
-          Add provider
-        </Button>
+    <div className="mx-auto max-w-4xl">
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <div className="relative min-w-48 flex-1">
+          <Icon
+            name="search"
+            className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted"
+          />
+          <TextInput
+            value={query}
+            onChange={(event) => setQuery(event.currentTarget.value)}
+            placeholder="Search models…"
+            aria-label="Search models"
+            className="w-full pl-8"
+          />
+        </div>
+        {addButtons}
       </div>
+
       {actionError && (
         <p
           role="alert"
-          className="mx-auto mb-3 max-w-4xl rounded-lg border border-danger/40 px-3 py-2 text-sm text-danger"
+          className="mb-3 rounded-lg border border-danger/40 px-3 py-2 text-sm text-danger"
         >
           {actionError}
         </p>
       )}
       {dialog && (
-        <AddModelDialog edit={dialog.edit} onClose={() => setDialog(null)} />
+        <AddModelDialog
+          edit={dialog.edit}
+          forceCustom={dialog.forceCustom}
+          onClose={() => setDialog(null)}
+        />
       )}
+
       {loading && models.length === 0 ? (
         <p className="py-10 text-center text-sm text-muted">Loading models…</p>
       ) : connection.status === "offline" && models.length === 0 ? (
@@ -231,227 +309,150 @@ export default function ModelsPage({ embedded = false }: { embedded?: boolean } 
       ) : allModels.length === 0 ? (
         <EmptyState
           icon="cube"
-          title="No models available"
-          description="Add a provider — pick a service, connect an account, and its models appear here. Custom OpenAI-compatible endpoints work too."
-          action={
-            <span className="flex items-center gap-3">
-              <Button variant="primary" onClick={() => setDialog({})}>
-                <Icon name="plus" className="size-4" />
-                Add provider
-              </Button>
-              <Link to="/settings/$section" params={{ section: "providers" }} className="text-sm text-accent hover:underline">Providers</Link>
-            </span>
-          }
+          title="No models yet"
+          description="Add a provider, or a custom provider with its base URL and API key."
+          action={addButtons}
+        />
+      ) : visibleCount === 0 ? (
+        <EmptyState
+          icon="search"
+          title="No models match"
+          description={`Nothing matches “${query.trim()}”.`}
         />
       ) : (
-        <div className="mx-auto max-w-4xl">
-          {(providers.some((provider) => isOpenAiProvider(provider.id, provider.name)) ||
-            models.some((model) => isOpenAiProvider(model.providerID))) && (
-            <OpenAiImageGenerationNote className="mb-3" />
-          )}
-          <div className="mb-3 flex flex-wrap items-center gap-2">
-            <div className="relative min-w-48 flex-1">
-              <Icon
-                name="search"
-                className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted"
-              />
-              <TextInput
-                value={query}
-                onChange={(event) => setQuery(event.currentTarget.value)}
-                placeholder="Search models or providers…"
-                aria-label="Search models"
-                className="w-full pl-8"
-              />
-            </div>
-            <label className="flex items-center gap-2 text-sm text-muted">
-              Sort
-              <Select
-                value={sort}
-                onChange={(event) => setSort(event.currentTarget.value as ModelSort)}
-                aria-label="Sort models"
-              >
-                <option value="provider">Provider</option>
-                <option value="name">Name</option>
-                <option value="context">Context (largest)</option>
-              </Select>
-            </label>
-          </div>
-
-          {visible.length === 0 ? (
-            <EmptyState
-              icon="search"
-              title="No models match"
-              description={`Nothing matches “${query.trim()}”. Try a model or provider name.`}
-            />
-          ) : (
-            <div className="overflow-hidden rounded-lg border border-border">
-              <table className="w-full text-left text-sm">
-                <thead className="bg-surface text-muted">
-                  <tr>
-                    <th className="w-10 px-3 py-2 font-medium">
-                      <span className="sr-only">Pin</span>
-                    </th>
-                    <th className="px-3 py-2 font-medium">Model</th>
-                    <th className="px-3 py-2 font-medium">ID</th>
-                    <th className="px-3 py-2 font-medium">Provider</th>
-                    <th className="px-3 py-2 text-right font-medium">Context</th>
-                    <th className="px-3 py-2 text-right font-medium">Max output</th>
-                    <th className="px-3 py-2 text-right font-medium">
-                      <span className="sr-only">Custom model actions</span>
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {visible.map((model) => {
+        <>
+          <div className="flex flex-col gap-5">
+            {groups.map((group) => (
+              <section key={group.name} aria-label={`${group.name} models`}>
+                <h3 className="mb-1.5 flex items-center gap-2">
+                  <span
+                    aria-hidden="true"
+                    className="grid size-6 shrink-0 place-items-center rounded-md border border-border bg-surface text-11 font-semibold text-accent"
+                  >
+                    {providerInitials(group.name)}
+                  </span>
+                  <span className="truncate text-sm font-medium text-foreground">
+                    {group.name}
+                  </span>
+                  <span className="text-sm tabular-nums text-muted">
+                    {group.rows.length}
+                  </span>
+                </h3>
+                <div className="divide-y divide-border overflow-hidden rounded-lg border border-border">
+                  {group.rows.map((model) => {
                     const key = modelKey(model);
-                    const isPinned = pinned.has(key);
-                    const context = contextOf(model);
                     const custom = customByKey.get(key);
                     const busy = busyKey === key;
+                    const context = contextOf(model);
+                    const name = model.name ?? model.id;
                     return (
-                      <tr
+                      <div
                         key={key}
-                        className={`hover:bg-surface ${custom?.model.disabled ? "opacity-60" : ""}`}
+                        className={`flex items-center gap-3 px-3 py-2.5 hover:bg-surface ${
+                          custom?.model.disabled ? "opacity-60" : ""
+                        }`}
                       >
-                        <td className="px-3 py-2">
-                          <button
-                            type="button"
-                            onClick={() => togglePin(key)}
-                            aria-pressed={isPinned}
-                            aria-label={`${isPinned ? "Unpin" : "Pin"} ${model.name ?? model.id} (stored locally)`}
-                            title={isPinned ? "Unpin (pinned locally)" : "Pin locally"}
-                            className={`grid size-6 place-items-center rounded outline-none focus-visible:ring-2 focus-visible:ring-accent ${
-                              isPinned
-                                ? "text-accent"
-                                : "text-muted/50 hover:text-foreground"
-                            }`}
-                          >
-                            <Icon name="pin" className="size-3.5" />
-                          </button>
-                        </td>
-                        <td className="px-3 py-2 text-foreground">
-                          {model.name ?? model.id}
-                          {isPinned && (
-                            <span className="ml-2 align-middle">
-                              <Badge tone="accent">pinned locally</Badge>
-                            </span>
-                          )}
-                          {isImageGenerationModel(model) && (
-                            <span className="ml-2 align-middle">
-                              <Badge tone="muted">image generation</Badge>
-                            </span>
-                          )}
-                          {custom && (
-                            <span className="ml-2 align-middle">
-                              <Badge tone="muted">
-                                {custom.provider.accountLabel ?? "custom"}
-                              </Badge>
-                            </span>
-                          )}
-                          {custom?.model.disabled && (
-                            <span className="ml-2 align-middle">
-                              <Badge tone="muted">disabled</Badge>
-                            </span>
-                          )}
-                        </td>
-                        <td className="max-w-56 truncate px-3 py-2 font-mono text-11 text-muted" title={model.modelID ?? model.id}>{model.modelID ?? model.id}</td>
-                        <td className="px-3 py-2 text-muted">{providerName(model.providerID)}</td>
-                        <td
-                          className="px-3 py-2 text-right tabular-nums text-muted"
-                          title={context ? `${context.toLocaleString("en-US")} tokens` : undefined}
-                        >
-                          {formatContextTokens(context)}
-                        </td>
-                        <td
-                          className="px-3 py-2 text-right tabular-nums text-muted"
+                        <span className="min-w-0 flex-1">
+                          <span className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-sm text-foreground">{name}</span>
+                            {freeOf(model) && <Badge tone="accent">Free</Badge>}
+                            {isImageGenerationModel(model) && (
+                              <Badge tone="muted">Image</Badge>
+                            )}
+                          </span>
+                          <span className="block truncate font-mono text-11 text-muted">
+                            {model.modelID ?? model.id}
+                          </span>
+                        </span>
+                        <span
+                          className="shrink-0 text-sm tabular-nums text-muted"
                           title={
-                            model.limit?.output
-                              ? `${model.limit.output.toLocaleString("en-US")} tokens`
+                            context
+                              ? `${context.toLocaleString("en-US")} token context`
                               : undefined
                           }
                         >
-                          {formatContextTokens(model.limit?.output)}
-                        </td>
-                        <td className="px-3 py-2">
-                          {custom &&
-                            (confirmRemove === key ? (
-                              <span className="flex items-center justify-end gap-1 whitespace-nowrap">
-                                <span className="text-sm text-muted">Remove?</span>
-                                <Button
-                                  size="xs"
-                                  variant="outline"
-                                  disabled={busy}
-                                  onClick={() => void removeCustom(custom)}
-                                >
-                                  {busy ? "Removing…" : "Confirm"}
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  variant="ghost"
-                                  disabled={busy}
-                                  onClick={() => setConfirmRemove(null)}
-                                >
-                                  Cancel
-                                </Button>
-                              </span>
-                            ) : (
-                              <span className="flex items-center justify-end gap-1 whitespace-nowrap">
-                                <Button
-                                  size="xs"
-                                  variant="ghost"
-                                  disabled={busy}
-                                  aria-label={`Edit ${custom.model.name}`}
-                                  onClick={() => setDialog({ edit: custom })}
-                                >
-                                  Edit
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  variant="ghost"
-                                  disabled={busy}
-                                  aria-pressed={!custom.model.disabled}
-                                  aria-label={`${custom.model.disabled ? "Enable" : "Disable"} ${custom.model.name}`}
-                                  onClick={() => void toggleCustomEnabled(custom)}
-                                >
-                                  {busy
-                                    ? "Saving…"
-                                    : custom.model.disabled
-                                      ? "Enable"
-                                      : "Disable"}
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  variant="ghost"
-                                  disabled={busy}
-                                  aria-label={`Remove ${custom.model.name}`}
-                                  onClick={() => setConfirmRemove(key)}
-                                >
-                                  Remove
-                                </Button>
-                              </span>
-                            ))}
-                        </td>
-                      </tr>
+                          {context ? `${formatContextTokens(context)} ctx` : "—"}
+                        </span>
+                        {custom &&
+                          (confirmRemove === key ? (
+                            <span className="flex shrink-0 items-center gap-1 whitespace-nowrap">
+                              <span className="text-sm text-muted">Remove?</span>
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={busy}
+                                onClick={() => void removeCustom(custom)}
+                              >
+                                {busy ? "Removing…" : "Confirm"}
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                disabled={busy}
+                                onClick={() => setConfirmRemove(null)}
+                              >
+                                Cancel
+                              </Button>
+                            </span>
+                          ) : (
+                            <span className="flex shrink-0 items-center gap-1 whitespace-nowrap">
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                disabled={busy}
+                                aria-label={`Edit ${custom.model.name}`}
+                                onClick={() => setDialog({ edit: custom })}
+                              >
+                                Edit
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                disabled={busy}
+                                aria-label={`Remove ${custom.model.name}`}
+                                onClick={() => setConfirmRemove(key)}
+                              >
+                                Remove
+                              </Button>
+                            </span>
+                          ))}
+                        {custom ? (
+                          <Toggle
+                            checked={!custom.model.disabled}
+                            disabled={busy}
+                            label={`${custom.model.disabled ? "Enable" : "Disable"} ${name}`}
+                            title={custom.model.disabled ? "Enable model" : "Disable model"}
+                            onClick={() => void toggleCustomEnabled(custom)}
+                          />
+                        ) : (
+                          <Toggle
+                            checked={pinned.has(key)}
+                            label={`${pinned.has(key) ? "Unpin" : "Pin"} ${name}`}
+                            title={pinned.has(key) ? "Pinned first" : "Pin first"}
+                            onClick={() => togglePin(key)}
+                          />
+                        )}
+                      </div>
                     );
                   })}
-                </tbody>
-              </table>
-              <p className="border-t border-border bg-surface px-3 py-2 text-11 tabular-nums text-muted">
-                Showing {visible.length} of {allModels.length} model{allModels.length === 1 ? "" : "s"} ·{" "}
-                {providers.length} provider{providers.length === 1 ? "" : "s"} configured. Pins are
-                stored locally in this app, not on the server.
-              </p>
-            </div>
-          )}
-        </div>
+                </div>
+              </section>
+            ))}
+          </div>
+          <p className="mt-3 text-sm tabular-nums text-muted">
+            {visibleCount} of {allModels.length} models · Toggle pins a model
+            first; custom models toggle on/off.
+          </p>
+        </>
       )}
-    </>
+    </div>
   );
   if (embedded) return content;
   return (
     <Page
       title="Models"
-      description="Model catalog from your provider accounts. Add a provider to connect another service or account."
+      description="Search your models, pin favourites, add a custom provider."
       actions={<Link to="/settings/$section" params={{ section: "providers" }} className="text-sm text-accent hover:underline">Providers</Link>}
     >
       {content}

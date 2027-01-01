@@ -78,7 +78,10 @@ pub fn system_parts(agent_system: Option<&str>, tools: &[&str], model: &ModelIde
         "# Your Model\n- Name: {}\n- Provider ID: {}\n- Model ID: {}",
         model.name, model.provider_id, model.id
     );
-    [base, identity, baseline.to_string(), SESSION_MOVE_GUIDANCE.to_string()].into_iter().filter(|p| !p.is_empty()).collect()
+    [base, NARRATION_GUIDANCE.to_string(), BROWSER_GUIDANCE.to_string(), identity, baseline.to_string(), SESSION_MOVE_GUIDANCE.to_string()]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect()
 }
 
 /// The request's system parts: the instruction baseline carries its sources as
@@ -100,6 +103,18 @@ pub fn system_request(parts: Vec<String>, initial: &str, rendered: &[(String, St
         })
         .collect()
 }
+
+/// Visible narration and final-answer rule, appended for every model family: the default prompt
+/// had no such rule and some family prompts tell the model to call tools silently, which left
+/// action/browser turns with reasoning and tool calls but no visible reply. Reasoning is not
+/// shown as the answer, so the model itself must write the narration and the final text.
+pub const NARRATION_GUIDANCE: &str = "# Visible narration and final answer\n- Your reasoning is not visible to the user as your reply. Only your visible text and tool calls are.\n- When the user asks you to do, open, check, change or run something, first write one brief visible sentence saying what you are about to do, then call the tools. This overrides any guidance to call tools silently or without explanation.\n- After tool results come back, always end the turn with a visible final answer: what you did, what you found, and the result or next step. Never end a turn with only reasoning or only tool calls, and never assume a tool result speaks for itself.\n- Write links as named Markdown links, like [YouTube](https://www.youtube.com/). Never paste a raw URL in parentheses after a name, and avoid bare URLs when a named link reads cleaner.";
+
+/// One short browser rule in every system prompt, whatever the model
+/// family: the catalog namespace, shell description and browser skill
+/// carry the detail, this only pins the interpretation so "open Chrome"
+/// can never be read as the host app.
+pub const BROWSER_GUIDANCE: &str = "Browser requests (\"open Chrome\", \"open the browser\", \"search in the browser\") always mean Rally's isolated in-app browser tab via the browser tools. Never launch or drive the host browser (Chrome/Chromium/Firefox/Brave, xdg-open/open/start URLs) from shell; if the Rally browser tools are unavailable, say so instead of substituting the host.";
 
 /// System part the built-in `opencode.tools` plugin appends on every `context`, `compaction` and
 /// `generate` hook (core/src/tool/plugin/opencode.ts).
@@ -160,7 +175,19 @@ const XAI_IMAGE_MIMES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
 fn unsupported_media(mime: &str, name: Option<&str>, capabilities_input: &[String], provider: &str) -> Option<String> {
     let md = modality(mime)?;
     let normalized = normalize_mime(mime);
-    let input = if !capabilities_input.iter().any(|c| admits(c, md, &normalized)) {
+    // Audio native encoding is protocol+format limited: OpenAI Chat and
+    // Responses input_audio carry mp3/wav only, Anthropic/Bedrock/Cohere/
+    // Mistral protocols cannot encode audio at all, and catalog modality
+    // collapse ("audio") hides per-format limits. Degrade those to the
+    // file reference instead of failing every later turn at lowering.
+    // Google/Gemini inlineData carries every audio format.
+    let audio_native_blocked = md == "audio"
+        && !matches!(provider, "google" | "gemini" | "vertex" | "google-vertex")
+        && (!matches!(normalized.as_str(), "audio/mpeg" | "audio/wav" | "audio/x-wav")
+            || ["anthropic", "bedrock", "cohere", "mistral"]
+                .iter()
+                .any(|p| provider.contains(p)));
+    let input = if !capabilities_input.iter().any(|c| admits(c, md, &normalized)) || audio_native_blocked {
         md.to_string()
     } else if provider == "xai" && md == "image" && !XAI_IMAGE_MIMES.contains(&normalized.as_str()) {
         mime.to_string()
@@ -168,6 +195,13 @@ fn unsupported_media(mime: &str, name: Option<&str>, capabilities_input: &[Strin
         return None;
     };
     let what = name.map(|n| format!("\"{n}\"")).unwrap_or_else(|| md.to_string());
+    if md == "audio" {
+        // Audio attachments also carry a file reference the agent can
+        // process with tools; do not tell it the file is unreadable.
+        return Some(format!(
+            "Note: {what} was not sent as audio because this model/provider cannot consume it directly. If this message carries an attached audio file reference, process that file with your tools (for example transcribe or probe it); otherwise tell the user the audio could not be read."
+        ));
+    }
     Some(format!("ERROR: Cannot read {what} (this model does not support {input} input). Inform the user."))
 }
 
@@ -535,9 +569,20 @@ mod tests {
     fn family_prompts() {
         let m = ModelIdentity { id: "claude-sonnet", name: "Claude", provider_id: "anthropic" };
         let parts = system_parts(None, &["shell", "edit"], &m, "");
-        assert_eq!(parts.len(), 3);
+        assert_eq!(parts.len(), 5);
         assert!(parts[0].ends_with(&format!("\n\n{ANTHROPIC}")));
-        assert!(parts[1].starts_with("# Your Model\n- Name: Claude"));
-        assert_eq!(parts[2], SESSION_MOVE_GUIDANCE);
+        assert_eq!(parts[1], NARRATION_GUIDANCE);
+        assert_eq!(parts[2], BROWSER_GUIDANCE);
+        assert!(parts[3].starts_with("# Your Model\n- Name: Claude"));
+        assert_eq!(parts[4], SESSION_MOVE_GUIDANCE);
+
+        // The narration/final rule reaches the default prompt (DeepSeek and friends) and the
+        // family prompts that replace it, including ones that say to call tools silently.
+        for id in ["deepseek-chat", "gpt-5", "kimi-k2", "some-model"] {
+            let m = ModelIdentity { id, name: id, provider_id: "p" };
+            let parts = system_parts(None, &["shell"], &m, "");
+            assert!(parts.iter().any(|p| p.contains("always end the turn with a visible final answer")), "{id}");
+            assert!(parts.iter().any(|p| p.contains("one brief visible sentence")), "{id}");
+        }
     }
 }

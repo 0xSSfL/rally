@@ -52,14 +52,41 @@ pub fn to_model_output(skill: &SkillInfo, files: &[String]) -> String {
     lines.join("\n")
 }
 
+/// Scan caps: the listing is sampled to 10 files anyway, so a huge or
+/// hostile skill tree must not turn `prepare` into an unbounded walk.
+const MAX_SCAN_ENTRIES: usize = 10_000;
+const MAX_SCAN_DEPTH: usize = 16;
+
+/// Collect the skill's own files under `dir`. A skill directory is
+/// untrusted input: symlinks are never followed (a linked dir would
+/// pull outside files into the listing, and a cycle back to the root
+/// would recurse until path-length errors), and the walk is capped by
+/// entries visited and depth. Iterative, so depth cannot overflow the
+/// stack either.
 fn scan_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        match std::fs::metadata(&path) {
-            Ok(m) if m.is_dir() => scan_files(&path, out),
-            Ok(m) if m.is_file() => out.push(path),
-            _ => {}
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    let mut visited = 0usize;
+    while let Some((current, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else { continue };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_SCAN_ENTRIES {
+                return;
+            }
+            // DirEntry::metadata is symlink_metadata: it does not
+            // follow links, so a symlinked dir or file is skipped.
+            let Ok(metadata) = entry.metadata() else { continue };
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if metadata.is_dir() {
+                if depth < MAX_SCAN_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+            } else if metadata.is_file() {
+                out.push(path);
+            }
         }
     }
 }
@@ -372,5 +399,34 @@ mod tests {
                 "<skill_content name=\"My Skill\">\n# Skill: My Skill\n\n# Body\n\nBase directory for this skill: {d}\nRelative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.\nNote: file list is sampled.\n\n<skill_files>\n<file>{hidden}</file>\n<file>{script}</file>\n</skill_files>\n</skill_content>"
             )
         );
+    }
+
+    /// A skill directory is untrusted input: a symlinked dir must not
+    /// pull files from outside the skill into the listing, and a
+    /// symlink cycle back to the root must not hang the scan.
+    #[cfg(unix)]
+    #[test]
+    fn scan_stays_inside_the_skill_and_survives_symlink_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("my-skill");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("SKILL.md"), "x").unwrap();
+        std::fs::write(root.join("real.txt"), "x").unwrap();
+        std::fs::write(outside.join("secret.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked-dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("linked-file.txt")).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
+
+        let started = std::time::Instant::now();
+        let mut found = Vec::new();
+        scan_files(&root, &mut found);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "scan took {:?}", started.elapsed());
+        let names: Vec<String> = found.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert!(names.contains(&"real.txt".to_string()), "{names:?}");
+        assert!(!names.contains(&"secret.txt".to_string()), "outside file leaked: {names:?}");
+        assert!(!names.contains(&"linked-file.txt".to_string()), "symlinked file listed: {names:?}");
+        assert!(found.len() <= 2, "cycle multiplied entries: {found:?}");
     }
 }

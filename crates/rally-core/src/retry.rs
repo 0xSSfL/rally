@@ -13,6 +13,12 @@ pub const MAX_STEPS_PROMPT: &str = "CRITICAL - MAXIMUM STEPS REACHED\n\nThe maxi
 const RETRY_AFTER_MAX: f64 = 15.0 * 60.0 * 1000.0;
 const MAX_TIMEOUT_RETRIES: u32 = 3;
 const MAX_RETRIES: u32 = 10;
+/// Per-gap cap of the general schedule.
+const GENERAL_GAP_MAX: f64 = 10_000.0;
+/// Per-gap cap when the provider is at capacity/overloaded: the same 10 retries, stretched
+/// (2,4,8,16,30,...s, ~210s nominal instead of ~84s) so a saturated model is waited out like
+/// a rate limit instead of failing the turn inside a minute. Retry-After still raises a gap.
+const CAPACITY_GAP_MAX: f64 = 30_000.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Decision {
@@ -30,7 +36,7 @@ pub struct Policy {
 }
 
 fn is_timeout(e: &AIError) -> bool {
-    matches!(&e.kind, ErrorKind::Transport { code: Some(c), .. } if c == "Timeout")
+    rally_ai::retry::is_timeout(e)
 }
 
 // This machine has no network path to the provider: the host name didn't resolve, or there is no route or
@@ -54,7 +60,8 @@ impl Default for Policy {
 }
 
 impl Policy {
-    /// `exponential(2s) min spaced(10s)`, jittered ×[0.8,1.2], raised to retry-after, ceil.
+    /// `exponential(2s) min spaced(10s)` (30s cap for capacity/overload), jittered ×[0.8,1.2],
+    /// raised to retry-after, ceil.
     pub fn decide(&mut self, cause: &AIError, retryable: bool) -> Option<Decision> {
         self.decide_raw(cause, retryable).and_then(|(d, retry)| retry.then_some(d))
     }
@@ -72,12 +79,15 @@ impl Policy {
         Some((Decision { attempt: self.attempt, delay }, retryable && self.timeouts <= MAX_TIMEOUT_RETRIES))
     }
 
-    /// Exponential from 2s capped at 10s per gap, for 10 retries, jittered, raised to the retry-after.
+    /// Exponential from 2s capped at 10s per gap (30s for capacity/overload failures, which
+    /// are waited out longer within the same budget), for 10 retries, jittered, raised to
+    /// the retry-after.
     fn general_step(&mut self, cause: &AIError) -> Option<u64> {
         if self.recurrences >= MAX_RETRIES {
             return None;
         }
-        let base = (2000.0 * 2f64.powi(self.recurrences as i32)).min(10_000.0);
+        let cap = if cause.is_capacity() { CAPACITY_GAP_MAX } else { GENERAL_GAP_MAX };
+        let base = (2000.0 * 2f64.powi(self.recurrences as i32)).min(cap);
         self.recurrences += 1;
         let jitter: f64 = rand::random_range(0.8..=1.2);
         let mut delay = base * jitter;
@@ -127,6 +137,10 @@ const NOT_SENT_CODES: &[&str] = &["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"];
 
 /// `notRun`: whether the provider clearly did not run the call (`x-should-retry` decides when present).
 pub fn not_run(error: &AIError) -> bool {
+    // A hard stop (auth/quota/content/invalid) never replays, whatever the header claims.
+    if error.is_hard_stop() {
+        return false;
+    }
     let header = error
         .http
         .as_ref()
@@ -173,6 +187,18 @@ where
     }
 }
 
+/// How a scheduled retry wait ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOutcome {
+    /// The full delay (backoff or provider-declared reset) elapsed.
+    Elapsed,
+    /// The user pressed Retry now: resume this same turn immediately, once. The caller must
+    /// not re-queue behind the same cooldown it just overrode, or the button does nothing.
+    Resumed,
+    /// The execution was interrupted (Cancel queue / Stop); the caller checks `cancel`.
+    Cancelled,
+}
+
 /// Publish `session.retry.scheduled` and sleep until `at`, or until the execution is interrupted (the
 /// caller checks `cancel` afterwards; upstream interrupts the sleeping fiber).
 pub async fn wait(
@@ -183,20 +209,60 @@ pub async fn wait(
     error: SessionError,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
-    let scheduled = rally_schema::id::now_ms();
-    bus.commit_one(SessionEvent::RetryScheduled {
-        session_id: session.into(),
-        assistant_message_id: assistant.into(),
-        attempt: d.attempt,
-        at: scheduled + d.delay,
-        error,
-    })?;
-    let remaining = (scheduled + d.delay).saturating_sub(rally_schema::id::now_ms());
-    tokio::select! {
-        _ = tokio::time::sleep(Duration::from_millis(remaining)) => {}
-        _ = cancel.cancelled() => {}
-    }
-    Ok(())
+    wait_resumable(bus, session, assistant, d, error, cancel, None).await.map(|_| ())
+}
+
+/// [`wait`] plus the manual Retry-now signal for this session's execution (`resume`, from the
+/// coordinator). The signal is armed before the scheduled event is published, so a click the
+/// instant the banner appears cannot be lost between publish and sleep.
+pub async fn wait_resumable(
+    bus: &Bus,
+    session: &str,
+    assistant: &str,
+    d: Decision,
+    error: SessionError,
+    cancel: &tokio_util::sync::CancellationToken,
+    resume: Option<std::sync::Arc<crate::coordinator::RetrySignal>>,
+) -> anyhow::Result<WaitOutcome> {
+    let publish = |error: SessionError| -> anyhow::Result<u64> {
+        let scheduled = rally_schema::id::now_ms();
+        bus.commit_one(SessionEvent::RetryScheduled {
+            session_id: session.into(),
+            assistant_message_id: assistant.into(),
+            attempt: d.attempt,
+            at: scheduled + d.delay,
+            error,
+        })?;
+        Ok((scheduled + d.delay).saturating_sub(rally_schema::id::now_ms()))
+    };
+    let outcome = match resume {
+        Some(signal) => {
+            // Arm before publishing the banner event: pin + `enable()` registers the
+            // waiter (a bare `notified()` future registers only on first poll, so
+            // `notify_waiters` between publish and the select below would be lost),
+            // and the parked guard is taken next so `resume_wait` only reports ok
+            // once this wait is reachable.
+            let notified = signal.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _parked = signal.park();
+            let remaining = publish(error)?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => WaitOutcome::Cancelled,
+                _ = notified => WaitOutcome::Resumed,
+                _ = tokio::time::sleep(Duration::from_millis(remaining)) => WaitOutcome::Elapsed,
+            }
+        }
+        None => {
+            let remaining = publish(error)?;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(remaining)) => WaitOutcome::Elapsed,
+                _ = cancel.cancelled() => WaitOutcome::Cancelled,
+            }
+        }
+    };
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -301,6 +367,49 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    // Retry now the instant the banner event lands must resume the wait: the
+    // notified future is enabled and parked claimed before publishing, so the
+    // click cannot slip between publish and the select's first poll. Before
+    // the wait parks, the same signal honestly reports nothing to resume.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retry_now_at_banner_publish_resumes_the_wait() {
+        let bus = Bus::new(rally_storage::Database::memory().unwrap());
+        let mut events = bus.subscribe();
+        let signal = crate::coordinator::RetrySignal::new();
+        assert!(!signal.notify_parked(), "not parked yet");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let waiting = tokio::spawn({
+            let signal = signal.clone();
+            let cancel = cancel.clone();
+            async move {
+                wait_resumable(
+                    &bus,
+                    "session",
+                    "assistant",
+                    Decision { attempt: 1, delay: 60_000 },
+                    SessionError::new("provider.quota", "queued"),
+                    &cancel,
+                    Some(signal),
+                )
+                .await
+            }
+        });
+        // The banner event: click immediately, racing the wait's first poll.
+        let _ = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("banner published")
+            .expect("event delivered");
+        assert!(signal.notify_parked(), "parked by the time the banner is visible");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("wait resumed, not stuck for the full delay")
+            .expect("wait task")
+            .expect("wait ok");
+        assert_eq!(outcome, WaitOutcome::Resumed);
+        assert!(!signal.is_parked(), "parked guard dropped after resume");
+        assert!(!signal.notify_parked(), "nothing left to resume");
+    }
+
     #[test]
     fn timeouts_retry_at_most_three_times() {
         let timeout = AIError::new(
@@ -325,6 +434,39 @@ mod tests {
         assert_eq!(decisions.len(), 10);
         // Retry-After raises the delay.
         assert!(decisions.iter().all(|d| d.delay >= 60_000));
+    }
+
+    // Capacity/overload failures wait out longer within the same 10-retry budget:
+    // nominal gaps 2,4,8,16,30,...s (210s total) instead of 2,4,8,10,...s (84s).
+    // Bounds are jitter-aware (x[0.8,1.2] per gap), not exact values.
+    #[test]
+    fn capacity_failures_wait_out_longer_on_the_same_budget() {
+        let internal = || ErrorKind::ProviderInternal { retry_after_ms: None };
+        let mut policy = Policy::default();
+        let capacity = http_error(internal(), 503, &[]);
+        let decisions: Vec<_> = std::iter::from_fn(|| policy.decide(&capacity, true)).take(20).collect();
+        assert_eq!(decisions.len(), 10, "same retry budget");
+        assert!(policy.decide(&capacity, true).is_none(), "budget exhausted");
+        let gaps: Vec<u64> = decisions.iter().map(|d| d.delay).collect();
+        assert!(gaps[4..].iter().all(|g| *g > 10_000 && *g <= 36_000), "stretched gaps {gaps:?}");
+        let total: u64 = gaps.iter().sum();
+        assert!((167_000..=253_000).contains(&total), "capacity total {total}ms (nominal 210s)");
+
+        // A generic 500 keeps the old schedule exactly.
+        let mut policy = Policy::default();
+        let generic = http_error(internal(), 500, &[]);
+        let decisions: Vec<_> = std::iter::from_fn(|| policy.decide(&generic, true)).take(20).collect();
+        assert_eq!(decisions.len(), 10);
+        let gaps: Vec<u64> = decisions.iter().map(|d| d.delay).collect();
+        assert!(gaps.iter().all(|g| *g <= 12_000), "generic gaps {gaps:?}");
+        let total: u64 = gaps.iter().sum();
+        assert!((67_000..=101_000).contains(&total), "generic total {total}ms (nominal 84s)");
+
+        // Retry-After still raises a capacity delay above the stretched base.
+        let mut policy = Policy::default();
+        let declared = http_error(ErrorKind::ProviderInternal { retry_after_ms: Some(60_000.0) }, 529, &[]);
+        let first = policy.decide(&declared, true).expect("retry");
+        assert!(first.delay >= 60_000, "retry-after floor {}", first.delay);
     }
 }
 

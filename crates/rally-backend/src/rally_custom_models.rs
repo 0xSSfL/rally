@@ -1818,6 +1818,42 @@ impl rally_server::RallyApi for CustomModelsApi {
     ) -> Result<Vec<rally_server::UsageRecordRow>, String> {
         rally_server::RallyApi::usage_records(&*self.engine, from, to).await
     }
+    async fn provider_health(&self) -> Result<rally_server::ProviderHealth, ApiError> {
+        rally_server::RallyApi::provider_health(&*self.engine).await
+    }
+    async fn provider_health_action(
+        &self,
+        request: rally_server::ProviderHealthActionRequest,
+    ) -> Result<rally_server::ProviderHealthActionOutcome, ApiError> {
+        rally_server::RallyApi::provider_health_action(&*self.engine, request).await
+    }
+    async fn local_presets(&self) -> Result<rally_server::rally_api::LocalPresetsState, ApiError> {
+        rally_server::RallyApi::local_presets(&*self.engine).await
+    }
+    async fn local_preset_save(
+        &self,
+        request: rally_server::rally_api::LocalPresetSaveRequest,
+    ) -> Result<rally_server::rally_api::LocalPresetsState, ApiError> {
+        rally_server::RallyApi::local_preset_save(&*self.engine, request).await
+    }
+    async fn local_preset_delete(&self, id: &str) -> Result<rally_server::rally_api::LocalPresetsState, ApiError> {
+        rally_server::RallyApi::local_preset_delete(&*self.engine, id).await
+    }
+    async fn local_preset_apply(
+        &self,
+        request: rally_server::rally_api::LocalPresetApplyRequest,
+    ) -> Result<rally_server::rally_api::LocalPresetsState, ApiError> {
+        rally_server::RallyApi::local_preset_apply(&*self.engine, request).await
+    }
+    async fn local_preset_revert(&self) -> Result<rally_server::rally_api::LocalPresetsState, ApiError> {
+        rally_server::RallyApi::local_preset_revert(&*self.engine).await
+    }
+    async fn local_preset_probe(
+        &self,
+        request: rally_server::rally_api::LocalPresetProbeRequest,
+    ) -> Result<rally_server::rally_api::LocalPresetProbeResult, ApiError> {
+        rally_server::RallyApi::local_preset_probe(&*self.engine, request).await
+    }
     async fn factory_snapshot(&self) -> Result<rally_server::rally_api::FactorySnapshot, String> {
         rally_server::RallyApi::factory_snapshot(&*self.engine).await
     }
@@ -1826,6 +1862,13 @@ impl rally_server::RallyApi for CustomModelsApi {
         request: rally_server::ProjectCreateRequest,
     ) -> Result<rally_server::ProjectCreateOutcome, ApiError> {
         rally_server::RallyApi::create_project(&*self.engine, request).await
+    }
+    async fn delete_project(
+        &self,
+        id: &str,
+        request: rally_server::ProjectDeleteRequest,
+    ) -> Result<rally_server::ProjectDeleteOutcome, ApiError> {
+        rally_server::RallyApi::delete_project(&*self.engine, id, request).await
     }
     async fn list_environments(&self) -> Result<Vec<rally_server::EnvironmentInfo>, ApiError> {
         rally_server::RallyApi::list_environments(&*self.engine).await

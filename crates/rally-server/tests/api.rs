@@ -502,6 +502,41 @@ async fn readiness_gate() {
     assert_eq!(r.json()["capabilities"], json!({"persistentPty": false}));
 }
 
+/// The GUI/service handshake: `/api/info` carries a `rally` block (build,
+/// handshake revision, capabilities) beside the upstream fields, both
+/// before ready and once ready, so an old background service — which
+/// reports the same upstream `version` — is detectable by its absence.
+#[tokio::test]
+async fn info_reports_rally_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(Some(PASSWORD), dir.path().to_str().unwrap());
+    opts.ready = false;
+    opts.rally_build = Some("0.3.0+abc1234".into());
+    let (router, handle) = rally_server::router(Mock::new(), &opts).unwrap();
+    let h = Harness { router, handle: handle.clone(), mock: Mock::new(), dir };
+
+    // Pre-ready (503): identity is already reported.
+    let r = h.get("/api/info").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    let v = r.json();
+    assert_eq!(v["rally"]["build"], "0.3.0+abc1234");
+    assert_eq!(v["rally"]["handshake"], 1);
+    assert_eq!(v["rally"]["version"], v["version"]);
+
+    handle.set_ready();
+    let r = h.get("/api/info").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let v = r.json();
+    assert_eq!(v["rally"]["build"], "0.3.0+abc1234");
+    assert_eq!(v["rally"]["handshake"], 1);
+    let caps: Vec<&str> = v["rally"]["capabilities"].as_array().unwrap().iter().filter_map(|c| c.as_str()).collect();
+    assert!(caps.contains(&"browser-fast-path"), "capabilities: {caps:?}");
+    assert!(caps.contains(&"browser-default-attach"), "capabilities: {caps:?}");
+    assert!(caps.contains(&"turn-metrics"), "capabilities: {caps:?}");
+    // Upstream shape is untouched beside the added block.
+    assert_eq!(v["capabilities"], json!({"persistentPty": false}));
+}
+
 // ---- rpc --------------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -939,7 +974,7 @@ async fn server_info_reports_the_hostname_once_ready() {
     match rally_server::context::machine_hostname() {
         Some(name) => {
             assert_eq!(v["hostname"], json!(name));
-            assert_eq!(keys, vec!["version", "pid", "hostname", "urls", "paths", "capabilities"]);
+            assert_eq!(keys, vec!["version", "pid", "hostname", "urls", "paths", "capabilities", "rally"]);
         }
         None => assert!(v.get("hostname").is_none()),
     }

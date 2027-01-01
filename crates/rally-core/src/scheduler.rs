@@ -54,9 +54,11 @@ pub const LOW_WATER_RATIO: f64 = 0.02;
 /// cost tens of thousands of tokens, and starting one that cannot finish is worse than moving a turn.
 pub const LOW_WATER_MIN: f64 = 1_000_000.0;
 
-/// The `User-Agent` the provider's edge accepts. Its default Python agent is answered with a
-/// Cloudflare 403; a plain `curl` one is not.
-pub const QUOTA_USER_AGENT: &str = "curl/8.5.0";
+/// The `User-Agent` quota probes send: Rally identifies itself honestly. A provider edge that
+/// blocks it yields an unknown quota reading, never an impersonated client.
+pub fn quota_user_agent() -> String {
+    format!("rally/{}", rally_util::version::VERSION)
+}
 
 /// Identity of one credential's slot pool: an integration and a label. Labels are unique per
 /// integration, not globally, so both halves are needed.
@@ -146,6 +148,19 @@ impl SlotPool {
         }
     }
 
+    /// Forget the recorded cooldown for exactly one credential: the owner's explicit
+    /// Retry now / clear-cooldown for that key. The integration-wide `*` cooldown is a
+    /// provider-wide signal, not this credential's, and is never removed here — clearing
+    /// it would un-park every other session/key of the integration. A `*` key itself is
+    /// likewise refused: there is no single credential to scope the clear to.
+    /// Concurrency and RPM limits are local configuration, not cooldowns, and stay.
+    pub fn clear_cooldown(&self, key: &SlotKey) {
+        if key.label == "*" {
+            return;
+        }
+        self.cooldowns.lock().remove(key);
+    }
+
     /// Stop alternate-key attempts after two distinct keys hit an unknown limit inside its cooldown.
     /// That is evidence of shared capacity, not a reason to sweep the remaining credentials.
     /// Already in-flight requests cannot be recalled; explicit per-key limits bypass this heuristic.
@@ -209,6 +224,21 @@ impl SlotPool {
         }
     }
 
+    /// `(limit, in_use, rpm)` for health display; `None` when this pool has never seen the key
+    /// and no limits are configured for it (unknown, not zero).
+    pub fn snapshot(&self, key: &SlotKey) -> Option<(usize, usize, Option<usize>)> {
+        let configured = self.limits.lock().get(key).copied();
+        let seen = self.slots.lock().contains_key(key);
+        if !seen && configured.is_none() {
+            return None;
+        }
+        Some((
+            self.key_limit(key),
+            self.in_flight(key),
+            configured.and_then(|limits| limits.rpm).map(|rpm| rpm.get()),
+        ))
+    }
+
     /// Requests currently holding a permit for this credential.
     pub fn in_flight(&self, key: &SlotKey) -> usize {
         let limit = self.key_limit(key);
@@ -225,12 +255,48 @@ impl SlotPool {
     /// semaphore untouched (tokio's `acquire_owned` is documented cancel-safe), and the returned
     /// guard releases its permit on drop.
     pub async fn acquire(&self, key: &SlotKey, cancel: &CancellationToken) -> Option<SlotPermit> {
+        self.acquire_resumable(key, cancel, None).await
+    }
+
+    /// [`SlotPool::acquire`] plus the owner's Retry-now signal: while parked on this
+    /// credential's recorded cooldown, the signal clears that one cooldown and the
+    /// request proceeds to the normal checks. It does not clear the integration-wide
+    /// `*` cooldown, break the concurrency semaphore, or spend past a configured RPM
+    /// limit — those re-check as usual and keep the request parked. Parked state is
+    /// only claimed for this cooldown/RPM wait, never for the semaphore queue, so
+    /// `resume_wait` stays honest about what a click can do.
+    pub async fn acquire_resumable(
+        &self,
+        key: &SlotKey,
+        cancel: &CancellationToken,
+        resume: Option<Arc<crate::coordinator::RetrySignal>>,
+    ) -> Option<SlotPermit> {
         loop {
             let ready = self.ready_at(key);
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return None,
-                _ = tokio::time::sleep_until(ready) => {}
+            if ready > tokio::time::Instant::now() {
+                let notified = resume.as_ref().map(|signal| signal.notified());
+                match notified {
+                    Some(notified) => {
+                        tokio::pin!(notified);
+                        // Register before claiming parked, so a Retry now that sees
+                        // this wait parked always reaches the waiter.
+                        notified.as_mut().enable();
+                        let _parked = resume.as_ref().map(|signal| signal.park());
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return None,
+                            _ = notified => self.clear_cooldown(key),
+                            _ = tokio::time::sleep_until(ready) => {}
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return None,
+                            _ = tokio::time::sleep_until(ready) => {}
+                        }
+                    }
+                }
             }
             let semaphore = self.semaphore(key);
             let permit = tokio::select! {
@@ -282,6 +348,16 @@ impl SlotRequest {
     /// Wait for the credential's slot, or `None` when `cancel` fired first.
     pub async fn acquire(&self, cancel: CancellationToken) -> Option<SlotPermit> {
         self.pool.acquire(&self.key, &cancel).await
+    }
+
+    /// [`SlotRequest::acquire`] with the owner's Retry-now signal (see
+    /// [`SlotPool::acquire_resumable`]).
+    pub async fn acquire_resumable(
+        &self,
+        cancel: CancellationToken,
+        resume: Option<Arc<crate::coordinator::RetrySignal>>,
+    ) -> Option<SlotPermit> {
+        self.pool.acquire_resumable(&self.key, &cancel, resume).await
     }
 }
 
@@ -362,7 +438,7 @@ impl CredentialQuotaSource for ModelsEndpointQuota {
         let url = format!("{}/models", probe.base_url.trim_end_matches('/'));
         let headers = vec![
             ("authorization".to_string(), format!("Bearer {}", probe.api_key)),
-            ("user-agent".to_string(), QUOTA_USER_AGENT.to_string()),
+            ("user-agent".to_string(), quota_user_agent()),
             ("accept".to_string(), "application/json".to_string()),
         ];
         let response = self.http.get(&url, &headers).await.ok()?;
@@ -455,6 +531,16 @@ impl QuotaCache {
     /// The last reading, whatever its age.
     pub fn peek(&self, key: &SlotKey) -> Option<CredentialQuota> {
         self.readings.lock().get(key).and_then(|r| r.quota.clone())
+    }
+
+    /// The last reading with its timestamp and staleness, for health display. A failed probe
+    /// (quota `None`) is unknown, not zero.
+    pub fn peek_reading(&self, key: &SlotKey, now_ms: f64) -> Option<(CredentialQuota, f64, bool)> {
+        let readings = self.readings.lock();
+        let reading = readings.get(key)?;
+        let quota = reading.quota.clone()?;
+        let stale = now_ms - reading.read_at > *self.ttl_ms.lock();
+        Some((quota, reading.read_at, stale))
     }
 
     /// Remaining tokens, when a reading is fresh enough to act on.
@@ -643,6 +729,22 @@ impl Schedule {
     pub fn with_prefer(mut self, label: Option<String>) -> Schedule {
         self.prefer = label;
         self
+    }
+
+    /// Manual Retry-now admission override: the owner cut a queued wait short, so the
+    /// serving credential's health-cooldown availability is overridden once — admission
+    /// itself is not skipped. Only that one entry (the current key, else the
+    /// highest-priority/selected one when nothing is bound yet) is marked available;
+    /// `has_slot` (concurrency, RPM, slot-pool cooldowns incl. integration-wide `*`)
+    /// and quota exhaustion still bind, and every other key's cooldown stands.
+    pub fn admit_manual_resume(&mut self, current: Option<&str>) {
+        let index = match current {
+            Some(label) => self.entries.iter().position(|entry| entry.label == label),
+            None => (!self.entries.is_empty()).then_some(0),
+        };
+        if let Some(entry) = index.and_then(|index| self.entries.get_mut(index)) {
+            entry.available = true;
+        }
     }
 
     /// Labels in priority order, used to advance the round-robin cursor.
@@ -1413,7 +1515,7 @@ mod tests {
     }
 
     #[test]
-    fn a_models_endpoint_probe_sends_the_key_and_the_accepted_user_agent() {
+    fn a_models_endpoint_probe_sends_the_key_and_an_honest_user_agent() {
         // The transport is injectable, so this test needs no network: it asserts on the request the
         // probe would send and on the headers it reads back.
         struct Fixed;
@@ -1422,7 +1524,10 @@ mod tests {
             async fn get(&self, url: &str, headers: &[(String, String)]) -> Result<Response, String> {
                 assert_eq!(url, "https://example.test/v1/models");
                 assert!(headers.iter().any(|(k, v)| k == "authorization" && v == "Bearer sk-test"));
-                assert!(headers.iter().any(|(k, v)| k == "user-agent" && v == QUOTA_USER_AGENT), "the edge 403s the default agent");
+                assert!(
+                    headers.iter().any(|(k, v)| k == "user-agent" && v.starts_with("rally/") && !v.contains("curl")),
+                    "quota probes identify as Rally, never impersonate another client: {headers:?}"
+                );
                 Ok(Response {
                     status: 200,
                     body: json!({"data": []}).to_string(),
@@ -1442,5 +1547,103 @@ mod tests {
         }))
         .expect("a quota");
         assert_eq!(quota.remaining, 123.0);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn retry_now_clears_one_credential_cooldown_but_not_concurrency() {
+        let pool = SlotPool::new(1);
+        let key = SlotKey::new("p", "one");
+        pool.cool_down(key.clone(), std::time::Duration::from_secs(3600));
+        let signal = crate::coordinator::RetrySignal::new();
+        let cancel = CancellationToken::new();
+        assert!(!signal.notify_parked(), "nothing parked yet: no honest resume");
+        let waiting = pool.acquire_resumable(&key, &cancel, Some(signal.clone()));
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending(), "parked on the cooldown");
+        assert!(signal.is_parked());
+        assert!(signal.notify_parked());
+        let permit = waiting.await.expect("retry now resumed the acquire");
+        assert!(!signal.is_parked(), "parked guard dropped with the wait");
+        // Concurrency still binds: a second acquire queues on the semaphore, is
+        // not claimed as a resumable park, and retry-now does not break the limit.
+        let second = pool.acquire_resumable(&key, &cancel, Some(signal.clone()));
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(!signal.notify_parked(), "semaphore queue is not a resumable park");
+        assert!(futures::poll!(&mut second).is_pending(), "retry now does not break the slot limit");
+        drop(permit);
+        assert!(second.await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clear_cooldown_never_removes_the_integration_wide_cooldown() {
+        let pool = SlotPool::new(1);
+        let one = SlotKey::new("p", "one");
+        let two = SlotKey::new("p", "two");
+        pool.cool_down(one.clone(), std::time::Duration::from_secs(3600));
+        pool.cool_down(SlotKey::new("p", "*"), std::time::Duration::from_secs(3600));
+        // Scoped clear: this credential only; `*` keeps every key parked.
+        pool.clear_cooldown(&one);
+        assert!(!pool.has_free(&one), "integration-wide cooldown survives a scoped clear");
+        assert!(!pool.has_free(&two));
+        // Even naming `*` directly is refused.
+        pool.clear_cooldown(&SlotKey::new("p", "*"));
+        assert!(!pool.has_free(&two), "`*` cannot be cleared as one credential");
+        // Retry now on a parked acquire likewise clears only its own key.
+        let signal = crate::coordinator::RetrySignal::new();
+        let cancel = CancellationToken::new();
+        let waiting = pool.acquire_resumable(&two, &cancel, Some(signal.clone()));
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert!(signal.notify_parked());
+        assert!(futures::poll!(&mut waiting).is_pending(), "retry now does not clear `*`");
+        cancel.cancel();
+        assert!(waiting.await.is_none());
+        tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+        assert!(pool.has_free(&one) && pool.has_free(&two), "both expire on schedule");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_now_does_not_break_a_configured_rpm_limit() {
+        let pool = SlotPool::new(5);
+        let key = SlotKey::new("p", "one");
+        pool.configure(&key, AccountLimits { concurrency: None, rpm: Some(1.try_into().unwrap()) });
+        drop(pool.acquire_blocking(&key).await);
+        let signal = crate::coordinator::RetrySignal::new();
+        let cancel = CancellationToken::new();
+        let waiting = pool.acquire_resumable(&key, &cancel, Some(signal.clone()));
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending(), "parked on RPM");
+        assert!(signal.notify_parked());
+        assert!(futures::poll!(&mut waiting).is_pending(), "RPM binds after retry now");
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        assert!(waiting.await.is_some());
+    }
+
+    #[test]
+    fn manual_resume_admission_overrides_only_the_serving_key_cooldown() {
+        // Serving key cooling but with a slot: admitted. Other key stays cooling.
+        let mut schedule = Schedule::new(vec![
+            ScheduleEntry::new("one").with_available(false),
+            ScheduleEntry::new("two").with_available(false),
+        ]);
+        schedule.admit_manual_resume(Some("one"));
+        assert_eq!(schedule.choose(Some("one")).map(|c| c.entry.label.as_str()), Some("one"));
+        assert!(!schedule.get("two").unwrap().available, "other cooldowns stand");
+
+        // No slot (concurrency/RPM/`*`): availability override does not admit.
+        let mut schedule = Schedule::new(vec![
+            ScheduleEntry::new("one").with_available(false).with_slot(false),
+        ]);
+        schedule.admit_manual_resume(Some("one"));
+        assert!(schedule.choose(Some("one")).is_none(), "concurrency/RPM still bind");
+
+        // Nothing bound yet: only the highest-priority entry is overridden.
+        let mut schedule = Schedule::new(vec![
+            ScheduleEntry::new("one").with_available(false),
+            ScheduleEntry::new("two").with_available(false),
+        ]);
+        schedule.admit_manual_resume(None);
+        assert!(schedule.get("one").unwrap().available);
+        assert!(!schedule.get("two").unwrap().available);
     }
 }

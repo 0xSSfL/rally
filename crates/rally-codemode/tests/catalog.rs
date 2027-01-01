@@ -1,6 +1,10 @@
 //! Catalog summarization and instruction texts against goldens produced by upstream core 2.3.1
 //! (`packages/core/src/codemode/{catalog,instructions}.ts`), regenerated with
 //! `bun tests/recorder/gen-catalog-golden.ts <opencode-2.3.1> tests/fixtures/catalog-golden.json <out>`.
+//! Intentional Rally divergence: the partial-catalog prompt adds one sentence (absent namespace =
+//! unavailable, do not search/substitute), so 13 renders and 4 update texts differ from upstream by
+//! that sentence alone, and one more update flips from full restatement to the shorter removal delta
+//! because the restatement grew. The summary objects remain byte-identical to upstream.
 
 use rally_codemode::catalog::{lookup, render, summarize, update, CatalogEntry, Summary};
 use serde_json::Value as Json;

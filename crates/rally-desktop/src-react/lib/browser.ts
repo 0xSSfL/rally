@@ -56,6 +56,21 @@ export function normalizeBrowserUrl(input: string): string {
   return url.href;
 }
 
+/**
+ * Is this a link the UI may render as a clickable href? Server-supplied
+ * URLs (e.g. an OAuth authorization URL) are only ever http/https;
+ * anything else (`file:`, `javascript:`, a custom protocol handler)
+ * must render as plain text, never as a link the platform would launch.
+ */
+export function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (url.protocol === "http:" || url.protocol === "https:") && !!url.hostname;
+  } catch {
+    return false;
+  }
+}
+
 /** Hostname for the title row when the real page title is not readable. */
 export function browserHostLabel(url: string): string {
   try {
@@ -125,8 +140,20 @@ export function browserHistoryTarget(
 /** Zoom levels offered by the pane menu, as scale factors. */
 export const BROWSER_ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3] as const;
 
+/**
+ * One-time migration for the pre-fix zoom bug: an old build persisted
+ * 0.5 as the effective default, so a stored 0.5 with no migration
+ * marker is that bug value, not a user choice, and resets to 100%.
+ * Once migrated (marker present), a user-chosen 50% is respected.
+ */
+export function migrateStoredBrowserZoom(stored: number, migrated: boolean): number {
+  if (!migrated && stored === 0.5) return 1;
+  return clampBrowserZoom(stored);
+}
+
 export function clampBrowserZoom(value: number): number {
-  if (!Number.isFinite(value)) return 1;
+  // No stored zoom reads as Number(null) === 0: that is "unset", not 50%.
+  if (!Number.isFinite(value) || value <= 0) return 1;
   return Math.min(3, Math.max(0.5, value));
 }
 

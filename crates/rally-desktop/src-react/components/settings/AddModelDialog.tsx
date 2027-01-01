@@ -62,6 +62,7 @@ import {
   type CustomModelFormErrors,
   type DiscoveredModel,
 } from "../../lib/customModels";
+import { isHttpUrl } from "../../lib/browser";
 import { formatContextTokens } from "../../lib/format";
 import {
   accountLabels,
@@ -70,7 +71,7 @@ import {
   buildAccountSavePayload,
   buildRenameCustomAccountPayload,
   customAccount,
-  customAccountProviderId,
+  customProviderId,
   defaultSelectedModelIds,
   mergeDiscoveredModels,
   mergeProviders,
@@ -226,16 +227,18 @@ function Field({
   htmlFor,
   error,
   hint,
+  className,
   children,
 }: {
   label: string;
   htmlFor: string;
   error?: string;
   hint?: string;
+  className?: string;
   children: ReactNode;
 }) {
   return (
-    <div>
+    <div className={className}>
       <label htmlFor={htmlFor} className="mb-1 block text-sm text-foreground">
         {label}
       </label>
@@ -366,13 +369,12 @@ function AddProviderWizard(props: AddModelDialogProps) {
 
   // New-account form
   const [showNewAccount, setShowNewAccount] = useState(true);
+  const [showExisting, setShowExisting] = useState(false);
   const [label, setLabel] = useState("Account 1");
   const [methodKey, setMethodKey] = useState<MethodKey>("api-key");
   const [apiKey, setApiKey] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [customName, setCustomName] = useState(props.initialCustom?.name ?? "");
-  const [customProviderId, setCustomProviderId] = useState("");
-  const [customIdDirty, setCustomIdDirty] = useState(false);
   const [formError, setFormError] = useState("");
 
   // Test & fetch
@@ -434,7 +436,7 @@ function AddProviderWizard(props: AddModelDialogProps) {
   const visibleProviders = searchProviders(merged, query);
   const customCardVisible =
     !query.trim() ||
-    "custom openai-compatible endpoint local gateway".includes(
+    "custom provider add custom openai-compatible endpoint local gateway inferway".includes(
       query.trim().toLowerCase(),
     ) ||
     standalone.some((row) =>
@@ -500,7 +502,8 @@ function AddProviderWizard(props: AddModelDialogProps) {
     const nextLabel = nextAccountLabel(accountLabels(rowAccounts));
     setSelectedId(id);
     setStep(2);
-    setShowNewAccount(rowAccounts.length === 0);
+    setShowNewAccount(id === CUSTOM_ID || rowAccounts.length === 0);
+    setShowExisting(false);
     setLabel(nextLabel);
     setMethodKey(methodOptions(row ?? null)[0].key);
     setApiKey("");
@@ -510,15 +513,6 @@ function AddProviderWizard(props: AddModelDialogProps) {
         : (row?.baseUrl ?? ""),
     );
     setCustomName(props.initialCustom?.name ?? "");
-    setCustomIdDirty(false);
-    setCustomProviderId(
-      props.initialCustom?.name
-        ? customAccountProviderId(props.initialCustom.name, nextLabel, [
-            ...data.customProviders.map((entry) => entry.providerId),
-            ...data.catalog.map((entry) => entry.providerId),
-          ])
-        : "",
-    );
     setFormError("");
     setActionError("");
     setTestResult(null);
@@ -721,26 +715,19 @@ function AddProviderWizard(props: AddModelDialogProps) {
   };
 
   const validateAccountStep = (): string => {
+    if (isCustom) {
+      if (!customName.trim()) return "Give it a name, e.g. Inferway.";
+      if (!baseUrl.trim()) return "Paste the base URL, e.g. https://api.example.com/v1.";
+      if (!validHttpUrl(baseUrl.trim())) {
+        return "Enter a full http:// or https:// base URL.";
+      }
+      return "";
+    }
     if (!label.trim()) return "Give this account a label, e.g. Account 1.";
     if (method?.kind === "api-key") {
-      if (isCustom) {
-        if (!customName.trim()) return "Provider name is required.";
-        const id = customProviderId.trim();
-        if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id)) {
-          return "Provider ID: letters, numbers, dots, dashes or underscores — no spaces or slashes.";
-        }
-        if (takenIds.includes(id)) {
-          return `“${id}” is already used — pick another provider ID.`;
-        }
-        if (!baseUrl.trim()) return "Base URL is required, e.g. https://api.example.com/v1.";
-        if (!validHttpUrl(baseUrl.trim())) {
-          return "Enter a full http:// or https:// base URL.";
-        }
-      } else {
-        if (!apiKey.trim()) return "Paste the API key for this account.";
-        if (baseUrl.trim() && !validHttpUrl(baseUrl.trim())) {
-          return "Base URL must be a full http:// or https:// URL, or blank to use the default.";
-        }
+      if (!apiKey.trim()) return "Paste the API key for this account.";
+      if (baseUrl.trim() && !validHttpUrl(baseUrl.trim())) {
+        return "Base URL must be a full http:// or https:// URL, or blank to use the default.";
       }
     }
     if (method?.kind === "oauth" && !oauthDone) {
@@ -781,9 +768,9 @@ function AddProviderWizard(props: AddModelDialogProps) {
               : undefined),
             customProviderName: isCustom ? customName : undefined,
             providerId: isCustom
-              ? customProviderId.trim()
+              ? customProviderId(customName, takenIds)
               : accountProviderId(provider!.id, label, takenIds),
-            accountLabel: label,
+            accountLabel: isCustom ? "" : label,
             baseUrl,
             apiKey,
             models: chosen,
@@ -825,31 +812,23 @@ function AddProviderWizard(props: AddModelDialogProps) {
     onClose();
   };
 
-  const updateCustomName = (name: string) => {
-    setCustomName(name);
-    if (!customIdDirty) {
-      setCustomProviderId(
-        name.trim() ? customAccountProviderId(name, label, takenIds) : "",
-      );
-    }
-  };
-
   const updateLabel = (value: string) => {
     setLabel(value);
-    if (isCustom && !customIdDirty && customName.trim()) {
-      setCustomProviderId(customAccountProviderId(customName, value, takenIds));
-    }
   };
 
   const serviceName = isCustom ? customName.trim() || "Custom provider" : provider?.name;
   const stepHelp =
     step === 1
-      ? "Choose a service to connect. Its models are added automatically — you pick the account and confirm the model list."
+      ? "Choose a service to connect, or add a custom provider with its base URL and API key."
       : step === 2
-        ? `Accounts for ${serviceName ?? "this service"}. Add another account to keep separate keys and models side by side.`
-        : method?.kind === "api-key"
-          ? `Models for ${serviceName} · ${label}. Only the selected models are added to this account.`
-          : `Models for ${serviceName}. All of them are available; selected ones are pinned first in your model list.`;
+        ? isCustom
+          ? "Name, base URL, API key — then test & fetch its models."
+          : `Accounts for ${serviceName ?? "this service"}. Add another account to keep separate keys and models side by side.`
+        : isCustom
+          ? `Models for ${serviceName}. Only the selected models are added.`
+          : method?.kind === "api-key"
+            ? `Models for ${serviceName} · ${label}. Only the selected models are added to this account.`
+            : `Models for ${serviceName}. All of them are available; selected ones are pinned first in your model list.`;
 
   const footer = (
     <>
@@ -868,7 +847,8 @@ function AddProviderWizard(props: AddModelDialogProps) {
       )}
       <span className="flex-1" />
       <span className="text-sm text-muted" aria-label={`Step ${step} of 3`}>
-        {step} / 3 · {step === 1 ? "Service" : step === 2 ? "Account" : "Models"}
+        {step} / 3 ·{" "}
+        {step === 1 ? "Service" : step === 2 ? (isCustom ? "Provider" : "Account") : "Models"}
       </span>
       <Button variant="ghost" onClick={close} disabled={busy !== null}>
         Cancel
@@ -883,7 +863,7 @@ function AddProviderWizard(props: AddModelDialogProps) {
           {busy === "save"
             ? "Saving…"
             : method?.kind === "api-key"
-              ? `Add ${label.trim() || "account"} (${selectedModelIds.size} models)`
+              ? `Add ${isCustom ? serviceName : label.trim() || "account"} (${selectedModelIds.size} models)`
               : `Pin ${selectedModelIds.size} models`}
         </Button>
       )}
@@ -892,7 +872,7 @@ function AddProviderWizard(props: AddModelDialogProps) {
 
   return (
     <DialogShell
-      title="Add provider"
+      title={isCustom && step > 1 ? "Add custom provider" : "Add provider"}
       help={stepHelp}
       busy={busy !== null}
       wide
@@ -938,12 +918,12 @@ function AddProviderWizard(props: AddModelDialogProps) {
               {customCardVisible && (
                 <ServiceCard
                   initials="+"
-                  name="Custom OpenAI-compatible"
-                  detail="Local runtime, gateway, or a provider rally doesn't know yet"
-                  badges={["API key"]}
-                  accounts={standalone.length}
-                  models={standalone.reduce((sum, row) => sum + row.models.length, 0)}
-                  connected={standalone.length > 0}
+                  name="Add custom provider"
+                  detail="Name, base URL and API key — e.g. Inferway"
+                  badges={[]}
+                  accounts={0}
+                  models={0}
+                  connected={false}
                   onClick={() =>
                     choose(CUSTOM_ID, { catalog, integrations, customProviders })
                   }
@@ -977,10 +957,26 @@ function AddProviderWizard(props: AddModelDialogProps) {
       {step === 2 && (
         <div className="flex flex-col gap-4">
           {accounts.length > 0 && (
-            <section aria-label="Existing accounts">
-              <h3 className="mb-2 text-sm font-medium text-foreground">
-                Accounts
-              </h3>
+            <section
+              aria-label={isCustom ? "Existing custom providers" : "Existing accounts"}
+              className={isCustom ? "order-2 border-t border-border pt-3" : undefined}
+            >
+              {isCustom ? (
+                <button
+                  type="button"
+                  aria-expanded={showExisting}
+                  onClick={() => setShowExisting((value) => !value)}
+                  className="mb-2 flex items-center gap-1.5 text-sm text-muted outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+                >
+                  <span aria-hidden="true">{showExisting ? "▾" : "▸"}</span>
+                  Existing custom providers ({accounts.length})
+                </button>
+              ) : (
+                <h3 className="mb-2 text-sm font-medium text-foreground">
+                  Accounts
+                </h3>
+              )}
+              {(!isCustom || showExisting) && (
               <div className="divide-y divide-border rounded-lg border border-border">
                 {accounts.map((account) => (
                   <AccountRow
@@ -1028,7 +1024,8 @@ function AddProviderWizard(props: AddModelDialogProps) {
                   />
                 ))}
               </div>
-              {!showNewAccount && (
+              )}
+              {!showNewAccount && !isCustom && (
                 <Button
                   className="mt-3"
                   disabled={busy !== null}
@@ -1045,10 +1042,16 @@ function AddProviderWizard(props: AddModelDialogProps) {
           )}
 
           {showNewAccount && (
-            <section aria-label="New account" className="flex flex-col gap-3">
-              <h3 className="text-sm font-medium text-foreground">
-                {accounts.length > 0 ? "Add another account" : "Connect account"}
-              </h3>
+            <section
+              aria-label={isCustom ? "Add custom provider" : "New account"}
+              className={`flex flex-col gap-3 ${isCustom ? "order-1" : ""}`}
+            >
+              {!isCustom && (
+                <h3 className="text-sm font-medium text-foreground">
+                  {accounts.length > 0 ? "Add another account" : "Connect account"}
+                </h3>
+              )}
+              {!isCustom && (
               <Field
                 label="Account label"
                 htmlFor={fieldId("label")}
@@ -1064,6 +1067,7 @@ function AddProviderWizard(props: AddModelDialogProps) {
                   className="w-full"
                 />
               </Field>
+              )}
 
               {options.length > 1 && (
                 <fieldset>
@@ -1115,45 +1119,30 @@ function AddProviderWizard(props: AddModelDialogProps) {
               {method?.kind === "api-key" && (
                 <>
                   {isCustom && (
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      <Field label="Provider name" htmlFor={fieldId("customName")}>
-                        <TextInput
-                          id={fieldId("customName")}
-                          value={customName}
-                          disabled={busy !== null}
-                          onChange={(event) => updateCustomName(event.currentTarget.value)}
-                          placeholder="My Gateway"
-                          autoComplete="off"
-                          className="w-full"
-                        />
-                      </Field>
-                      <Field
-                        label="Provider ID"
-                        htmlFor={fieldId("customProviderId")}
-                        hint="Unique id for this account's routing."
-                      >
-                        <TextInput
-                          id={fieldId("customProviderId")}
-                          value={customProviderId}
-                          disabled={busy !== null}
-                          onChange={(event) => {
-                            setCustomIdDirty(true);
-                            setCustomProviderId(event.currentTarget.value);
-                          }}
-                          placeholder="my-gateway-account-1"
-                          autoComplete="off"
-                          spellCheck={false}
-                          className="w-full font-mono"
-                        />
-                      </Field>
-                    </div>
+                    <Field
+                      label="Name"
+                      htmlFor={fieldId("customName")}
+                      className="order-1"
+                    >
+                      <TextInput
+                        id={fieldId("customName")}
+                        value={customName}
+                        disabled={busy !== null}
+                        onChange={(event) => setCustomName(event.currentTarget.value)}
+                        placeholder="Inferway"
+                        autoComplete="off"
+                        autoFocus
+                        className="w-full"
+                      />
+                    </Field>
                   )}
                   <Field
                     label="API key"
                     htmlFor={fieldId("apiKey")}
+                    className={isCustom ? "order-3" : "order-1"}
                     hint={
                       isCustom
-                        ? "Optional for keyless local endpoints. Stored on the server, never shown again."
+                        ? undefined
                         : "Stored on the server for this account only, never shown again."
                     }
                   >
@@ -1171,9 +1160,10 @@ function AddProviderWizard(props: AddModelDialogProps) {
                   <Field
                     label={isCustom ? "Base URL" : "Base URL (optional override)"}
                     htmlFor={fieldId("baseUrl")}
+                    className="order-2"
                     hint={
                       isCustom
-                        ? "OpenAI-compatible root, usually ending in /v1."
+                        ? undefined
                         : provider?.baseUrl
                           ? `Default is ${provider.baseUrl} — clear the field to inherit it, or type a proxy/gateway URL.`
                           : "Leave blank to use the service default, or type a proxy/gateway URL."
@@ -1191,20 +1181,21 @@ function AddProviderWizard(props: AddModelDialogProps) {
                       className="w-full font-mono"
                     />
                   </Field>
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="order-4 flex flex-wrap items-center gap-2">
                     <Button
+                      variant={isCustom ? "primary" : undefined}
                       onClick={() => void testAndFetch()}
                       disabled={busy !== null || !effectiveBaseUrl}
                     >
                       {busy === "test" ? "Testing…" : "Test & fetch models"}
                     </Button>
-                    {!effectiveBaseUrl && (
+                    {!effectiveBaseUrl && !isCustom && (
                       <span className="text-sm text-muted">
                         No base URL known — catalog models will be used.
                       </span>
                     )}
                   </div>
-                  <div aria-live="polite">
+                  <div aria-live="polite" className="order-5">
                     {testResult && (
                       <p
                         className={`rounded-lg border px-3 py-2 text-sm ${
@@ -1217,9 +1208,11 @@ function AddProviderWizard(props: AddModelDialogProps) {
                         {testResult.status ? ` (HTTP ${testResult.status})` : ""}
                         {testResult.message ? ` — ${testResult.message}` : ""}
                         {testResult.models && testResult.models.length > 0
-                          ? ` Found ${testResult.models.length} model${testResult.models.length === 1 ? "" : "s"} — merged into the next step.`
+                          ? ` Found ${testResult.models.length} model${testResult.models.length === 1 ? "" : "s"}.`
                           : testResult.ok
-                            ? " The endpoint listed no models; catalog models will be used."
+                            ? isCustom
+                              ? " No models found — continue and add a model ID."
+                              : " The endpoint listed no models; catalog models will be used."
                             : ""}
                       </p>
                     )}
@@ -1251,14 +1244,20 @@ function AddProviderWizard(props: AddModelDialogProps) {
                       )}
                       {attempt.url && (
                         <p className="mt-2 break-all text-sm">
-                          <a
-                            href={attempt.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-accent hover:underline"
-                          >
-                            {attempt.url}
-                          </a>
+                          {/* Server-supplied: only http/https renders as a
+                              link; anything else stays plain text. */}
+                          {isHttpUrl(attempt.url) ? (
+                            <a
+                              href={attempt.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-accent hover:underline"
+                            >
+                              {attempt.url}
+                            </a>
+                          ) : (
+                            <span className="text-muted">{attempt.url}</span>
+                          )}
                         </p>
                       )}
                       {(attempt.mode === "code" || attempt.paste) && (
@@ -1450,8 +1449,10 @@ function AddProviderWizard(props: AddModelDialogProps) {
           </div>
 
           <p className="mt-3 text-sm text-muted">
-            {method?.kind === "api-key"
-              ? `Saving creates the “${serviceName} · ${label.trim()}” account with its own key and these models — other accounts of this service are untouched.`
+            {isCustom
+              ? `Saving adds “${serviceName}” with these models.`
+              : method?.kind === "api-key"
+                ? `Saving creates the “${serviceName} · ${label.trim()}” account with its own key and these models — other accounts of this service are untouched.`
               : "All catalog models stay available on this account; the selected ones are pinned first in your model list (stored locally)."}
           </p>
         </div>

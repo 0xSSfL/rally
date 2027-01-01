@@ -253,6 +253,95 @@ export function terminalKeyAction(event: TerminalKeyEventLike): TerminalKeyActio
   return null;
 }
 
+/**
+ * Lifecycle state machine (pure, unit-tested): what a WebSocket close means.
+ * - `exited`: the shell is gone (`exit`, Ctrl+D, PTY removed). The tab stays
+ *   readable with Restart/Close; it is never a dead "connection closed" pane.
+ * - `in-use`: a persistent attach was refused before `attached` — another
+ *   window holds the live PTY, so keep it and offer takeover Reconnect.
+ *   An ephemeral 4404 can only mean exited/gone (this surface created it),
+ *   never "another window".
+ * - `retry`: dropped socket / server restart (incl. 1012 location shutdown):
+ *   reconnect to the same PTY and replay scrollback.
+ */
+export type TerminalCloseOutcome = "exited" | "in-use" | "retry";
+
+export function terminalCloseOutcome(
+  code: number,
+  transport: Transport,
+  attached: boolean,
+): TerminalCloseOutcome {
+  if (code === 4404) return attached || transport === "ephemeral" ? "exited" : "in-use";
+  if (code === 1000) return "exited";
+  return "retry";
+}
+
+/**
+ * Lifecycle state machine (pure, unit-tested): what a failed (re)connect does.
+ * A 404 from a responding server means the PTY id is definitively gone
+ * (server restarted without adopting it): after a short handoff window,
+ * recreate a fresh shell once instead of retrying a dead id forever.
+ * Other 4xx (bad cwd, auth, ticket scope) will not heal by retrying, so
+ * fail fast into the honest Error state with Reconnect/Close.
+ */
+export type TerminalRetryAction = "retry" | "recreate" | "fail";
+
+export function terminalRetryAction(input: {
+  httpStatus?: number;
+  notFoundCount: number;
+  retriesLeft: number;
+  recreated: boolean;
+}): TerminalRetryAction {
+  const { httpStatus, notFoundCount, retriesLeft, recreated } = input;
+  if (httpStatus === 404 && (notFoundCount >= 3 || retriesLeft <= 0)) {
+    return recreated ? "fail" : "recreate";
+  }
+  if (
+    httpStatus !== undefined &&
+    httpStatus >= 400 &&
+    httpStatus < 500 &&
+    httpStatus !== 404 &&
+    httpStatus !== 408 &&
+    httpStatus !== 429
+  ) {
+    return "fail";
+  }
+  return retriesLeft <= 0 ? "fail" : "retry";
+}
+
+/** Terminals worth adopting on (re)open: exited ones never resurrect as dead tabs. */
+export function adoptableTerminals<T extends { status: "running" | "exited" }>(infos: T[]): T[] {
+  return infos.filter((info) => info.status === "running");
+}
+
+/** A pane in this state must be restarted/reconnected when the drawer reopens. */
+export function paneNeedsReviveOnOpen(status: TerminalStatus | "idle"): boolean {
+  // Only exited shells revive automatically. Error panes (incl. "attached
+  // in another window") stay manual Reconnect so reopening the drawer
+  // never steals a live PTY from another window.
+  return status === "closed";
+}
+
+/**
+ * Ephemeral PTYs are location-scoped server-side: create, ticket, connect,
+ * resize and remove must all name the same location, or ownership/ticket
+ * checks refuse them (resize silently failed that way).
+ */
+export function ephemeralLocationQuery(directory?: string): string {
+  return directory ? `?location[directory]=${encodeURIComponent(directory)}` : "";
+}
+
+/**
+ * Ephemeral create body. Deliberately no `command`: the server resolves the
+ * configured shell (rally config `shell`, then `$SHELL`, then fallback) —
+ * hardcoding `bash` here bypassed the owner's zsh entirely. No `env`
+ * either: the owner's GUI terminal inherits the server's real environment
+ * unsandboxed (agent-sandbox ZDOTDIR/HOME scrubbing must never leak in).
+ */
+export function ephemeralCreateBody(directory?: string): { title: string; cwd?: string } {
+  return { title: "Terminal", ...(directory ? { cwd: directory } : {}) };
+}
+
 /** `type` of a persistent-PTY control frame, or undefined when it is not JSON. */
 export function controlType(raw: string): string | undefined {
   try {
@@ -377,6 +466,24 @@ export async function removeTerminal(
 }
 
 /**
+ * `DELETE /pty/{ptyID}` — kill an ephemeral PTY. Closing an ephemeral tab
+ * through the persistent endpoint 404s and leaks the running shell, so the
+ * hook must route by pane kind. Best effort, like `removeTerminal`.
+ */
+export async function removeEphemeralTerminal(
+  ptyId: string,
+  directory?: string,
+): Promise<void> {
+  try {
+    await api<void>(`/pty/${encodeURIComponent(ptyId)}${ephemeralLocationQuery(directory)}`, {
+      method: "DELETE",
+    });
+  } catch {
+    // Nothing to do: the PTY is gone either way.
+  }
+}
+
+/**
  * Create an xterm terminal and start connecting to a rally PTY. The returned
  * handle is available synchronously; connection progress is reported through
  * `status` / `onStatusChange` and `ready`. Failures are written inside the
@@ -470,10 +577,7 @@ export function startTerminalSession(options: TerminalSessionOptions): TerminalS
           body: { size: { cols, rows } },
         });
       } else {
-        const location = options.directory
-          ? `?location[directory]=${encodeURIComponent(options.directory)}`
-          : "";
-        await api(`/pty/${encodeURIComponent(id)}${location}`, {
+        await api(`/pty/${encodeURIComponent(id)}${ephemeralLocationQuery(options.directory)}`, {
           method: "PUT",
           body: { size: { cols, rows } },
         });
@@ -566,21 +670,25 @@ export function startTerminalSession(options: TerminalSessionOptions): TerminalS
     // from a brief handoff-adoption window after a restart: three in a row
     // is enough to stop retrying the dead id.
     if (httpStatus === 404) notFoundCount += 1;
-    if (retriesLeft <= 0 || notFoundCount >= 3) {
+    const action = terminalRetryAction({ httpStatus, notFoundCount, retriesLeft, recreated });
+    if (action === "recreate") {
       // The server no longer knows this PTY (404 on the connect token, e.g.
       // `rally serve` restarted without adopting the daemon). Retrying the
-      // same id can never succeed: spawn a fresh shell for the session and
-      // say so in the terminal instead of leaving a dead Error pane.
-      if (httpStatus === 404 && transport === "persistent" && options.sessionId && ptyId && !recreated) {
-        recreated = true;
-        ptyId = null;
-        pushedSize = null;
-        retriesLeft = MAX_RETRIES;
-        pendingNotice = "[terminal lost (server restarted) — starting a new shell]";
-        setStatus("connecting", undefined);
-        void connect();
-        return;
-      }
+      // same id can never succeed: spawn a fresh shell and say so in the
+      // terminal instead of leaving a dead Error pane. Works for ephemeral
+      // panes too — they previously failed here and stayed dead.
+      recreated = true;
+      ptyId = null;
+      transport = options.sessionId ? "persistent" : "ephemeral";
+      pushedSize = null;
+      retriesLeft = MAX_RETRIES;
+      notFoundCount = 0;
+      pendingNotice = "[terminal lost (server restarted) — starting a new shell]";
+      setStatus("connecting", undefined);
+      void connect();
+      return;
+    }
+    if (action === "fail") {
       fail(`Terminal connection lost (${reason})`);
       return;
     }
@@ -600,7 +708,7 @@ export function startTerminalSession(options: TerminalSessionOptions): TerminalS
     const path =
       transport === "persistent"
         ? `/api/experimental/persistent-pty/${encodeURIComponent(id)}/connect-token`
-        : `/api/pty/${encodeURIComponent(id)}/connect-token`;
+        : `/api/pty/${encodeURIComponent(id)}/connect-token${ephemeralLocationQuery(options.directory)}`;
     const response = await fetch(`${base}${path}`, {
       method: "POST",
       headers: { ...headers, "x-opencode-ticket": "1" },
@@ -638,17 +746,23 @@ export function startTerminalSession(options: TerminalSessionOptions): TerminalS
       return ptyId;
     }
 
-    // Ephemeral fallback: today's throwaway PTY.
-    const created = await fetch(`${base}/api/pty`, {
+    // Ephemeral fallback: throwaway PTY in the selected project cwd. No
+    // command — the server resolves the configured shell (see
+    // ephemeralCreateBody); the location query scopes ownership/config to
+    // that project, matching ticket/connect/resize/remove.
+    const created = await fetch(`${base}/api/pty${ephemeralLocationQuery(options.directory)}`, {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        command: "bash",
-        ...(options.directory ? { cwd: options.directory } : {}),
-      }),
+      body: JSON.stringify(ephemeralCreateBody(options.directory)),
       signal: controller.signal,
     });
-    if (!created.ok) throw new Error(`pty.create failed (${created.status})`);
+    if (!created.ok) {
+      const error = new Error(`pty.create failed (${created.status})`) as Error & {
+        status?: number;
+      };
+      error.status = created.status;
+      throw error;
+    }
     const body = (await created.json()) as { data?: { id?: string }; id?: string };
     const id = body.data?.id ?? body.id;
     if (!id) throw new Error("pty.create returned no id");
@@ -670,6 +784,10 @@ export function startTerminalSession(options: TerminalSessionOptions): TerminalS
         term.reset();
       } else if (type === "replay_complete") {
         // Replay is on screen and live output follows; we are live now.
+        // A proven-live attach earns a fresh recreate/404 budget, so a
+        // later server restart can recreate again instead of failing.
+        recreated = false;
+        notFoundCount = 0;
         if (pendingNotice) {
           term.writeln(`\r\n${pendingNotice}`);
           pendingNotice = undefined;
@@ -698,23 +816,20 @@ export function startTerminalSession(options: TerminalSessionOptions): TerminalS
       "terminal",
       `socket closed: code ${event.code}${event.reason ? ` (${event.reason})` : ""}, attached=${attached}, transport=${transport}`,
     );
-    if (event.code === 4404) {
-      if (!attached) {
-        // The attach was refused: another window holds this terminal. Keep the
-        // PTY (it is alive there) and say so instead of retrying or deleting it.
-        fail("This terminal is attached in another window.");
-        return;
-      }
-      // The server no longer has this terminal (removed or exited).
-      setStatus("closed", "Terminal exited");
-      finish();
+    const outcome = terminalCloseOutcome(event.code, transport, attached);
+    if (outcome === "in-use") {
+      // The attach was refused: another window holds this terminal. Keep the
+      // PTY (it is alive there) and say so instead of retrying or deleting it.
+      fail("This terminal is attached in another window.");
       return;
     }
-    if (event.code === 1000) {
-      // The output stream ended: the shell exited (`exit`, Ctrl+D) or the
-      // server closed it. The drawer drops that tab.
-      if (transport === "ephemeral") term.writeln("\r\n[connection closed]");
-      setStatus("closed", transport === "persistent" ? "Terminal exited" : "Connection closed");
+    if (outcome === "exited") {
+      // The output stream ended: the shell exited (`exit`, Ctrl+D), was
+      // removed, or the server closed it. Clear exited state — the tab
+      // offers Restart (fresh shell) and Close (remove), never a dead
+      // "[connection closed]" drawer.
+      if (transport === "ephemeral") term.writeln("\r\n[shell exited]");
+      setStatus("closed", "Terminal exited");
       finish();
       return;
     }
@@ -737,7 +852,10 @@ export function startTerminalSession(options: TerminalSessionOptions): TerminalS
       const url =
         transport === "persistent"
           ? persistentConnectUrl(wsBase, id, ticket, attachmentId(), Boolean(options.takeover))
-          : `${wsBase}/api/pty/${encodeURIComponent(id)}/connect?ticket=${encodeURIComponent(ticket)}`;
+          : `${wsBase}/api/pty/${encodeURIComponent(id)}/connect?ticket=${encodeURIComponent(ticket)}` +
+            (options.directory
+              ? `&location[directory]=${encodeURIComponent(options.directory)}`
+              : "");
       const ws = new WebSocket(url);
       ws.binaryType = "arraybuffer";
       socket = ws;
@@ -746,6 +864,8 @@ export function startTerminalSession(options: TerminalSessionOptions): TerminalS
         if (disposed) return;
         // One outage gets a full budget of retries.
         retriesLeft = MAX_RETRIES;
+        recreated = false;
+        notFoundCount = 0;
         if (transport === "ephemeral") {
           term.writeln("\x1b[2J\x1b[H");
           setStatus("connected");
@@ -780,7 +900,9 @@ export function startTerminalSession(options: TerminalSessionOptions): TerminalS
       await openSocket(id);
     } catch (error) {
       if (disposed) return;
-      scheduleRetry(describe(error));
+      // Carry the HTTP status so a definitive refusal (bad cwd, auth)
+      // fails fast instead of retrying for ~13s into the same wall.
+      scheduleRetry(describe(error), (error as { status?: number }).status);
     }
   }
 

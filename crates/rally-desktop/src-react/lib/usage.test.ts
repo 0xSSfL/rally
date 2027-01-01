@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   formatResetIn,
+  formatUsd,
   isFreeModel,
   modelQuotaBadge,
   modelQuotaDetail,
@@ -30,6 +31,18 @@ describe("isFreeModel", () => {
         ],
       }),
     ).toBe(false);
+  });
+
+  it("treats a positive cache price as paid and missing prices as unknown", () => {
+    expect(
+      isFreeModel({ id: "m", cost: [{ input: 0, output: 0, cache: { read: 2, write: 0 } }] }),
+    ).toBe(false);
+    expect(isFreeModel({ id: "m", cost: [{ input: 0 }] })).toBe(false);
+    expect(isFreeModel({ id: "m", cost: [{}] })).toBe(false);
+    // Unknown cache sentinel (-1) with known-zero input/output stays catalog-free.
+    expect(
+      isFreeModel({ id: "m", cost: [{ input: 0, output: 0, cache: { read: -1, write: -1 } }] }),
+    ).toBe(true);
   });
 
   it("falls back to a standalone free token in id or name", () => {
@@ -217,16 +230,21 @@ describe("ledgerRows", () => {
   it("keeps empty periods and accumulates running totals", () => {
     const now = new Date(NOW);
     const window = makeWindow(7, now);
-    const session = (created: number, cost: number, input: number) =>
+    const record = (created: number, cost: number, input: number, sessionID: string) =>
       ({
-        id: `ses_${created}`,
+        providerID: "opencode",
+        modelID: "free-model",
+        sessionID,
+        timeCreated: created,
         cost,
-        time: { created, updated: created },
-        model: { providerID: "opencode", id: "free-model" },
         tokens: { input, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
       }) as never;
     const summary = buildUsageSummary(
-      [session(NOW - 2 * 86_400_000, 1.5, 1000), session(NOW, 0.5, 500), session(NOW, 0, 250)],
+      [
+        record(NOW - 2 * 86_400_000, 1.5, 1000, "ses_old"),
+        record(NOW, 0.5, 500, "ses_a"),
+        record(NOW, 0, 250, "ses_b"),
+      ],
       window,
     );
     const rows = ledgerRows(summary, "day");
@@ -236,5 +254,54 @@ describe("ledgerRows", () => {
     expect(last?.sessions).toBe(2);
     expect(last?.cumulativeCostUsd).toBeCloseTo(2);
     expect(last?.cumulativeTokens).toBe(1750);
+  });
+});
+
+describe("buildUsageSummary records", () => {
+  const record = (over: Record<string, unknown>) =>
+    ({
+      providerID: "anthropic",
+      modelID: "model-a",
+      sessionID: "ses_1",
+      timeCreated: NOW,
+      cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      ...over,
+    }) as never;
+
+  it("buckets by step time and attributes each step to its own model", () => {
+    const window = makeWindow(7, new Date(NOW));
+    const summary = buildUsageSummary(
+      [
+        // Old thread, recent step: counts (session-creation bucketing dropped it).
+        record({ cost: 2, tokens: { input: 100, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } }),
+        // Same thread after a model switch: only this step belongs to model-b.
+        record({ modelID: "model-b", cost: 1, tokens: { input: 50, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } }),
+        // Before the window: excluded even though the thread is active in it.
+        record({ timeCreated: NOW - 30 * 86_400_000, cost: 10 }),
+        // Auxiliary (title/compaction): totals yes, breakdown row no.
+        record({ providerID: "", modelID: "", cost: 0.3, tokens: { input: 10, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } }),
+        // Zero row: no breakdown noise.
+        record({ providerID: "opencode", modelID: "idle", sessionID: "ses_2" }),
+      ],
+      window,
+    );
+    expect(summary.costUsd).toBeCloseTo(3.3);
+    expect(summary.sessions).toBe(2);
+    expect(summary.models.map((m) => [m.label, m.costUsd])).toEqual([
+      ["model-a", 2],
+      ["model-b", 1],
+    ]);
+    expect(summary.providers.map((p) => p.label)).toEqual(["Anthropic"]);
+    expect(summary.providers[0]?.sessions).toBe(1);
+  });
+});
+
+describe("formatUsd", () => {
+  it("never renders a real sub-cent cost as $0.00", () => {
+    expect(formatUsd(0)).toBe("$0.00");
+    expect(formatUsd(0.0045)).toBe("$0.0045");
+    expect(formatUsd(0.5)).toBe("$0.50");
+    expect(formatUsd(45)).toBe("$45.00");
   });
 });

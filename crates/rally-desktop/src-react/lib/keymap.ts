@@ -383,6 +383,13 @@ export const KEYMAP: readonly Keybinding[] = [
     description: "Show or hide the left sidebar.",
   },
   {
+    id: "toggle-right-panel",
+    chord: "mod+shift+b",
+    label: "Toggle right panel",
+    group: "View",
+    description: "Show or hide the Summary / New tab right panel.",
+  },
+  {
     id: "tile-focus-next",
     chord: "mod+shift+arrowright",
     label: "Focus next thread tile",

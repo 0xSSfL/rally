@@ -83,6 +83,7 @@ fn seeds_without_siblings_and_never_invents_the_provider() {
     });
     let opus = catalog.model("anthropic", "claude-opus-5-6").unwrap();
     assert_eq!(opus.package.as_deref(), Some("@opencode/ai/providers/anthropic"));
+    assert_eq!(opus.cost[0].cache.write, -1.0, "no sibling: cache-write price unknown, not $0");
     assert_eq!(opus.limit.context, 1_000_000);
     assert!(opus.variants.iter().any(|v| v.id == "medium"));
 

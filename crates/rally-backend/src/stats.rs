@@ -282,7 +282,9 @@ pub fn get(db: &Database, input: Input) -> anyhow::Result<Result<Value, InvalidR
         }
     }
 
-    // Compaction usage recorded on the event log.
+    // Auxiliary usage recorded on the event log (compaction, title, generate):
+    // real spend the session totals include but no assistant message carries.
+    // It has no recorded model, so it joins the totals, not a per-model row.
     let ids: Vec<String> = db.with(|c| {
         let mut s = c.prepare(if input.project.is_some() { "SELECT id FROM session_v2 WHERE project_id = ?" } else { "SELECT id FROM session_v2" })?;
         
@@ -294,7 +296,7 @@ pub fn get(db: &Database, input: Input) -> anyhow::Result<Result<Value, InvalidR
     for batch in ids.chunks(97) {
         let placeholders = vec!["?"; batch.len()].join(",");
         let sql = format!(
-            "SELECT data FROM event WHERE aggregate_id IN ({placeholders}) AND type = 'session.usage.recorded.1' AND json_extract(data, '$.source') = 'compaction' AND created >= ? AND created < ?"
+            "SELECT data FROM event WHERE aggregate_id IN ({placeholders}) AND type = 'session.usage.recorded.1' AND created >= ? AND created < ?"
         );
         let mut args: Vec<Sql> = batch.iter().map(|i| Sql::Text(i.clone())).collect();
         args.push(Sql::Integer(from));
@@ -423,5 +425,48 @@ mod tests {
         let mut names: Vec<&str> = detail["tools"]["usage"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         names.sort();
         assert_eq!(names, ["edit", "read"]);
+    }
+
+    #[test]
+    fn auxiliary_usage_events_join_the_totals() {
+        let db = Database::memory().unwrap();
+        let created: i64 = 1_767_348_000_000;
+        let assistant = json!({"model": {"id": "m", "providerID": "p"},
+            "tokens": {"input": 100, "output": 10, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 5.0});
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT INTO project (id, worktree, name, time_created, time_updated, sandboxes) VALUES ('stats-project', '/stats', 'stats', 0, 0, '[]');
+                 INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('ses_stats_aux', 'stats-project', 'root', '/stats', 'test', 0, 0);
+                 INSERT INTO event_sequence (aggregate_id, seq) VALUES ('ses_stats_aux', 3);",
+            )?;
+            c.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('msg_aux', 'ses_stats_aux', 'assistant', 1, ?1, ?1, ?2)",
+                rusqlite::params![created, assistant.to_string()],
+            )?;
+            for (seq, source, cost) in [(2, "title", 0.30), (3, "compaction", 0.70)] {
+                let data = json!({"sessionID": "ses_stats_aux", "source": source, "cost": cost,
+                    "tokens": {"input": 10, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}});
+                c.execute(
+                    "INSERT INTO event (id, aggregate_id, seq, created, type, data) VALUES (?1, 'ses_stats_aux', ?2, ?3, 'session.usage.recorded.1', ?4)",
+                    rusqlite::params![format!("evt_{seq}"), seq, created, data.to_string()],
+                )?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+        let stats = get(&db, Input {
+            from: Some(created - 1),
+            to: Some(created + 1),
+            project: None,
+            timezone: chrono_tz::UTC,
+            tools: ToolMode::None,
+        })
+        .unwrap()
+        .ok()
+        .unwrap();
+        // $5 step + $0.30 title + $0.70 compaction; per-model keeps only the step.
+        assert!((stats["cost"].as_f64().unwrap() - 6.0).abs() < 1e-12, "{stats}");
+        assert_eq!(stats["tokens"]["input"], 120.0);
+        assert_eq!(stats["models"][0]["cost"], 5.0);
     }
 }

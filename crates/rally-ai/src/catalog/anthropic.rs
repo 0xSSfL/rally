@@ -39,7 +39,8 @@ fn apply(model: &mut ModelInfo, name: &str, family: &str, input: f64, output: f6
         }
         None => model.cost.insert(
             0,
-            Cost { tier: None, input, output, cache: super::types::CostCache { read: cache_read, write: 0.0 } },
+            // Cache-write price unknown (-1 sentinel), not a known $0: Anthropic charges for writes.
+            Cost { tier: None, input, output, cache: super::types::CostCache { read: cache_read, write: -1.0 } },
         ),
     }
 }

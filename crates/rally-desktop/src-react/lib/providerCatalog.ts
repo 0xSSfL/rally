@@ -524,6 +524,16 @@ export function customAccountProviderId(
   return uniqueId(`${slugify(providerName)}-${slugify(accountLabel)}`, takenIds);
 }
 
+/** Auto-generated provider id for a new custom provider: "Inferway" ->
+ *  "inferway" ("inferway-2" when taken). The Add custom provider form asks
+ *  only for name / base URL / API key — this id is never shown or typed. */
+export function customProviderId(
+  providerName: string,
+  takenIds: Iterable<string>,
+): string {
+  return uniqueId(slugify(providerName), takenIds);
+}
+
 // ---------------------------------------------------------------------------
 // Model selection
 // ---------------------------------------------------------------------------

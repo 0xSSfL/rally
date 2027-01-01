@@ -15,7 +15,7 @@ use crate::theme::Theme;
 use crate::ui::dialog::{DIALOG_INSET, Dialog, Footer, FooterItem, Size, TextDialog};
 use crate::ui::text::*;
 use crate::util::locale;
-use rally_core::health::{Health, Record, State};
+use rally_core::health::{FailoverEvent, Health, Record, State};
 
 /// The dialog's purpose id, `health.show`'s command id and the `/health` slashed name.
 pub const PURPOSE: &str = "health";
@@ -115,13 +115,20 @@ pub struct HealthView {
     /// The clock the cooldowns were resolved against (needed to render `next_change_ms`).
     pub now_ms: f64,
     pub rows_in: Vec<HealthRow>,
+    /// Last structured failover switch, same registry the desktop reads.
+    pub last_failover: Option<FailoverEvent>,
 }
 
 impl HealthView {
     /// Build the view from the registry's records. Sorting is by provider, then account (`-` first:
     /// no account), then model, case-insensitively like every other list in the TUI — the file's
     /// `BTreeMap` order is already stable, this makes the panel's own order explicit.
-    pub fn new<'a>(records: impl IntoIterator<Item = &'a Record>, now_ms: f64, remote: bool) -> HealthView {
+    pub fn new<'a>(
+        records: impl IntoIterator<Item = &'a Record>,
+        now_ms: f64,
+        remote: bool,
+        last_failover: Option<&FailoverEvent>,
+    ) -> HealthView {
         let mut rows_in: Vec<HealthRow> = records.into_iter().map(|r| HealthRow::new(r, now_ms)).collect();
         rows_in.sort_by(|a, b| {
             locale::compare(&a.provider, &b.provider)
@@ -131,7 +138,7 @@ impl HealthView {
         let cooling = rows_in.iter().filter(|r| r.cooling()).count();
         let available = rows_in.len() - cooling;
         let next_change_ms = rows_in.iter().filter_map(|r| r.remaining_ms).reduce(f64::min).map(|ms| now_ms + ms);
-        HealthView { remote, available, cooling, next_change_ms, now_ms, rows_in }
+        HealthView { remote, available, cooling, next_change_ms, now_ms, rows_in, last_failover: last_failover.cloned() }
     }
 
     /// The panel's body. `width` is the text width inside the dialog's side padding.
@@ -168,6 +175,25 @@ impl HealthView {
                 Wrap::Word,
                 &[],
             ));
+            if let Some(event) = &self.last_failover {
+                out.push(SLine::blank());
+                out.extend(wrap_lines(
+                    &[seg(
+                        format!(
+                            "Last failover: {}/{} -> {}/{} ({})",
+                            event.from_provider,
+                            event.from_model,
+                            event.to_provider,
+                            event.to_model,
+                            event.reason.replace('_', " ")
+                        ),
+                        fg(t.text.muted),
+                    )],
+                    width,
+                    Wrap::Word,
+                    &[],
+                ));
+            }
             return out;
         }
 
@@ -184,6 +210,21 @@ impl HealthView {
                 provider = Some(row.provider.as_str());
             }
             out.push(self.row(t, row));
+        }
+        if let Some(event) = &self.last_failover {
+            out.push(SLine::blank());
+            out.extend(wrap_lines(
+                &[seg(
+                    format!(
+                        "Last failover: {}/{} -> {}/{} ({})",
+                        event.from_provider, event.from_model, event.to_provider, event.to_model, event.reason
+                    ),
+                    fg(t.text.muted),
+                )],
+                width,
+                Wrap::Word,
+                &[],
+            ));
         }
         out
     }
@@ -289,8 +330,8 @@ impl App {
     pub fn show_health(&mut self, health: Option<Health>) {
         let now = self.now() as f64;
         let view = match &health {
-            Some(health) => HealthView::new(health.records(), now, false),
-            None => HealthView::new(std::iter::empty::<&Record>(), now, true),
+            Some(health) => HealthView::new(health.records(), now, false, health.last_failover()),
+            None => HealthView::new(std::iter::empty::<&Record>(), now, true, None),
         };
         let base = self.theme().clone();
         let t = base.dialog().clone();

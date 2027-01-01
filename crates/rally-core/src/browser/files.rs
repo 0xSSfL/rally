@@ -249,7 +249,7 @@ pub struct Saved {
     pub path: PathBuf,
 }
 
-/// `BrowserFiles.save`: writes captures under a fresh `<tmp>/opencode-browser-XXXXXX/<index>/<name>`.
+/// `BrowserFiles.save`: writes captures under a fresh `<tmp>/rally-browser-XXXXXX/<index>/<name>`.
 pub fn save(files: &[File]) -> Result<Vec<Saved>, ToolError> {
     if files.is_empty() {
         return Ok(vec![]);
@@ -262,7 +262,7 @@ pub fn save(files: &[File]) -> Result<Vec<Saved>, ToolError> {
             ),
         ));
     }
-    let directory = mkdtemp(&tmpdir().join("opencode-browser-")).map_err(|e| failure("save", e))?;
+    let directory = mkdtemp(&tmpdir().join("rally-browser-")).map_err(|e| failure("save", e))?;
     let mut out = Vec::with_capacity(files.len());
     for (index, file) in files.iter().enumerate() {
         let name = capture_name(&file.name);
@@ -422,7 +422,7 @@ mod tests {
         assert_eq!(saved.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["..", ".", "CON.txt", "lpt1", "report.html"]);
         assert_eq!(std::fs::read_to_string(&saved[0].path).unwrap(), "..");
         let root = saved[0].path.parent().unwrap().parent().unwrap().to_path_buf();
-        assert!(root.file_name().unwrap().to_string_lossy().starts_with("opencode-browser-"));
+        assert!(root.file_name().unwrap().to_string_lossy().starts_with("rally-browser-"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

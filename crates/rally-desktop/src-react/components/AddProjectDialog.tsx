@@ -49,6 +49,7 @@ import {
   environmentStatusLabel,
   selectedEnvironment,
 } from "../lib/environments";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { Icon } from "./icons";
 import { Button, Select, TextInput } from "./ui";
 
@@ -113,6 +114,7 @@ export interface AddProjectDialogProps {
 
 export default function AddProjectDialog({ request, onClose }: AddProjectDialogProps) {
   const open = request !== null;
+  const dialogRef = useFocusTrap<HTMLDivElement>(open);
   const [tab, setTab] = useState<Tab>("open");
   const [items, setItems] = useState<ExistingItem[]>([]);
   const [query, setQuery] = useState("");
@@ -491,13 +493,15 @@ export default function AddProjectDialog({ request, onClose }: AddProjectDialogP
           />
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
             <div
+              ref={dialogRef}
+              tabIndex={-1}
               role="dialog"
               aria-modal="true"
-              aria-label="Add project"
+              aria-label={tab === "create" ? "Create project" : tab === "add" ? "Add project" : "Open project"}
               className="pointer-events-auto flex max-h-[85vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-border bg-canvas shadow-2xl"
             >
               <header className="shrink-0 border-b border-border px-5 pt-4">
-                <h2 className="text-base font-semibold text-foreground">Add project</h2>
+                <h2 className="text-base font-semibold text-foreground">{tab === "create" ? "Create project" : tab === "add" ? "Add project" : "Open project"}</h2>
                 <p className="mt-1 pb-3 text-sm text-muted">
                   {tab === "open"
                     ? "Choose a project rally already knows."
@@ -799,6 +803,14 @@ export default function AddProjectDialog({ request, onClose }: AddProjectDialogP
                       gitUrl.trim().length > 0,
                     )}
 
+                    <div className="rounded-lg border border-border bg-surface/60 px-3 py-2.5">
+                      <p className="text-sm font-medium text-foreground">Memory</p>
+                      <p className="mt-0.5 text-xs leading-relaxed text-muted">
+                        Default — your Rally memory settings apply to this project.
+                        Project-only memory is not available yet, so there is no
+                        separate memory scope to choose here.
+                      </p>
+                    </div>
                     {createError && (
                       <p role="alert" className="text-xs text-danger">
                         {createError}

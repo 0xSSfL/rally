@@ -11,7 +11,7 @@
  */
 import { mediaUrl } from "./api";
 
-export type AttachmentKind = "image" | "pdf" | "text" | "unsupported";
+export type AttachmentKind = "image" | "pdf" | "audio" | "text" | "unsupported";
 
 export interface ComposerAttachment {
   id: string;
@@ -65,6 +65,23 @@ const TEXT_EXTENSIONS = new Set([
 /** Extension fallback for when the OS reports no MIME type at all. */
 const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
 
+/** Audio types the composer accepts; the server sniffs the real bytes. */
+const AUDIO_MIMES = new Set([
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/wav",
+  "audio/x-wav",
+  "audio/wave",
+  "audio/ogg",
+  "audio/flac",
+  "audio/x-flac",
+  "audio/mp4",
+  "audio/m4a",
+  "audio/x-m4a",
+  "audio/aac",
+]);
+const AUDIO_EXTENSIONS = new Set(["mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "opus"]);
+
 function extensionOf(name: string): string {
   const base = name.split(/[\\/]/).pop() ?? "";
   const dot = base.lastIndexOf(".");
@@ -81,12 +98,17 @@ export function classifyAttachment(name: string, mime: string): AttachmentKind {
   if (IMAGE_MIMES.has(type)) return "image";
   if (DROPPED_IMAGE_MIMES.has(type)) return "unsupported";
   if (type === "application/pdf") return "pdf";
+  if (AUDIO_MIMES.has(type)) return "audio";
   if (type.startsWith("text/")) return "text";
   const extension = extensionOf(name);
   if (TEXT_EXTENSIONS.has(extension)) return "text";
+  if ((type === "" || type === "application/octet-stream") && AUDIO_EXTENSIONS.has(extension)) {
+    return "audio";
+  }
   if (type === "") {
     if (IMAGE_EXTENSIONS.has(extension)) return "image";
     if (extension === "pdf") return "pdf";
+    if (AUDIO_EXTENSIONS.has(extension)) return "audio";
   }
   return "unsupported";
 }
@@ -94,12 +116,97 @@ export function classifyAttachment(name: string, mime: string): AttachmentKind {
 /** Human-readable refusal for the composer, or null when attachable. */
 export function validateAttachment(name: string, mime: string, size: number): string | null {
   if (classifyAttachment(name, mime) === "unsupported") {
-    return `“${name}” is not a supported attachment. Attach a PNG, JPEG, GIF or WebP image, a PDF, or a text file.`;
+    return `“${name}” is not a supported attachment. Attach a PNG, JPEG, GIF or WebP image, a PDF, an audio file (MP3, WAV, OGG, FLAC or M4A), or a text file.`;
   }
   if (size > MAX_ATTACHMENT_BYTES) {
     return `“${name}” is ${formatAttachmentSize(size)} — attachments are limited to ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)}.`;
   }
   return null;
+}
+
+/**
+ * Files carried by a paste/drop `DataTransfer`. Chromium fills `files`;
+ * WebKitGTK (Tauri on Linux) can expose a clipboard image only through
+ * `items` (`kind: "file"`, `getAsFile()`) with `files` empty, so reading
+ * `files` alone silently drops screenshot pastes there. `items` is read
+ * only when `files` is empty: when populated, `files` is already the
+ * complete list, and Chromium's `getAsFile()` returns a fresh `File`
+ * object per call, so merging both would attach every file twice.
+ */
+export function clipboardFiles(data: {
+  files?: ArrayLike<File> | null;
+  items?: ArrayLike<{ kind: string; getAsFile?: () => File | null }> | null;
+}): File[] {
+  const files = Array.from(data.files ?? []);
+  if (files.length > 0) return files;
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind !== "file") continue;
+    const file = item.getAsFile?.();
+    if (file) files.push(file);
+  }
+  return files;
+}
+
+/** True for an image file the composer cannot attach as-is (BMP/HEIC/…). */
+export function isUnsupportedImageFile(file: { name: string; type: string }): boolean {
+  return file.type.toLowerCase().startsWith("image/") && classifyAttachment(file.name, file.type) === "unsupported";
+}
+
+export interface UriListAttachment {
+  name: string;
+  mime: string;
+  fileUri: string;
+  kind: AttachmentKind;
+}
+
+const URI_MIME_BY_EXTENSION: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  pdf: "application/pdf",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  flac: "audio/flac",
+  m4a: "audio/mp4",
+};
+
+/**
+ * Attachable `file://` entries from a `text/uri-list` clipboard payload
+ * (copying a file in Nautilus/Dolphin/Finder). Only known image/PDF/audio
+ * extensions qualify, so pasting a copied path as text stays text for
+ * everything else. The server reads and sniffs the file itself.
+ */
+export function uriListAttachments(uriList: string): UriListAttachment[] {
+  const out: UriListAttachment[] = [];
+  for (const line of uriList.split(/\r?\n/)) {
+    const uri = line.trim();
+    if (!uri || uri.startsWith("#") || !uri.toLowerCase().startsWith("file://")) continue;
+    let name = "";
+    try {
+      name = decodeURIComponent(uri.split(/[?#]/)[0].split("/").pop() ?? "");
+    } catch {
+      continue;
+    }
+    const mime = URI_MIME_BY_EXTENSION[extensionOf(name)];
+    if (!name || !mime) continue;
+    out.push({ name, mime, fileUri: uri, kind: classifyAttachment(name, mime) });
+  }
+  return out;
+}
+
+/**
+ * Whether a paste with no usable files should try the native clipboard
+ * image read: an advertised image type, an image `file://` URI, or a
+ * completely empty clipboardData (WebKitGTK screenshot). Plain text
+ * pastes never qualify.
+ */
+export function pasteNeedsNativeImage(types: string[], uriList: string): boolean {
+  if (types.length === 0) return true;
+  if (types.some((type) => type.toLowerCase().startsWith("image/"))) return true;
+  return uriListAttachments(uriList).some((entry) => entry.kind === "image");
 }
 
 let fallbackIdCounter = 0;
@@ -168,27 +275,6 @@ export function attachmentToPromptFile(
     }
   }
   return file;
-}
-
-/**
- * Next `[Image N]` / `[PDF N]` placeholder for the prompt text, numbered
- * past the highest token already in use so removing one never renumbers
- * (or collides with) the rest. Text files get no token: their name in
- * the prompt is reference enough.
- */
-export function nextToken(
-  kind: AttachmentKind,
-  existing: ComposerAttachment[],
-): string | undefined {
-  const label = kind === "image" ? "Image" : kind === "pdf" ? "PDF" : undefined;
-  if (!label) return undefined;
-  const pattern = new RegExp(`^\\[${label} (\\d+)\\]$`);
-  let max = 0;
-  for (const attachment of existing) {
-    const match = attachment.token ? pattern.exec(attachment.token) : null;
-    if (match) max = Math.max(max, Number(match[1]));
-  }
-  return `[${label} ${max + 1}]`;
 }
 
 /**

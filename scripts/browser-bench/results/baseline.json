@@ -1,0 +1,73 @@
+{
+  "label": "baseline-main-261117d",
+  "harness": "fake-desktop fixture through real BrowserAgentAttach (not a real webview)",
+  "node": "v24.22.1",
+  "rounds": 60,
+  "tasksPerRound": 8,
+  "ledger": {
+    "requested": true,
+    "available": false,
+    "enabled": false,
+    "entriesPerRound": 0
+  },
+  "wallMs": 14.5,
+  "successRate": 1,
+  "ops": {
+    "tabs.open": {
+      "n": 60,
+      "medianMs": 0.005,
+      "meanMs": 0.007,
+      "medianBytes": 190,
+      "approxTokens": 48,
+      "successRate": 1
+    },
+    "snapshot": {
+      "n": 120,
+      "medianMs": 0.017,
+      "meanMs": 0.034,
+      "medianBytes": 6498,
+      "approxTokens": 1625,
+      "successRate": 1
+    },
+    "find": {
+      "n": 60,
+      "medianMs": 0.014,
+      "meanMs": 0.037,
+      "medianBytes": 296,
+      "approxTokens": 74,
+      "successRate": 1
+    },
+    "click": {
+      "n": 60,
+      "medianMs": 0.004,
+      "meanMs": 0.007,
+      "medianBytes": 359,
+      "approxTokens": 90,
+      "successRate": 1
+    },
+    "fill": {
+      "n": 60,
+      "medianMs": 0.004,
+      "meanMs": 0.007,
+      "medianBytes": 251,
+      "approxTokens": 63,
+      "successRate": 1
+    },
+    "wait": {
+      "n": 60,
+      "medianMs": 0.004,
+      "meanMs": 0.006,
+      "medianBytes": 205,
+      "approxTokens": 51,
+      "successRate": 1
+    },
+    "navigate": {
+      "n": 60,
+      "medianMs": 0.004,
+      "meanMs": 0.006,
+      "medianBytes": 190,
+      "approxTokens": 48,
+      "successRate": 1
+    }
+  }
+}

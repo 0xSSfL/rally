@@ -4,6 +4,8 @@ import {
   formatContextTokens,
   formatRelativeTime,
   isTurnRunning,
+  replyBaseline,
+  replySettled,
   providerDisplayName,
 } from "./format";
 
@@ -94,5 +96,53 @@ describe("isTurnRunning", () => {
     expect(isTurnRunning({})).toBe(false);
     expect(isTurnRunning(undefined)).toBe(false);
     expect(isTurnRunning(null)).toBe(false);
+  });
+});
+
+describe("replySettled", () => {
+  const user = { type: "user" };
+  const base = { completed: 300, idle: 300 };
+  it("settles when a newer assistant reply completes, same message count or not", () => {
+    const messages = [user, { type: "assistant", finish: "stop", time: { completed: 500 } }];
+    expect(replySettled(messages, base)).toBe(true);
+  });
+
+  it("does not settle on the previous turn's reply or a pending user message", () => {
+    const old = [{ type: "assistant", finish: "stop", time: { completed: 300 } }, user];
+    expect(replySettled(old, base)).toBe(false);
+    expect(replySettled([user], base)).toBe(false);
+    expect(replySettled([], base)).toBe(false);
+  });
+
+  it("does not settle on an intermediate tool-calls step or a streaming step", () => {
+    const toolStep = [user, { type: "assistant", finish: "tool-calls", time: { completed: 500 } }];
+    expect(replySettled(toolStep, base)).toBe(false);
+    expect(replySettled([user, { type: "assistant", time: {} }], base)).toBe(false);
+    const done = [...toolStep, { type: "assistant", finish: "stop", time: { completed: 700 } }];
+    expect(replySettled(done, base)).toBe(true);
+  });
+
+  it("settles on terminal error finish and trailing synthetic rows", () => {
+    const err = [user, { type: "assistant", finish: "error", time: { completed: 500 } }];
+    expect(replySettled(err, base)).toBe(true);
+    const synth = [...err, { type: "synthetic" }];
+    expect(replySettled(synth, base)).toBe(true);
+  });
+
+  it("settles when server idle advances past baseline and is not running", () => {
+    expect(replySettled([user], base, { busy: 410, idle: 900 })).toBe(true);
+    expect(replySettled([user], base, { busy: 950, idle: 900 })).toBe(false);
+    expect(replySettled([user], base, { busy: 100, idle: 300 })).toBe(false);
+  });
+
+  it("replyBaseline captures latest completed and idle in server time", () => {
+    const messages = [
+      { type: "assistant", time: { completed: 200 } },
+      user,
+      { type: "assistant", time: { completed: 300 } },
+      { type: "assistant", time: {} },
+    ];
+    expect(replyBaseline(messages, { idle: 350 })).toEqual({ completed: 300, idle: 350 });
+    expect(replyBaseline([], null)).toEqual({ completed: 0, idle: 0 });
   });
 });
