@@ -27,7 +27,7 @@ bytes.workspace = true
 mime_guess.workspace = true
 parking_lot.workspace = true
 url.workspace = true
-hmac = "0.12"
+hmac = "0.13"
 subtle = "2"
 uuid = { version = "1", features = ["v4"] }
 percent-encoding = "2"
