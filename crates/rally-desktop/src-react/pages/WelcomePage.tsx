@@ -2,8 +2,8 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 
 import { Icon } from "../components/icons";
-import { Button } from "../components/ui";
-import { listAgents, listProjects } from "../lib/api";
+import { Button, ErrorState, Skeleton } from "../components/ui";
+import { api, listProjects, type AgentInfo } from "../lib/api";
 import { useRemote } from "../lib/hooks";
 
 function WelcomeSection({ title, children }: { title: string; children: ReactNode }) {
@@ -34,8 +34,28 @@ function RowIcon({ children }: { children: ReactNode }) {
  */
 export default function WelcomePage() {
   const navigate = useNavigate();
-  const { data: agents, loading: agentsLoading } = useRemote(listAgents, [], []);
-  const { data: projects, loading: projectsLoading, error: projectsError } = useRemote(listProjects, [], []);
+  // listAgents degrades to [] on failure, which would read as "no agents
+  // detected" when the server simply did not answer. Load through api()
+  // so a failure is an error state with Retry, distinct from empty.
+  const {
+    data: agents,
+    loading: agentsLoading,
+    error: agentsError,
+    reload: reloadAgents,
+  } = useRemote<AgentInfo[]>(
+    async () => {
+      const value = await api<unknown>("/agent");
+      return Array.isArray(value) ? (value as AgentInfo[]) : [];
+    },
+    [],
+    [],
+  );
+  const {
+    data: projects,
+    loading: projectsLoading,
+    error: projectsError,
+    reload: reloadProjects,
+  } = useRemote(listProjects, [], []);
 
   return (
     <main className="min-h-0 flex-1 overflow-y-auto bg-canvas">
@@ -50,7 +70,23 @@ export default function WelcomePage() {
         <div className="mt-10 border-t border-border/60">
           <WelcomeSection title="Agents">
             {agentsLoading && agents.length === 0 ? (
-              <p className="text-sm leading-10 text-muted">Checking for agents…</p>
+              <div aria-busy="true" className="space-y-1 py-1">
+                <span role="status" className="sr-only">Checking for agents…</span>
+                {[0, 1].map((row) => (
+                  <div key={row} className="flex min-h-10 items-center gap-3">
+                    <Skeleton className="size-5 shrink-0" />
+                    <Skeleton className="h-3.5 w-40 max-w-full" />
+                    <Skeleton className="ms-auto h-3.5 w-14 shrink-0" />
+                  </div>
+                ))}
+              </div>
+            ) : agentsError && agents.length === 0 ? (
+              <ErrorState
+                compact
+                title="Could not load agents"
+                description="The server did not answer, so detected agents are unknown — not none."
+                onRetry={reloadAgents}
+              />
             ) : agents.length === 0 ? (
               <p className="text-sm leading-10 text-muted">No agents detected yet.</p>
             ) : (
@@ -67,7 +103,7 @@ export default function WelcomePage() {
                       <p className="line-clamp-1 text-sm text-muted">{agent.description}</p>
                     )}
                   </div>
-                  <span className="inline-flex items-center gap-1.5 text-sm font-medium text-muted">
+                  <span className="inline-flex items-center gap-1.5 text-sm font-medium text-success">
                     <Icon name="check" className="size-3.5" />
                     Ready
                   </span>
@@ -78,22 +114,37 @@ export default function WelcomePage() {
               <RowIcon>
                 <Icon name="plus" className="size-4" />
               </RowIcon>
-              <Link to="/connect-agent" className="text-sm text-muted hover:text-foreground">
+              <Link to="/connect-agent" className="inline-flex min-h-8 items-center text-sm text-muted hover:text-foreground">
                 See available agents
               </Link>
             </div>
           </WelcomeSection>
 
           <WelcomeSection title="Projects">
-            <p className="text-sm leading-10 text-muted">
-              {projectsLoading
-                ? "Looking for projects…"
-                : projectsError
-                  ? `Could not load projects from the server: ${projectsError}`
-                  : projects.length === 0
-                    ? "No projects registered on the server yet."
-                    : `${projects.length} project${projects.length === 1 ? "" : "s"} already known to your server:`}
-            </p>
+            {projectsLoading && projects.length === 0 ? (
+              <div aria-busy="true" className="space-y-1 py-1">
+                <span role="status" className="sr-only">Looking for projects…</span>
+                {[0, 1].map((row) => (
+                  <div key={row} className="flex min-h-9 items-center gap-3 px-2">
+                    <Skeleton className="size-5 shrink-0" />
+                    <Skeleton className="h-3.5 w-52 max-w-full" />
+                  </div>
+                ))}
+              </div>
+            ) : projectsError && projects.length === 0 ? (
+              <ErrorState
+                compact
+                title="Could not load projects"
+                description="The server did not answer, so registered projects are unknown — not none."
+                onRetry={reloadProjects}
+              />
+            ) : (
+              <p className="text-sm leading-10 text-muted">
+                {projects.length === 0
+                  ? "No projects registered on the server yet."
+                  : `${projects.length} project${projects.length === 1 ? "" : "s"} already known to your server:`}
+              </p>
+            )}
             <div className="space-y-0.5">
               {projects.map((project) => (
                 <div key={project.id} className="flex min-h-9 items-center gap-3 px-2">
@@ -110,7 +161,7 @@ export default function WelcomePage() {
         </div>
 
         <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
-          <Link to="/connect" className="text-sm text-muted hover:text-foreground">
+          <Link to="/connect" className="inline-flex min-h-8 items-center text-sm text-muted hover:text-foreground">
             Connect to a different server
           </Link>
           <Button variant="primary" onClick={() => void navigate({ to: "/" })}>
@@ -118,7 +169,7 @@ export default function WelcomePage() {
           </Button>
         </div>
 
-        <p className="mt-auto pt-12 text-2xs leading-relaxed text-muted-foreground/70">
+        <p className="mt-auto pt-12 text-2xs leading-relaxed text-muted-foreground">
           Rally is self-hosted: this GUI talks only to the rally server you run or
           connect to, and collects no usage data.
         </p>

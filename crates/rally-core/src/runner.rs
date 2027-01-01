@@ -35,10 +35,26 @@ use crate::step::{self, Outcome, StepError, ToolCall, ToolRun, ToolRunner};
 
 pub const CONTINUE_AFTER_OUTPUT_LIMIT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
 
+/// Synthetic instruction after a step that ended with no visible text (reasoning/tool output
+/// only): one bounded chance to produce the final answer the user is waiting for.
+pub const FINAL_ANSWER_PROMPT: &str = "Your last response contained no visible answer for the user (reasoning and tool output are not shown as your reply). Do not call any tools. Reply now with your final answer in visible text: what you did, what you found, and the result or next step.";
+
 /// Whether the router's configuration problem has already been announced. Process-wide on purpose:
 /// the config is read from disk each turn, so without this a single typo would be repeated in every
 /// session's transcript forever.
 static POLICY_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// What preflight decided for this attempt (see `Engine::router_preflight`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Preflight {
+    /// Run the step as loaded.
+    Proceed,
+    /// The model/account changed (or a reset wait elapsed): reload context, re-check.
+    Reload,
+    /// The owner pressed Retry now during a queued wait: reload, then run without
+    /// re-queueing behind the same cooldown once.
+    ManualResume,
+}
 
 pub struct Engine {
     pub app: Arc<App>,
@@ -1398,7 +1414,10 @@ impl Engine {
             return None;
         }
         let integration = catalog.integration_id(&model.provider_id);
-        let labels = router::accounts_of(accounts, &integration);
+        let mut labels = router::accounts_of(accounts, &integration);
+        if let Some(approved) = router.approved_account_labels(model) {
+            labels.retain(|label| approved.contains(label));
+        }
         // A keyless provider (a local runtime) has nothing to choose between.
         if labels.is_empty() {
             return None;
@@ -1418,6 +1437,27 @@ impl Engine {
         ))
     }
 
+    /// This session execution's manual Retry-now signal, when the coordinator owns it.
+    fn resume_signal(&self, session_id: &str) -> Option<Arc<crate::coordinator::RetrySignal>> {
+        self.app.coordinator.get().and_then(|c| c.retry_signal(session_id))
+    }
+
+    /// Forget the slot pool's recorded cooldown for the serving credential after a manual
+    /// Retry now, so the resumed attempt does not park again in slot admission on the very
+    /// cooldown the owner overrode. Scoped to that one credential: with no known account
+    /// there is nothing to clear, and the integration-wide `*` cooldown is never touched.
+    /// Concurrency/RPM limits stay in force.
+    fn clear_slot_cooldown(&self, location_key: &str, model: &ModelRef, account: Option<&str>) {
+        let Some(label) = account else { return };
+        let integration = self
+            .app
+            .plugins
+            .catalog(location_key)
+            .map(|catalog| catalog.integration_id(&model.provider_id))
+            .unwrap_or_else(|| model.provider_id.clone());
+        self.app.scheduler.pool().clear_cooldown(&crate::scheduler::SlotKey::new(integration, label));
+    }
+
     /// Turn start, account dimension: when the scheduler is armed, keep the session's key while it
     /// has headroom and a free slot, else move to the key with the most remaining quota. Returns
     /// whether the credential changed, in which case the caller must reload the context so the step
@@ -1425,6 +1465,12 @@ impl Engine {
     ///
     /// This runs whether or not the reactive failover router is armed (`router.enabled`): the
     /// scheduler is a pre-emptive mechanism and has its own switch.
+    ///
+    /// `manual_resume`: the owner pressed Retry now during a queued wait. Admission
+    /// still runs in full — limits are configured, a key is bound, concurrency/RPM and
+    /// the integration-wide cooldown bind — only the serving key's health-cooldown
+    /// availability is overridden once (see `Schedule::admit_manual_resume`), or the
+    /// resumed attempt would queue straight back behind the cooldown just overridden.
     async fn router_schedule(
         &self,
         router: &mut Router,
@@ -1432,6 +1478,7 @@ impl Engine {
         loaded: &Loaded,
         current: &ModelRef,
         from_previous_steps: bool,
+        manual_resume: bool,
         cancel: &CancellationToken,
     ) -> Result<bool, DrainError> {
         if !router.account_scheduler() {
@@ -1452,22 +1499,73 @@ impl Engine {
         // the integration's active row (which is an interactive default, not a session assignment).
         let binding = self.models.account_binding(session_id, &integration);
         router.set_account(binding.as_deref());
+        {
+            let health = health::Health::load(&self.app.global);
+            let arena = router::Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: health::now_ms(), current_account: router.current_account(), schedule: None };
+            if !router.scheduler_allowed(current, &arena) {
+                return Ok(false);
+            }
+        }
+        if let Some(approved) = router.approved_account_labels(current) {
+            let integration = catalog.integration_id(&current.provider_id);
+            let stored = router::accounts_of(&accounts, &integration);
+            if !approved.iter().any(|label| stored.contains(label)) {
+                return Err(DrainError::Failed(anyhow::anyhow!("account scheduler: no approved account label is stored for this model")));
+            }
+        }
+        let admission_started = std::time::Instant::now();
+        let admission_deadline = admission_started + std::time::Duration::from_secs_f64((router.wait_budget_remaining_ms() / 1000.0).clamp(0.0, 31_536_000.0));
+        let mut manual_resume = manual_resume;
         loop {
             let health = health::Health::load(&self.app.global);
             let now = health::now_ms();
-            let Some(schedule) = self.account_schedule(router, &catalog, &accounts, &health, current, now) else {
+            let Some(mut schedule) = self.account_schedule(router, &catalog, &accounts, &health, current, now) else {
                 return Ok(false);
             };
+            if manual_resume {
+                schedule.admit_manual_resume(router.current_account());
+            }
             let prefer = self.app.scheduler.prefer_session(session_id, &integration, &schedule, router.current_account());
             let schedule = schedule.with_prefer(prefer);
             let current_account = router.current_account().map(str::to_string);
             // Queue instead of sending with a full/exhausted/default key. Rechecks observe external
             // health changes; cancellation never spends a request.
             if schedule.choose(current_account.as_deref()).is_none() {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(DrainError::Interrupted),
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => continue,
+                if !router.config().wait_for_reset {
+                    return Err(DrainError::Failed(anyhow::anyhow!("account scheduler: no approved account is available and reset waiting is disabled")));
+                }
+                if std::time::Instant::now() >= admission_deadline {
+                    return Err(DrainError::Failed(anyhow::anyhow!("account scheduler: no approved account became available within the reset-wait budget")));
+                }
+                // Parked admission is a queue like any other: Cancel stops it, Retry now
+                // overrides the serving key's cooldown and re-runs admission (binding,
+                // concurrency/RPM and the integration-wide cooldown still bind) instead
+                // of bypassing it or polling a cooldown the owner explicitly overrode.
+                let resume = self.resume_signal(session_id);
+                let notified = resume.as_ref().map(|signal| signal.notified());
+                match notified {
+                    Some(notified) => {
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        let _parked = resume.as_ref().map(|signal| signal.park());
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(DrainError::Interrupted),
+                            _ = notified => {
+                                self.clear_slot_cooldown(location_key, current, current_account.as_deref());
+                                manual_resume = true;
+                                continue;
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => continue,
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(DrainError::Interrupted),
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => continue,
+                        }
+                    }
                 }
             }
             let arena = router::Arena {
@@ -1478,6 +1576,10 @@ impl Engine {
                 current_account: current_account.as_deref(),
                 schedule: Some(&schedule),
             };
+            let waited = admission_started.elapsed().as_secs_f64() * 1000.0;
+            if waited > 1.0 && !router.reserve_wait(waited) {
+                return Err(DrainError::Failed(anyhow::anyhow!("account scheduler: reset-wait budget exhausted")));
+            }
             let Some(target) = router.schedule_account(current, &arena) else { return Ok(false) };
             let Some(label) = target.credential_label.clone() else { return Ok(false) };
             if !from_previous_steps {
@@ -1514,6 +1616,18 @@ impl Engine {
         ))
     }
 
+    fn reset_wait_plan(&self, router: &mut Router, reason: RouterReason, error: &SessionError, from: Option<&ModelRef>, from_account: Option<&str>, earliest_candidate_ms: Option<f64>) -> Option<router::SwitchPlan> {
+        let config = router.config().clone();
+        if !config.wait_for_reset || !config.triggers(reason) || reason != RouterReason::RateLimit { return None; }
+        if !matches!(error.kind.as_str(), "provider.free-limit" | "provider.quota" | "provider.rate-limit" | "provider.budget-limit" | "provider.model-budget-limit" | "provider.chatgpt-limit" | "provider.go-limit") { return None; }
+        let _ = (from, from_account, earliest_candidate_ms);
+        // Known reset only: the provider-declared Retry-After. Health cooldowns are our own
+        // backoff, not a reset time, and are never presented as one.
+        let delay = error.retry_after_ms.map(|ms| ms as f64).filter(|ms| ms.is_finite() && *ms > 0.0)?;
+        if !router.reserve_wait(delay) { return None; }
+        Some(router::SwitchPlan::Wait { delay_ms: delay.ceil() as u64, error: error.clone() })
+    }
+
     /// Hand a failed step to the provider router. Records the failure in the health registry, then
     /// picks the next candidate (chain → account rotation → policy). A switch selects the credential
     /// by label and records the move in the log; the caller owns the model reload and retry-policy
@@ -1527,8 +1641,27 @@ impl Engine {
         error: &SessionError,
         from: Option<&ModelRef>,
     ) -> anyhow::Result<router::SwitchPlan> {
+        // Captured before any switch: `on_failure_scoped` overwrites `current_account` with the
+        // target's label, so reading it afterwards misattributes the failure (and loses retry_at).
+        let from_account = router.current_account().map(str::to_string);
         let mut credential_scoped = router::credential_scoped(error);
-        if !credential_scoped && reason == RouterReason::RateLimit && router.account_scheduler() {
+        // An anonymous Zen timeout is the gateway stalling the free tier, not one model:
+        // another model on the same integration stalls identically and multiplies the wait.
+        if reason == RouterReason::Timeout
+            && router.current_account().is_none()
+            && from.is_some_and(|m| matches!(m.provider_id.as_str(), "opencode" | "opencode-go"))
+        {
+            credential_scoped = false;
+        }
+        // Anonymous = no stored credential and no env key; an env-key paid user keeps
+        // normal retry/failover. (A provider-config apiKey still reads as anonymous
+        // here — bounded by the same 15s/120s clamp evidence at the transport.)
+        let anon_zen_timeout = reason == RouterReason::Timeout
+            && router.current_account().is_none()
+            && std::env::var_os("RALLY_API_KEY").is_none()
+            && std::env::var_os("OPENCODE_API_KEY").is_none()
+            && from.is_some_and(|m| matches!(m.provider_id.as_str(), "opencode" | "opencode-go"));
+        if !credential_scoped && !router::provider_wide(error) && reason == RouterReason::RateLimit && router.account_scheduler() {
             if let (Some(model), Some(label), Some(catalog)) = (from, router.current_account(), self.app.plugins.catalog(location_key)) {
                 let delay = router::cooldown_for(router.config(), error.retry_after_ms.map(|ms| ms as f64), 0);
                 credential_scoped = self.app.scheduler.pool().ambiguous_rate_limit(
@@ -1576,26 +1709,53 @@ impl Engine {
                     current_account: current_account.as_deref(),
                     schedule: None,
                 };
-                if router.account_scheduler() {
-                    router.on_failure_scoped(reason, &arena, credential_scoped)
-                } else {
-                    // Model routing without the credential pool retains its configured chain,
-                    // including another model on the same provider.
-                    router.on_failure_with(reason, &arena)
-                }
+                // Provider-wide limits and anonymous Zen stalls must not fail over to
+                // another model on the same integration, scheduler or not — identical
+                // refusal/stall. Everything else keeps the configured chain, including
+                // explicit same-provider entries and per-model limit switches.
+                let scoped = credential_scoped || !(router::provider_wide(error) || anon_zen_timeout);
+                router.on_failure_scoped(reason, &arena, scoped)
             }
             // No catalog yet: the chain still works, wildcards and the policy tier cannot.
-            None => router.on_failure(reason),
+            None => {
+                let scoped = credential_scoped || !(router::provider_wide(error) || anon_zen_timeout);
+                router.on_failure_with_health_scoped(reason, &health::Health::load(&self.app.global), health::now_ms(), scoped, from.map(|m| m.provider_id.as_str()))
+            }
         };
         match switch {
             // The reactive router had nothing to offer. The account scheduler may still have another
             // key of the same integration: with failover off (`router.enabled: false`) that is the
             // whole point — a 429 on one key moves the turn to another key, not to another model.
-            Switch::No => self.schedule_after_failure(router, session_id, location_key, error, from, credential_scoped).await,
-            Switch::Exhausted if router.account_scheduler() => {
-                self.schedule_after_failure(router, session_id, location_key, error, from, credential_scoped).await
+            Switch::No | Switch::Exhausted => {
+                let scheduled = self.schedule_after_failure(router, session_id, location_key, error, from, credential_scoped).await?;
+                if matches!(scheduled, router::SwitchPlan::Switched) {
+                    Ok(scheduled)
+                } else if let Some(wait) = {
+                    let earliest = arena_owned.as_ref().and_then(|(catalog, accounts)| {
+                        let health = health::Health::load(&self.app.global);
+                        let now = health::now_ms();
+                        let arena = router::Arena { catalog, accounts, health: &health, now_ms: now, current_account: from_account.as_deref(), schedule: None };
+                        let current = from.cloned().unwrap_or_else(|| ModelRef { provider_id: String::new(), id: String::new(), variant: None });
+                        arena.rank(&current, router.config()).iter()
+                            .filter_map(|target| health.remaining_ms(&router::key_of(target), now))
+                            .filter(|ms| *ms > 0.0)
+                            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                    });
+                    self.reset_wait_plan(router, reason, error, from, from_account.as_deref(), earliest)
+                } {
+                    Ok(wait)
+                } else if matches!(switch, Switch::Exhausted)
+                    || anon_zen_timeout
+                    || error.retry_after_ms.is_some_and(|ms| ms as f64 > router.wait_budget_remaining_ms())
+                {
+                    // No fallback + a reset beyond the queue cap (or an anonymous stall
+                    // that would otherwise retry the same model for minutes): surface
+                    // the error now, annotated with the retry wait.
+                    Ok(router::SwitchPlan::Exhausted(router.exhausted(error, reason)))
+                } else {
+                    Ok(scheduled)
+                }
             }
-            Switch::Exhausted => Ok(router::SwitchPlan::Exhausted(router.exhausted(error, reason))),
             Switch::To(target) => {
                 if let Some(label) = &target.credential_label
                     && let Some((catalog, accounts)) = &arena_owned
@@ -1603,6 +1763,27 @@ impl Engine {
                     self.bind_account_from(accounts, session_id, &catalog.integration_id(&target.provider_id), label)?;
                 }
                 router::log_switch(session_id, from, &target, reason, error);
+                let retry_at = from
+                    .and_then(|model| {
+                        let key = health::Key::new(
+                            model.provider_id.clone(),
+                            from_account.clone(),
+                            model.id.clone(),
+                        );
+                        health::Health::load(&self.app.global).get(&key).map(|record| record.retry_at)
+                    })
+                    .unwrap_or(0.0);
+                router::notice(
+                    &self.app.bus,
+                    &self.app.global,
+                    session_id,
+                    from,
+                    from_account.as_deref(),
+                    &target,
+                    reason,
+                    error,
+                    retry_at,
+                );
                 Ok(router::SwitchPlan::Switched)
             }
         }
@@ -1644,7 +1825,16 @@ impl Engine {
         let prefer = self.app.scheduler.prefer_session(session_id, &integration, &schedule, router.current_account());
         let schedule = schedule.with_prefer(prefer);
         let current_account = router.current_account().map(str::to_string);
+        {
+            let arena = router::Arena { catalog: &catalog, accounts: &accounts, health: &health, now_ms: now, current_account: current_account.as_deref(), schedule: None };
+            if !router.scheduler_allowed(&model, &arena) {
+                return Ok(router::SwitchPlan::NotHandled);
+            }
+        }
         if schedule.choose(current_account.as_deref()).is_none() {
+            if !router.config().wait_for_reset {
+                return Ok(router::SwitchPlan::NotHandled);
+            }
             // Re-enter admission, which waits cancellably for any key to recover. No HTTP request
             // is spent and a non-retryable quota error on the last key does not strand the turn.
             return Ok(router::SwitchPlan::Switched);
@@ -1676,6 +1866,8 @@ impl Engine {
     /// every turn pays a wasted 429 to rediscover what the registry already knows.
     ///
     /// Returns whether the model changed, in which case the caller must reload the context.
+    /// `ManualResume` is a queued-until-reset wait the owner cut short with Retry now: reload,
+    /// but do not preflight straight back into the same queue.
     async fn router_preflight(
         &self,
         router: &mut Router,
@@ -1683,9 +1875,11 @@ impl Engine {
         loaded: &Loaded,
         current: &ModelRef,
         from_previous_steps: bool,
-    ) -> anyhow::Result<bool> {
+        assistant: &str,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<Preflight> {
         let location_key = &loaded.sel.location.key;
-        let Some((catalog, accounts)) = self.router_arena(location_key).await else { return Ok(false) };
+        let Some((catalog, accounts)) = self.router_arena(location_key).await else { return Ok(Preflight::Proceed) };
         let health = health::Health::load(&self.app.global);
         // Copy the label out before the arena borrows it: `preflight` needs `&mut Router`, so the
         // arena cannot hold a borrow of the router at the same time.
@@ -1699,17 +1893,61 @@ impl Engine {
             current_account: current_account.as_deref(),
             schedule: None,
         };
-        let Some(target) = router.preflight(current, &arena) else { return Ok(false) };
+        let Some(target) = router.preflight(current, &arena) else {
+            // Known cooling + no approved fallback available: queue until the earliest
+            // legitimate reset instead of spending a request into a known limit.
+            let config = router.config().clone();
+            let deferred_to_admission = config.account_scheduler && current_account.is_none() && arena.selected_label(&current.provider_id).is_some();
+            if !deferred_to_admission && config.wait_for_reset && config.triggers(RouterReason::RateLimit) {
+                let now = arena.now_ms;
+                let effective_account = router.current_account().map(str::to_string).or_else(|| current_account.clone());
+                let current_key = health::Key::new(current.provider_id.clone(), effective_account.clone(), current.id.clone());
+                let quota_kind = health.get(&current_key).is_some_and(|r| matches!(r.kind.as_str(), "provider.free-limit" | "provider.quota" | "provider.rate-limit" | "provider.budget-limit" | "provider.model-budget-limit" | "provider.chatgpt-limit" | "provider.go-limit"));
+                if quota_kind {
+                if let Some(current_delay) = health.remaining_ms(&current_key, now).filter(|ms| *ms > 0.0) {
+                    let earliest = arena.rank(current, &config).iter()
+                        .filter_map(|target| health.remaining_ms(&router::key_of(target), now))
+                        .filter(|ms| *ms > 0.0)
+                        .fold(current_delay, f64::min);
+                    if router.reserve_wait(earliest) {
+                        let error = SessionError::new("provider.quota", "queued until cooldown ends; no approved fallback is available yet");
+                        let outcome = crate::retry::wait_resumable(&self.app.bus, session_id, assistant, crate::retry::Decision { attempt: 1, delay: earliest.ceil() as u64 }, error, cancel, self.resume_signal(session_id)).await?;
+                        if cancel.is_cancelled() { return Err(anyhow::anyhow!("interrupted")); }
+                        if outcome == crate::retry::WaitOutcome::Resumed {
+                            self.clear_slot_cooldown(location_key, current, effective_account.as_deref());
+                        }
+                        return Ok(if outcome == crate::retry::WaitOutcome::Resumed { Preflight::ManualResume } else { Preflight::Reload });
+                    }
+                }
+                }
+            }
+            return Ok(Preflight::Proceed);
+        };
         // The switch this replaces already ran (`from_previous_steps`): log only a fresh one,
         // so a turn does not repeat the same line on every step.
         if !from_previous_steps {
             let skip = SessionError::new("provider.rate-limit", "model is cooling down after a recent failure");
             router::log_switch(session_id, Some(current), &target, RouterReason::RateLimit, &skip);
+            let retry_at = health
+                .get(&health::Key::new(current.provider_id.clone(), current_account.clone(), current.id.clone()))
+                .map(|record| record.retry_at)
+                .unwrap_or(0.0);
+            router::notice(
+                &self.app.bus,
+                &self.app.global,
+                session_id,
+                Some(current),
+                current_account.as_deref(),
+                &target,
+                RouterReason::RateLimit,
+                &skip,
+                retry_at,
+            );
         }
         if let Some(label) = &target.credential_label {
             self.bind_account_from(&accounts, session_id, &catalog.integration_id(&target.provider_id), label)?;
         }
-        Ok(true)
+        Ok(Preflight::Reload)
     }
 
     /// Record a successful step for the model in effect, clearing its cooldown and failure count.
@@ -1723,10 +1961,15 @@ impl Engine {
     /// Nothing is written when neither mechanism is armed: an untouched install must not start
     /// creating health records on every step.
     async fn record_router_success(&self, router: &Router, served: &ModelRef) {
-        if !router.is_active() && !router.account_scheduler() {
-            return;
-        }
         let key = health::Key::new(served.provider_id.clone(), router.current_account().map(str::to_string), served.id.clone());
+        if !router.is_active() && !router.account_scheduler() {
+            // Nothing is written for an untouched install; only a recorded failure (e.g. a quota
+            // cooldown written while the router was off) is cleared by a success.
+            let recorded = health::Health::load(&self.app.global).get(&key).is_some_and(|r| r.state != health::State::Ok);
+            if !recorded {
+                return;
+            }
+        }
         if let Err(e) = router::record_success(&self.app.global, key) {
             tracing::warn!(error = %e, "router: could not persist the recovery");
         }
@@ -1763,12 +2006,17 @@ impl Engine {
         };
         let mut recover_continuation = true;
         let mut recover_overflow = true;
+        // One bounded final-answer retry per step (see `Outcome::EmptyFinal`).
+        let mut empty_final_retried = false;
         // One preflight per loop entry: after a switch the new model gets its own check, but a model
         // that is healthy must not be re-checked on every retry within the same attempt.
         let mut preflighted = false;
         // Same, for the account dimension: the key chosen for this attempt is not re-chosen on a
         // retry of that same attempt (a retry backoff must not bounce between two idle keys).
         let mut scheduled = false;
+        // A manual Retry now arms one admission override (serving key's cooldown only);
+        // admission itself always runs, so concurrency/RPM still bind the resumed attempt.
+        let mut manual_resume = false;
         loop {
             let loaded = match initial.take() {
                 Some(l) => l,
@@ -1789,15 +2037,24 @@ impl Engine {
             if router.is_active() && !preflighted {
                 preflighted = true;
                 let current = router.model().cloned().unwrap_or_else(|| loaded.resolved.model_ref());
-                if self.router_preflight(router, &session_id, &loaded, &current, step > 1).await? {
-                    let mut sel = self.prepare_context(&session_id).await?;
-                    if let Some(model) = router.model() {
-                        sel.session.model = Some(model.clone());
+                match self.router_preflight(router, &session_id, &loaded, &current, step > 1, &assistant, &cancel).await? {
+                    Preflight::Proceed => {}
+                    outcome @ (Preflight::Reload | Preflight::ManualResume) => {
+                        let mut sel = self.prepare_context(&session_id).await?;
+                        if let Some(model) = router.model() {
+                            sel.session.model = Some(model.clone());
+                        }
+                        initial = Some(self.load(sel).await?);
+                        // Re-check after a switch/reset wait; tried-state and the total wait
+                        // budget bound this loop. A manual resume skips the preflight
+                        // re-check once, or Retry now would queue straight back behind the
+                        // same cooldown — but account admission still runs (with the
+                        // one-key override), never skipped entirely.
+                        preflighted = outcome == Preflight::ManualResume;
+                        scheduled = false;
+                        manual_resume = outcome == Preflight::ManualResume;
+                        continue;
                     }
-                    initial = Some(self.load(sel).await?);
-                    // The new model may be on another integration, so its keys are chosen afresh.
-                    scheduled = false;
-                    continue;
                 }
             }
             // The credential dimension, after the model is settled: keep the session's key while it
@@ -1806,7 +2063,8 @@ impl Engine {
             if !scheduled {
                 scheduled = true;
                 let current = router.model().cloned().unwrap_or_else(|| loaded.resolved.model_ref());
-                if self.router_schedule(router, &session_id, &loaded, &current, step > 1, &cancel).await? {
+                let resumed = std::mem::take(&mut manual_resume);
+                if self.router_schedule(router, &session_id, &loaded, &current, step > 1, resumed, &cancel).await? {
                     let mut sel = self.prepare_context(&session_id).await?;
                     if let Some(model) = router.model() {
                         sel.session.model = Some(model.clone());
@@ -1844,6 +2102,9 @@ impl Engine {
             let step_limit = loaded.sel.agent.steps.is_some_and(|s| step >= s);
             let (mut request, _) = self.request(&loaded, step_limit);
             let shaped = self.shape_primary(&loaded, &mut request).await.map_err(DrainError::Failed)?;
+            if empty_final_retried {
+                request.tool_choice = Some(ToolChoice::from_str("none"));
+            }
             let key = loaded.sel.location.key.clone();
             let location_key = key.clone();
             // `webSocket: "session"` + `model.transport === "websocket"` (model-request.ts): the session's socket
@@ -1903,7 +2164,7 @@ impl Engine {
                 slots,
                 cost,
                 request,
-                tool_choice_none: step_limit,
+                tool_choice_none: step_limit || empty_final_retried,
                 tools: self.tool_runner(&loaded, &assistant, shaped.tools),
                 retry_hook,
                 http_hook: shaped.http,
@@ -1912,6 +2173,7 @@ impl Engine {
                 recover_continuation,
                 retry: &mut retry,
                 cancel: cancel.clone(),
+                resume: self.resume_signal(&session_id),
                 location_closed: {
                     let location = loaded.sel.location.clone();
                     Arc::new(move || location.is_closed())
@@ -1939,6 +2201,27 @@ impl Engine {
             })
             .await;
             match outcome {
+                Ok(Outcome::EmptyFinal) => {
+                    if empty_final_retried {
+                        // Still nothing visible after the bounded retry: an honest error the
+                        // user can act on, never a silent successful idle.
+                        return Err(DrainError::Failed(
+                            crate::errors::StepFailed(SessionError::new(
+                                "provider.invalid-output",
+                                "The model finished without a visible answer, even after being asked again. Try again, or switch to another model.",
+                            ))
+                            .into(),
+                        ));
+                    }
+                    empty_final_retried = true;
+                    self.app.bus.commit_one(SessionEvent::Synthetic {
+                        session_id: session_id.clone(),
+                        text: FINAL_ANSWER_PROMPT.into(),
+                        description: None,
+                        metadata: None,
+                    })?;
+                    assistant = rally_schema::id::message();
+                }
                 Ok(Outcome::Completed { needs_continuation }) => {
                     // The model in effect answered: clear any cooldown it carried, so the registry
                     // reflects what is actually broken rather than what once was. Recording it here
@@ -1957,7 +2240,10 @@ impl Engine {
                         return Err(DrainError::Failed(crate::errors::StepFailed(error).into()));
                     }
                     let reason = router::classify_session(&error);
-                    let from = (router.is_active() || router.account_scheduler()).then(|| serving.clone());
+                    let from = (router.is_active()
+                        || router.account_scheduler()
+                        || health::State::from_kind(&error.kind) == Some(health::State::QuotaExhausted))
+                    .then(|| serving.clone());
                     match self
                         .router_failure(router, &session_id, &location_key, reason, &error, from.as_ref())
                         .await?
@@ -1978,13 +2264,36 @@ impl Engine {
                         router::SwitchPlan::Exhausted(failed) => {
                             return Err(DrainError::Failed(crate::errors::StepFailed(failed).into()));
                         }
+                        router::SwitchPlan::Wait { delay_ms, error: wait_error } => {
+                            let outcome = crate::retry::wait_resumable(&self.app.bus, &session_id, &assistant, crate::retry::Decision { attempt: provider_failures + 1, delay: delay_ms }, wait_error, &cancel, self.resume_signal(&session_id)).await?;
+                            if cancel.is_cancelled() { return Err(DrainError::Interrupted); }
+                            { let registry = health::Health::load(&self.app.global); let now = health::now_ms(); router.reset_after_wait_with(&serving, |(provider, model, account)| registry.available(&health::Key::new(provider.clone(), account.clone(), model.clone()), now)); }
+                            retry = Policy::default();
+                            // Retry now overrides this cooldown once: no preflight re-queue
+                            // behind it, and admission runs with the one-key override
+                            // (concurrency/RPM still bind). An elapsed reset re-checks.
+                            preflighted = outcome == crate::retry::WaitOutcome::Resumed;
+                            scheduled = false;
+                            manual_resume = outcome == crate::retry::WaitOutcome::Resumed;
+                            if outcome == crate::retry::WaitOutcome::Resumed {
+                                self.clear_slot_cooldown(&location_key, &serving, router.current_account());
+                            }
+                            if fresh_assistant { assistant = rally_schema::id::message(); }
+                            continue;
+                        }
                         router::SwitchPlan::NotHandled => {}
                     }
-                    crate::retry::wait(&self.app.bus, &session_id, &assistant, decision, error, &cancel).await?;
+                    let outcome = crate::retry::wait_resumable(&self.app.bus, &session_id, &assistant, decision, error, &cancel, self.resume_signal(&session_id)).await?;
                     // The failed key is now in the health registry, so re-choosing skips it instead of
                     // retrying into the same 429. A key that did not fail is not disturbed: the
-                    // scheduler is sticky, and this only runs after an attempt that failed.
+                    // scheduler is sticky, and this only runs after an attempt that failed. A manual
+                    // Retry now keeps the current key once (admission override) instead of
+                    // re-choosing away from it; admission/concurrency/RPM still bind.
                     scheduled = false;
+                    manual_resume = outcome == crate::retry::WaitOutcome::Resumed;
+                    if outcome == crate::retry::WaitOutcome::Resumed {
+                        self.clear_slot_cooldown(&location_key, &serving, router.current_account());
+                    }
                     // A failure after output started keeps that message; the retry streams into a new one and history
                     // replays the failed one cut at its last local call that ran (no continuation prompt since 2.3.0).
                     if fresh_assistant {
@@ -1997,7 +2306,7 @@ impl Engine {
                         return Err(DrainError::Failed(
                             crate::errors::StepFailed(SessionError::new(
                                 "output-limit",
-                                "Response still truncated after two output token limit continuations",
+                                "The response kept hitting the output token limit, even after two continuations. Split the task into smaller pieces, switch to a model with a larger output limit, or raise this model's output limit if your provider allows it, then try again.",
                             ))
                             .into(),
                         ));
@@ -2027,7 +2336,10 @@ impl Engine {
                     // Non-retryable provider failures (bad key, exhausted quota, overload) arrive here
                     // rather than as `Outcome::Retry`; they are the main case the router exists for.
                     let reason = router::classify_session(&f.0);
-                    let from = (router.is_active() || router.account_scheduler()).then(|| serving.clone());
+                    let from = (router.is_active()
+                        || router.account_scheduler()
+                        || health::State::from_kind(&f.0.kind) == Some(health::State::QuotaExhausted))
+                    .then(|| serving.clone());
                     match self
                         .router_failure(router, &session_id, &location_key, reason, &f.0, from.as_ref())
                         .await?
@@ -2042,6 +2354,20 @@ impl Engine {
                         }
                         router::SwitchPlan::Exhausted(failed) => {
                             return Err(DrainError::Failed(crate::errors::StepFailed(failed).into()));
+                        }
+                        router::SwitchPlan::Wait { delay_ms, error: wait_error } => {
+                            let outcome = crate::retry::wait_resumable(&self.app.bus, &session_id, &assistant, crate::retry::Decision { attempt: provider_failures + 1, delay: delay_ms }, wait_error, &cancel, self.resume_signal(&session_id)).await?;
+                            if cancel.is_cancelled() { return Err(DrainError::Interrupted); }
+                            { let registry = health::Health::load(&self.app.global); let now = health::now_ms(); router.reset_after_wait_with(&serving, |(provider, model, account)| registry.available(&health::Key::new(provider.clone(), account.clone(), model.clone()), now)); }
+                            retry = Policy::default();
+                            preflighted = outcome == crate::retry::WaitOutcome::Resumed;
+                            scheduled = false;
+                            manual_resume = outcome == crate::retry::WaitOutcome::Resumed;
+                            if outcome == crate::retry::WaitOutcome::Resumed {
+                                self.clear_slot_cooldown(&location_key, &serving, router.current_account());
+                            }
+                            assistant = rally_schema::id::message();
+                            continue;
                         }
                         router::SwitchPlan::NotHandled => return Err(DrainError::Failed(f.into())),
                     }

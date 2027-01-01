@@ -178,7 +178,9 @@ async fn a_newer_release_replaces_the_binary() {
     assert_eq!(c.binary(), new);
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(&c.exe).unwrap().permissions().mode() & 0o111, 0o111);
-    assert_eq!(std::fs::read_dir(c.exe.parent().unwrap()).unwrap().count(), 1, "no staged files left");
+    // New binary + `rally.old` rollback copy; no staged files left.
+    assert!(c.exe.parent().unwrap().join("rally.old").exists(), "rollback copy kept");
+    assert_eq!(std::fs::read_dir(c.exe.parent().unwrap()).unwrap().count(), 2, "no staged files left");
     // The original build is untouched (the copy was replaced, not written into).
     assert!(std::fs::metadata(env!("CARGO_BIN_EXE_rally")).unwrap().len() > new.len() as u64);
 }
@@ -515,7 +517,10 @@ fn a_busy_spawn_retries_once_the_writer_closes() {
     })
     .unwrap();
     assert!(out.status.success());
-    assert_eq!(busy, 1, "one busy attempt, then the retry ran");
+    // At least one busy attempt, then a retry ran. Not exactly one: under
+    // parallel load a forked child of another test can briefly inherit the
+    // write handle, so a further attempt may still see ETXTBSY.
+    assert!(busy >= 1, "busy attempts before the retry ran: {busy}");
     holder.join().unwrap();
 }
 

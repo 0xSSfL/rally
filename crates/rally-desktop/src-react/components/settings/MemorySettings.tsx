@@ -11,7 +11,7 @@
  * forced approval, and a note changed since the proposal conflicts
  * instead of being silently merged.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   errorMessage,
@@ -22,6 +22,11 @@ import {
   type MemoryVaultStatus,
 } from "../../lib/api";
 import { setEnvironmentMemoryAccess } from "../../lib/environments";
+import {
+  memoryTestErrorFeedback,
+  memoryTestFeedback,
+  type MemoryTestFeedback,
+} from "../../lib/memoryTest";
 import {
   decideMemoryProposal,
   fetchMemoryConfig,
@@ -43,23 +48,39 @@ export function MemorySettings() {
   const [path, setPath] = useState(() => memoryVaultPath());
   const [status, setStatus] = useState<MemoryVaultStatus | null>(null);
   const [checking, setChecking] = useState(false);
+  const [testFeedback, setTestFeedback] = useState<MemoryTestFeedback | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [environments, setEnvironments] = useState<EnvironmentInfo[]>([]);
   const [queue, setQueue] = useState<MemoryQueue>({ proposals: [], recentlySaved: [] });
   const [deciding, setDeciding] = useState("");
+  const busyRef = useRef(false);
 
-  const check = useCallback(async (value: string) => {
+  const check = useCallback(async (value: string, explicit = false) => {
     if (!value.trim()) {
       setStatus(null);
-      return;
+      if (explicit) {
+        setTestFeedback(memoryTestErrorFeedback("enter the vault folder path first."));
+      }
+      return false;
     }
     setChecking(true);
+    if (explicit) {
+      // A fast retest can return the identical badge; this line (and the
+      // timestamped result below) is what proves the click did something.
+      setTestFeedback({ kind: "testing", message: "Testing connection…" });
+    }
     try {
-      setStatus(await memoryVaultStatus(value));
+      const result = await memoryVaultStatus(value);
+      setStatus(result);
+      if (explicit) setTestFeedback(memoryTestFeedback(result));
+      return true;
     } catch (cause) {
       setStatus(null);
-      setError(errorMessage(cause));
+      const message = errorMessage(cause);
+      if (explicit) setTestFeedback(memoryTestErrorFeedback(message));
+      else setError(message);
+      return false;
     } finally {
       setChecking(false);
     }
@@ -101,8 +122,11 @@ export function MemorySettings() {
     void refreshQueue();
   }, [check, refreshQueue]);
 
-  async function update(patch: Partial<MemoryConfig>, message?: string) {
-    if (!config) return;
+  async function update(
+    patch: Partial<MemoryConfig>,
+    message?: string,
+  ): Promise<string | null> {
+    if (!config) return "memory settings are still loading";
     const next = { ...config, ...patch };
     setConfig(next);
     try {
@@ -110,10 +134,41 @@ export function MemorySettings() {
       setConfig(saved);
       setPath(saved.vaultPath);
       if (message) setNotice(message);
+      return null;
     } catch (cause) {
-      setError(`Could not save memory settings: ${errorMessage(cause)}`);
+      const failure = errorMessage(cause);
+      setError(`Could not save memory settings: ${failure}`);
       // Re-sync with the server's truth rather than showing a phantom toggle.
       fetchMemoryConfig().then(setConfig).catch(() => undefined);
+      return failure;
+    }
+  }
+
+  // One guarded save-then-test path for Test, Browse, and blur: busy spans
+  // the whole operation, so no overlapping runs and no blur race.
+  async function saveAndTest(value: string, explicit: boolean) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setChecking(true);
+    setError("");
+    if (explicit) {
+      setTestFeedback({ kind: "testing", message: "Testing connection…" });
+    }
+    try {
+      const saveFailure = await update({ vaultPath: value });
+      const tested = await check(value, explicit);
+      if (saveFailure) {
+        // Preserve the cause: check() no longer clears it, and this line
+        // stands whether the read-only test passed or failed.
+        setError(
+          tested
+            ? `The test ran, but saving the vault path failed: ${saveFailure}`
+            : `Saving the vault path also failed: ${saveFailure}`,
+        );
+      }
+    } finally {
+      busyRef.current = false;
+      setChecking(false);
     }
   }
 
@@ -121,8 +176,7 @@ export function MemorySettings() {
     const picked = await pickFolder("Choose the Memory Vault vault folder");
     if (picked) {
       setPath(picked);
-      void update({ vaultPath: picked });
-      void check(picked);
+      await saveAndTest(picked, true);
     } else {
       setNotice("No folder chosen — type the absolute vault path instead.");
     }
@@ -159,7 +213,7 @@ export function MemorySettings() {
   const lessonCapture = config?.lessonCaptureEnabled ?? false;
 
   return (
-    <>
+    <div className="flex flex-col gap-6">
       <Card
         title="Obsidian memory — Memory Vault"
         description="Rally's second long memory. The vault stays on this PC (control) and is never copied wholesale to a server."
@@ -174,29 +228,36 @@ export function MemorySettings() {
               onChange={(event) => {
                 setPath(event.target.value);
                 setStatus(null);
+                setTestFeedback(null);
                 setError("");
               }}
-              onBlur={() => {
-                void update({ vaultPath: path.trim() });
-                void check(path);
+              disabled={checking}
+              onBlur={(event) => {
+                // Clicking Test/Browse handles save+test itself; blur must
+                // not launch a second racing save/check of the old path.
+                const next = event.relatedTarget as HTMLElement | null;
+                if (next?.closest("[data-memory-action]")) return;
+                if (path.trim() && path.trim() !== config?.vaultPath) {
+                  void saveAndTest(path.trim(), false);
+                }
               }}
               placeholder="/home/you/Notes/Memory Vault"
               autoComplete="off"
               spellCheck={false}
               className="min-w-0 flex-1"
             />
-            <Button variant="secondary" onClick={() => void browse()}>
+            <Button variant="secondary" data-memory-action disabled={checking} onClick={() => void browse()}>
               <Icon name="folder" className="size-4 text-muted" />
               Browse…
             </Button>
             <Button
               variant="primary"
               disabled={checking || !path.trim()}
-              onClick={() => {
-                void update({ vaultPath: path.trim() });
-                void check(path);
-              }}
+              aria-busy={checking}
+              data-memory-action
+              onClick={() => void saveAndTest(path.trim(), true)}
             >
+              {checking && <Icon name="loader" className="size-4 animate-spin" />}
               {checking ? "Testing…" : "Test connection"}
             </Button>
           </span>
@@ -207,6 +268,30 @@ export function MemorySettings() {
           </span>
         </label>
 
+        {testFeedback && (
+          <p
+            role={testFeedback.kind === "error" ? "alert" : "status"}
+            className={`mt-3 flex items-center gap-2 text-sm ${
+              testFeedback.kind === "error"
+                ? "text-danger"
+                : testFeedback.kind === "success"
+                  ? "text-foreground"
+                  : "text-muted"
+            }`}
+          >
+            <Icon
+              name={
+                testFeedback.kind === "testing"
+                  ? "loader"
+                  : testFeedback.kind === "success"
+                    ? "check"
+                    : "alertTriangle"
+              }
+              className={`size-4 shrink-0 ${testFeedback.kind === "testing" ? "animate-spin" : ""}`}
+            />
+            <span>{testFeedback.message}</span>
+          </p>
+        )}
         {status && (
           <p role="status" className="mt-3 flex flex-wrap items-center gap-2 text-sm text-muted">
             <Badge tone={status.isVault ? "accent" : "muted"}>
@@ -381,6 +466,6 @@ export function MemorySettings() {
           ))
         )}
       </Card>
-    </>
+    </div>
   );
 }

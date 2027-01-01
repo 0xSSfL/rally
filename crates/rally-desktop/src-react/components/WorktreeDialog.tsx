@@ -16,6 +16,7 @@ import {
   type ProjectInfo,
   type WorktreeInfo,
 } from "../lib/api";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { isMainCheckout, slugifyBranch, worktreeName } from "../lib/worktree";
 import { Icon } from "./icons";
 import { showLocalToast } from "./Notifications";
@@ -42,6 +43,7 @@ export default function WorktreeDialog({
   onClose: () => void;
 }) {
   const navigate = useNavigate();
+  const dialogRef = useFocusTrap<HTMLDivElement>();
   const [worktrees, setWorktrees] = useState<WorktreeInfo[] | null>(null);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -223,6 +225,8 @@ export default function WorktreeDialog({
       />
       <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
         <div
+          ref={dialogRef}
+          tabIndex={-1}
           role="dialog"
           aria-modal="true"
           aria-label={`Worktrees for ${project.name ?? project.id}`}
@@ -311,7 +315,7 @@ export default function WorktreeDialog({
                                 type="button"
                                 disabled={busy !== null}
                                 onClick={() => void remove(worktree.directory, forcing)}
-                                className="h-8 shrink-0 whitespace-nowrap rounded-md bg-danger px-2.5 text-xs font-medium text-onaccent outline-none hover:opacity-90 focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-40"
+                                className="h-8 shrink-0 whitespace-nowrap rounded-md bg-danger-fill px-2.5 text-xs font-medium text-onaccent outline-none hover:opacity-90 focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-40"
                               >
                                 {forcing ? "Force remove" : "Confirm remove"}
                               </button>

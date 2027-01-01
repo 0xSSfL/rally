@@ -750,7 +750,7 @@ impl GitVcs {
         if eligible.len() < 2 {
             return Untracked::default();
         }
-        let base = std::env::temp_dir().join(format!("opencode-untracked-{}", uuid_v4()));
+        let base = std::env::temp_dir().join(format!("rally-untracked-{}", uuid_v4()));
         let list = PathBuf::from(format!("{}.list", base.display()));
         let index = format!("{}.index", base.display());
         let _cleanup = Cleanup(vec![list.clone(), PathBuf::from(&index), PathBuf::from(format!("{index}.lock"))]);

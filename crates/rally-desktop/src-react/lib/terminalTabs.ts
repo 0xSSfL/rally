@@ -104,3 +104,53 @@ export function parseTerminalLayout(raw: string | null): TerminalLayout | null {
 export function layoutKey(sessionId: string | undefined, directory: string | undefined): string {
   return `rally.terminal.layout.${sessionId ?? directory ?? "default"}`;
 }
+
+/**
+ * Per-pane last-shown/used timestamps (ms epoch) for the dormant
+ * sweep's LRU cap (lib/dormant.ts). Recency is user recency:
+ * background output never stamps. Two stamps keep it honest:
+ * switching tabs stamps the OUTGOING group at switch time (a tab
+ * used for an hour then left is freshly used, not idle since it was
+ * first selected), and the sweep tick stamps the still-active group
+ * while the drawer is open (a long session in one tab ranks as most
+ * recently used, so the cap evicts genuinely older hidden tabs).
+ */
+export interface TerminalRecency {
+  /** Stamp panes as shown/used now (or at `at`). */
+  stamp(paneIds: Iterable<string>, at?: number): void;
+  /**
+   * Tab switch: stamp the outgoing group's panes and the incoming
+   * group's panes at the same instant — the outgoing tab was in use
+   * until this moment, the incoming one from this moment.
+   */
+  switchTo(
+    outgoingPaneIds: Iterable<string> | undefined,
+    incomingPaneIds: Iterable<string>,
+    at?: number,
+  ): void;
+  /** Last stamp for a pane; 0 = unknown (never stamped). */
+  get(paneId: string): number;
+  delete(paneId: string): void;
+  clear(): void;
+}
+
+export function createTerminalRecency(
+  now: () => number = Date.now,
+): TerminalRecency {
+  const lastActiveAt = new Map<string, number>();
+  const stamp = (paneIds: Iterable<string>, at: number = now()) => {
+    for (const paneId of paneIds) lastActiveAt.set(paneId, at);
+  };
+  return {
+    stamp,
+    switchTo(outgoingPaneIds, incomingPaneIds, at = now()) {
+      if (outgoingPaneIds) stamp(outgoingPaneIds, at);
+      stamp(incomingPaneIds, at);
+    },
+    get: (paneId) => lastActiveAt.get(paneId) ?? 0,
+    delete: (paneId) => {
+      lastActiveAt.delete(paneId);
+    },
+    clear: () => lastActiveAt.clear(),
+  };
+}

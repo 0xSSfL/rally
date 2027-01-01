@@ -6,6 +6,7 @@ pub mod mcp;
 pub mod plugin;
 pub mod session;
 pub mod stats;
+pub mod trust;
 pub mod upgrade;
 pub mod usage;
 pub mod voice;
@@ -41,13 +42,37 @@ pub fn report(e: impl std::fmt::Display) -> i32 {
     1
 }
 
+/// The workspace a session will actually open: explicit directory argument wins over cwd,
+/// so the trust prompt never grants the wrong workspace.
+fn trust_target(input: &Input) -> std::path::PathBuf {
+    match input.str("directory") {
+        Some(dir) => {
+            let path = rally_config::discovery::absolute(std::path::Path::new(&dir));
+            std::fs::canonicalize(&path).unwrap_or(path)
+        }
+        None => std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    }
+}
+
 pub async fn dispatch(global: &Global, inv: &Invocation) -> anyhow::Result<i32> {
     let input = &inv.input;
     match inv.name.as_str() {
-        "" => default_command(global, input).await,
+        "" => {
+            trust::maybe_prompt(global, &trust_target(input));
+            default_command(global, input).await
+        }
         "serve" => serve(global, input).await,
-        "run" => crate::run::run(global, input).await,
-        "mini" => mini(global, input).await,
+        "run" => {
+            trust::maybe_prompt(global, &trust_target(input));
+            crate::run::run(global, input).await
+        }
+        "mini" => {
+            trust::maybe_prompt(global, &trust_target(input));
+            mini(global, input).await
+        }
+        "trust status" => trust::status(global, input),
+        "trust grant" => trust::grant(global, input),
+        "trust revoke" => trust::revoke(global, input),
         "models" => models(global, input).await,
         "reload" => reload(global, input).await,
         "api" => api(global, input).await,

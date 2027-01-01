@@ -25,6 +25,22 @@ const MAX_BUFFERED: usize = 16 * 1024 * 1024;
 /// How long preparing the runtime may take. Deliberately independent of the request's own
 /// deadlines: a cold install must not consume the request's header or total budget.
 const RUNTIME_SETUP_TIMEOUT: Duration = Duration::from_secs(600);
+/// Anonymous free-tier exchange caps. The general defaults (300s header, 900s chunk) let a
+/// gateway that holds a refused free request stall a turn silently for minutes before any
+/// error surfaces; a legitimate free refusal answers in well under a second and streaming
+/// headers arrive with the first token, so 15s/120s is generous headroom, not a tight bound.
+const ANON_HEADER_CAP: Duration = Duration::from_secs(15);
+const ANON_CHUNK_CAP: Duration = Duration::from_secs(120);
+
+/// Clamp exchange timeouts for an anonymous (no-account) Zen request. An explicitly shorter
+/// configured timeout is kept; a disabled or longer one is capped so a stall always errors.
+fn clamp_anonymous(timeouts: Timeouts) -> Timeouts {
+    Timeouts {
+        header: Some(timeouts.header.map_or(ANON_HEADER_CAP, |h| h.min(ANON_HEADER_CAP))),
+        chunk: Some(timeouts.chunk.map_or(ANON_CHUNK_CAP, |c| c.min(ANON_CHUNK_CAP))),
+        total: timeouts.total,
+    }
+}
 
 /// Whether a request goes over Bun: the free tier by default, and the whole Zen surface when forced.
 ///
@@ -313,6 +329,9 @@ async fn run(
 ) -> Result<HttpExecution, AIError> {
     let input = input(prepared, hooked)?;
     let url = input.url.clone();
+    // The clamp keys on the credential actually sent, so a forced-Bun authenticated request
+    // keeps the caller's timeouts and only the anonymous free tier is capped.
+    let timeouts = if anonymous(&input.headers) { clamp_anonymous(timeouts) } else { timeouts };
     // Provisioning the runtime is not part of the HTTP exchange. A cold install downloads and
     // extracts a large executable, so resolving it inside the header or total deadline would spend
     // the request's budget on setup instead of on the exchange.

@@ -77,6 +77,11 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
+# Not to confuse with the desktop crate's `fast-release` profile
+# (crates/rally-desktop/src-tauri/Cargo.toml): that crate is standalone with
+# its own Cargo.lock/profiles, and `npm run desktop:build` uses its
+# `fast-release` (no LTO, incremental). This root profile is `release-fast`.
+#
 # The profile to iterate with. It inherits `release`, but thin LTO and parallel codegen make the final link
 # minutes shorter than `release`'s single-threaded whole-program link, at the cost of a slightly larger and
 # slightly slower binary. Releases are still cut from `release`; this is for "did my change work?".

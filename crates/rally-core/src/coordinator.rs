@@ -2,13 +2,14 @@
 //! Effect fiber interruption is modelled with a `CancellationToken` passed to `drain`.
 
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::FutureExt;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::inbox::Scope;
@@ -46,9 +47,70 @@ pub trait Driver: Send + Sync + 'static {
     async fn settled(&self, key: &str, exit: &Exit, reason: Option<Reason>);
 }
 
+/// Manual Retry-now for one execution: a notify plus a count of waits actually parked on
+/// it. The count is what makes `resume_wait` honest — a running turn that is not parked
+/// (streaming, running tools, queued on concurrency) reports `ok: false` instead of
+/// claiming a resume that did nothing.
+///
+/// A waiter arms in this order: create [`RetrySignal::notified`], `enable()` it (so
+/// `notify_waiters` cannot slip past registration), then take a [`ParkedGuard`] via
+/// [`RetrySignal::park`], and only then publish anything that invites a click (the retry
+/// banner). Once the guard exists, a click is guaranteed to reach the enabled waiter.
+pub struct RetrySignal {
+    notify: Notify,
+    parked: AtomicUsize,
+}
+
+/// RAII marker that one wait is parked on a [`RetrySignal`]; dropping it (elapsed,
+/// resumed, cancelled, early return) un-parks.
+pub struct ParkedGuard {
+    signal: Arc<RetrySignal>,
+}
+
+impl Drop for ParkedGuard {
+    fn drop(&mut self) {
+        self.signal.parked.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl RetrySignal {
+    pub fn new() -> Arc<RetrySignal> {
+        Arc::new(RetrySignal { notify: Notify::new(), parked: AtomicUsize::new(0) })
+    }
+
+    /// The future a parked wait sleeps on. `enable()` it before [`RetrySignal::park`].
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    /// Mark this wait as parked until the guard drops. Call only after the notified
+    /// future is enabled, so `parked > 0` always implies a reachable waiter.
+    pub fn park(self: &Arc<Self>) -> ParkedGuard {
+        self.parked.fetch_add(1, Ordering::SeqCst);
+        ParkedGuard { signal: self.clone() }
+    }
+
+    pub fn is_parked(&self) -> bool {
+        self.parked.load(Ordering::SeqCst) > 0
+    }
+
+    /// Wake parked waits; `false` (and no notify) when nothing is parked, so a stray
+    /// click neither claims success nor latches into a later wait.
+    pub fn notify_parked(&self) -> bool {
+        if !self.is_parked() {
+            return false;
+        }
+        self.notify.notify_waiters();
+        true
+    }
+}
+
 struct Execution {
     done: watch::Sender<Option<Exit>>,
     cancel: CancellationToken,
+    /// Manual Retry-now for a turn parked in a retry/quota wait. One signal per execution, so
+    /// a click can never resume another session's wait.
+    retry_now: Arc<RetrySignal>,
     scope: Scope,
     pending_wake: Option<Scope>,
     stopping: bool,
@@ -117,6 +179,7 @@ impl Coordinator {
         let exec = Arc::new(Mutex::new(Execution {
             done: tx,
             cancel: CancellationToken::new(),
+            retry_now: RetrySignal::new(),
             scope,
             pending_wake: None,
             stopping: false,
@@ -276,6 +339,30 @@ impl Coordinator {
             g.cancel.cancel();
             true
         }
+    }
+
+    /// The Retry-now signal the running execution for `key` parks on during a retry/quota
+    /// wait; `None` when nothing is running. The runner arms it before publishing the wait,
+    /// so [`Coordinator::retry_now`] cannot race past the sleep.
+    pub fn retry_signal(&self, key: &str) -> Option<Arc<RetrySignal>> {
+        let exec = self.inner.executions.lock().get(key).cloned()?;
+        let signal = exec.lock().retry_now.clone();
+        Some(signal)
+    }
+
+    /// Resume `key`'s parked retry/quota wait now (the banner's Retry now). Returns whether a
+    /// wait was actually parked and signalled; it does not start work, cancel anything, or
+    /// touch another session. A live execution that is not parked (streaming, tools,
+    /// concurrency queue) returns `false` — the caller must not report a resume that did
+    /// nothing — and nothing latches into a later wait, so a stray click cannot skip a
+    /// future backoff.
+    pub fn retry_now(&self, key: &str) -> bool {
+        let Some(exec) = self.inner.executions.lock().get(key).cloned() else { return false };
+        let g = exec.lock();
+        if g.stopping || !g.owner_alive {
+            return false;
+        }
+        g.retry_now.notify_parked()
     }
 
     pub async fn await_idle(&self, key: &str) {

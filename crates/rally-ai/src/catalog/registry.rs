@@ -282,7 +282,7 @@ struct CatalogData {
 pub const PREFERRED_FREE: &[&str] = &["big-pickle", "deepseek-v4.1-flash-free", "glm-5.3-flash-free", "muse-spark-1.3-contributor-free"];
 
 fn is_free(model: &ModelInfo) -> bool {
-    !model.cost.iter().any(|c| c.input > 0.0)
+    model.catalog_free()
 }
 
 /// The effective models of the available providers, materialized (`Model.snapshot` `read`).

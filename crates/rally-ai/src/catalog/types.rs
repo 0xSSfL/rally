@@ -523,6 +523,18 @@ impl ModelInfo {
         }
     }
 
+    /// Catalog-free for listing/selection: input and output are known zero and no cache
+    /// dimension has a known positive price. Missing cache pricing is encoded as a negative
+    /// sentinel; it must not hide a known-free catalog model (for example DeepSeek Flash Free).
+    /// This is deliberately weaker than the router's spending check, which still requires
+    /// every dimension, including cache, to be known zero before free-only failover.
+    pub fn catalog_free(&self) -> bool {
+        !self.cost.is_empty()
+            && self.cost.iter().all(|c| {
+                c.input == 0.0 && c.output == 0.0 && c.cache.read <= 0.0 && c.cache.write <= 0.0
+            })
+    }
+
     /// `"<providerID>/<id>"`.
     pub fn key(&self) -> String {
         format!("{}/{}", self.provider_id, self.id)

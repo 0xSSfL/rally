@@ -57,6 +57,10 @@ fn model(package: &str, id: &str, output: i64) -> ModelInfo {
     m
 }
 
+fn free() -> Vec<Cost> {
+    vec![Cost { tier: None, input: 0.0, output: 0.0, cache: CostCache::default() }]
+}
+
 fn paid() -> Vec<Cost> {
     vec![Cost { tier: None, input: 1.0, output: 0.0, cache: CostCache::default() }]
 }
@@ -208,7 +212,7 @@ fn defaults_to_big_pickle_when_only_free_opencode_models_are_available() {
     let catalog = build(vec![providers(|e| {
         e.update("opencode", |_| {});
         for (index, id) in ["muse-spark-1.3-contributor-free", "new-free", "deepseek-v4.1-flash-free", "big-pickle"].iter().enumerate() {
-            e.update_model("opencode", id, |m| m.time.released = 4000.0 - index as f64 * 1000.0);
+            e.update_model("opencode", id, |m| { m.time.released = 4000.0 - index as f64 * 1000.0; m.cost = free(); });
         }
     })]);
     let ids: Vec<&str> = catalog.available_models().iter().map(|m| m.id.as_str()).collect();
@@ -217,11 +221,66 @@ fn defaults_to_big_pickle_when_only_free_opencode_models_are_available() {
 }
 
 #[test]
+fn keyless_opencode_keeps_known_free_model_with_unknown_cache_pricing() {
+    let _env = ENV.lock().unwrap();
+    unsafe { std::env::remove_var("RALLY_DISABLE_FREE_MODELS") };
+    let unknown_cache_free = || {
+        vec![Cost {
+            tier: None,
+            input: 0.0,
+            output: 0.0,
+            cache: CostCache { read: -1.0, write: -1.0 },
+        }]
+    };
+    let catalog = build(vec![
+        providers(|e| {
+            e.update("opencode", |_| {});
+            e.update_model("opencode", "big-pickle", |m| {
+                m.time.released = 1000.0;
+                m.cost = free();
+            });
+            e.update_model("opencode", "deepseek-v4.1-flash-free", |m| {
+                m.time.released = 4000.0;
+                m.cost = unknown_cache_free();
+            });
+            e.update_model("opencode", "cache-paid", |m| {
+                m.time.released = 3000.0;
+                m.cost = vec![Cost {
+                    tier: None,
+                    input: 0.0,
+                    output: 0.0,
+                    cache: CostCache { read: 0.1, write: -1.0 },
+                }];
+            });
+            e.update_model("opencode", "unknown-price", |m| {
+                m.time.released = 2000.0;
+                m.cost = vec![];
+            });
+        }),
+        Box::new(OpencodeZen { connected: false }),
+    ]);
+    let ids: Vec<&str> = catalog.available_models().iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["big-pickle", "deepseek-v4.1-flash-free"]);
+    assert!(catalog.model("opencode", "deepseek-v4.1-flash-free").unwrap().enabled);
+
+    // The same catalog-free classification drives RALLY_DISABLE_FREE_MODELS.
+    unsafe { std::env::set_var("RALLY_DISABLE_FREE_MODELS", "1") };
+    let catalog = build(vec![providers(|e| {
+        e.update("opencode", |_| {});
+        e.update_model("opencode", "deepseek-v4.1-flash-free", |m| m.cost = unknown_cache_free());
+        e.update_model("opencode", "paid", |m| m.cost = paid());
+    })]);
+    unsafe { std::env::remove_var("RALLY_DISABLE_FREE_MODELS") };
+    let ids: Vec<&str> = catalog.models().iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["paid"]);
+}
+
+#[test]
 fn keeps_the_newest_default_when_a_paid_model_is_available() {
     let _env = ENV.lock().unwrap();
     let catalog = build(vec![providers(|e| {
         e.update("opencode", |_| {});
-        e.update_model("opencode", "big-pickle", |m| m.time.released = 1000.0);
+        e.update_model("opencode", "big-pickle", |m| { m.time.released = 1000.0; m.cost = free(); });
         e.update_model("opencode", "paid", |m| {
             m.time.released = 2000.0;
             m.cost = vec![Cost { tier: None, input: 1.0, output: 1.0, cache: CostCache::default() }];
@@ -250,6 +309,7 @@ fn opencode_disable_free_models_hides_zero_cost_opencode_models() {
                         m.family = Some("gpt-luna".into());
                         m.capabilities.input = vec!["text".into()];
                         m.capabilities.output = vec!["text".into()];
+                        m.cost = free();
                     });
                     e.update_model(provider_id, "paid", |m| {
                         m.time.released = 2000.0;

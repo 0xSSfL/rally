@@ -104,7 +104,7 @@ function SkillContentView({ content }: { content: string }) {
   return (
     <div className="mt-3 rounded-lg border border-border bg-canvas p-3">
       <div className="max-h-80 overflow-y-auto">
-        <Markdown text={content} />
+        <Markdown text={content} size="compact" />
       </div>
       <details className="mt-3 border-t border-border pt-2">
         <summary className="cursor-pointer text-xs text-muted hover:text-foreground">
@@ -780,7 +780,7 @@ export function SkillsPluginsSettings({ kind }: { kind: SkillsPluginsKind }) {
   const extraCount = unloadedEntries.length + disabledRows.length;
 
   return (
-    <div className="space-y-5">
+    <div className="flex flex-col gap-6">
       <Card
         title={isSkills ? "Installed skills" : "Installed plugins"}
         description={

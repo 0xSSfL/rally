@@ -13,10 +13,10 @@ const PRESENTATION: Record<
   { icon: IconName; className: string; shortLabel?: string }
 > = {
   working: { icon: "loader", className: "text-accent" },
-  done: { icon: "check", className: "text-emerald-400" },
-  failed: { icon: "x", className: "text-red-400" },
+  done: { icon: "check", className: "text-emerald-700 dark:text-emerald-400" },
+  failed: { icon: "x", className: "text-danger" },
   cancelled: { icon: "circle", className: "text-sidebar-muted-foreground" },
-  waiting: { icon: "bell", className: "text-amber-400", shortLabel: "Waiting" },
+  waiting: { icon: "bell", className: "text-warning", shortLabel: "Waiting" },
   unknown: { icon: "circle", className: "text-sidebar-muted-foreground" },
 };
 

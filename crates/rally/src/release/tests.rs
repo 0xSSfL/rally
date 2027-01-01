@@ -279,7 +279,9 @@ async fn replace_swaps_a_copied_binary_after_checking_it() {
     replace(&exe, &good, &v("0.2.0")).await.unwrap();
     assert_eq!(std::fs::read(&exe).unwrap(), good);
     assert_eq!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o7777, 0o750, "same permissions");
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    // The outgoing binary stays as the `rally.old` rollback copy.
+    assert_eq!(std::fs::read(dir.path().join("rally.old")).unwrap(), b"#!/bin/sh\necho old\n");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
 #[cfg(unix)]

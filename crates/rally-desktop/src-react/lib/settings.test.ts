@@ -25,6 +25,15 @@ describe("settings catalog", () => {
     expect(sectionLabel("plugins")).toBe("Plugins");
   });
 
+  it("has one Notifications page in Workspace, after General", () => {
+    const slugs = SETTINGS_SECTIONS.map((section) => section.slug);
+    expect(slugs.filter((slug) => slug === "notifications")).toHaveLength(1);
+    expect(slugs.indexOf("notifications")).toBe(slugs.indexOf("general") + 1);
+    expect(isSettingsSection("notifications")).toBe(true);
+    expect(sectionLabel("notifications")).toBe("Notifications");
+    expect(SETTINGS_SECTIONS.find((s) => s.slug === "notifications")?.group).toBe("Workspace");
+  });
+
   it("has no Features or Functions toggles page", () => {
     expect(SETTINGS_SECTIONS.some((s) => s.slug === "features")).toBe(false);
     expect(SETTINGS_SECTIONS.some((s) => s.slug === "functions")).toBe(false);

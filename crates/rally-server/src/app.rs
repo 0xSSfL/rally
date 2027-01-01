@@ -146,6 +146,7 @@ fn info_response(app: &App, status: Status) -> Response {
     res
 }
 
+
 /// `dispatch` (upstream process.ts): `/api/info` before ready, process-level auth (also for
 /// unknown routes and `/openapi.json`), readiness 503s.
 pub(crate) async fn gate(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {

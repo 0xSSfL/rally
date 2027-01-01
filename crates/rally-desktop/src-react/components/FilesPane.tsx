@@ -226,6 +226,30 @@ function FilesBrowser({
   );
 
   // First render loads the root; a refresh re-reads the root, every expanded
+  // Suggested/launcher rows ask for a specific file (event + pending
+  // stash for first mount, when no listener exists yet).
+  useEffect(() => {
+    const open = (path: string) => {
+      if (!path || path.endsWith("/")) return;
+      void openFile(path);
+    };
+    try {
+      const pending = window.sessionStorage.getItem("rally.files.pending-path");
+      if (pending) {
+        window.sessionStorage.removeItem("rally.files.pending-path");
+        open(pending);
+      }
+    } catch {
+      // pending path is best effort
+    }
+    const onOpenPath = (event: Event) => {
+      const path = (event as CustomEvent<{ path?: unknown }>).detail?.path;
+      if (typeof path === "string") open(path);
+    };
+    window.addEventListener("rally:files-open-path", onOpenPath);
+    return () => window.removeEventListener("rally:files-open-path", onOpenPath);
+  }, [openFile]);
+
   // directory and the file on screen without collapsing the tree.
   useEffect(() => {
     const fresh = lastDirectory.current !== directory;
@@ -412,7 +436,7 @@ function FilesBrowser({
                 <Icon
                   name={entry.type === "directory" ? "folder" : "file"}
                   className={`size-3.5 shrink-0 ${
-                    entry.type === "directory" ? "text-sky-300/80" : fileTone(entry.name)
+                    entry.type === "directory" ? "text-accent-text" : fileTone(entry.name)
                   }`}
                 />
                 <span className="min-w-0 flex-1 truncate font-mono text-11 text-foreground" title={entry.path}>
@@ -543,7 +567,7 @@ function FilesBrowser({
           )}
           {fileState.text && viewing && isMarkdownPath(viewing) && mdRendered ? (
             <div className="min-h-0 flex-1 overflow-auto px-3 py-2">
-              <Markdown text={fileState.text} />
+              <Markdown text={fileState.text} size="compact" />
             </div>
           ) : fileState.text ? (
             <div className="min-h-0 flex-1 overflow-auto">
@@ -588,7 +612,7 @@ function FilesBrowser({
             const path = segments.slice(0, index + 1).join("/");
             return (
               <Fragment key={path}>
-                <Icon name="chevronRight" className="size-3 shrink-0 text-muted/60" />
+                <Icon name="chevronRight" className="size-3 shrink-0 text-muted" />
                 <button
                   type="button"
                   title={path}

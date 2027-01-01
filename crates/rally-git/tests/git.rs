@@ -448,6 +448,7 @@ async fn packs_loose_objects_and_combines_packs_without_losing_any_object() {
     git.pack(&repository).await.unwrap();
     assert!(loose_object_ids(&objects).is_empty());
     assert_eq!(everything(), before);
+    assert!(!repository.git_directory.join("rally-pack.lock").exists());
     assert!(!repository.git_directory.join("opencode-pack.lock").exists());
 
     for batch in 0..16 {
