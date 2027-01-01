@@ -160,6 +160,24 @@ fn lower_media(part: &MediaPart) -> Result<Value, AIError> {
         return Ok(json!({"type": "file", "file": {"filename": part.filename.clone().unwrap_or_else(|| "document.pdf".into()), "file_data": inline.data_url}}));
     }
     let kind = part.media.kind();
+    if kind == crate::media::MediaKind::Audio {
+        // Chat Completions audio input (`input_audio`): inline base64
+        // plus a format name. Models without audio input never reach
+        // here — the modality gate replaces the part first.
+        let inline = shared::require_inline_media(NAME, &part.media)?;
+        let format = match media_type.to_lowercase().as_str() {
+            "audio/mpeg" | "audio/mp3" => "mp3",
+            "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+            // input_audio.format enum is wav|mp3 only; other formats are
+            // degraded to a file reference by the modality gate upstream.
+            other => {
+                return Err(AIError::invalid_request(format!(
+                    "OpenAI Chat input_audio does not support {other}"
+                )))
+            }
+        };
+        return Ok(json!({"type": "input_audio", "input_audio": {"data": inline.base64, "format": format}}));
+    }
     if kind != crate::media::MediaKind::Image && kind != crate::media::MediaKind::Video {
         return Err(AIError::invalid_request(format!("OpenAI Chat does not support media type {media_type}")));
     }

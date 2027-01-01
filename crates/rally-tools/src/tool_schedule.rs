@@ -1,9 +1,8 @@
-//! Unfinished, not shipped: dependency-aware scheduling for one step's tool calls
-//! (Division 3 harvest). This is the one honest exception in this area — the planner
-//! below is **not wired** into `step.rs::start_tools`, so no env value changes live
-//! behaviour today. It stays opt-in until the wiring lands with cancel/run semantics
-//! resolved and a paired eval; only then does it become default-on like the shipped
-//! features. Do not present it as active.
+//! Dependency-aware scheduling for one step's tool calls, wired into
+//! `step.rs`: each call waits only for earlier calls it conflicts with
+//! ([`Call::depends_on`]), so independent calls keep streaming parallelism
+//! while conflicting pairs keep provider call order. Default-on;
+//! `RALLY_TOOL_SCHEDULE=legacy` restores all-parallel execution.
 //!
 //! Inspiration (mechanism only, no code copied): Gemini CLI's scheduler runs
 //! read-only calls in parallel, forces edit/`update_topic`-style calls through
@@ -14,42 +13,37 @@
 //! post-edit file and the second edit may fail on a stale `oldString`, costing
 //! a whole extra model turn to repair.
 //!
-//! This module is a pure planner: it partitions call indices into *waves*.
-//! Calls inside a wave may run concurrently; waves run in order, so call order
-//! is preserved for every conflicting pair. Because it is unwired (above), the
-//! default mode stays [`Mode::Legacy`] (one wave = today's behaviour, byte-for-byte
-//! the same spawn set) and `RALLY_TOOL_SCHEDULE=barriers` only selects the planner
-//! mode for its tests / the future wiring.
-//!
-//! Wiring (one line in `lib.rs`: `pub mod tool_schedule;`, then in
-//! `step.rs::start_tools` spawn wave by wave and `join_all` each wave) is left
-//! to the integrating change so this file can land without touching files other
-//! divisions own. Until then it is exercised by
-//! `crates/rally-tools/tests/div3_tool_schedule.rs` via `#[path]`.
+//! This module is a pure planner. The live wiring uses per-call dependency
+//! gates (finer than waves: a call starts as soon as its own prerequisites
+//! settle, not when a whole wave does); [`plan`] keeps the wave view for
+//! diagnostics and tests. Dependencies only ever point at earlier calls, so
+//! the graph is acyclic by construction — no deadlock, and a waiting call
+//! holds no lock while it waits.
 
 use serde_json::Value;
 
-/// Scheduling mode. Default is legacy (all-parallel) while barriers are unwired/unfinished.
+/// Scheduling mode. Default is dependency-aware barriers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
-    /// Today's behaviour: every call in one wave.
-    #[default]
+    /// Legacy all-parallel behaviour (explicit rollback only).
     Legacy,
-    /// Dependency-aware waves (see module docs).
+    /// Dependency-aware ordering (see module docs).
+    #[default]
     Barriers,
 }
 
 impl Mode {
-    /// Parse an env/config value. Unknown values stay legacy: a typo must
-    /// never silently change execution semantics.
+    /// Parse an env/config value. Only an explicit legacy/off value disables
+    /// dependency ordering; anything else (including typos and unset) keeps
+    /// the safe default.
     pub fn from_value(value: Option<&str>) -> Self {
         match value.map(str::trim) {
-            Some("barriers") | Some("1") | Some("true") => Mode::Barriers,
-            _ => Mode::Legacy,
+            Some("legacy") | Some("off") | Some("0") | Some("false") => Mode::Legacy,
+            _ => Mode::Barriers,
         }
     }
 
-    /// `RALLY_TOOL_SCHEDULE=barriers` selects the (unwired) planner mode; anything else is legacy.
+    /// `RALLY_TOOL_SCHEDULE=legacy` restores all-parallel execution.
     pub fn from_env() -> Self {
         Self::from_value(std::env::var("RALLY_TOOL_SCHEDULE").ok().as_deref())
     }
@@ -62,9 +56,20 @@ pub enum Kind {
     Read,
     /// Mutates the paths in [`Call::paths`].
     Write,
-    /// Arbitrary side effects (shell): a full barrier.
+    /// Arbitrary side effects (shell, code-mode execute): a full barrier.
     Shell,
-    /// Unknown tool: treated as a full barrier (conservative).
+    /// Subagent spawn: parallel with other subagents and reads (explore
+    /// while it works), ordered against writes/shell so a reviewer sees
+    /// the edit it reviews and a later write sees the subagent's work.
+    Subagent,
+    /// In-app browser: one shared tab state, so browser calls serialize
+    /// against each other and against writes/shell that change what the
+    /// page serves; parallel with reads. (Today browser ops run through
+    /// code-mode `execute`, already a shell barrier; this covers a direct
+    /// browser tool if one is ever advertised.)
+    Browser,
+    /// Unknown/plugin/MCP tool: parallel by default (legacy behaviour),
+    /// serialized only on a path conflict with a write.
     Other,
 }
 
@@ -75,11 +80,35 @@ pub fn classify(name: &str) -> Kind {
     // names classify, everything else is a conservative barrier.
     match name {
         "read" | "grep" | "glob" | "list" | "ls" | "webfetch" | "websearch" | "skill"
-        | "question" | "todoread" => Kind::Read,
+        | "question" | "todoread" | "repomap" | "list_mcp_resources" | "read_mcp_resource"
+        | "list_agents" | "team_members" | "team_task_list" | "team_task_get" | "claims" => {
+            Kind::Read
+        }
         "edit" | "write" | "patch" | "apply_patch" | "multiedit" => Kind::Write,
-        "bash" | "shell" => Kind::Shell,
+        "bash" | "shell" | "execute" => Kind::Shell,
+        "subagent" | "task" => Kind::Subagent,
+        "browser" => Kind::Browser,
         _ => Kind::Other,
     }
+}
+
+/// Direct tools that steer existing agents/team state rather than touching
+/// the workspace; they must never queue behind a running subagent.
+fn is_control_plane(name: &str) -> bool {
+    matches!(
+        name,
+        "send_message"
+            | "interrupt_agent"
+            | "wait_agent"
+            | "claim"
+            | "release"
+            | "team_open"
+            | "team_close"
+            | "team_task_create"
+            | "team_task_update"
+            | "team_review_update"
+            | "todowrite"
+    )
 }
 
 /// One tool call, reduced to what scheduling needs.
@@ -119,6 +148,23 @@ impl Call {
         if let Some(list) = args.get("paths").and_then(Value::as_array) {
             paths.extend(list.iter().filter_map(Value::as_str).map(str::to_string));
         }
+        // `patch` carries its targets in the patch text headers.
+        if let Some(text) = args.get("patchText").and_then(Value::as_str) {
+            for line in text.lines() {
+                for prefix in ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "] {
+                    if let Some(path) = line.strip_prefix(prefix) {
+                        paths.push(path.trim().to_string());
+                    }
+                }
+            }
+        }
+        // Tree reads default to the session directory when `path` is
+        // omitted; without this the common `grep{pattern}` form would
+        // race every write in the batch.
+        let name = name.into();
+        if paths.is_empty() && matches!(name.as_str(), "grep" | "glob" | "repomap") {
+            paths.push(".".to_string());
+        }
         let mut call = Self::new(name, paths);
         call.wait_for_previous = args
             .get("wait_for_previous")
@@ -128,22 +174,92 @@ impl Call {
     }
 
     fn is_barrier(&self) -> bool {
-        // Shell/unknown: unknown side effects. Write with no known target:
+        // Shell/execute: arbitrary side effects. Write with no known target:
         // cannot prove disjointness, so it barriers too.
-        matches!(self.kind, Kind::Shell | Kind::Other)
-            || (self.kind == Kind::Write && self.paths.is_empty())
+        self.kind == Kind::Shell || (self.kind == Kind::Write && self.paths.is_empty())
     }
 
-    /// True if running `self` concurrently with earlier call `earlier` could
-    /// observe or cause a race. Read/read never conflicts; any same-path pair
-    /// involving a write does (read-after-write and write-after-read both
-    /// change what the model sees versus sequential order).
-    fn conflicts_with(&self, earlier: &Call) -> bool {
-        if self.kind == Kind::Read && earlier.kind == Kind::Read {
-            return false;
+    /// True if `self` (the later call) must wait for `earlier` to settle
+    /// before it starts, so the pair observes provider call order.
+    pub fn depends_on(&self, earlier: &Call) -> bool {
+        if self.wait_for_previous {
+            return true;
         }
-        self.paths.iter().any(|p| earlier.paths.contains(p))
+        if self.is_barrier() || earlier.is_barrier() {
+            return true;
+        }
+        // One shared browser tab / one user question at a time.
+        if self.kind == Kind::Browser && matches!(earlier.kind, Kind::Browser | Kind::Write) {
+            return true;
+        }
+        if earlier.kind == Kind::Browser && self.kind == Kind::Write {
+            return true;
+        }
+        if self.name == "question" && earlier.name == "question" {
+            return true;
+        }
+        // Subagents run in parallel with each other and with reads, but a
+        // subagent after a write must see that write, and a later write
+        // must see the subagent's work. Control-plane calls for existing
+        // agents (message/interrupt/claim/team board/todo) never wait for
+        // a subagent: gating an interrupt behind the run it should stop
+        // would defeat it.
+        if self.kind == Kind::Subagent {
+            return earlier.kind == Kind::Write;
+        }
+        if earlier.kind == Kind::Subagent {
+            return self.kind != Kind::Read && !is_control_plane(&self.name);
+        }
+        // Path conflict involving a write (read-after-write and
+        // write-after-read both change what the model sees versus
+        // sequential order). Directory/file ancestry counts: `grep src`
+        // observes `edit src/a.rs`.
+        if self.kind == Kind::Write || earlier.kind == Kind::Write {
+            return self
+                .paths
+                .iter()
+                .any(|p| earlier.paths.iter().any(|q| paths_overlap(p, q)));
+        }
+        false
     }
+
+    fn conflicts_with(&self, earlier: &Call) -> bool {
+        self.depends_on(earlier)
+    }
+}
+
+/// True when two normalized paths are equal or one is an ancestor
+/// directory of the other.
+pub fn paths_overlap(a: &str, b: &str) -> bool {
+    if a == b || a == "." || b == "." || a == "/" || b == "/" {
+        return true;
+    }
+    if a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+    {
+        return true;
+    }
+    // Relative vs absolute identity (`src/a.rs` from a patch header vs
+    // `/repo/src/a.rs` from read/edit): suffix overlap. A false positive
+    // only costs parallelism, which is the safe direction.
+    let (rel, abs) = if a.starts_with('/') && !b.starts_with('/') {
+        (b, a)
+    } else if b.starts_with('/') && !a.starts_with('/') {
+        (a, b)
+    } else {
+        return false;
+    };
+    let rel = rel.strip_prefix("~/").unwrap_or(rel);
+    // Any suffix of the absolute path that equals the relative path or is
+    // an ancestor directory of it (and vice versa for a relative dir
+    // against an absolute file).
+    let abs_parts: Vec<&str> = abs.trim_start_matches('/').split('/').collect();
+    (1..=abs_parts.len()).any(|k| {
+        let suffix = abs_parts[abs_parts.len() - k..].join("/");
+        suffix == rel
+            || rel.strip_prefix(&suffix).is_some_and(|rest| rest.starts_with('/'))
+            || suffix.strip_prefix(rel).is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 /// Normalize for comparison only (never for display): unify separators, drop
@@ -156,6 +272,14 @@ pub fn normalize_path(path: &str) -> String {
             "" | "." if !out.is_empty() => {}
             "" if out.is_empty() => out.push('/'),
             "." => {}
+            ".." if !out.is_empty() && out != "/" && !out.ends_with("/..") => {
+                // Lexical `a/../b` -> `b` (comparison only).
+                match out.rfind('/') {
+                    Some(0) => out.truncate(1),
+                    Some(i) => out.truncate(i),
+                    None => out.clear(),
+                }
+            }
             _ => {
                 if !out.is_empty() && !out.ends_with('/') {
                     out.push('/');
@@ -193,7 +317,7 @@ impl Plan {
 ///   reads of other paths (a deliberate relaxation of Gemini's all-edits
 ///   barrier — disjointness is provable from the arguments);
 /// - a same-path pair involving a write is serialized in call order;
-/// - shell / unknown / target-less-write calls are alone in their wave;
+/// - shell / target-less-write calls are alone in their wave;
 /// - `wait_for_previous` flushes the current wave first.
 pub fn plan(calls: &[Call], mode: Mode, max_parallel: usize) -> Plan {
     if calls.is_empty() {
@@ -247,6 +371,16 @@ pub fn plan(calls: &[Call], mode: Mode, max_parallel: usize) -> Plan {
     }
 }
 
+/// Per-call prerequisites: `dependencies(calls)[i]` lists the earlier call
+/// indices call `i` must wait for. This is what the live wiring gates on.
+pub fn dependencies(calls: &[Call]) -> Vec<Vec<usize>> {
+    calls
+        .iter()
+        .enumerate()
+        .map(|(i, call)| (0..i).filter(|&j| call.depends_on(&calls[j])).collect())
+        .collect()
+}
+
 fn chunk(indices: Vec<usize>, max_parallel: usize) -> Vec<Vec<usize>> {
     if max_parallel == 0 {
         return vec![indices];
@@ -269,13 +403,14 @@ mod tests {
     }
 
     #[test]
-    fn legacy_is_one_wave_and_default() {
+    fn legacy_is_one_wave_and_barriers_is_default() {
         let c = calls(&[("edit", &["a.rs"]), ("read", &["a.rs"]), ("bash", &[])]);
-        assert_eq!(Mode::default(), Mode::Legacy);
+        assert_eq!(Mode::default(), Mode::Barriers);
         assert_eq!(plan(&c, Mode::Legacy, 0).waves, vec![vec![0, 1, 2]]);
-        assert_eq!(Mode::from_value(None), Mode::Legacy);
-        assert_eq!(Mode::from_value(Some("barrier")), Mode::Legacy); // typo-safe
-        assert_eq!(Mode::from_value(Some(" barriers ")), Mode::Barriers);
+        assert_eq!(Mode::from_value(None), Mode::Barriers);
+        assert_eq!(Mode::from_value(Some("barrier")), Mode::Barriers); // typo keeps safe default
+        assert_eq!(Mode::from_value(Some(" legacy ")), Mode::Legacy);
+        assert_eq!(Mode::from_value(Some("off")), Mode::Legacy);
     }
 
     #[test]
@@ -307,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_unknown_and_targetless_write_are_barriers() {
+    fn shell_and_targetless_write_are_barriers_unknown_stays_parallel() {
         let c = calls(&[
             ("read", &["a.rs"]),
             ("bash", &[]),
@@ -317,7 +452,78 @@ mod tests {
             ("read", &["d.rs"]),
         ]);
         let p = plan(&c, Mode::Barriers, 0);
-        assert_eq!(p.waves, vec![vec![0], vec![1], vec![2], vec![3], vec![4], vec![5]]);
+        // Unknown MCP tool rides with the preceding read; patch with no
+        // known target barriers alone.
+        assert_eq!(p.waves, vec![vec![0], vec![1], vec![2, 3], vec![4], vec![5]]);
+    }
+
+    #[test]
+    fn dependencies_point_only_backwards_and_cover_races() {
+        let c = calls(&[
+            ("edit", &["src/a.rs"]),
+            ("read", &["src/a.rs"]),   // waits for edit
+            ("read", &["other.rs"]),   // independent
+            ("grep", &["src"]),        // directory observes edit
+            ("subagent", &[]),         // reviewer sees the edit
+            ("subagent", &[]),         // parallel with previous subagent
+            ("read", &["src/a.rs"]),   // read after subagents: parallel (read)
+            ("write", &["src/a.rs"]),  // waits for subagents + earlier write/read
+            ("browser", &[]),          // waits for write
+            ("browser", &[]),          // one tab at a time
+        ]);
+        let deps = dependencies(&c);
+        assert_eq!(deps[0], Vec::<usize>::new());
+        assert_eq!(deps[1], vec![0]);
+        assert_eq!(deps[2], Vec::<usize>::new());
+        assert_eq!(deps[3], vec![0]);
+        assert_eq!(deps[4], vec![0]);
+        assert_eq!(deps[5], vec![0]);
+        assert_eq!(deps[6], vec![0]);
+        assert_eq!(deps[7], vec![0, 1, 3, 4, 5, 6]);
+        assert_eq!(deps[8], vec![0, 4, 5, 7]); // writes + subagents
+        assert_eq!(deps[9], vec![0, 4, 5, 7, 8]);
+        for (i, d) in deps.iter().enumerate() {
+            assert!(d.iter().all(|&j| j < i), "dependency {i} must point backwards");
+        }
+    }
+
+    #[test]
+    fn tree_reads_default_to_session_dir_and_overlap_writes() {
+        for name in ["grep", "glob", "repomap"] {
+            let call = Call::from_args(name, &json!({"pattern": "x"}));
+            assert_eq!(call.paths, vec!["."], "{name} defaults to session dir");
+            let edit = Call::new("edit", vec!["src/a.rs".into()]);
+            assert!(call.depends_on(&edit), "{name} after edit must wait");
+            assert!(edit.depends_on(&call), "edit after {name} must wait");
+        }
+        assert!(paths_overlap(".", "src/a.rs"));
+        assert!(paths_overlap("/", "/a.rs"));
+        assert!(paths_overlap("src/a.rs", "/repo/src/a.rs"));
+        assert!(paths_overlap("/repo/src", "src/a.rs"));
+        assert!(paths_overlap("~/src/a.rs", "/home/u/src/a.rs"));
+        assert!(!paths_overlap("src/a.rs", "/repo/other/a.rs"));
+        assert_eq!(normalize_path("src/../a.rs"), "a.rs");
+        assert_eq!(normalize_path("/repo/src/../a.rs"), "/repo/a.rs");
+    }
+
+    #[test]
+    fn control_plane_never_waits_for_subagent() {
+        let sub = Call::new("subagent", vec![]);
+        for name in ["send_message", "interrupt_agent", "claim", "team_task_update", "todowrite"] {
+            assert!(!Call::new(name, vec![]).depends_on(&sub), "{name} must not queue behind subagent");
+        }
+        assert!(Call::new("write", vec!["a.rs".into()]).depends_on(&sub));
+        assert!(Call::new("shell", vec![]).depends_on(&sub));
+    }
+
+    #[test]
+    fn patch_paths_come_from_patch_text() {
+        let call = Call::from_args(
+            "patch",
+            &json!({"patchText": "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-x\n+y\n*** Add File: src/b.rs\n+z\n*** End Patch"}),
+        );
+        assert_eq!(call.paths, vec!["src/a.rs", "src/b.rs"]);
+        assert!(!call.is_barrier());
     }
 
     #[test]

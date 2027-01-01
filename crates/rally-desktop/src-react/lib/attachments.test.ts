@@ -3,15 +3,23 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   attachmentToPromptFile,
   classifyAttachment,
+  clipboardFiles,
   fileToAttachment,
   fileUriFor,
   formatAttachmentSize,
+  isUnsupportedImageFile,
   MAX_ATTACHMENT_BYTES,
-  nextToken,
+  pasteNeedsNativeImage,
   storedFileImageSrc,
+  uriListAttachments,
   validateAttachment,
   type ComposerAttachment,
 } from "./attachments";
+import {
+  PASTE_ATTACHMENT_BYTES,
+  PASTE_ATTACHMENT_LINES,
+  shouldAttachPastedText,
+} from "./pastedText";
 
 function attachment(partial: Partial<ComposerAttachment>): ComposerAttachment {
   return {
@@ -54,6 +62,18 @@ describe("classifyAttachment", () => {
     expect(classifyAttachment("doc.pdf", "")).toBe("pdf");
   });
 
+  it("accepts audio by MIME and by extension", () => {
+    expect(classifyAttachment("song.mp3", "audio/mpeg")).toBe("audio");
+    expect(classifyAttachment("voice.wav", "audio/wav")).toBe("audio");
+    expect(classifyAttachment("voice.wav", "audio/x-wav")).toBe("audio");
+    expect(classifyAttachment("note.ogg", "audio/ogg")).toBe("audio");
+    expect(classifyAttachment("track.flac", "audio/flac")).toBe("audio");
+    expect(classifyAttachment("memo.m4a", "audio/mp4")).toBe("audio");
+    expect(classifyAttachment("memo.m4a", "")).toBe("audio");
+    expect(classifyAttachment("song.mp3", "application/octet-stream")).toBe("audio");
+    expect(validateAttachment("Shobee - Break Your Face.mp3", "audio/mpeg", 1024)).toBeNull();
+  });
+
   it("rejects everything else", () => {
     expect(classifyAttachment("archive.zip", "application/zip")).toBe("unsupported");
     expect(classifyAttachment("movie.mp4", "video/mp4")).toBe("unsupported");
@@ -77,29 +97,6 @@ describe("validateAttachment", () => {
   it("refuses unsupported types", () => {
     expect(validateAttachment("a.zip", "application/zip", 10)).toContain("not a supported");
     expect(validateAttachment("a.heic", "image/heic", 10)).toContain("not a supported");
-  });
-});
-
-describe("nextToken", () => {
-  it("numbers images and PDFs independently from 1", () => {
-    expect(nextToken("image", [])).toBe("[Image 1]");
-    expect(nextToken("pdf", [])).toBe("[PDF 1]");
-    const existing = [
-      attachment({ token: "[Image 1]" }),
-      attachment({ id: "a2", kind: "pdf", token: "[PDF 1]" }),
-    ];
-    expect(nextToken("image", existing)).toBe("[Image 2]");
-    expect(nextToken("pdf", existing)).toBe("[PDF 2]");
-  });
-
-  it("numbers past the highest token in use, not the count", () => {
-    const existing = [attachment({ token: "[Image 3]" }), attachment({ id: "a2" })];
-    expect(nextToken("image", existing)).toBe("[Image 4]");
-  });
-
-  it("gives text and unsupported attachments no token", () => {
-    expect(nextToken("text", [])).toBeUndefined();
-    expect(nextToken("unsupported", [])).toBeUndefined();
   });
 });
 
@@ -260,5 +257,121 @@ describe("fileToAttachment", () => {
     expect(result.token).toBe("[PDF 1]");
     expect(result.dataUrl).toBe(`data:text/markdown;base64,${btoa("hello")}`);
     expect(result.id.length).toBeGreaterThan(0);
+  });
+});
+
+describe("clipboardFiles", () => {
+  const png = new File([new Uint8Array([137, 80, 78, 71])], "", {
+    type: "image/png",
+  });
+
+  it("reads files when the engine fills clipboardData.files", () => {
+    expect(clipboardFiles({ files: [png], items: [] })).toEqual([png]);
+  });
+
+  it("reads a WebKitGTK screenshot paste exposed only via items", () => {
+    const files = clipboardFiles({
+      files: [],
+      items: [{ kind: "file", getAsFile: () => png }],
+    });
+    expect(files).toEqual([png]);
+    expect(files[0].type).toBe("image/png");
+  });
+
+  it("does not double-attach when both files and items carry the image", () => {
+    // Chromium's getAsFile() returns a FRESH File per call, so identity
+    // dedupe cannot work; items must be ignored when files is populated.
+    const files = clipboardFiles({
+      files: [png],
+      items: [
+        {
+          kind: "file",
+          getAsFile: () =>
+            new File([new Uint8Array([137, 80, 78, 71])], "", {
+              type: "image/png",
+            }),
+        },
+      ],
+    });
+    expect(files).toEqual([png]);
+  });
+
+  it("ignores string items and null files", () => {
+    expect(
+      clipboardFiles({
+        files: [],
+        items: [
+          { kind: "string", getAsFile: () => null },
+          { kind: "file", getAsFile: () => null },
+          { kind: "file" },
+        ],
+      }),
+    ).toEqual([]);
+    expect(clipboardFiles({})).toEqual([]);
+  });
+});
+
+describe("paste image fallbacks", () => {
+  it("flags image files the composer cannot attach as-is", () => {
+    expect(isUnsupportedImageFile({ name: "a.bmp", type: "image/bmp" })).toBe(true);
+    expect(isUnsupportedImageFile({ name: "a.heic", type: "image/heic" })).toBe(true);
+    expect(isUnsupportedImageFile({ name: "a.png", type: "image/png" })).toBe(false);
+    expect(isUnsupportedImageFile({ name: "a.mp3", type: "audio/mpeg" })).toBe(false);
+  });
+
+  it("parses copied-file uri-list entries for image, PDF and audio only", () => {
+    const entries = uriListAttachments(
+      "# comment\r\nfile:///home/me/My%20Shot.png\r\nfile:///home/me/song.mp3\nfile:///home/me/secret.txt\nhttps://example.com/a.png\n",
+    );
+    expect(entries).toEqual([
+      { name: "My Shot.png", mime: "image/png", fileUri: "file:///home/me/My%20Shot.png", kind: "image" },
+      { name: "song.mp3", mime: "audio/mpeg", fileUri: "file:///home/me/song.mp3", kind: "audio" },
+    ]);
+  });
+
+  it("needs the native read for empty, advertised-image and image-uri pastes", () => {
+    expect(pasteNeedsNativeImage([], "")).toBe(true);
+    expect(pasteNeedsNativeImage(["image/png", "text/plain"], "")).toBe(true);
+    expect(pasteNeedsNativeImage(["text/uri-list"], "file:///tmp/a.png")).toBe(true);
+    expect(pasteNeedsNativeImage(["text/plain"], "")).toBe(false);
+    expect(pasteNeedsNativeImage(["text/uri-list"], "file:///tmp/song.mp3")).toBe(false);
+  });
+
+  it("sends an image attachment with no token text in the prompt", () => {
+    const file = attachmentToPromptFile(
+      attachment({ dataUrl: "data:image/png;base64,AQID" }),
+      "look at this",
+    );
+    expect(file).toEqual({ uri: "data:image/png;base64,AQID", name: "file.png" });
+    expect(file.mention).toBeUndefined();
+  });
+});
+
+describe("shouldAttachPastedText", () => {
+  it("keeps ordinary pastes inline", () => {
+    expect(shouldAttachPastedText("")).toBe(false);
+    expect(shouldAttachPastedText("fix this bug please")).toBe(false);
+    expect(shouldAttachPastedText("a".repeat(PASTE_ATTACHMENT_BYTES))).toBe(false);
+    expect(
+      shouldAttachPastedText(
+        Array.from({ length: PASTE_ATTACHMENT_LINES }, () => "x = 1").join("\n"),
+      ),
+    ).toBe(false);
+  });
+
+  it("attaches pastes over the byte limit, counting UTF-8 bytes", () => {
+    expect(shouldAttachPastedText("a".repeat(PASTE_ATTACHMENT_BYTES + 1))).toBe(true);
+    // 6,000 Arabic chars are ~12,000 UTF-8 bytes: inline. 9,000 cross 16 KiB.
+    expect(shouldAttachPastedText("س".repeat(6000))).toBe(false);
+    expect(shouldAttachPastedText("س".repeat(9000))).toBe(true);
+  });
+
+  it("attaches pastes over the line limit", () => {
+    const lines = (count: number) =>
+      Array.from({ length: count }, () => "x = 1").join("\n");
+    expect(shouldAttachPastedText(lines(PASTE_ATTACHMENT_LINES + 1))).toBe(true);
+    // A trailing newline does not invent an extra line.
+    expect(shouldAttachPastedText(`${lines(PASTE_ATTACHMENT_LINES)}\n`)).toBe(false);
+    expect(shouldAttachPastedText(`${lines(PASTE_ATTACHMENT_LINES + 1)}\n`)).toBe(true);
   });
 });

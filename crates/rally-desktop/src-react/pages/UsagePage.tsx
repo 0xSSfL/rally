@@ -7,8 +7,10 @@ import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { Icon } from "../components/icons";
-import { getUsageLimits, listSessions } from "../lib/api";
+import { ErrorState, Skeleton } from "../components/ui";
+import { api, type UsageRecordInfo } from "../lib/api";
 import { useRemote } from "../lib/hooks";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import {
   buildUsageSummary,
   formatCount,
@@ -24,9 +26,7 @@ import {
   niceScale,
   parseUsageLimits,
   quotaWindows,
-  tokenTypeSegments,
   WINDOW_OPTIONS,
-  type ShareSegment,
   type UsageLimits,
   type UsageMetric,
   type UsageSummary,
@@ -48,21 +48,62 @@ export default function UsagePage() {
   const close = useCloseUsage();
   const [windowDays, setWindowDays] = useState<UsageWindowDays>(7);
   const [metric, setMetric] = useState<UsageMetric>("tokens");
+  // Per-step records for the widest window (90 days), aggregated locally per
+  // selected window — never session lifetime totals by creation date.
+  // getUsageRecords/getUsageLimits degrade to []/{} on failure, which
+  // rendered as $0 / "no threads" / "no limits reported". Load through
+  // api() so failure is an error state with Retry, distinct from empty.
   const {
-    data: sessions,
+    data: records,
     loading: loadingSessions,
+    error: recordsError,
     reload: reloadSessions,
-  } = useRemote(listSessions, [], []);
+  } = useRemote<UsageRecordInfo[]>(
+    async () => {
+      const start = new Date();
+      start.setHours(0, 0, 0, 0);
+      const from = start.getTime() - 89 * 86_400_000;
+      const to = Date.now() + 60_000;
+      const value = await api<unknown>(
+        `/rally/usage/records?from=${Math.floor(from)}&to=${Math.floor(to)}`,
+      );
+      const rows =
+        value !== null && typeof value === "object" && !Array.isArray(value)
+          ? (value as Record<string, unknown>).records
+          : value;
+      return Array.isArray(rows) ? (rows as UsageRecordInfo[]) : [];
+    },
+    [],
+    [],
+  );
   const {
     data: limits,
     loading: loadingLimits,
+    error: limitsError,
     reload: reloadLimits,
-  } = useRemote(getUsageLimits, {}, []);
+  } = useRemote<Record<string, unknown>>(
+    async () => {
+      const value = await api<unknown>("/experimental/usage/limits");
+      return value !== null && typeof value === "object" && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : {};
+    },
+    {},
+    [],
+  );
+  const dialogRef = useFocusTrap<HTMLDivElement>();
 
   const isRefreshing = loadingSessions || loadingLimits;
+  // First load (nothing has landed yet) gets skeletons; a refresh keeps
+  // the numbers on screen instead of flashing placeholders over them.
+  const [hasLoaded, setHasLoaded] = useState(false);
+  useEffect(() => {
+    if (!loadingSessions && !loadingLimits) setHasLoaded(true);
+  }, [loadingSessions, loadingLimits]);
+  const initialLoading = !hasLoaded && isRefreshing;
   const parsedLimits = useMemo(() => parseUsageLimits(limits), [limits]);
   const usageWindow = useMemo(() => makeWindow(windowDays), [windowDays]);
-  const summary = useMemo(() => buildUsageSummary(sessions, usageWindow), [sessions, usageWindow]);
+  const summary = useMemo(() => buildUsageSummary(records, usageWindow), [records, usageWindow]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -81,7 +122,7 @@ export default function UsagePage() {
   };
 
   return (
-    <div className="fixed inset-0 z-40">
+    <div className="fixed inset-0 z-modal">
       <div
         aria-hidden="true"
         className="absolute inset-0 bg-black/60 backdrop-blur-sm"
@@ -91,19 +132,25 @@ export default function UsagePage() {
       />
       <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-3 sm:p-6">
         <div
+          ref={dialogRef}
           role="dialog"
           aria-modal="true"
-          aria-label="Usage"
+          aria-labelledby="usage-title"
+          tabIndex={-1}
           className="pointer-events-auto flex h-[88vh] max-h-[88vh] w-full max-w-[1100px] flex-col overflow-hidden rounded-2xl border border-border bg-canvas shadow-2xl outline-none"
         >
           <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border ps-5 pe-2 py-2">
-            <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-sm">
-              <span className="shrink-0 font-medium text-foreground">Usage</span>
-              <Icon name="chevronRight" className="size-3.5 shrink-0 text-muted" />
-              <span className="shrink-0 text-muted">All environments</span>
-              <Icon name="chevronRight" className="size-3.5 shrink-0 text-muted" />
-              <span className="shrink-0 text-foreground">All providers</span>
-            </nav>
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+              <h1
+                id="usage-title"
+                data-focus-first
+                tabIndex={-1}
+                className="shrink-0 text-base font-semibold text-foreground outline-none"
+              >
+                Usage
+              </h1>
+              <p className="shrink-0 text-xs text-muted">All environments · all providers</p>
+            </div>
 
             <div className="ms-auto flex shrink-0 items-center gap-2">
               {metric === "limits" ? null : (
@@ -131,16 +178,16 @@ export default function UsagePage() {
                 aria-label="Refresh usage"
                 title="Refresh usage"
                 onClick={refresh}
-                className="grid size-7 place-items-center rounded-md text-muted outline-none hover:bg-surface hover:text-foreground"
+                className="grid size-8 place-items-center rounded-md text-muted outline-none hover:bg-surface hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
               >
-                <Icon name="refresh" className={`size-4 ${isRefreshing ? "animate-spin" : ""}`} />
+                <Icon name="refresh" className={`size-4 ${isRefreshing ? "animate-spin motion-reduce:animate-none" : ""}`} />
               </button>
               <button
                 type="button"
                 aria-label="Close usage"
                 title="Close usage"
                 onClick={close}
-                className="grid size-7 place-items-center rounded-md text-muted outline-none hover:bg-surface hover:text-foreground"
+                className="grid size-8 place-items-center rounded-md text-muted outline-none hover:bg-surface hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
               >
                 <Icon name="x" className="size-4" />
               </button>
@@ -149,15 +196,48 @@ export default function UsagePage() {
 
           <div className="min-h-0 flex-1 overflow-y-auto p-5 sm:p-6">
             {metric === "limits" ? (
-              <LimitsView limits={parsedLimits} />
-            ) : (
-              <UsageOverview
-                summary={summary}
-                metric={metric}
-                windowDays={windowDays}
-                loading={isRefreshing}
-                limits={parsedLimits}
+              loadingLimits && !hasLoaded ? (
+                <LimitsSkeleton />
+              ) : limitsError ? (
+                <ErrorState
+                  title="Could not load usage limits"
+                  description="The server did not answer, so quota windows are unknown — not absent."
+                  onRetry={reloadLimits}
+                />
+              ) : (
+                <LimitsView limits={parsedLimits} />
+              )
+            ) : initialLoading ? (
+              <UsageSkeleton />
+            ) : recordsError && records.length === 0 ? (
+              <ErrorState
+                title="Could not load usage"
+                description="The server did not answer, so usage in this window is unknown — not zero."
+                onRetry={refresh}
               />
+            ) : (
+              <>
+                {recordsError && (
+                  <div className="mb-4">
+                    <ErrorState
+                      compact
+                      title="Could not refresh usage — showing the last loaded records."
+                      onRetry={refresh}
+                    />
+                  </div>
+                )}
+                <UsageOverview
+                  summary={summary}
+                  metric={metric}
+                  windowDays={windowDays}
+                  loading={isRefreshing}
+                  limits={parsedLimits}
+                  limitsState={
+                    limitsError ? "error" : loadingLimits && !hasLoaded ? "loading" : "ready"
+                  }
+                  onRetryLimits={reloadLimits}
+                />
+              </>
             )}
           </div>
         </div>
@@ -185,7 +265,7 @@ function SegmentGroup({
           type="button"
           aria-pressed={value === option.value}
           onClick={() => onChange(option.value)}
-          className={`rounded px-2.5 py-1 text-xs outline-none transition-colors ${
+          className={`rounded px-2.5 py-1 text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-accent ${
             value === option.value
               ? "bg-raised text-foreground"
               : "text-muted hover:text-foreground"
@@ -194,6 +274,53 @@ function SegmentGroup({
           {option.label}
         </button>
       ))}
+    </div>
+  );
+}
+
+function UsageSkeleton() {
+  return (
+    <div aria-busy="true" className="flex flex-col gap-6">
+      <span role="status" className="sr-only">Loading usage…</span>
+      <Skeleton className="h-4 w-64 max-w-full" />
+      <section className="grid gap-6 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
+        <div className="flex flex-col gap-5">
+          <div className="flex flex-col gap-2">
+            <Skeleton className="h-9 w-36" />
+            <Skeleton className="h-3.5 w-24" />
+          </div>
+          {[0, 1, 2].map((row) => (
+            <div key={row} className="flex flex-col gap-1.5">
+              <Skeleton className="h-3.5 w-full" />
+              <Skeleton className="h-3 w-2/3" />
+            </div>
+          ))}
+        </div>
+        <div className="flex flex-col gap-3">
+          <Skeleton className="h-4 w-40" />
+          <Skeleton className="h-56 w-full" />
+        </div>
+      </section>
+      <Skeleton className="h-24 w-full" />
+    </div>
+  );
+}
+
+function LimitsSkeleton() {
+  return (
+    <div aria-busy="true" className="flex flex-col gap-4">
+      <span role="status" className="sr-only">Loading usage limits…</span>
+      <Skeleton className="h-4 w-48" />
+      <Skeleton className="h-4 w-96 max-w-full" />
+      <div className="grid gap-3 md:grid-cols-2">
+        {[0, 1].map((card) => (
+          <div key={card} className="flex flex-col gap-3 rounded-lg border border-border bg-surface p-4">
+            <Skeleton className="h-4 w-40" />
+            <Skeleton className="h-2 w-full" />
+            <Skeleton className="h-3.5 w-56 max-w-full" />
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -260,12 +387,16 @@ function UsageOverview({
   windowDays,
   loading,
   limits,
+  limitsState,
+  onRetryLimits,
 }: {
   readonly summary: UsageSummary;
   readonly metric: "cost" | "tokens";
   readonly windowDays: UsageWindowDays;
   readonly loading: boolean;
   readonly limits: UsageLimits | null;
+  readonly limitsState: "loading" | "error" | "ready";
+  readonly onRetryLimits: () => void;
 }) {
   const nextReset = nextQuotaReset(limits);
   const ledger = ledgerRows(summary, windowDays === 1 ? "hour" : "day");
@@ -301,7 +432,18 @@ function UsageOverview({
 
   return (
     <div className="flex flex-col gap-6">
-      {nextReset ? (
+      {limitsState === "error" ? (
+        <ErrorState
+          compact
+          title="Could not load quota limits — reset time unknown."
+          onRetry={onRetryLimits}
+        />
+      ) : limitsState === "loading" ? (
+        <p role="status" className="flex flex-wrap items-center gap-1.5 text-sm text-muted">
+          <Icon name="clock" className="size-4 shrink-0 text-muted" />
+          Checking quota reset…
+        </p>
+      ) : nextReset ? (
         <p className="flex flex-wrap items-center gap-1.5 text-sm text-muted">
           <Icon name="clock" className="size-4 shrink-0 text-accent" />
           Next quota reset: {nextReset.label} — {formatResetClock(nextReset.resetsAt)}
@@ -381,24 +523,14 @@ function UsageOverview({
         </div>
       </section>
 
-      <section className="flex flex-col gap-2">
-        <h2 className="text-sm font-medium text-foreground">Totals</h2>
-        <dl className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
-          <Metric label="Processed tokens" value={formatTokens(summary.tokens.totalTokens)} />
-          <Metric label="Cached input" value={formatTokens(summary.tokens.cachedInputTokens)} />
-          <Metric label="Uncached input" value={formatTokens(summary.tokens.uncachedInputTokens)} />
-          <Metric label="Output" value={formatTokens(summary.tokens.outputTokens)} />
-          <Metric label="Cache savings" value="—" title="Not reported by the server" />
-        </dl>
-      </section>
-
       {summary.tokens.totalTokens > 0 ? (
-        <section className="grid gap-x-12 gap-y-8 lg:grid-cols-2">
-          <ShareBar
-            label="Tokens by type"
-            segments={tokenTypeSegments(summary.tokens)}
-            format={formatTokens}
-          />
+        <section className="flex flex-col gap-2">
+          <h2 className="text-sm font-medium text-foreground">Tokens by type</h2>
+          <dl className="grid grid-cols-3 gap-x-6 gap-y-4 py-1">
+            <Metric label="Cached input" value={formatTokens(summary.tokens.cachedInputTokens)} />
+            <Metric label="Uncached input" value={formatTokens(summary.tokens.uncachedInputTokens)} />
+            <Metric label="Output" value={formatTokens(summary.tokens.outputTokens)} />
+          </dl>
         </section>
       ) : null}
 
@@ -423,25 +555,25 @@ function UsageOverview({
           <table className="w-full text-sm">
             <caption className="sr-only">Usage ledger by period with cumulative totals</caption>
             <thead className="sticky top-0 bg-surface">
-              <tr className="border-b border-border text-right text-xs text-muted">
-                <th className="py-2 pl-3 pr-3 text-left font-normal">Period</th>
-                <th className="py-2 pl-4 font-normal">Threads</th>
-                <th className="py-2 pl-4 font-normal">Tokens</th>
-                <th className="py-2 pl-4 font-normal">Cost</th>
-                <th className="py-2 pl-4 pr-3 font-normal">Cumulative {metric === "cost" ? "cost" : "tokens"}</th>
+              <tr className="border-b border-border text-end text-xs text-muted">
+                <th className="py-2 ps-3 pe-3 text-start font-normal">Period</th>
+                <th className="py-2 ps-4 font-normal">Threads</th>
+                <th className="py-2 ps-4 font-normal">Tokens</th>
+                <th className="py-2 ps-4 font-normal">Cost</th>
+                <th className="py-2 ps-4 pe-3 font-normal">Cumulative {metric === "cost" ? "cost" : "tokens"}</th>
               </tr>
             </thead>
             <tbody>
               {[...ledger].reverse().map((row) => (
                 <tr
                   key={row.key}
-                  className="border-b border-border/50 text-right text-muted tabular-nums last:border-0"
+                  className="border-b border-border/50 text-end text-muted tabular-nums last:border-0"
                 >
-                  <td className="py-1.5 pl-3 pr-3 text-left text-foreground">{row.label}</td>
-                  <td className="py-1.5 pl-4">{formatCount(row.sessions)}</td>
-                  <td className="py-1.5 pl-4">{formatTokens(row.tokens)}</td>
-                  <td className="py-1.5 pl-4">{formatUsd(row.costUsd)}</td>
-                  <td className="py-1.5 pl-4 pr-3 text-foreground">
+                  <td className="py-1.5 ps-3 pe-3 text-start text-foreground">{row.label}</td>
+                  <td className="py-1.5 ps-4">{formatCount(row.sessions)}</td>
+                  <td className="py-1.5 ps-4">{formatTokens(row.tokens)}</td>
+                  <td className="py-1.5 ps-4">{formatUsd(row.costUsd)}</td>
+                  <td className="py-1.5 ps-4 pe-3 text-foreground">
                     {metric === "cost" ? formatUsd(row.cumulativeCostUsd) : formatTokens(row.cumulativeTokens)}
                   </td>
                 </tr>
@@ -456,12 +588,12 @@ function UsageOverview({
         <table className="w-full text-sm">
           <caption className="sr-only">Usage breakdown by model</caption>
           <thead>
-            <tr className="border-b border-border text-right text-xs text-muted">
-              <th className="py-2 pl-2 pr-3 text-left font-normal">#</th>
-              <th className="w-full py-2 text-left font-normal">Model</th>
-              <th className="py-2 pl-6 font-normal">Cost</th>
-              <th className="hidden py-2 pl-6 font-normal sm:table-cell">Share</th>
-              <th className="py-2 pl-6 pr-2 font-normal">Tokens</th>
+            <tr className="border-b border-border text-end text-xs text-muted">
+              <th className="py-2 ps-2 pe-3 text-start font-normal">#</th>
+              <th className="w-full py-2 text-start font-normal">Model</th>
+              <th className="py-2 ps-6 font-normal">Cost</th>
+              <th className="hidden py-2 ps-6 font-normal sm:table-cell">Share</th>
+              <th className="py-2 ps-6 pe-2 font-normal">Tokens</th>
             </tr>
           </thead>
           <tbody>
@@ -478,11 +610,11 @@ function UsageOverview({
                 return (
                   <tr
                     key={model.key}
-                    className="relative border-b border-border/50 text-right whitespace-nowrap text-muted tabular-nums"
+                    className="relative border-b border-border/50 text-end whitespace-nowrap text-muted tabular-nums"
                   >
-                    <td className="py-2.5 pl-2 pr-3 text-left text-xs">{index + 1}</td>
-                    <td className="py-2.5 text-left whitespace-normal">
-                      <div className="flex items-center gap-2 text-left text-foreground">
+                    <td className="py-2.5 ps-2 pe-3 text-start text-xs">{index + 1}</td>
+                    <td className="py-2.5 text-start whitespace-normal">
+                      <div className="flex items-center gap-2 text-start text-foreground">
                         <span
                           aria-hidden="true"
                           className="size-2 shrink-0 rounded-full"
@@ -502,9 +634,9 @@ function UsageOverview({
                         </div>
                       ) : null}
                     </td>
-                    <td className="py-2.5 pl-6 text-foreground">{formatUsd(model.costUsd)}</td>
-                    <td className="hidden py-2.5 pl-6 sm:table-cell">{formatPercent(share)}</td>
-                    <td className="py-2.5 pl-6 pr-2">{formatTokens(model.totalTokens)}</td>
+                    <td className="py-2.5 ps-6 text-foreground">{formatUsd(model.costUsd)}</td>
+                    <td className="hidden py-2.5 ps-6 sm:table-cell">{formatPercent(share)}</td>
+                    <td className="py-2.5 ps-6 pe-2">{formatTokens(model.totalTokens)}</td>
                   </tr>
                 );
               })
@@ -519,60 +651,16 @@ function UsageOverview({
 function Metric({
   label,
   value,
-  title,
 }: {
   readonly label: string;
   readonly value: string;
-  readonly title?: string;
 }) {
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
       <dt className="text-xs text-muted">{label}</dt>
-      <dd className="text-base font-medium text-foreground tabular-nums" title={title}>
+      <dd className="text-base font-medium text-foreground tabular-nums">
         {value}
       </dd>
-    </div>
-  );
-}
-
-function ShareBar({
-  label,
-  segments,
-  format,
-}: {
-  readonly label: string;
-  readonly segments: readonly ShareSegment[];
-  readonly format: (value: number) => string;
-}) {
-  const visible = segments.filter((segment) => segment.value > 0);
-  const total = visible.reduce((sum, segment) => sum + segment.value, 0);
-  if (total <= 0) return null;
-  return (
-    <div className="flex min-w-0 flex-col gap-2.5">
-      <h3 className="text-sm font-medium text-foreground">{label}</h3>
-      <div aria-hidden="true" className="flex h-2 gap-0.5">
-        {visible.map((segment) => (
-          <div
-            key={segment.label}
-            className="h-full min-w-1 rounded-xs first:rounded-l-full last:rounded-r-full"
-            style={{ flex: `${segment.value} 1 0`, backgroundColor: segment.color }}
-          />
-        ))}
-      </div>
-      <ul aria-label={label} className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
-        {visible.map((segment) => (
-          <li key={segment.label} className="flex items-center gap-1.5">
-            <span
-              aria-hidden="true"
-              className="size-2 rounded-xs"
-              style={{ backgroundColor: segment.color }}
-            />
-            <span className="text-muted">{segment.label}</span>{" "}
-            <span className="text-foreground tabular-nums">{format(segment.value)}</span>
-            <span className="sr-only">, {formatPercent(segment.value / total)}</span>
-          </li>
-        ))}
-      </ul>
     </div>
   );
 }
@@ -629,14 +717,22 @@ function AreaChart({
           {ticks.map((tick) => (
             <span
               key={tick}
-              className="absolute right-0 -translate-y-1/2 text-3xs text-muted tabular-nums"
+              className="absolute end-0 -translate-y-1/2 text-11 text-muted tabular-nums"
               style={{ top: `${(yAt(tick) / height) * 100}%` }}
             >
               {tick === 0 ? "0" : format(tick)}
             </span>
           ))}
         </div>
-        <div className="relative h-56 flex-1">
+        <div
+          className="relative h-56 flex-1"
+          role="img"
+          aria-label={
+            peak === 0
+              ? "Chart: no activity in this window. The ledger table below has the per-period values."
+              : `Chart: peak ${format(peak)} per period across ${count} periods. The ledger table below has the per-period values.`
+          }
+        >
           <svg
             className="h-full w-full"
             viewBox={`0 0 ${width} ${height}`}
@@ -680,7 +776,7 @@ function AreaChart({
           ) : null}
         </div>
       </div>
-      <div className="flex justify-between pl-14 text-3xs text-muted">
+      <div className="flex justify-between ps-14 text-11 text-muted">
         {labelIndexes.map((index) => (
           <span key={index}>{labels[index] ?? ""}</span>
         ))}

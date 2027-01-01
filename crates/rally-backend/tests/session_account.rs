@@ -16,6 +16,7 @@ use serde_json::json;
 /// integration (`integrationID ?? providerID`) and the projection resolves through it.
 fn harness_with_runner() -> Harness {
     unsafe { std::env::set_var("RALLY_DISABLE_MODELS_FETCH", "1") };
+    unsafe { std::env::set_var("RALLY_WORKSPACE_TRUST", "1") }; // owner-authored fixtures
     unsafe { std::env::set_var("RALLY_TEST_LOCAL_PROVIDER_ORIGIN", "http://127.0.0.1:9") };
     let root = tempfile::tempdir().unwrap();
     let root_path = rally_util::fs::canonicalize(root.path()).unwrap();

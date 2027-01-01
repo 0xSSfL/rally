@@ -221,6 +221,8 @@ async fn subagent_reports() {
     std::fs::write(
         project.join("rally.json"),
         json!({
+            // The background shell waits on a host /tmp release file, invisible inside the jail.
+            "features": {"sandbox": false},
             "model": "mock/m1",
             "experimental": {"subagent_depth": 2},
             "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],

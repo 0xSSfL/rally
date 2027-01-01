@@ -68,6 +68,7 @@ describe("overrides", () => {
     expect(entries.find((e) => e.id === "command-palette")?.chord).toBe("mod+p");
     expect(entries.find((e) => e.id === "open-usage")?.chord).toBe("");
     expect(entries.find((e) => e.id === "toggle-sidebar")?.chord).toBe("mod+b");
+    expect(entries.find((e) => e.id === "toggle-right-panel")?.chord).toBe("mod+shift+b");
   });
 });
 

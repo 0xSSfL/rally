@@ -6,7 +6,7 @@
  * carries the tile controls (promote to main, close); focus is owned by
  * the root layout, which rings the focused tile.
  */
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useMemo } from "react";
 
 import { useSessionQueue } from "../hooks/useSessionQueue";
 import {
@@ -23,6 +23,8 @@ import {
   type SessionInfo,
 } from "../lib/api";
 import { isEventForSession, useLiveRefresh, useRemote } from "../lib/hooks";
+import { modelRefsDiffer } from "../lib/modelVariants";
+import { isTurnRunning, replyBaseline, replySettled, type ReplyBaseline } from "../lib/format";
 import { Composer, Transcript, type SendPayload } from "./chat";
 import { Icon } from "./icons";
 
@@ -42,7 +44,7 @@ export function ThreadTile({
   onClose: () => void;
   onPromote: () => void;
 }) {
-  const { data: session } = useRemote<SessionInfo | null>(
+  const { data: session, reload: reloadSession } = useRemote<SessionInfo | null>(
     () => getSession(sessionId),
     null,
     [sessionId],
@@ -56,24 +58,52 @@ export function ThreadTile({
   const queue = useSessionQueue(sessionId);
   const [error, setError] = useState("");
   const [awaitingReply, setAwaitingReply] = useState(false);
+  const replyBase = useRef<ReplyBaseline>({ completed: 0, idle: 0 });
 
-  useLiveRefresh(reload, true, {
+  // Session row reloads with the transcript (like ThreadPage) so
+  // busy/idle flips live; a frozen snapshot would stick Stop forever.
+  const reloadAll = useCallback(() => {
+    reload();
+    reloadSession();
+  }, [reload, reloadSession]);
+  useLiveRefresh(reloadAll, true, {
     filter: (event) => isEventForSession(event, sessionId),
   });
 
   const last = messages[messages.length - 1];
   const streaming = last?.type === "assistant" && last.time?.completed === undefined;
-  const busy = awaitingReply || queue.items.length > 0 || streaming;
+  const busy =
+    awaitingReply || queue.items.length > 0 || streaming || isTurnRunning(session?.time);
+
+  // Clear the optimistic flag when the awaited reply settles (or the
+  // inbox took the prompt) — without this the tile's Stop button stayed
+  // visible forever after a completed reply.
+  useEffect(() => {
+    if (!awaitingReply) return;
+    if (queue.items.length > 0 || replySettled(messages, replyBase.current, session?.time)) {
+      setAwaitingReply(false);
+    }
+  }, [awaitingReply, queue.items.length, messages, session?.time]);
 
   const onSend = useCallback(
-    async ({ text, model, files, agents, skills, command }: SendPayload) => {
+    async ({ text, promptId, model, files, agents, skills, command }: SendPayload) => {
       setError("");
+      replyBase.current = replyBaseline(messages, session?.time);
       setAwaitingReply(true);
-      if (
-        model &&
-        (model.id !== session?.model?.id || model.providerID !== session?.model?.providerID)
-      ) {
-        await setSessionModel(sessionId, model);
+      // Apply a picked model/effort (variant-only changes included) to
+      // this tile's session before prompting. A rejection is surfaced
+      // with the draft kept; the variant is never silently downgraded.
+      if (model && modelRefsDiffer(model, session?.model)) {
+        try {
+          await setSessionModel(sessionId, model);
+        } catch (cause) {
+          setError(
+            `Could not switch to ${model.providerID}/${model.id}` +
+              `${model.variant ? ` (${model.variant})` : ""}: ${errorMessage(cause)}`,
+          );
+          setAwaitingReply(false);
+          return false;
+        }
       }
       // A server slash command executes on this tile's session, never as
       // prompt text; failure keeps the draft (return false).
@@ -93,15 +123,21 @@ export function ThreadTile({
         reload();
         return true;
       }
-      const sent = await sendPrompt(sessionId, text, { files, agents, skills });
+      const sent = await sendPrompt(sessionId, text, { id: promptId, files, agents, skills });
       if (!sent) {
-        setError("Could not send the message. Check the server connection.");
+        setError(
+          model?.variant
+            ? `Could not send with ${model.providerID}/${model.id} at ${model.variant} effort — ` +
+                "the server did not accept it, and the effort was not changed for you. " +
+                "Your draft is kept; pick another effort or check the connection."
+            : "Could not send the message. Check the server connection.",
+        );
         setAwaitingReply(false);
       }
       reload();
       return sent;
     },
-    [sessionId, reload, session?.model?.id, session?.model?.providerID],
+    [sessionId, reload, session?.model, session?.time, messages],
   );
 
   const onStop = useCallback(async () => {
@@ -111,6 +147,10 @@ export function ThreadTile({
   }, [sessionId, reload]);
 
   const queued = queue.items.map((item) => ({ id: item.id, text: inboxItemText(item) }));
+  const deliveredPromptIds = useMemo(
+    () => new Set(messages.map((m) => m.id)),
+    [messages],
+  );
   const label = session?.title ?? title ?? "Thread";
 
   return (
@@ -152,11 +192,12 @@ export function ThreadTile({
           <Icon name="x" className="size-3.5" />
         </button>
       </header>
-      <Transcript messages={messages} sessionID={sessionId} onChildSettled={reload} directory={session?.location?.directory} />
+      <Transcript key={sessionId} messages={messages} sessionID={sessionId} onChildSettled={reload} directory={session?.location?.directory} busy={busy} interactive={focused} />
       <div className="min-w-0 shrink-0 px-2 pb-3 pt-1">
         <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-1">
           <Composer
             voiceEnabled
+            interactive={focused}
             contextKey={sessionId}
             onSend={onSend}
             models={models}
@@ -164,6 +205,7 @@ export function ThreadTile({
             busy={busy}
             onStop={onStop}
             queued={queued}
+            deliveredPromptIds={deliveredPromptIds}
             onCancelQueued={queue.cancel}
           />
           {error && <p className="text-xs text-muted">{error}</p>}

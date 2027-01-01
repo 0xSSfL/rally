@@ -163,9 +163,17 @@ export interface StoredFileAttachment {
   mention?: { start: number; end: number; text: string };
 }
 
+/** Token usage of one assistant step, as reported by the provider. */
+export interface MessageTokens {
+  input?: number;
+  output?: number;
+  reasoning?: number;
+  cache?: { read?: number; write?: number };
+}
+
 export interface MessageInfo {
   id: string;
-  /** `user | assistant | synthetic | …`; synthetic carries subagent results. */
+  /** `user | assistant | synthetic | idle | compaction | …`; synthetic carries subagent results. */
   type: string;
   text?: string;
   agent?: string;
@@ -175,7 +183,19 @@ export interface MessageInfo {
   files?: StoredFileAttachment[];
   /** Synthetic subagent results: `{ source, childID, agent, state }`. */
   metadata?: Record<string, unknown>;
-  time?: { created?: number; completed?: number };
+  /**
+   * Step timing (epoch ms). Assistant steps carry `firstToken` (first
+   * streamed output token) and `streamed` (response body fully streamed)
+   * once known; `completed` lands when the step finishes. See
+   * lib/turnMetrics.ts for how a turn aggregates these.
+   */
+  time?: { created?: number; firstToken?: number; streamed?: number; completed?: number };
+  /** Assistant steps: provider-reported cost in USD, when known. */
+  cost?: number;
+  /** Assistant steps: provider-reported token usage, when known. */
+  tokens?: MessageTokens;
+  /** Assistant steps: finish reason (`stop`, `tool-calls`, …). */
+  finish?: string;
   [key: string]: unknown;
 }
 
@@ -223,6 +243,13 @@ export interface ModelInfo {
   limit?: { context?: number; input?: number; output?: number };
   /** Modalities the model takes/produces (e.g. input: ["text", "image", "pdf"]). */
   capabilities?: { input?: string[]; output?: string[]; tools?: boolean };
+  /**
+   * Reasoning-effort variants the catalog offers for this model, in catalog
+   * order (e.g. `[{id:"low"},{id:"high"},{id:"max"}]`). The chosen id rides
+   * on `ModelRef.variant`; absent/empty means Default only. See
+   * lib/modelVariants.ts — never invent efforts the catalog did not offer.
+   */
+  variants?: { id: string }[];
   [key: string]: unknown;
 }
 
@@ -393,10 +420,30 @@ export interface PermissionInfo {
   [key: string]: unknown;
 }
 
+/**
+ * Rally's own identity block on `GET /api/info`, beside the
+ * upstream-compatible fields. Absent on services that predate the
+ * handshake — that absence is exactly how the GUI detects an old
+ * background service (see lib/serviceVersion.ts).
+ */
+export interface RallyServiceInfo {
+  /** Rally build, e.g. `0.3.0+abc1234`; absent on unstamped dev builds. */
+  build?: string;
+  /** Upstream-compatible version the service reports as `version`. */
+  version?: string;
+  /** Handshake protocol revision; bumped when required fields change. */
+  handshake?: number;
+  /** Feature capabilities this service build provides. */
+  capabilities?: string[];
+}
+
 export interface ServerInfo {
   version?: string;
   hostname?: string | null;
   pid?: number;
+  urls?: string[];
+  capabilities?: { persistentPty?: boolean | null };
+  rally?: RallyServiceInfo;
   [key: string]: unknown;
 }
 
@@ -1047,6 +1094,61 @@ export async function createProject(project: NewProject): Promise<ProjectInfo> {
     throw new ApiError("The server answered without a project; nothing was saved.", 500);
   }
   return normalizeProject(created);
+}
+
+/**
+ * `DELETE /api/rally/project/{id}` — delete the project, its worktree rows
+ * and every root thread it owns (subagent children cascade). Files on disk
+ * are never touched. `excludeFolders` names GUI-local-only project folders
+ * (no server row): threads inside them belong to that local project, so
+ * the backend must not delete them with this one — without the list, a
+ * local project nested inside the target would lose threads the confirm
+ * dialog counted under the local project. Throws `ApiError` with the
+ * server's message: `400` for the shared `global` project, `404` for an
+ * unknown id, `409` when a thread appeared under the project during
+ * deletion (nothing else was removed; retry), `501` on a server too old
+ * to delete projects. Resolves the root-thread count the server deleted.
+ */
+export async function deleteProject(
+  id: string,
+  excludeFolders: string[] = [],
+): Promise<{ deletedSessions: number }> {
+  const outcome = await api<{ deletedSessions?: unknown }>(
+    `/rally/project/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+      ...(excludeFolders.length > 0 ? { body: { excludeFolders } } : {}),
+    },
+  );
+  return {
+    deletedSessions:
+      typeof outcome?.deletedSessions === "number" ? outcome.deletedSessions : 0,
+  };
+}
+
+/**
+ * `DELETE /api/session/{id}` — delete one thread and its subagent children.
+ * Throws on failure; there is no silent "probably deleted".
+ */
+export async function deleteSession(id: string): Promise<void> {
+  await api<void>(`/session/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+/**
+ * `POST /api/session/{id}/move` — move a thread to another project's folder.
+ * The server queues the move on the session's inbox, so a running thread
+ * lands in the new project at its next drain point and announces
+ * `session.moved`; an idle one moves straight away. Throws on failure
+ * (unknown session, missing folder) with the server's message.
+ */
+export async function moveSessionToProject(
+  sessionId: string,
+  directory: string,
+): Promise<void> {
+  await api<void>(`/session/${encodeURIComponent(sessionId)}/move`, {
+    method: "POST",
+    body: { directory },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1913,6 +2015,9 @@ export async function removeWorktree(input: {
 
 /** Attachments and mentions that can ride along with a prompt. */
 export interface SendPromptExtras {
+  /** Client-generated prompt id: a retry with the same id reconciles on
+   *  the server instead of queueing a duplicate (lib/promptQueue.ts). */
+  id?: string;
   files?: PromptFileInput[];
   agents?: { name: string; mention?: { start: number; end: number; text: string } }[];
   skills?: { id: string; mention?: { start: number; end: number; text: string } }[];
@@ -1933,6 +2038,7 @@ export async function sendPrompt(
   extras?: SendPromptExtras,
 ): Promise<boolean> {
   const body: Record<string, unknown> = { text };
+  if (extras?.id) body.id = extras.id;
   if (extras?.files?.length) body.files = extras.files;
   if (extras?.agents?.length) body.agents = extras.agents;
   if (extras?.skills?.length) body.skills = extras.skills;
@@ -1970,6 +2076,14 @@ export async function runSessionCommand(
   });
 }
 
+/** `PATCH /api/session/{id}` — optional rename; never required to start. */
+export async function renameSession(id: string, title: string): Promise<void> {
+  await api<unknown>(`/session/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: { title },
+  });
+}
+
 /** `POST /api/session/{id}/agent` */
 export function setSessionAgent(id: string, agent: string): Promise<void> {
   return safe<void>(`/session/${encodeURIComponent(id)}/agent`, undefined, {
@@ -1978,9 +2092,17 @@ export function setSessionAgent(id: string, agent: string): Promise<void> {
   });
 }
 
-/** `POST /api/session/{id}/model` */
-export function setSessionModel(id: string, model: ModelRef): Promise<void> {
-  return safe<void>(`/session/${encodeURIComponent(id)}/model`, undefined, {
+/**
+ * `POST /api/session/{id}/model` — switch the session's model (variant
+ * included) before prompting.
+ *
+ * Throws `ApiError` with the server's message instead of swallowing the
+ * failure: prompting anyway would silently run the previous model/effort.
+ * Callers must surface the error, keep the draft, and never retry at a
+ * downgraded variant on the user's behalf.
+ */
+export async function setSessionModel(id: string, model: ModelRef): Promise<void> {
+  await api<unknown>(`/session/${encodeURIComponent(id)}/model`, {
     method: "POST",
     body: { model },
   });
@@ -2013,6 +2135,56 @@ export function cancelSessionInbox(id: string, inboxID: string): Promise<void> {
 /** `GET /api/permission/request` */
 export function listPermissions(): Promise<PermissionInfo[]> {
   return safe<unknown>("/permission/request", []).then(asArray<PermissionInfo>);
+}
+
+/**
+ * `GET /api/permission/request`, fail-closed variant: throws on transport
+ * failure, HTTP error, or a malformed (non-array) payload instead of
+ * degrading to `[]`. Callers that must distinguish "no pending permission"
+ * from "could not check" (the dormant sweep) use this; display callers keep
+ * {@link listPermissions}.
+ */
+export async function listPermissionsStrict(): Promise<PermissionInfo[]> {
+  const value = await api<unknown>("/permission/request");
+  if (!Array.isArray(value)) {
+    throw new ApiError("Malformed permission list response", 502);
+  }
+  return value as PermissionInfo[];
+}
+
+/** One recorded assistant step (or auxiliary compaction/title/generate row). */
+export interface UsageRecordInfo {
+  providerID: string;
+  modelID: string;
+  sessionID: string;
+  timeCreated: number;
+  tokens: {
+    input: number;
+    output: number;
+    reasoning: number;
+    cache: { read: number; write: number };
+  };
+  cost: number;
+  credentialLabel?: string;
+}
+
+/**
+ * `GET /api/rally/usage/records?from=&to=` — per-step recorded usage in
+ * `[from, to)`, the same rows the TUI/CLI aggregate. The Usage page must use
+ * these, not session lifetime totals bucketed by session creation (which
+ * drops old sessions' recent spend, misattributes model switches, and only
+ * ever saw the newest 100 sessions).
+ */
+export function getUsageRecords(from: number, to: number): Promise<UsageRecordInfo[]> {
+  return safe<unknown>(`/rally/usage/records?from=${Math.floor(from)}&to=${Math.floor(to)}`, {}).then(
+    (value) => {
+      const records =
+        value !== null && typeof value === "object" && !Array.isArray(value)
+          ? (value as Record<string, unknown>).records
+          : value;
+      return asArray<UsageRecordInfo>(records);
+    },
+  );
 }
 
 /** `GET /api/experimental/usage/limits`

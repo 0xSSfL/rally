@@ -76,6 +76,12 @@ pub fn settings() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>, 
     v.push(("Router", "Switch order", "router.policy", vec![json!("same_model_first"), json!("free_first"), json!("cheapest")], vec!["same model first", "free models first", "cheapest"], json!("same_model_first")));
     let (a, b) = onoff();
     v.push(("Router", "Rotate accounts", "router.rotate_accounts", a, b, json!(false)));
+    let (a, b) = onoff();
+    v.push(("Router", "Chain is exclusive boundary", "router.exclusive_chain", a, b, json!(true)));
+    let (a, b) = onoff();
+    v.push(("Router", "Known-free fallbacks only", "router.free_only", a, b, json!(false)));
+    let (a, b) = onoff();
+    v.push(("Router", "Queue until quota reset", "router.wait_for_reset", a, b, json!(true)));
     v.push(("Tabs", "Mode", "tabs.mode", vec![json!("off"), json!("on"), json!("auto")], vec![], json!("auto")));
     v.push(("Tabs", "Scope", "tabs.scope", vec![json!("cwd"), json!("global")], vec!["current directory", "global"], json!("cwd")));
     v.push(("Tabs", "Layout", "tabs.layout", vec![json!("horizontal"), json!("vertical")], vec![], json!("horizontal")));
@@ -1908,7 +1914,19 @@ thread_local! {
     pub static TEST_OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-pub fn open_url(url: &str) {
+/// Only http(s) links may reach the platform opener: callers pass
+/// server-supplied URLs (a sign-in attempt's `url`, an external form
+/// field's `url`), and `xdg-open`/`open`/`explorer` would happily
+/// launch a `file://` path or a registered protocol handler instead.
+/// Same parse + allowlist as `integration::open_url` and the CLI's
+/// opener (`rally` `ui.rs`); the parsed, normalized URL is what gets
+/// opened, as a single argument.
+fn openable_url(input: &str) -> Option<reqwest::Url> {
+    reqwest::Url::parse(input).ok().filter(|u| u.scheme() == "http" || u.scheme() == "https")
+}
+
+pub fn open_url(input: &str) {
+    let Some(url) = openable_url(input) else { return };
     #[cfg(test)]
     {
         TEST_OPENED.with(|o| o.borrow_mut().push(url.to_string()));
@@ -1916,7 +1934,46 @@ pub fn open_url(url: &str) {
     }
     #[cfg_attr(test, allow(unreachable_code))]
     let cmd =if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" };
-    let _ = std::process::Command::new(cmd).arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    let _ = std::process::Command::new(cmd).arg(url.as_str()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+}
+
+#[cfg(test)]
+mod open_url_tests {
+    use super::{TEST_OPENED, open_url, openable_url};
+
+    #[test]
+    fn opener_allows_only_http_and_https() {
+        assert!(openable_url("https://auth.example.com/authorize?x=1").is_some());
+        assert!(openable_url("http://127.0.0.1:8080/callback").is_some());
+        for blocked in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>1</script>",
+            "vbscript:msgbox",
+            "ms-msdt:/id PCWDiagnostic",
+            "vscode://file/etc/passwd",
+            "//auth.example.com/authorize",
+            "auth.example.com/authorize",
+            "-https://auth.example.com/authorize",
+            "",
+        ] {
+            assert!(openable_url(blocked).is_none(), "must not open: {blocked}");
+        }
+    }
+
+    #[test]
+    fn open_url_records_only_accepted_normalized_urls() {
+        TEST_OPENED.with(|o| o.borrow_mut().clear());
+        open_url("HTTPS://Auth.Example.COM/authorize?x=1");
+        open_url("file:///etc/passwd");
+        open_url("javascript:alert(1)");
+        open_url("");
+        open_url("http://127.0.0.1:8080/callback");
+        assert_eq!(
+            TEST_OPENED.with(|o| o.borrow().clone()),
+            ["https://auth.example.com/authorize?x=1", "http://127.0.0.1:8080/callback"]
+        );
+    }
 }
 
 #[cfg(test)]

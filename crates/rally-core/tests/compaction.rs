@@ -117,6 +117,77 @@ fn summary_room_leaves_reserve_for_the_summary() {
 }
 
 #[test]
+fn repeat_compaction_guard() {
+    // 200k window: ceiling 170k, growth threshold max(2k, 5% of 170k) = 8,500.
+    // A floor above the ceiling suppresses until the context grows 8,500 past it.
+    assert!(repeat_compaction_suppressed(180_000, 180_000, 170_000));
+    assert!(repeat_compaction_suppressed(180_000, 188_500, 170_000));
+    assert!(!repeat_compaction_suppressed(180_000, 188_501, 170_000));
+    // A floor just under the ceiling freed almost nothing: same treatment.
+    assert!(repeat_compaction_suppressed(166_000, 170_000, 170_000));
+    assert!(repeat_compaction_suppressed(161_500, 170_000, 170_000));
+    // A floor further below never suppresses: reaching the ceiling is genuine growth.
+    assert!(!repeat_compaction_suppressed(161_499, 170_000, 170_000));
+    assert!(!repeat_compaction_suppressed(40_000, 170_000, 170_000));
+    // Small window: the 2k minimum is the threshold (5% of 17k is 850).
+    assert!(repeat_compaction_suppressed(18_000, 20_000, 17_000));
+    assert!(!repeat_compaction_suppressed(18_000, 20_001, 17_000));
+    assert!(!repeat_compaction_suppressed(14_999, 17_000, 17_000));
+    // A measured current below the estimated floor has not grown past it.
+    assert!(repeat_compaction_suppressed(180_000, 170_000, 170_000));
+    // No ceiling, no guard; extreme values do not overflow.
+    assert!(!repeat_compaction_suppressed(180_000, 180_000, 0));
+    assert!(!repeat_compaction_suppressed(180_000, 180_000, -1));
+    assert!(repeat_compaction_suppressed(u64::MAX, u64::MAX, i64::MAX));
+}
+
+#[test]
+fn calibrated_floor_scales_to_the_measured_basis() {
+    // Same basis: unchanged. Provider counts 10% more than chars/4: the floor scales with it.
+    assert_eq!(calibrated_floor(100_000, 100_000, 100_000), 100_000);
+    assert_eq!(calibrated_floor(100_000, 110_000, 100_000), 110_000);
+    assert_eq!(calibrated_floor(100_000, 90_000, 100_000), 90_000);
+    // One odd anchor cannot swing the floor past a factor of two either way.
+    assert_eq!(calibrated_floor(100_000, 1_000_000, 100_000), 200_000);
+    assert_eq!(calibrated_floor(100_000, 1_000, 100_000), 50_000);
+    assert_eq!(calibrated_floor(100_000, 110_000, 0), 100_000);
+}
+
+#[test]
+fn checkpoint_floor_estimates_the_checkpoint_alone() {
+    let system = vec!["s".repeat(4_000)]; // 1,000 tokens
+    let tools = vec![ToolEntry::Tool(ToolDefinition::new("t", "d".repeat(3_996), json!({})))];
+    // No checkpoint, or one that is not first (history loads from the latest), has no floor.
+    assert_eq!(checkpoint_floor(&[user("u1", "hi")], &model_ref(), &system, &tools), None);
+    assert_eq!(
+        checkpoint_floor(&[user("u1", "hi"), compaction("c1", "summary", "")], &model_ref(), &system, &tools),
+        None
+    );
+    // Summary + kept recent + wrapper, on top of system and tools; messages after it do not count.
+    let messages = vec![
+        compaction("c1", &"a".repeat(40_000), &"b".repeat(20_000)),
+        user("u1", &"c".repeat(40_000)),
+        assistant("a1", "done"),
+    ];
+    let floor = checkpoint_floor(&messages, &model_ref(), &system, &tools).unwrap();
+    let expected = estimate_request(
+        &[rally_ai::types::SystemPart::text(system[0].clone())],
+        &tools,
+        &rally_core::lower::to_llm_messages(&messages[..1], &model_ref(), None),
+    );
+    assert_eq!(floor, expected);
+    // 1k system + ~1k tool + 10k summary + 5k recent + wrapper: well over the parts alone.
+    assert!(floor > 17_000 && floor < 18_000, "floor {floor}");
+    // A native window is never guarded: its floor is not estimated here.
+    let native = msg(json!({
+        "type": "compaction", "id": "c2", "time": {"created": 1},
+        "status": "completed", "reason": "auto", "summary": "",
+        "native": {"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}]}]}
+    }));
+    assert_eq!(checkpoint_floor(&[native, user("u1", "hi")], &model_ref(), &system, &tools), None);
+}
+
+#[test]
 fn clip_keeps_head_and_tail_code_points() {
     let short = "a".repeat(2_000);
     assert_eq!(clip(&short), short);

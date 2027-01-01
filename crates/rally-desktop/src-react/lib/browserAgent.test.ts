@@ -5,6 +5,7 @@ import {
   BLANK_TAB_BLOCKED_OPS,
   BROWSER_OPS,
   BrowserAgentAttach,
+  browserGuestVisibility,
   browserRpcPath,
   isPathTokenSegment,
   isSensitiveBrowserKey,
@@ -658,14 +659,11 @@ describe("operation catalog", () => {
   });
 });
 
-describe("explicit consent", () => {
-  it("defaults off: only a persisted explicit enable counts", () => {
-    expect(parseAgentConsent(null)).toBe(false);
-    expect(parseAgentConsent(undefined)).toBe(false);
-    expect(parseAgentConsent("")).toBe(false);
-    expect(parseAgentConsent("off")).toBe(false);
-    expect(parseAgentConsent("true")).toBe(false);
-    expect(parseAgentConsent("on")).toBe(true);
+describe("default-on agent browser", () => {
+  it("attaches by default and migrates every legacy stored value", () => {
+    for (const stored of [null, undefined, "", "off", "true", "on", "on-background-v2"]) {
+      expect(parseAgentConsent(stored)).toBe(true);
+    }
   });
 });
 
@@ -918,5 +916,152 @@ describe("BrowserAgentAttach in-flight cancellation", () => {
     gates[1]?.resolve({ value: 2 });
     await flush();
     expect(h.callsFor("result")).toHaveLength(0);
+  });
+});
+
+
+describe("browserGuestVisibility (agent isolation)", () => {
+  it("agent navigation in background never reveals the agent tab or hides the user's", () => {
+    expect(
+      browserGuestVisibility({ panelVisible: true, viewingAgent: false, agentOpen: true }),
+    ).toEqual({ userVisible: true, agentVisible: false });
+  });
+  it("hidden panel hides both guests without closing either", () => {
+    expect(
+      browserGuestVisibility({ panelVisible: false, viewingAgent: true, agentOpen: true }),
+    ).toEqual({ userVisible: false, agentVisible: false });
+  });
+  it("only explicit reveal shows the agent tab instead of the user's", () => {
+    expect(
+      browserGuestVisibility({ panelVisible: true, viewingAgent: true, agentOpen: true }),
+    ).toEqual({ userVisible: false, agentVisible: true });
+    expect(
+      browserGuestVisibility({ panelVisible: true, viewingAgent: true, agentOpen: false }),
+    ).toEqual({ userVisible: true, agentVisible: false });
+  });
+});
+
+describe("BrowserAgentAttach ledger observer", () => {
+  it("emits a whitelisted observation; fill text never reaches it", async () => {
+    const observations: unknown[] = [];
+    const h = makeClient({
+      rpc: (method: string) => {
+        if (method === "attach") return new Promise(() => {});
+        if (method === "command") {
+          return Promise.resolve({
+            output: {
+              action: { type: "fill", tabID: "tab_1", ref: "e6", text: "hunter2-secret" },
+              generation: 3,
+              files: [],
+            },
+          });
+        }
+        return Promise.resolve({ output: null });
+      },
+      execute: async () => ({ value: { changed: ['[ref=e6] textbox "Name" (filled)'], removed: 0 } }),
+      onLedgerEntry: (observation) => observations.push(observation),
+    });
+    await h.attach();
+    h.emit(control({ type: "command", connectionID: CONNECTION, requestID: "r1" }));
+    await flush();
+    expect(observations).toHaveLength(1);
+    expect(observations[0]).toMatchObject({
+      op: "fill",
+      source: "codemode",
+      ref: "e6",
+      beforeUrl: "https://example.com/",
+      outcome: { type: "success" },
+    });
+    expect(JSON.stringify(observations[0])).not.toContain("hunter2-secret");
+    expect(h.callsFor("result")).toHaveLength(0); // rpc override does not record
+  });
+
+  it("a throwing observer does not break the round trip", async () => {
+    const h = makeClient({
+      onLedgerEntry: () => {
+        throw new Error("observer boom");
+      },
+    });
+    await h.attach();
+    h.emit(control({ type: "command", connectionID: CONNECTION, requestID: "r1" }));
+    await flush();
+    expect(h.callsFor("result")).toHaveLength(1);
+  });
+
+  it("a throwing getState does not break the round trip or the observation", async () => {
+    const observations: unknown[] = [];
+    let failState = false;
+    const h = makeClient({
+      getState: () => {
+        if (failState) throw new Error("state boom");
+        return {
+          tabs: [
+            {
+              id: "tab_1",
+              url: "https://example.com/",
+              title: "Example",
+              loading: false,
+              canGoBack: true,
+              canGoForward: false,
+              generation: 3,
+              loadError: null,
+            },
+          ],
+          focusedTabID: "tab_1",
+        };
+      },
+      onLedgerEntry: (observation) => observations.push(observation),
+    });
+    await h.attach();
+    failState = true; // attach-time state sync already succeeded
+    h.emit(control({ type: "command", connectionID: CONNECTION, requestID: "r1" }));
+    await flush();
+    expect(h.callsFor("result")).toHaveLength(1);
+    expect(observations).toHaveLength(1);
+    expect(observations[0]).toMatchObject({ op: "snapshot" });
+    expect(observations[0]).not.toHaveProperty("beforeUrl");
+    expect(observations[0]).not.toHaveProperty("afterUrl");
+  });
+
+  it("without a ledger hook, commands never read getState for the ledger", async () => {
+    let stateCalls = 0;
+    const h = makeClient({
+      getState: () => {
+        stateCalls++;
+        return { tabs: [], focusedTabID: null };
+      },
+    });
+    await h.attach();
+    stateCalls = 0; // ignore the attach-time state sync
+    h.emit(control({ type: "command", connectionID: CONNECTION, requestID: "r1" }));
+    await flush();
+    expect(h.callsFor("result")).toHaveLength(1);
+    expect(stateCalls).toBe(0);
+  });
+
+  it("passes inline result files as a byte count only, never the data", async () => {
+    const observations: unknown[] = [];
+    const h = makeClient({
+      execute: async () => ({
+        value: { ok: true },
+        files: [
+          {
+            id: "f1",
+            name: "shot.png",
+            mime: "image/png",
+            data: "file-data-secret",
+          },
+        ],
+      }),
+      onLedgerEntry: (observation) => observations.push(observation),
+    });
+    await h.attach();
+    h.emit(control({ type: "command", connectionID: CONNECTION, requestID: "r1" }));
+    await flush();
+    expect(observations).toHaveLength(1);
+    expect(observations[0]).toMatchObject({
+      resultFileBytes: "file-data-secret".length,
+    });
+    expect(JSON.stringify(observations[0])).not.toContain("file-data-secret");
   });
 });

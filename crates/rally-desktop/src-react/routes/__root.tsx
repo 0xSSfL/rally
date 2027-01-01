@@ -2,9 +2,20 @@ import { createRootRoute, Outlet, useLocation, useNavigate } from "@tanstack/rea
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 
 import { Notifications, showLocalToast } from "../components/Notifications";
+import { ServiceVersionBanner } from "../components/ServiceVersionBanner";
+import { UpdateFlowPopup } from "../components/UpdateFlowPopup";
+import { UpdatePopup } from "../components/UpdatePopup";
 import { StartupGate, startupComplete } from "../components/StartupGate";
 import { CommandPalette, Sidebar, Topbar } from "../components/shell";
+import { RallyLogo } from "../components/icons";
 import { SessionBridge } from "../lib/activeSession";
+import { isChatRoute } from "../lib/chatRoute";
+import {
+  isSettingsPath,
+  readSettingsReturn,
+  rememberSettingsReturn,
+  threadIdFromPath,
+} from "../lib/settingsReturn";
 import {
   listProjects,
   listSessions,
@@ -47,6 +58,12 @@ const DetailsPanel = lazy(() =>
 const ThreadTile = lazy(() =>
   import("../components/ThreadTile").then((module) => ({ default: module.ThreadTile })),
 );
+// The thread Settings was opened from, kept mounted inert under the
+// Settings modal (see the render below). Same chunk as the thread
+// route, so this adds no weight when Settings opens from elsewhere.
+const ThreadPageView = lazy(() =>
+  import("../pages/ThreadPage").then((module) => ({ default: module.ThreadPageView })),
+);
 const PersistentActionDock = lazy(() =>
   import("../components/details").then((module) => ({
     default: module.PersistentActionDock,
@@ -70,8 +87,8 @@ const STANDALONE = new Set([
 const CRUMBS: Record<string, string> = {
   "/": "Conversation",
   "/usage": "Usage",
-  "/issues": "Issues",
-  "/pull-requests": "Pull requests",
+  "/issues": "Working tree",
+  "/pull-requests": "Branches & threads",
   "/agents": "Agents",
   "/mcp": "MCP",
   "/projects": "Projects",
@@ -190,6 +207,15 @@ function RootLayout() {
     refresh();
   }, [refresh, pathname]);
 
+  // Remember where Settings should return to. Recorded here, on every
+  // route change, so every Settings entry point (Ctrl/Cmd+comma,
+  // sidebar, command palette, toasts, deep links) is covered without
+  // each caller having to pass its origin along. Settings paths are
+  // ignored inside, so moving between sections keeps the origin.
+  useEffect(() => {
+    rememberSettingsReturn(pathname);
+  }, [pathname]);
+
   // Sidebar truth without navigation: a turn starting/finishing, a thread
   // created/renamed/deleted or a project appearing must update Recent's
   // running dot/count and the project list live. Filtered to lifecycle
@@ -198,6 +224,7 @@ function RootLayout() {
     filter: (event) =>
       event.type === "session.created" ||
       event.type === "session.deleted" ||
+      event.type === "session.moved" ||
       event.type === "session.renamed" ||
       event.type === "session.idle" ||
       event.type === "project.updated" ||
@@ -243,7 +270,17 @@ function RootLayout() {
   }, []);
 
   const standalone = STANDALONE.has(pathname);
+  const chatRoute = isChatRoute(pathname);
   const activeId = pathname.startsWith("/thread/") ? pathname.slice(8) : undefined;
+  // Settings opened from a thread: that thread stays mounted inert
+  // under the modal (rendered below), so the blurred backdrop shows
+  // the thread the user was reading — at its remembered scroll
+  // position — and closing Settings returns to it with no home flash.
+  // The remembered origin was written when the thread route was
+  // active, so it is already stored by the time Settings renders.
+  const settingsThreadId = isSettingsPath(pathname)
+    ? threadIdFromPath(readSettingsReturn())
+    : null;
   const activeSession = sessions.find((session) => session.id === activeId);
   const openPalette = useCallback(() => setPaletteOpen(true), []);
   const closePalette = useCallback(() => setPaletteOpen(false), []);
@@ -373,6 +410,14 @@ function RootLayout() {
     [activeId, navigate],
   );
 
+  if (loading && !standalone) {
+    return (
+      <div role="status" aria-label="Loading Rally" className="grid h-dvh w-full place-items-center bg-black text-foreground">
+        <RallyLogo className="size-14 animate-pulse motion-reduce:animate-none" />
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-canvas text-foreground">
       {!standalone && (
@@ -381,10 +426,15 @@ function RootLayout() {
           sessions={sessions}
           loading={loading}
           collapsed={collapsed}
+          onOpenPalette={openPalette}
+          onToggleSidebar={toggleSidebar}
         />
       )}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <ConnectionBanner onRecovered={refresh} />
+        <ServiceVersionBanner />
+        <UpdatePopup />
+        <UpdateFlowPopup />
         {!standalone && (
           <Topbar
             breadcrumb={breadcrumbFor(pathname)}
@@ -397,7 +447,13 @@ function RootLayout() {
         <div
           className="relative flex min-h-0 min-w-0 flex-1 transition-[padding] duration-150 ease-out motion-reduce:transition-none"
           style={{
-            paddingRight: "var(--rally-panel-reserve, 0px)",
+            // On chat routes, reserve the floating action dock's gutter
+            // (52px card at right:10px, plus breathing room) so the
+            // centered composer/transcript never slides under it at any
+            // width; the open right panel adds its own reserve on top.
+            // Off chat the dock/panel/terminal are hidden (lib/chatRoute.ts),
+            // so reserve nothing and the page gets the full width.
+            paddingRight: chatRoute ? "calc(var(--rally-panel-reserve, 0px) + 4.5rem)" : "0px",
             // Terminal drawer reserves layout space: chat + composer stay
             // visible above it, never hidden behind the overlay.
             paddingBottom: "var(--rally-terminal-reserve, 0px)",
@@ -436,9 +492,7 @@ function RootLayout() {
               data-testid="thread-tiles"
               className="grid min-h-0 min-w-0 flex-1 gap-px bg-border"
               style={{
-                // Keep the right tile clear of the floating action dock,
-                // which a single centered thread never collides with.
-                marginRight: "3.5rem",
+                // The content wrapper already reserves the dock gutter.
                 gridTemplateColumns: `repeat(${tileGrid(1 + tilesVisible.visible.length).columns}, minmax(0, 1fr))`,
                 gridTemplateRows: `repeat(${tileGrid(1 + tilesVisible.visible.length).rows}, minmax(0, 1fr))`,
               }}
@@ -480,6 +534,26 @@ function RootLayout() {
                 </Suspense>
               ))}
             </div>
+          ) : settingsThreadId ? (
+            <>
+              {/* Inert + aria-hidden: visible through the Settings
+                  backdrop, never focusable or announced twice. It is
+                  a fresh mount of the same thread view (the route
+                  instance unmounted when Settings opened); its
+                  transcript restores the remembered scroll offset,
+                  and closing Settings navigates back to the thread
+                  route, which restores the same offset. */}
+              <div
+                aria-hidden="true"
+                inert
+                className="pointer-events-none flex min-h-0 min-w-0 flex-1 select-none"
+              >
+                <Suspense fallback={null}>
+                  <ThreadPageView key={settingsThreadId} id={settingsThreadId} interactive={false} />
+                </Suspense>
+              </div>
+              <Outlet />
+            </>
           ) : (
             <Outlet />
           )}
@@ -490,13 +564,13 @@ function RootLayout() {
           )}
         </div>
       </div>
-      {/* No dock on standalone/setup routes (welcome, connect, pair, guest,
-          connect-agent, approve-agent): it belongs to the workspace. */}
-      {!standalone && (
-        <Suspense fallback={null}>
-          <PersistentActionDock />
-        </Suspense>
-      )}
+      {/* Mounted on every route, standalone included: ActionDock hides
+          the dock, right panel and terminal itself on any non-chat page
+          and restores their open/tab state on return to a chat, which
+          unmounting here would lose. */}
+      <Suspense fallback={null}>
+        <PersistentActionDock />
+      </Suspense>
       <SessionBridge session={activeSession} />
       <Notifications sessions={sessions} />
       <CommandPalette

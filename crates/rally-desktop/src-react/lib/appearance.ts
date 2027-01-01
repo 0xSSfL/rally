@@ -91,7 +91,7 @@ export const THEME_FAMILIES: readonly ThemeFamily[] = [
       raised: "#f4f4f6", message: "#ececf0", active: "#dbeafe", hover: "#fafafa",
       foreground: "#17171a", soft: "#3f3f46", muted: "#666670", border: "#e2e2e6",
       composerBorder: "#a8c2f0", accent: "#2563eb", accentText: "#1d4ed8",
-      onAccent: "#ffffff", success: "#166534", danger: "#b91c1c", warning: "#8a610a",
+      onAccent: "#ffffff", success: "#166534", danger: "#b91c1c", warning: "#75500a",
     },
   },
   {
@@ -110,7 +110,7 @@ export const THEME_FAMILIES: readonly ThemeFamily[] = [
       raised: "#eef3fd", message: "#e2ebfb", active: "#d3e2fd", hover: "#eef3fd",
       foreground: "#14213d", soft: "#33456b", muted: "#516488", border: "#d3def2",
       composerBorder: "#93b4ee", accent: "#2456c8", accentText: "#1d4aa8",
-      onAccent: "#ffffff", success: "#166534", danger: "#b91c1c", warning: "#8a610a",
+      onAccent: "#ffffff", success: "#166534", danger: "#b91c1c", warning: "#75500a",
     },
   },
   {
@@ -129,7 +129,7 @@ export const THEME_FAMILIES: readonly ThemeFamily[] = [
       raised: "#f0f4ec", message: "#e4ecdd", active: "#d8ead3", hover: "#f0f4ec",
       foreground: "#1a241a", soft: "#3d4d3a", muted: "#596a56", border: "#dbe4d6",
       composerBorder: "#9dbf9f", accent: "#2c6e43", accentText: "#205c36",
-      onAccent: "#ffffff", success: "#166534", danger: "#b91c1c", warning: "#8a610a",
+      onAccent: "#ffffff", success: "#166534", danger: "#b91c1c", warning: "#75500a",
     },
   },
   {
@@ -148,7 +148,7 @@ export const THEME_FAMILIES: readonly ThemeFamily[] = [
       raised: "#f4f0fc", message: "#e9e1f9", active: "#e2d5fb", hover: "#f4f0fc",
       foreground: "#221736", soft: "#463a63", muted: "#655986", border: "#e0d7f2",
       composerBorder: "#b7a3e8", accent: "#5b3ec4", accentText: "#4c32a8",
-      onAccent: "#ffffff", success: "#166534", danger: "#b91c1c", warning: "#8a610a",
+      onAccent: "#ffffff", success: "#166534", danger: "#b91c1c", warning: "#75500a",
     },
   },
   {
@@ -167,7 +167,7 @@ export const THEME_FAMILIES: readonly ThemeFamily[] = [
       raised: "#f8f1e4", message: "#f1e5cf", active: "#f3dfba", hover: "#f8f1e4",
       foreground: "#2a2013", soft: "#54452c", muted: "#726146", border: "#e8dcc6",
       composerBorder: "#d9b878", accent: "#9a4a08", accentText: "#8a4206",
-      onAccent: "#ffffff", success: "#166534", danger: "#b91c1c", warning: "#8a610a",
+      onAccent: "#ffffff", success: "#166534", danger: "#b91c1c", warning: "#75500a",
     },
   },
 ];

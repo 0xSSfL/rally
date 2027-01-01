@@ -658,6 +658,51 @@ async fn scenarios() {
     })
     .await;
 
+    // ---- automatic compaction does not repeat a checkpoint whose floor is already past the ceiling
+    case(move || async move {
+        h.reset();
+        // A checkpoint that freed too little: summary + kept recent alone pass the 170k ceiling, so
+        // the floor (with system and tools) is past it before any new turn.
+        let checkpoint = msg(json!({
+            "type": "compaction", "id": rally_schema::id::message(), "time": {"created": 0},
+            "status": "completed", "reason": "auto", "summary": token_text(160_000),
+            "metadata": {"recent": token_text(15_000)}
+        }));
+        let base = h.context(&on, vec![checkpoint.clone()]).await;
+        let floor = h.engine.estimate_context(&base);
+        assert!(floor > 170_000, "floor {floor}");
+        // One small turn past the checkpoint, measured 12k above the character-estimated floor: the
+        // provider counts this context higher than chars/4 does, but nothing has actually grown, so
+        // automatic compaction is held back. A background summary still starts and is held for the
+        // compaction that comes when the guard lifts.
+        let small = vec![checkpoint.clone(), text_user("Next question"), measured("Next answer", floor + 12_000)];
+        let context = h.with(&base, small);
+        assert_eq!(h.auto(&context).await, CompactOutcome::Skipped);
+        assert!(h.requests().is_empty());
+        h.engine.precompute(&context, false).await.unwrap();
+        settle(&h.engine, &context.sel.session.id).await;
+        assert_eq!(h.requests().len(), 1);
+        // Manual compaction is never held back and swaps the held summary in without another call;
+        // overflow is never held back either.
+        assert_eq!(h.manual(&context).await, CompactOutcome::Completed);
+        assert_eq!(h.requests().len(), 1);
+        assert_eq!(
+            h.engine.compact(&context, Trigger::Overflow, CancellationToken::new()).await.unwrap(),
+            CompactOutcome::Completed
+        );
+        assert_eq!(h.requests().len(), 2);
+        // Real growth well past the floor lifts the guard: automatic compaction runs again.
+        h.reset();
+        let grown = vec![
+            checkpoint,
+            text_user(&token_text(20_000)),
+            measured("Next answer", floor + 20_000),
+        ];
+        assert_eq!(h.auto(&h.with(&base, grown)).await, CompactOutcome::Completed);
+        assert_eq!(h.requests().len(), 1);
+    })
+    .await;
+
     std::fs::remove_dir_all(&root).ok();
 }
 

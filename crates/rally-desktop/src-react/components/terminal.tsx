@@ -4,8 +4,9 @@
  * Each tab is an independent terminal (its own PTY, scrollback and size),
  * named by foreground process / cwd / shell, or a user rename. Tabs switch by
  * click, Ctrl+PageUp/Down or Alt+1..9, drag to reorder, double-click to
- * rename, and close with a confirmation while a process is running. Split /
- * Stack adds another pane inside the active tab. Tabs persist across drawer
+ * rename, and close only through the centered "Close terminal?" modal
+ * (every close path, last terminal included; Cancel is the safe
+ * default). Split / Stack adds another pane inside the active tab. Tabs persist across drawer
  * close/reopen and reload: `hooks/useTerminalSession.ts` adopts the session's
  * server terminals and restores the saved layout.
  */
@@ -25,7 +26,18 @@ import {
   type TerminalPaneState,
 } from "../hooks/useTerminalSession";
 import { useActiveSession } from "../lib/activeSession";
+import { getActiveProjectDirectorySnapshot } from "../lib/api";
 import { buildTerminalChip, dispatchContextChip } from "../lib/contextChips";
+import {
+  describeTerminalClose,
+  terminalCloseKeyAction,
+  type TerminalCloseKind,
+} from "../lib/terminalClose";
+import {
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_TRANSITION_VAR,
+  SIDEBAR_WIDTH_VAR,
+} from "../lib/sidebarWidth";
 import { Icon } from "./icons";
 
 export interface TerminalDrawerProps {
@@ -87,6 +99,7 @@ function TerminalPane({
   registerMount,
   onActivate,
   onRestart,
+  onClosePane,
 }: {
   pane: TerminalPaneState;
   active: boolean;
@@ -98,6 +111,7 @@ function TerminalPane({
   registerMount: (id: string, element: HTMLElement | null) => void;
   onActivate: (id: string) => void;
   onRestart: (id: string) => void;
+  onClosePane: (id: string) => void;
 }) {
   const mount = useCallback(
     (node: HTMLDivElement | null) => registerMount(pane.id, node),
@@ -156,11 +170,32 @@ function TerminalPane({
           >
             Restart
           </button>
+          <button
+            type="button"
+            onClick={() => onClosePane(pane.id)}
+            className="rounded-md border border-border px-2 py-0.5 text-xs text-foreground hover:bg-raised"
+          >
+            Close
+          </button>
         </div>
       )}
-      {pane.status === "error" && pane.errorMessage && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-danger/15 px-2 py-1 text-11 text-danger">
-          {pane.errorMessage}
+      {pane.status === "error" && (
+        <div className="absolute inset-x-0 bottom-0 flex items-center gap-2 bg-danger/15 px-2 py-1.5 text-11 text-danger">
+          <span className="min-w-0 truncate">{pane.errorMessage ?? "Terminal unavailable."}</span>
+          <button
+            type="button"
+            onClick={() => onRestart(pane.id)}
+            className="shrink-0 rounded-md border border-border px-2 py-0.5 text-xs text-foreground hover:bg-raised"
+          >
+            Reconnect
+          </button>
+          <button
+            type="button"
+            onClick={() => onClosePane(pane.id)}
+            className="shrink-0 rounded-md border border-border px-2 py-0.5 text-xs text-foreground hover:bg-raised"
+          >
+            Close
+          </button>
         </div>
       )}
     </div>
@@ -172,7 +207,11 @@ export function TerminalDrawer({ open, onClose, directory }: TerminalDrawerProps
   const terminal = useTerminalSession(
     open,
     activeSession?.id,
-    activeSession?.location?.directory ?? directory,
+    // Selected project's folder when there is no session location yet, so
+    // opening the terminal on a new thread lands in that project.
+    activeSession?.location?.directory ??
+      directory ??
+      (activeSession ? undefined : getActiveProjectDirectorySnapshot()),
   );
   const { panes, groups, activeGroup, activePane, splitDirection } = terminal;
   const status = activePane?.status ?? "idle";
@@ -185,9 +224,15 @@ export function TerminalDrawer({ open, onClose, directory }: TerminalDrawerProps
   const [menuOpen, setMenuOpen] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
-  const [confirmClose, setConfirmClose] = useState<
-    { kind: "group"; id: string; label: string } | { kind: "pane"; id: string; label: string } | null
-  >(null);
+  /**
+   * Pending "Close terminal?" modal target. Only kind+id are stored: the
+   * label and running/exited wording are derived live below, so a shell
+   * that exits (or a tab that disappears) while the modal is open can
+   * never leave stale text or a dead target behind.
+   */
+  const [confirmClose, setConfirmClose] = useState<{ kind: TerminalCloseKind; id: string } | null>(
+    null,
+  );
   const [dragId, setDragId] = useState<string | null>(null);
   /** Keyboard focus inside the drawer: the terminal is the copy/typing target. */
   const [drawerFocused, setDrawerFocused] = useState(false);
@@ -205,6 +250,13 @@ export function TerminalDrawer({ open, onClose, directory }: TerminalDrawerProps
   const dragIdRef = useRef<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const pendingFocusRef = useRef(false);
+  /** Mirror for the keyboard effect: modal open = drawer chords are inert. */
+  const confirmCloseRef = useRef(confirmClose);
+  confirmCloseRef.current = confirmClose;
+  /** Element to refocus when the modal is cancelled (the close control). */
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const cancelCloseButtonRef = useRef<HTMLButtonElement>(null);
+  const confirmCloseButtonRef = useRef<HTMLButtonElement>(null);
 
   const attachOutput = async () => {
     const element = activePane?.session?.element;
@@ -312,6 +364,9 @@ export function TerminalDrawer({ open, onClose, directory }: TerminalDrawerProps
   useEffect(() => {
     if (!open) return;
     const runAction = (action: string | undefined) => {
+      // The close-confirmation modal owns the keyboard while it is open:
+      // no tab/pane chord (incl. another Ctrl+Shift+W) acts behind it.
+      if (confirmCloseRef.current) return;
       if (action === "tab-next") terminal.cycleGroup(1);
       else if (action === "tab-prev") terminal.cycleGroup(-1);
       else if (action?.startsWith("tab-")) terminal.activateGroupIndex(Number(action.slice(4)) - 1);
@@ -328,6 +383,7 @@ export function TerminalDrawer({ open, onClose, directory }: TerminalDrawerProps
       runAction((event as CustomEvent<string>).detail);
     };
     const onFocusTerminal = () => {
+      if (confirmCloseRef.current) return; // modal owns focus until answered
       // Explicit switch intent: focus now, or as soon as the pane connects.
       pendingFocusRef.current = true;
       activePane?.session?.fit();
@@ -337,7 +393,7 @@ export function TerminalDrawer({ open, onClose, directory }: TerminalDrawerProps
       }
     };
     const onKey = (event: KeyboardEvent) => {
-      if (renamingId) return;
+      if (renamingId || confirmCloseRef.current) return;
       const drawer = document.querySelector("[data-thread-terminal-drawer]");
       const inDrawer = Boolean(drawer?.contains(document.activeElement));
       if (!inDrawer) return;
@@ -382,38 +438,158 @@ export function TerminalDrawer({ open, onClose, directory }: TerminalDrawerProps
     return () => window.removeEventListener("pointerdown", onDown);
   }, [menuOpen]);
 
-  const requestCloseGroup = (group: TerminalGroupState) => {
-    const running = group.paneIds.some((id) => {
-      const pane = panes.find((entry) => entry.id === id);
-      return pane && (pane.status === "connected" || pane.status === "connecting");
+  const focusComposer = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLTextAreaElement>("[data-chat-composer-body] textarea")
+        ?.focus();
     });
-    if (running) setConfirmClose({ kind: "group", id: group.id, label: group.label });
-    else terminal.closeGroup(group.id);
-  };
-  const requestClosePane = () => {
-    if (!activePane || !activeGroup) return;
-    if (activePane.status === "connected" || activePane.status === "connecting") {
-      setConfirmClose({ kind: "pane", id: activePane.id, label: activeGroup.label });
-    } else {
-      terminal.closeTerminal(activePane.id);
+  }, []);
+  /** Header Close / last-tab close: drawer goes away, keyboard back to chat. */
+  const closeDrawerAndFocus = useCallback(() => {
+    onClose();
+    focusComposer();
+  }, [onClose, focusComposer]);
+  // --- "Close terminal?" modal -------------------------------------------
+  // Every GUI path that destroys a terminal routes through here: tab x,
+  // tab menu "Close tab", "Kill pane", the exited/error pane Close
+  // buttons and Ctrl/Cmd+Shift+W. Running, starting, exited, errored and
+  // last terminals all ask; only the wording changes (lib/terminalClose).
+  // Closing the *panel* (header Close, Ctrl+J) is not a terminal close --
+  // terminals keep running -- so it never asks.
+  const confirmTarget = (() => {
+    if (!confirmClose) return null;
+    const totalPanes = groups.reduce((sum, group) => sum + group.paneIds.length, 0);
+    if (confirmClose.kind === "group") {
+      const group = groups.find((entry) => entry.id === confirmClose.id);
+      if (!group) return null;
+      return {
+        label: group.label,
+        panes: group.paneIds
+          .map((id) => panes.find((pane) => pane.id === id))
+          .filter((pane): pane is TerminalPaneState => Boolean(pane)),
+        otherTerminalsRemain: totalPanes > group.paneIds.length,
+      };
     }
+    const pane = panes.find((entry) => entry.id === confirmClose.id);
+    if (!pane) return null;
+    const group = groups.find((entry) => entry.paneIds.includes(pane.id));
+    return {
+      label: group?.label ?? pane.label,
+      panes: [pane],
+      otherTerminalsRemain: totalPanes > 1,
+    };
+  })();
+  const confirmDescription = confirmClose && confirmTarget
+    ? describeTerminalClose({
+        kind: confirmClose.kind,
+        label: confirmTarget.label,
+        panes: confirmTarget.panes,
+        otherTerminalsRemain: confirmTarget.otherTerminalsRemain,
+      })
+    : null;
+
+  const requestClose = (kind: TerminalCloseKind, id: string) => {
+    if (confirmCloseRef.current) return; // already asking; never retarget
+    const active = document.activeElement;
+    returnFocusRef.current =
+      active instanceof HTMLElement && active !== document.body ? active : null;
+    setMenuOpen(false);
+    setConfirmClose({ kind, id });
+  };
+  const requestCloseGroup = (group: TerminalGroupState) => requestClose("group", group.id);
+  const requestClosePaneById = (paneId: string) => requestClose("pane", paneId);
+  const requestClosePane = () => {
+    if (activePane) requestClosePaneById(activePane.id);
   };
   const cancelConfirmClose = () => {
     setConfirmClose(null);
-    window.requestAnimationFrame(() => activePane?.session?.focus());
+    // Cancel keeps the terminal running untouched; focus goes back to
+    // the control that asked (tab x, Kill pane, ...) when it still
+    // exists, else into the active terminal.
+    const restore = returnFocusRef.current;
+    returnFocusRef.current = null;
+    window.requestAnimationFrame(() => {
+      if (restore?.isConnected) restore.focus();
+      else activePane?.session?.focus();
+    });
   };
   const doConfirmClose = () => {
-    if (!confirmClose) return;
+    if (!confirmClose || !confirmTarget) {
+      setConfirmClose(null);
+      return;
+    }
+    const wasLast = !confirmTarget.otherTerminalsRemain;
+    // Yes closes exactly the named tab/pane; closeGroup/closeTerminal
+    // dispose its xterm + socket and delete its PTY (error panes are
+    // removed here only, never killing another window's terminal).
     if (confirmClose.kind === "group") terminal.closeGroup(confirmClose.id);
     else terminal.closeTerminal(confirmClose.id);
     setConfirmClose(null);
+    returnFocusRef.current = null;
+    if (wasLast) {
+      // Closing the last terminal closes the drawer cleanly -- never an
+      // empty dead panel left behind.
+      closeDrawerAndFocus();
+      return;
+    }
     window.requestAnimationFrame(() => {
       const drawer = document.querySelector("[data-thread-terminal-drawer]");
-      const next = drawer?.querySelector<HTMLElement>(".xterm-helper-textarea");
+      const next =
+        drawer?.querySelector<HTMLElement>(
+          '[data-terminal-pane-active="true"] .xterm-helper-textarea',
+        ) ?? drawer?.querySelector<HTMLElement>(".xterm-helper-textarea");
       if (next) next.focus();
       else document.querySelector<HTMLElement>("textarea:not(.xterm-helper-textarea)")?.focus();
     });
   };
+
+  // Drawer closed under the modal (Ctrl+J, dock toggle) or the target
+  // vanished (session switch): the question is moot, drop it silently.
+  useEffect(() => {
+    if (confirmClose && (!open || !confirmTarget)) setConfirmClose(null);
+  }, [confirmClose, confirmTarget, open]);
+
+  // Safe default: Cancel takes focus when the modal opens.
+  useEffect(() => {
+    if (confirmClose) cancelCloseButtonRef.current?.focus();
+  }, [confirmClose]);
+
+  // Modal keyboard, capture phase so app/terminal chords cannot steal
+  // keys while it is open: Escape/backdrop cancel, Enter confirms only
+  // from the focused Yes button, Tab traps between Cancel and Yes.
+  // Plain Ctrl+W never reaches the shell from here, and while the modal
+  // is closed none of this exists -- the terminal keeps every key
+  // except the existing Ctrl/Cmd+Shift+W close chord.
+  useEffect(() => {
+    if (!confirmClose) return;
+    const onKey = (event: KeyboardEvent) => {
+      event.stopPropagation();
+      const focused =
+        document.activeElement === confirmCloseButtonRef.current
+          ? "confirm"
+          : document.activeElement === cancelCloseButtonRef.current
+            ? "cancel"
+            : null;
+      const action = terminalCloseKeyAction(event, focused);
+      if (!action) {
+        // Swallow repeats and stray Space so neither scrolls the page
+        // behind the modal nor leaks into the next focus target. Space
+        // on a focused button stays native button activation.
+        if (event.repeat || (event.key === " " && !focused)) event.preventDefault();
+        return;
+      }
+      event.preventDefault();
+      if (action === "cancel") cancelConfirmClose();
+      else if (action === "confirm") doConfirmClose();
+      else if (action === "focus-next")
+        (focused === "cancel" ? confirmCloseButtonRef : cancelCloseButtonRef).current?.focus();
+      else
+        (focused === "confirm" ? cancelCloseButtonRef : confirmCloseButtonRef).current?.focus();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  });
 
   const startRename = (group: TerminalGroupState) => {
     setRenamingId(group.id);
@@ -434,6 +610,7 @@ export function TerminalDrawer({ open, onClose, directory }: TerminalDrawerProps
     "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-foreground outline-none hover:bg-canvas disabled:cursor-not-allowed disabled:opacity-40";
 
   return (
+    <>
     <section
       aria-label="Terminal"
       aria-hidden={!open}
@@ -445,11 +622,20 @@ export function TerminalDrawer({ open, onClose, directory }: TerminalDrawerProps
         if (!event.currentTarget.contains(event.relatedTarget as Node | null))
           setDrawerFocused(false);
       }}
-      style={{ height }}
+      // Dock flush against the sidebar's real width (published by
+      // shell.tsx): resized, collapsed, or 70vw-capped. Hardcoding
+      // 56px/240px from the 900px breakpoint left the drawer floating
+      // over the sidebar or gapped from it whenever they differed.
+      // The left transition matches the sidebar's collapse animation.
+      style={{
+        height,
+        left: `var(${SIDEBAR_WIDTH_VAR}, ${SIDEBAR_DEFAULT_WIDTH}px)`,
+        transitionDuration: `var(${SIDEBAR_TRANSITION_VAR}, var(--panel-animation-ms, 150ms))`,
+      }}
       // pr-16 reserves the floating action dock's gutter (52px card + 10px
       // offset, details.tsx) so the right pane, its header and the header
       // buttons are never clipped underneath it.
-      className={`fixed bottom-0 left-14 right-0 z-[35] flex-col overflow-hidden border-t border-border bg-surface pr-16 shadow-2xl min-[900px]:left-60 ${
+      className={`fixed bottom-0 right-0 z-[35] flex-col overflow-hidden border-t border-border bg-surface pr-16 shadow-2xl transition-[left] motion-reduce:transition-none ${
         open ? "flex" : "hidden"
       }`}
     >
@@ -696,7 +882,7 @@ Split side by side <span className="ml-auto text-muted">Ctrl+Shift+D</span>
           )}
           <button
             type="button"
-            onClick={onClose}
+            onClick={closeDrawerAndFocus}
             title="Close panel (terminals keep running)"
             className="rounded-md px-2 py-1 text-xs text-muted outline-none hover:bg-canvas hover:text-foreground"
           >
@@ -708,36 +894,6 @@ Split side by side <span className="ml-auto text-muted">Ctrl+Shift+D</span>
       {attachNotice && (
         <div role="status" className="shrink-0 truncate border-b border-border px-3 py-1 text-11 text-muted">
           {attachNotice}
-        </div>
-      )}
-
-      {confirmClose && (
-        <div
-          role="alertdialog"
-          aria-label="Confirm close terminal"
-          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-danger/10 px-3 py-1.5 text-xs text-foreground"
-          onKeyDown={(event) => {
-            if (event.key === "Escape") cancelConfirmClose();
-          }}
-        >
-          <span>
-            Close “{confirmClose.label}”? Its running process will be killed. Other tabs keep running.
-          </span>
-          <button
-            type="button"
-            autoFocus
-            onClick={cancelConfirmClose}
-            className="rounded-md border border-border px-2 py-0.5 hover:bg-raised"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={doConfirmClose}
-            className="rounded-md bg-danger px-2 py-0.5 text-white hover:opacity-90"
-          >
-            Close terminal
-          </button>
         </div>
       )}
 
@@ -770,11 +926,64 @@ Split side by side <span className="ml-auto text-muted">Ctrl+Shift+D</span>
                   panes.find((entry) => entry.id === id)?.session?.focus();
                 }}
                 onRestart={(id) => terminal.reconnect(id)}
+                onClosePane={requestClosePaneById}
               />
             ))}
           </div>
         )}
       </div>
     </section>
+
+    {/* "Close terminal?" -- centered modal over a dim backdrop, floating
+        in the middle of the screen (not a strip inside the drawer).
+        Cancel is focused on open and is the safe default; Escape and a
+        backdrop click cancel, Yes closes exactly the named terminal. */}
+    {open && confirmClose && confirmDescription && (
+      <div className="fixed inset-0 z-50" data-terminal-close-modal="">
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 bg-black/60 backdrop-blur-sm"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) cancelConfirmClose();
+          }}
+        />
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="terminal-close-title"
+            aria-describedby="terminal-close-body"
+            className="pointer-events-auto w-full max-w-sm rounded-2xl border border-border bg-canvas p-5 shadow-2xl"
+          >
+            <h2 id="terminal-close-title" className="text-base font-semibold text-foreground">
+              {confirmDescription.title}
+            </h2>
+            <p id="terminal-close-body" className="mt-1.5 text-sm leading-relaxed text-muted">
+              {confirmDescription.body}
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                ref={cancelCloseButtonRef}
+                autoFocus
+                onClick={cancelConfirmClose}
+                className="rounded-md border border-border px-3.5 py-1.5 text-sm text-foreground outline-none hover:bg-raised focus-visible:ring-1 focus-visible:ring-primary"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                ref={confirmCloseButtonRef}
+                onClick={doConfirmClose}
+                className="rounded-md bg-danger-fill px-3.5 py-1.5 text-sm font-medium text-onaccent outline-none hover:opacity-90 focus-visible:ring-1 focus-visible:ring-primary"
+              >
+                Yes
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    )}
+    </>
   );
 }

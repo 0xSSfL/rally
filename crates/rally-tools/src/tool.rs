@@ -225,6 +225,11 @@ impl Stop {
         Stop(None)
     }
 
+    /// Whether the user already asked this call to stop.
+    pub fn is_triggered(&self) -> bool {
+        self.0.as_ref().is_some_and(|inner| inner.state.lock().1)
+    }
+
     /// Whether the call has a stop to listen for (`context.cancel !== undefined`).
     pub fn is_available(&self) -> bool {
         self.0.is_some()

@@ -1,0 +1,19 @@
+{
+    "$schema": "./node_modules/oxlint/configuration_schema.json",
+    "categories": {
+        "correctness": "off"
+    },
+    "ignorePatterns": [
+        "src-tauri",
+        "dist",
+        "src-react/routeTree.gen.ts"
+    ],
+    "jsPlugins": [
+        "./lint/rally-plugin.mjs"
+    ],
+    "rules": {
+        "rally/no-native-select": "error",
+        "rally/no-raw-shell-xml": "error",
+        "rally/rtl-logical-classes": "warn"
+    }
+}

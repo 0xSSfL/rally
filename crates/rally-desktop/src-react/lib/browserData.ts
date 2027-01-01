@@ -36,6 +36,8 @@ export interface BrowserDownload {
   path: string;
   state: "started" | "finished" | "failed";
   at: number;
+  /** Final size in bytes, when the shell reported it. */
+  size?: number;
 }
 
 export interface BrowserUserScript {
@@ -79,6 +81,7 @@ export const BROWSER_STORAGE_KEYS = {
   downloads: "rally.browser.downloads",
   scripts: "rally.browser.userscripts",
   zoom: "rally.browser.zoom",
+  zoomMigrated: "rally.browser.zoomMigratedV1",
   profiles: "rally.browser.profiles",
   activeProfile: "rally.browser.activeProfile",
   listenerScope: "rally.browser.listenerScope",
@@ -414,6 +417,7 @@ export function parseBrowserDownloads(raw: string | null): BrowserDownload[] {
       // finish under our watch; do not claim it is still running.
       state: item.state === "finished" ? "finished" : "failed",
       at: stamp(item.at),
+      size: typeof item.size === "number" && item.size >= 0 ? item.size : undefined,
     });
     if (downloads.length >= MAX_DOWNLOAD_RECORDS) break;
   }
@@ -592,14 +596,14 @@ export function browserSuggestions(
 /** Insert or update a download record; duplicate shell events collapse. */
 export function upsertBrowserDownload(
   downloads: BrowserDownload[],
-  event: { url: string; path: string; state: BrowserDownload["state"] },
+  event: { url: string; path: string; state: BrowserDownload["state"]; size?: number },
   now: number,
 ): BrowserDownload[] {
   const id = `${event.url}|${event.path}`;
   const existing = downloads.find((download) => download.id === id);
   if (existing && existing.state === event.state) return downloads;
   if (existing && existing.state !== "started") return downloads;
-  const record: BrowserDownload = { id, url: event.url, path: event.path, state: event.state, at: now };
+  const record: BrowserDownload = { id, url: event.url, path: event.path, state: event.state, at: now, size: event.size };
   return [record, ...downloads.filter((download) => download.id !== id)].slice(
     0,
     MAX_DOWNLOAD_RECORDS,

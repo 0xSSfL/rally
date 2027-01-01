@@ -27,6 +27,7 @@ pub fn from_ai(e: &AIError) -> SessionError {
         ErrorKind::Authentication => "provider.auth",
         ErrorKind::QuotaExceeded { .. } => "provider.quota",
         ErrorKind::ContentPolicy => "provider.content-filter",
+        ErrorKind::Transport { code: Some(code), .. } if code == "Timeout" => "provider.timeout",
         ErrorKind::Transport { .. } => "provider.transport",
         ErrorKind::ProviderInternal { .. } => "provider.internal",
         ErrorKind::InvalidProviderOutput { .. } => "provider.invalid-output",
@@ -61,6 +62,21 @@ pub fn from_ai(e: &AIError) -> SessionError {
     if body.contains("subscription_sharing_usage_limit_exceeded") {
         return SessionError { kind: "provider.chatgpt-limit".into(), ..error };
     }
+    // Auth is a hard stop, never a retry loop: say what the owner must do, not just that the
+    // provider refused. Token-sharing messages already carry their own instruction.
+    if matches!(e.kind, ErrorKind::Authentication)
+        && !error.message.to_lowercase().contains("reconnect")
+        && !error.message.to_lowercase().contains("switch")
+        && !error.message.to_lowercase().contains("api key or choose")
+    {
+        return SessionError {
+            message: format!(
+                "{}. Check or reconnect this provider's credentials in Settings, or switch to a configured model/provider.",
+                error.message.trim_end_matches(['.', ' '])
+            ),
+            ..error
+        };
+    }
     // Names the network as the problem, so a DNS outage doesn't read like a broken model or provider.
     if let ErrorKind::Transport { url, .. } = &e.kind
         && crate::retry::is_unreachable(e)
@@ -69,8 +85,25 @@ pub fn from_ai(e: &AIError) -> SessionError {
         let host = host.as_deref().unwrap_or("the provider");
         return SessionError { message: format!("Can't reach {host}. Check the network connection. ({})", e.message), ..error };
     }
+    if body.contains("RegionError") {
+        return SessionError {
+            message: format!(
+                "{}. Switch to a model available in your region.",
+                error.message.trim_end_matches(['.', ' '])
+            ),
+            ..error
+        };
+    }
     if !matches!(e.kind, ErrorKind::QuotaExceeded { .. }) {
         return error;
+    }
+    // Credit exhaustion with no safe fallback must say what to do, not just repeat the refusal.
+    let lower = format!("{} {}", error.message, body).to_lowercase();
+    if (lower.contains("credit") || lower.contains("payment required")) && !lower.contains("switch") {
+        return SessionError {
+            message: format!("{}. Add credits to this provider account, or switch to a configured model/provider.", error.message.trim_end_matches(['.', ' '])),
+            ..error
+        };
     }
     // The OpenCode free tier's quota error asks the user to connect a provider or subscribe.
     // The gateway's own wording is kept: it distinguishes an exhausted allowance from a client
@@ -161,7 +194,11 @@ mod tests {
             json(from_ai(&ai(ErrorKind::ProviderInternal { retry_after_ms: Some(789.0) }, "internal"))),
             json!({"type": "provider.internal", "message": "internal", "retryAfterMs": 789})
         );
-        assert_eq!(json(from_ai(&ai(ErrorKind::Authentication, "auth"))), json!({"type": "provider.auth", "message": "auth"}));
+        // Auth carries the manual action, not just the refusal.
+        assert_eq!(
+            json(from_ai(&ai(ErrorKind::Authentication, "auth"))),
+            json!({"type": "provider.auth", "message": "auth. Check or reconnect this provider's credentials in Settings, or switch to a configured model/provider."})
+        );
     }
 
     // "separates the free usage limit from paid rate limits, Go quota, and other providers' 429s"
@@ -252,6 +289,17 @@ mod tests {
             Some(json!({"type": "error", "error": {"type": "CreditLimitExceeded", "message": "Credit limit exceeded."}}).to_string()),
         );
         assert_eq!(from_ai(&credit).kind, "provider.quota");
+        assert!(from_ai(&credit).message.contains("Add credits"), "{}", from_ai(&credit).message);
+        // The same exhaustion as a 400 with `code: 402`, and as a statusless stream error:
+        // both are quota (health + failover), not invalid-request/unknown retries.
+        for (status, body) in [
+            (Some(400), json!({"error": {"code": 402, "message": "Insufficient credits"}})),
+            (None, json!({"error": {"code": "insufficient_credits", "message": "Insufficient credits"}})),
+        ] {
+            let e = rally_ai::error::http_failure("Insufficient credits".into(), Some("https://example.test/v1"), status, &IndexMap::new(), Some(body.to_string()));
+            assert_eq!(from_ai(&e).kind, "provider.quota", "status {status:?}");
+            assert_eq!(crate::health::State::from_kind(&from_ai(&e).kind), Some(crate::health::State::QuotaExhausted));
+        }
         let other = fail(
             "https://api.openai.com/v1/chat/completions",
             json!({"error": {"type": "rate_limit_error", "message": "Too many requests"}}),

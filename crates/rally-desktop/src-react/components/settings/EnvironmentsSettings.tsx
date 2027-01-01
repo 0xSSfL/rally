@@ -140,7 +140,7 @@ export function EnvironmentsSettings() {
   }
 
   return (
-    <>
+    <div className="flex flex-col gap-6">
       <Card
         title="Control and environments"
         description="This PC is the control machine. Servers are environments — places to work, not places to configure."
@@ -442,6 +442,6 @@ export function EnvironmentsSettings() {
         </p>
       )}
       {status && <p className="text-sm text-muted">{status}</p>}
-    </>
+    </div>
   );
 }

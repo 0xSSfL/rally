@@ -133,6 +133,9 @@ impl rally_tools::websearch::WebSearchStore for NoStore {
 
 fn config(port: u16, permissions: Option<serde_json::Value>) -> String {
     let mut config = json!({
+        // Stop semantics are under test, not the jail: under bubblewrap the wrapper itself
+        // dies on SIGTERM, so a TERM-ignoring command would not still be stopping.
+        "features": {"sandbox": false},
         "model": "mock/m1",
         "providers": {"mock": {
             "name": "Mock",
@@ -262,6 +265,7 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
             recover_continuation: true,
             retry: &mut policy,
             cancel: cancel.clone(),
+            resume: None,
             location_closed: Arc::new(move || location_closed),
             interruption: Some(Arc::new(move || Some(why))),
             retry_hook: None,

@@ -336,15 +336,15 @@ def browser_events(e):
 
 
 def scrub(ctx):
-    """Mask the random part of the server-local capture directory (`<tmp>/opencode-browser-XXXXXX/...`) and the random
+    """Mask the random part of the server-local capture directory (`<tmp>/rally-browser-XXXXXX/...`) and the random
     IDs of uploaded files (`file_<uuid>`: the normalizer's UUID mask needs a word boundary before the UUID)."""
     import re
-    pattern = re.compile(r"opencode-browser-[A-Za-z0-9]{6}")
+    pattern = re.compile(r"rally-browser-[A-Za-z0-9]{6}")
     upload = re.compile(r"file_(?!00000000-)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
     def walk(v):
         if isinstance(v, str):
-            return upload.sub("file_<upload>", pattern.sub("opencode-browser-XXXXXX", v))
+            return upload.sub("file_<upload>", pattern.sub("rally-browser-XXXXXX", v))
         if isinstance(v, list):
             return [walk(x) for x in v]
         if isinstance(v, dict):

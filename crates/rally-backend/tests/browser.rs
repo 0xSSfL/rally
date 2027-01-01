@@ -244,7 +244,7 @@ async fn codemode_tools_round_trip_through_the_desktop() {
     assert_eq!((file["name"].as_str(), file["mime"].as_str(), file["bytes"].as_u64()), (Some("../shot.png"), Some("image/png"), Some(8)));
     let path = std::path::PathBuf::from(file["path"].as_str().unwrap());
     assert_eq!(path.file_name().unwrap(), ".._shot.png");
-    assert!(path.parent().unwrap().parent().unwrap().file_name().unwrap().to_string_lossy().starts_with("opencode-browser-"));
+    assert!(path.parent().unwrap().parent().unwrap().file_name().unwrap().to_string_lossy().starts_with("rally-browser-"));
     assert_eq!(std::fs::read(&path).unwrap(), base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgo=").unwrap());
     std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
     assert_eq!(

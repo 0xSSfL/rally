@@ -67,10 +67,11 @@ another provider's model as a subagent.
 ## Install
 
 > [!IMPORTANT]
-> Rally is pre-release: the first packaged release (**v0.3.0**, Linux) is being
-> prepared and no release is published yet. Until it lands, build from source
-> below. The installer and `rally upgrade` start working with that release —
-> this README will say so when they do.
+> Rally is pre-release (Linux only for now). Packaged releases are on
+> [GitHub Releases](https://github.com/0xSSfL/rally/releases): the installer
+> below fetches the latest, `rally upgrade` updates the CLI, and the desktop
+> app checks for updates itself (Settings → Updates). Building from source
+> also works.
 
 ### Build from source (today)
 
@@ -162,7 +163,6 @@ otherwise:
 |---|---|
 | `video_generate`, `full_codemode` | Unfinished: no shipped consumer yet, so there is nothing to turn on |
 | `subagent_claim_enforce` | Safety: hard-failing a parallel agent's edit mid-rewrite is worse than the default warning |
-| `tool_schedule` | The planner is not wired into the runner yet |
 | Peer secret acceptance | Silence is not consent: another machine's secrets are accepted only by explicit grant |
 | Provider warming (keep-alive) | Spends provider quota/tokens, so it stays explicit or budget-capped |
 | Live voice conversation | Not built yet. Dictation (speech-to-text) and system-voice read-aloud ship today; live conversation will be on by default when it lands |
@@ -386,10 +386,16 @@ network goes through an allowlist proxy. A blocked host fails instantly and
 queues an approval card — **Allow once + retry**, **Always + retry**, or
 **Deny** — scoped to that session and host, so approving one agent grants
 another nothing. A cloned repo's config can only tighten the policy, never
-loosen it: the sandbox opt-out is owner-only, honoured only from your own
-global config or environment — a cloned repository asking to disable its
-own jail is ignored, while a repository asking for a stricter jail is
-honoured. Your own terminal tabs are never sandboxed. Linux only.
+loosen it, until you trust the workspace: project `rally.json` / `.opencode`
+definitions that execute or loosen — local MCP commands, plugins,
+formatter/LSP commands, `shell`, provider definitions, permission `allow`
+rules, `sandbox: false` — are held back, while tightening settings (ask/deny
+rules, a stricter jail) are honoured. Interactive runs prompt once;
+`rally trust status|grant|revoke` manages the decision, which is stored in
+Rally's own config directory keyed by workspace path and a hash of the
+approved definitions, so editing an approved command re-prompts. Headless
+runs never prompt and stay untrusted (`RALLY_WORKSPACE_TRUST=1` is the
+explicit CI opt-in). Your own terminal tabs are never sandboxed. Linux only.
 
 > [!WARNING]
 > The jail needs **bubblewrap** (`bwrap`) installed. If it is missing, rally
@@ -458,8 +464,11 @@ read-only fallback so existing setups keep working.
 
 Issues and small, focused fixes are welcome. For anything larger, open an
 issue first so the design can be agreed before code is written. Every change ships with tests; see
-**[AGENTS.md](AGENTS.md)** for the workflow rules and
+**[CONTRIBUTING.md](CONTRIBUTING.md)** for how to contribute,
+**[AGENTS.md](AGENTS.md)** for the workflow rules, and
 **[docs/BUILDING.md](docs/BUILDING.md)** for build and test commands.
+Found a security problem? Report it privately — see
+**[SECURITY.md](SECURITY.md)**.
 
 ## Licence
 

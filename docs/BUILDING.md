@@ -60,6 +60,109 @@ only what changed.
 fraction of the full release link, at the price of a slightly larger, slightly slower binary. It is **not** what
 releases are cut from.
 
+The desktop GUI has its own look-alike profile names. It is a standalone crate
+(`crates/rally-desktop/src-tauri/`, own `Cargo.lock`, excluded from the root workspace), so the root
+profiles above do not apply to it: its `release` is thin LTO + `codegen-units = 1` + strip, and
+`npm run desktop:build` builds its `fast-release` profile (no LTO, `codegen-units = 16`, incremental)
+for local iteration. `release-fast` (root, CLI) and `fast-release` (desktop) are different profiles in
+different crates — neither name is a typo.
+
+### Where the download size goes
+
+Measured on the merged-main artifacts (2026-12-28): the desktop AppImage is about 153 MB and the CLI
+tarball about 62 MB. The frontend is not the problem: `vite build` output (`crates/rally-desktop/dist`)
+is about 2.1 MB total (about 1.6 MB minified JS, 0.43 MB fonts, 0.08 MB CSS), embedded in the desktop
+binary. Almost all of the AppImage is the bundled native stack — WebKitGTK/GTK and, because
+`bundleMediaFramework` is on in `tauri.conf.json`, GStreamer and its plugins — which is also why the
+`.deb`/`.rpm` are far smaller: they declare the system stack instead of carrying it. The Tauri bundler
+adds the WebKitGTK/GTK dependencies itself (`libwebkit2gtk-4.1-0` + `libgtk-3-0` in the `.deb`,
+`libwebkit2gtk-4.1.so.0()(64bit)` + `libgtk-3.so.0()(64bit)` in the `.rpm`), and `tauri.conf.json`
+adds the GStreamer plugin packages explicitly (`gstreamer1.0-plugins-{base,good,bad}` +
+`gstreamer1.0-libav`, and the `gstreamer1-*` equivalents for rpm) — the media framework is the part
+the bundler does not declare for you. Both formats ship beside the AppImage in releases
+(`release.yml`) and are built and uploaded by `desktop.yml` too, so a bundling regression surfaces in
+CI, not at release time. To see the split yourself: `./Rally*.AppImage --appimage-extract` and
+`du -sh squashfs-root/usr/lib/* | sort -h`. Turning `bundleMediaFramework` off would shrink the
+AppImage a lot but breaks video playback on systems without the plugins (that is what
+`scripts/verify-appimage-media.sh` guards), so it stays on.
+
+AppImage anatomy, audited 2026-12-28 on the `desktop.yml` artifact at `261117d`
+(`Rally Desktop_0.3.0_amd64.AppImage`, 152.6 MB on disk, `fast-release` profile — so the app binary
+below is the no-LTO build, an upper bound for the release one). Extracted apparent size is 449 MB:
+`usr/lib` 430 MB (96%), `usr/bin/rally-desktop` 15.0 MB (3%), `usr/share` 3.5 MB. Top contributors
+(apparent, uncompressed): `libwebkit2gtk-4.1` 90 MB, `libjavascriptcoregtk-4.1` 34 MB,
+`libicudata` 30 MB (ICU total 36 MB), the media stack pulled in by `bundleMediaFramework`
+(GStreamer plugins 24 MB plus libavcodec/x265/codec2/aom/vpx/flite and friends, about 114 MB in
+total), and the GTK/glib/cairo/pango/rsvg stack about 56 MB. There is no `usr/share/locale` at all,
+`usr/share/doc` is 3.3 MB of copyright files, and the bundled libraries and the app binary are
+stripped (no `.symtab`/debug sections). Seven duplicate-file groups over 100 kB waste 28.6 MB of
+*apparent* size — linuxdeploy copies some libraries under each soname instead of symlinking
+(`librsvg-2.so{,.2,.2.48.0}` is 11 MB three times, `libgio-2.0` 2 MB three times, plus pango,
+gobject and gdk-pixbuf) — but squashfs deduplicates identical files, so the download cost of those
+copies is small; fixing them is upstream linuxdeploy behaviour, not a 28 MB saving. Conclusion:
+there is no fat to trim inside the AppImage beyond what the `.deb`/`.rpm` already avoid, and all
+Rust+frontend size work together moves the AppImage by at most the 15 MB binary.
+
+`build.removeUnusedCommands` is on in `tauri.conf.json`: Tauri drops core/plugin commands that no
+capability file allows (here: everything outside `core:default`, `core:webview:allow-set-webview-zoom`
+and `dialog:allow-open`). Rally's own commands are unaffected — they have no ACL manifest, so the
+handler keeps them all — and no capability is added dynamically at runtime, which is the case this
+option cannot see. Narrowing `core:default` to the individual core commands actually used would
+prune more; that is a capability audit, not a build flag.
+
+### Thin vs fat LTO (desktop): not yet measured
+
+The desktop `release` profile is thin LTO; whether fat would shrink or speed it enough to pay its
+longer link is unmeasured. It was not measured on 2026-12-28 because the audit machine had no
+WebKitGTK development libraries and no warm `src-tauri/target`, so both sides would have been cold
+full builds (whisper.cpp included) competing with other work for RAM — a bad measurement, not just a
+slow one. The `release-fat` profile in `src-tauri/Cargo.toml` exists so the A/B is one variable.
+On a machine with the desktop system dependencies and a warm cache:
+
+```sh
+cd crates/rally-desktop && npm ci && npm run build   # dist/ for generate_context!
+cd src-tauri
+time cargo build --release --locked                  # thin (what releases ship)
+time cargo build --profile release-fat --locked      # fat, otherwise identical
+ls -l target/release/rally-desktop target/release-fat/rally-desktop
+```
+
+Compare binary size, the two `time` results, and cold-start time of each binary on the same machine;
+only switch the release profile if fat wins by more than noise, since CI pays the link on every
+release. The CLI side needs no A/B: its `release` is already fat and `release-fast` thin (above).
+
+In the CLI tarball, the big embedded pieces are the web UI archive (about 24 MB, see below), the
+models.dev snapshot (`assets/models-dev/snapshot.txt`, embedded with `include_str!`), and the plugin
+host bundle (`crates/rally-plugin/host/dist/host.js`, about 2.6 MB) — the rest is the stripped,
+fat-LTO binary itself. `panic = "abort"` would shave a little more but changes unwind behaviour
+(`catch_unwind` in plugins/tools), so it is not set.
+
+### Profile-guided optimisation (PGO) and sccache: not used, on purpose
+
+PGO is feasible but not the default and not in CI. It needs two full release builds (the fat-LTO link
+is the expensive part, paid twice), a representative training workload, and `llvm-profdata` matched to
+the pinned toolchain; the expected gain for an I/O-bound agent TUI is small (single-digit percent CPU,
+unmeasured here) and it does nothing for download size. If you want to try it locally:
+
+```sh
+rustup component add llvm-tools-preview
+RUSTFLAGS="-Cprofile-generate=/tmp/rally-pgo" cargo build --release -p rally
+./target/release/rally   # exercise a representative session, then quit
+"$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata" \
+  merge -o /tmp/rally-pgo/merged.profdata /tmp/rally-pgo
+RUSTFLAGS="-Cprofile-use=/tmp/rally-pgo/merged.profdata" cargo build --release -p rally
+```
+
+Measure against the plain release binary on the same workload before believing any gain; do not ship a
+PGO binary built from an unrepresentative profile. (BOLT is the same story, plus a relocations-enabled
+link.)
+
+sccache is likewise not adopted: CI already restores dependency artifacts with `Swatinem/rust-cache`,
+and sccache cannot cache the final LTO link that dominates release builds, so it would add a service
+and a failure mode for the part that is already cached. It could help local builds across many
+worktrees (each worktree has its own `target/`), where `RUSTC_WRAPPER=sccache` is a per-developer
+choice, not a repo setting.
+
 Do not set `CARGO_TARGET_DIR` for everyday work. It is a second cache: the artifacts you already built are
 invisible to it, so everything recompiles, and both `./target` and the other directory end up holding a binary —
 with no way to tell from `--version` which one you just ran. A worktree (`wt/<branch>`) gets its own `./target`

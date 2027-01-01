@@ -1,8 +1,8 @@
 use indexmap::IndexMap;
 use rally_ai::error::{AIError, ErrorKind, FailureClassification, HttpContext, TransportOperation};
 use rally_ai::retry::{
-    self, Decision, MAX_RETRIES, RetryOutcome, RetryPolicy, base_delay_ms, delay_ms, eligible,
-    normalize_hook_delay, session_error, session_error_type,
+    self, Decision, MAX_RETRIES, RetryOutcome, RetryPolicy, base_delay_ms, capacity_base_delay_ms, delay_ms,
+    eligible, normalize_hook_delay, session_error, session_error_type,
 };
 use serde_json::json;
 
@@ -52,6 +52,31 @@ fn policy_schedule_runs_ten_retries() {
     assert_eq!(decisions[2], (4, 8000));
     assert_eq!(decisions[3], (5, 10000));
     assert_eq!(decisions[9], (11, 10000));
+}
+
+#[test]
+fn capacity_schedule_stretches_within_the_same_budget() {
+    let delays: Vec<f64> = (1..=6).map(capacity_base_delay_ms).collect();
+    assert_eq!(delays, [2000.0, 4000.0, 8000.0, 16000.0, 30000.0, 30000.0]);
+    let capacity = AIError::provider_internal("Overloaded")
+        .with_http(Some(HttpContext { url: "u".into(), status: 503, headers: IndexMap::new() }));
+    assert!(capacity.is_capacity());
+    assert_eq!(delay_ms(5, 1.0, &capacity), 30_000);
+    assert_eq!(delay_ms(5, 1.0, &AIError::provider_internal("boom")), 10_000, "generic 500 unchanged");
+    // Retry-After still raises a capacity delay.
+    let declared = AIError::new(ErrorKind::ProviderInternal { retry_after_ms: Some(60_000.0) }, "Overloaded");
+    assert_eq!(delay_ms(1, 1.0, &declared), 60_000);
+
+    let mut policy = RetryPolicy::with_jitter(|| 1.0);
+    let mut gaps = Vec::new();
+    loop {
+        match policy.decide(&capacity, false) {
+            Decision::Retry { delay_ms, .. } => gaps.push(delay_ms),
+            Decision::Stop => break,
+        }
+    }
+    assert_eq!(gaps, [2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000]);
+    assert_eq!(gaps.iter().sum::<u64>(), 210_000);
 }
 
 #[test]

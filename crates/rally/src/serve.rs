@@ -47,6 +47,7 @@ fn server_options(
         password: Some(password.to_string()),
         cors,
         version: VERSION.to_string(),
+        rally_build: crate::BUILD.map(str::to_string),
         tmp_dir: global.tmp.display().to_string(),
         cwd: None,
         web_ui: Some(web_ui.clone()),
@@ -378,7 +379,7 @@ async fn run_service(
         config.password(Some(&password))?;
     }
     let bound = server.url().to_string();
-    let registration = Registration::new(VERSION, &bound, &password);
+    let registration = Registration::new(VERSION, &bound, &password).with_build(crate::BUILD);
     // Retried like `fs.rename` upstream: a contender may poll the registration file meanwhile.
     let mut attempt = 0;
     while let Err(e) = write_registration(&options.file, &registration) {

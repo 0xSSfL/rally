@@ -211,7 +211,7 @@ impl Tool for OpenCodeTool {
         let (_, _, _, pinned) = self.info();
         ToolOptions {
             namespace: Some("opencode".into()),
-            permission: (self.kind == Kind2::WorktreeRemove).then(|| "edit".into()),
+            permission: matches!(self.kind, Kind2::WorktreeCreate | Kind2::WorktreeRemove).then(|| "edit".into()),
             codemode: true,
             pinned,
         }
@@ -286,6 +286,12 @@ impl Tool for OpenCodeTool {
             }
             Kind2::WorktreeCreate => {
                 let name = js::trim(args.name.as_deref().unwrap_or("")).to_string();
+                // Creating a worktree writes a branch + directory: same
+                // per-call `edit` assert as removal, so read-only/plan
+                // agents cannot create one and `edit: ask` prompts.
+                super::assert(&ctx, "edit", vec![name.clone()], Some(vec!["*".into()]), None)
+                    .await
+                    .map_err(super::perm(format!("Unable to create worktree {name}")))?;
                 let output = host.worktree_create(&ctx.project_id, &name).await.map_err(|m| err(format!("Unable to create worktree {name}"), m))?;
                 let directory = output.get("directory").and_then(Value::as_str).unwrap_or("").to_string();
                 Ok(ToolResult::text(format!("Created worktree in {directory}.")).with_output(output))

@@ -1,12 +1,13 @@
 /**
  * Usage aggregation for the standalone desktop client.
  *
- * The rally server exposes sessions (with cost and, when the provider reports
- * them, token counters) but no dedicated usage-summary endpoint. This module
- * turns those sessions into the same shape the rebranded app's Usage page
- * renders, without pulling in any of the monorepo's contracts/Effect stack.
+ * Aggregates the per-step records of `GET /api/rally/usage/records` (the same
+ * rows the TUI and `rally usage` read) into the shape the Usage page renders.
+ * Session lifetime totals must not be bucketed by session creation: that
+ * drops an old thread's recent spend, attributes every step to the session's
+ * current model, and the session list itself is capped.
  */
-import type { SessionInfo } from "./api";
+import type { UsageRecordInfo } from "./api";
 import { providerDisplayName } from "./format";
 
 export type UsageMetric = "cost" | "tokens" | "limits";
@@ -77,6 +78,11 @@ const CURRENCY = new Intl.NumberFormat("en-US", {
 const INTEGER = new Intl.NumberFormat("en-US");
 
 export function formatUsd(value: number): string {
+  // A real sub-cent cost must not render as $0.00 (free): keep 4 decimals
+  // below one cent, like the turn-metrics formatter.
+  if (value !== 0 && Math.abs(value) < 0.01) {
+    return `${value < 0 ? "-" : ""}$${Math.abs(value).toFixed(4)}`;
+  }
   return CURRENCY.format(value);
 }
 
@@ -237,8 +243,8 @@ function num(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
-function readTokens(session: SessionInfo): TokenTotals {
-  const raw = (session as Record<string, unknown>).tokens;
+function readTokens(record: UsageRecordInfo): TokenTotals {
+  const raw = (record as unknown as Record<string, unknown>).tokens;
   let input = 0;
   let output = 0;
   let reasoning = 0;
@@ -266,15 +272,28 @@ function readTokens(session: SessionInfo): TokenTotals {
   };
 }
 
+/**
+ * Aggregate per-step records into the Usage page summary. Each record is
+ * bucketed by when the step ran and attributed to the provider/model that
+ * actually ran it; `sessions` counts distinct threads with recorded usage
+ * in the window. Auxiliary records (compaction/title/generate) carry no
+ * provider/model: they join the totals and periods but no breakdown row,
+ * rather than being misattributed to a session's current model. Breakdown
+ * rows with neither tokens nor cost are noise and are dropped.
+ */
 export function buildUsageSummary(
-  sessions: readonly SessionInfo[],
+  records: readonly UsageRecordInfo[],
   window: UsageWindow,
 ): UsageSummary {
   const keySet = new Set(window.keys);
   const indexByKey = new Map(window.keys.map((key, index) => [key, index]));
   const periods: PeriodTotals[] = window.keys.map((key) => ({ key, costUsd: 0, tokens: 0, sessions: 0 }));
+  const periodSessions = window.keys.map(() => new Set<string>());
   const providers = new Map<string, ProviderTotals>();
+  const providerSessions = new Map<string, Set<string>>();
   const models = new Map<string, ModelTotals>();
+  const modelSessions = new Map<string, Set<string>>();
+  const allSessions = new Set<string>();
   const tokens: Mutable<TokenTotals> = {
     cachedInputTokens: 0,
     uncachedInputTokens: 0,
@@ -283,37 +302,39 @@ export function buildUsageSummary(
     reasoningTokens: 0,
     totalTokens: 0,
   };
-  let sessionsCount = 0;
   let costUsd = 0;
 
-  for (const session of sessions) {
-    const created = num(session.time?.created);
+  for (const record of records) {
+    const created = num(record.timeCreated);
     if (created <= 0) continue;
     const key = periodKey(created, window.resolution);
     if (!keySet.has(key)) continue;
 
-    sessionsCount += 1;
-    const sessionTokens = readTokens(session);
-    const sessionCost = num(session.cost);
-    costUsd += sessionCost;
-    tokens.cachedInputTokens += sessionTokens.cachedInputTokens;
-    tokens.uncachedInputTokens += sessionTokens.uncachedInputTokens;
-    tokens.cacheCreationTokens += sessionTokens.cacheCreationTokens;
-    tokens.outputTokens += sessionTokens.outputTokens;
-    tokens.reasoningTokens += sessionTokens.reasoningTokens;
-    tokens.totalTokens += sessionTokens.totalTokens;
+    const recordTokens = readTokens(record);
+    const recordCost = num(record.cost);
+    const sessionId = typeof record.sessionID === "string" ? record.sessionID : "";
+    if (sessionId) allSessions.add(sessionId);
+    costUsd += recordCost;
+    tokens.cachedInputTokens += recordTokens.cachedInputTokens;
+    tokens.uncachedInputTokens += recordTokens.uncachedInputTokens;
+    tokens.cacheCreationTokens += recordTokens.cacheCreationTokens;
+    tokens.outputTokens += recordTokens.outputTokens;
+    tokens.reasoningTokens += recordTokens.reasoningTokens;
+    tokens.totalTokens += recordTokens.totalTokens;
 
     const periodIndex = indexByKey.get(key);
     if (periodIndex !== undefined) {
       const period = periods[periodIndex];
       if (period) {
-        period.costUsd += sessionCost;
-        period.tokens += sessionTokens.totalTokens;
-        period.sessions += 1;
+        period.costUsd += recordCost;
+        period.tokens += recordTokens.totalTokens;
+        if (sessionId) periodSessions[periodIndex]?.add(sessionId);
       }
     }
 
-    const rawProvider = session.model?.providerID ?? session.agent ?? "unknown";
+    const rawProvider = typeof record.providerID === "string" ? record.providerID : "";
+    const modelId = typeof record.modelID === "string" ? record.modelID : "";
+    if (!rawProvider || !modelId) continue;
     const providerId = rawProvider.toLowerCase();
     const presentation = providerPresentation(rawProvider);
     let provider = providers.get(providerId);
@@ -327,12 +348,12 @@ export function buildUsageSummary(
         totalTokens: 0,
       };
       providers.set(providerId, provider);
+      providerSessions.set(providerId, new Set());
     }
-    provider.sessions += 1;
-    provider.costUsd += sessionCost;
-    provider.totalTokens += sessionTokens.totalTokens;
+    if (sessionId) providerSessions.get(providerId)?.add(sessionId);
+    provider.costUsd += recordCost;
+    provider.totalTokens += recordTokens.totalTokens;
 
-    const modelId = session.model?.id ?? "unknown";
     const modelKey = `${providerId}:${modelId}`;
     let model = models.get(modelKey);
     if (!model) {
@@ -346,24 +367,37 @@ export function buildUsageSummary(
         totalTokens: 0,
       };
       models.set(modelKey, model);
+      modelSessions.set(modelKey, new Set());
     }
-    model.sessions += 1;
-    model.costUsd += sessionCost;
-    model.totalTokens += sessionTokens.totalTokens;
+    if (sessionId) modelSessions.get(modelKey)?.add(sessionId);
+    model.costUsd += recordCost;
+    model.totalTokens += recordTokens.totalTokens;
+  }
+
+  periods.forEach((period, index) => {
+    period.sessions = periodSessions[index]?.size ?? 0;
+  });
+  for (const provider of providers.values()) {
+    provider.sessions = providerSessions.get(provider.provider)?.size ?? 0;
+  }
+  for (const model of models.values()) {
+    model.sessions = modelSessions.get(model.key)?.size ?? 0;
   }
 
   const byMetric = (left: { costUsd: number; totalTokens: number }, right: {
     costUsd: number;
     totalTokens: number;
   }) => right.totalTokens - left.totalTokens || right.costUsd - left.costUsd;
+  const hasUsage = (row: { costUsd: number; totalTokens: number }) =>
+    row.costUsd > 0 || row.totalTokens > 0;
 
   return {
-    sessions: sessionsCount,
+    sessions: allSessions.size,
     costUsd,
     tokens,
     periods,
-    providers: [...providers.values()].sort(byMetric),
-    models: [...models.values()].sort(byMetric),
+    providers: [...providers.values()].filter(hasUsage).sort(byMetric),
+    models: [...models.values()].filter(hasUsage).sort(byMetric),
   };
 }
 
@@ -441,7 +475,11 @@ const FREE_TOKEN = /(?:^|[-_/ :(\[])free(?:$|[-_/ :)\]])/i;
 /**
  * Free-model detection, evidence-based, in order:
  *  1. the server sent cost tiers and every tier prices input and output at
- *     exactly 0 (cache prices alone never make a model paid or free);
+ *     exactly 0 with no known positive cache price (a negative cache price
+ *     is the unknown-pricing sentinel, matching the catalog's
+ *     `catalog_free`; a positive cache price is a real charge, so the model
+ *     is paid even with zero input/output). A tier missing input or output
+ *     proves nothing — unknown is not free;
  *  2. otherwise a standalone `free` token in the id or display name
  *     (`model:free`, `model-free`, "Model (Free)") — not a substring, so
  *     "Freedom" or "freeze" never counts.
@@ -450,7 +488,13 @@ const FREE_TOKEN = /(?:^|[-_/ :(\[])free(?:$|[-_/ :)\]])/i;
 export function isFreeModel(model: QuotaModel): boolean {
   const tiers = model.cost ?? [];
   if (tiers.length > 0) {
-    return tiers.every((tier) => (tier.input ?? 0) === 0 && (tier.output ?? 0) === 0);
+    return tiers.every(
+      (tier) =>
+        tier.input === 0 &&
+        tier.output === 0 &&
+        (tier.cache?.read ?? 0) <= 0 &&
+        (tier.cache?.write ?? 0) <= 0,
+    );
   }
   return FREE_TOKEN.test(model.id) || FREE_TOKEN.test(model.name ?? "");
 }

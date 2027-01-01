@@ -62,6 +62,7 @@ npm run dev        # http://127.0.0.1:1420, expects rally serve on :4096
 ```sh
 npm run dev            # Vite dev server (browser iteration, see above)
 npm run typecheck      # tsc --noEmit
+npm run lint           # oxlint with Rally's own rules (lint/rally-plugin.mjs)
 npm run build          # typecheck + production build
 npm run tauri dev      # desktop app against a running rally serve
 npm run desktop:build  # fast-release desktop binary
@@ -69,11 +70,37 @@ npm run desktop:build  # fast-release desktop binary
 
 Unit tests live beside the code as `src-react/**/*.test.ts`; run them with `npm test` (vitest).
 
+Lint is [oxlint](https://oxc.rs) (MIT) with Rally's own JS-plugin rules in
+`lint/rally-plugin.mjs`, configured by `.oxlintrc.json`: no native `<select>`
+(use the Dropdown component), no raw synthetic `<shell>` XML in rendered
+components, and a warning for physical left/right Tailwind classes that break
+RTL mirroring (use logical `ms-`/`me-`/`text-start`/`start-` classes; opt out
+per line with an `oxlint-disable-next-line` comment naming the reason when a
+placement is genuinely physical; only class contexts are checked, and test
+files are exempt). Lint runs in CI's frontend job: errors fail, RTL warnings
+print. The built-in oxlint rule categories are
+deliberately off for now — this config enforces Rally's rules only; enabling
+the stock correctness rules is a separate staged change. Measured 2026-12-31
+on the agent computer under parallel-lane load (266 files, median of 5):
+lint 3.7s vs `tsc --noEmit` 54s, so lint is cheap enough to run on every save.
+
+The Factory page (`/factory`) is a real local board: a core dispatcher
+(`src-react/lib/factory.ts` — ticket schema, gates, ledger) persisted in the
+browser profile's local storage (`src-react/lib/factoryLocal.ts`), labelled
+local in the UI. Tickets are created, dispatched, evidenced, parked and
+merged through its gates there; dispatch records the plan locally and does
+not spawn agents from the page.
+
 ## Build
 
 `npm run desktop:build` produces a `fast-release` binary; the CI workflow
 `.github/workflows/desktop.yml` builds a Linux AppImage with the required
-WebKit/GTK dev packages installed.
+WebKit/GTK dev packages installed. The AppImage bundles the GStreamer
+media framework (`bundleMediaFramework`) so HTML5/MSE video (YouTube)
+plays without system codec packages; CI installs the GStreamer plugin
+packages on the build host and verifies the extracted AppImage with
+`scripts/verify-appimage-media.sh`. The .deb/.rpm declare the same
+plugin packages as dependencies instead.
 
 This crate is standalone (its own `Cargo.lock`/`target`), so the core workspace
 build never needs Tauri's system libraries.

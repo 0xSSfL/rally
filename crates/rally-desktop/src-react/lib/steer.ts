@@ -113,10 +113,11 @@ export async function sendPromptWithDelivery(
   sessionId: string,
   text: string,
   delivery: Delivery,
+  id?: string,
 ): Promise<void> {
   await api<unknown>(`/session/${encodeURIComponent(sessionId)}/prompt`, {
     method: "POST",
-    body: { text, delivery },
+    body: { text, delivery, ...(id ? { id } : {}) },
   });
 }
 
