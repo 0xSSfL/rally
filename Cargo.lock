@@ -1945,17 +1945,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "json5"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96b0db21af676c1ce64250b5f40f3ce2cf27e4e47cb91ed91eb6fe9350b430c1"
-dependencies = [
- "pest",
- "pest_derive",
- "serde",
-]
-
-[[package]]
 name = "jsonschema"
 version = "0.33.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3427,7 +3416,6 @@ dependencies = [
  "html2md",
  "ignore",
  "indexmap",
- "json5",
  "libc",
  "mime_guess",
  "notify",
@@ -3765,7 +3753,6 @@ dependencies = [
  "dirs",
  "flate2",
  "hex",
- "json5",
  "md-5",
  "once_cell",
  "parking_lot 0.13.0",
