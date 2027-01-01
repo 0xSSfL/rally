@@ -76,7 +76,7 @@ export interface ProviderHealthActionOutcome {
   health: ProviderHealth;
 }
 
-const EMPTY: ProviderHealth = { generatedAt: 0, records: [], chain: [], failoverEnabled: false, exclusiveChain: true, allowedProviders: [], freeOnly: false, waitForReset: true, maxWaitMs: 7_200_000 };
+const EMPTY: ProviderHealth = { generatedAt: 0, records: [], chain: [], failoverEnabled: false, exclusiveChain: true, allowedProviders: [], freeOnly: false, waitForReset: true, maxWaitMs: 900_000 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -162,7 +162,7 @@ export function parseProviderHealth(value: unknown): ProviderHealth {
     freeOnly: value.freeOnly === true,
     maxCostPerMillion: num(value.maxCostPerMillion),
     waitForReset: value.waitForReset !== false,
-    maxWaitMs: num(value.maxWaitMs) ?? 7_200_000,
+    maxWaitMs: num(value.maxWaitMs) ?? 900_000,
   };
 }
 

@@ -700,6 +700,12 @@ pub fn classify_provider_failure(input: ProviderFailure) -> AIError {
     {
         return make(ErrorKind::RateLimit { retry_after_ms: input.retry_after_ms, rate_limit: input.rate_limit.clone() });
     }
+    // A region refusal (Zen's 403 RegionError: model not available in this country) is not a
+    // dead credential: reconnecting cannot fix it and retrying repeats it. Hard-stop it as an
+    // invalid request so the message surfaces immediately instead of looping as auth/unknown.
+    if status == Some(403) && (has(&["regionerror"]) || text.to_lowercase().contains("not available in your country")) {
+        return make(ErrorKind::InvalidRequest { parameter: None, classification: None });
+    }
     if status == Some(401) || status == Some(403) || has(AUTH_CODES) || (status == Some(400) && AUTH_TEXT.is_match(&text)) {
         return make(ErrorKind::Authentication);
     }
@@ -1082,6 +1088,14 @@ mod tests {
         let e = http_failure("x".into(), Some("https://example.test"), Some(503), &h, None);
         assert!(e.is_retryable());
         assert!(AIError::new(ErrorKind::Timeout { timeout_ms: None }, "slow").is_retryable());
+    }
+
+    #[test]
+    fn region_403_is_a_hard_stop_not_auth() {
+        let body = r#"{"type":"error","error":{"type":"RegionError","message":"This model is not available in your country."}}"#;
+        let e = classify("This model is not available in your country.", Some(403), Some(body));
+        assert_eq!(e.tag(), "InvalidRequest");
+        assert!(!e.is_retryable());
     }
 
     #[test]

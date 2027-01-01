@@ -2,6 +2,30 @@ use super::*;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[test]
+fn anonymous_timeouts_are_capped_so_a_stall_errors() {
+    // General defaults (300s/900s) and disabled timeouts cap to 15s/120s anonymous;
+    // an explicitly shorter configured timeout is kept.
+    let capped = clamp_anonymous(Timeouts {
+        header: Some(Duration::from_secs(300)),
+        chunk: Some(Duration::from_secs(900)),
+        total: None,
+    });
+    assert_eq!(capped.header, Some(Duration::from_secs(15)));
+    assert_eq!(capped.chunk, Some(Duration::from_secs(120)));
+    let disabled = clamp_anonymous(Timeouts { header: None, chunk: None, total: None });
+    assert_eq!(disabled.header, Some(Duration::from_secs(15)));
+    assert_eq!(disabled.chunk, Some(Duration::from_secs(120)));
+    let shorter = clamp_anonymous(Timeouts {
+        header: Some(Duration::from_secs(5)),
+        chunk: Some(Duration::from_secs(9)),
+        total: Some(Duration::from_secs(60)),
+    });
+    assert_eq!(shorter.header, Some(Duration::from_secs(5)));
+    assert_eq!(shorter.chunk, Some(Duration::from_secs(9)));
+    assert_eq!(shorter.total, Some(Duration::from_secs(60)));
+}
+
 async fn runtime() -> PathBuf {
     // Never skip these transport tests. An explicit test runtime avoids a download; otherwise
     // acquire the existing pinned release into an isolated, rally-owned test cache.
