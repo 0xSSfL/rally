@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.5.0 — 2027-01-01
+
+Workspace trust, a desktop GUI round, the software factory, and a large
+dependency refresh since 0.4.1.
+
+### Workspace trust (behavior change)
+
+- Project config from an untrusted repository is now held instead of loaded:
+  config, MCP servers and plugins declared by a repo you have not trusted do
+  not run until you trust the workspace. If a project's config suddenly seems
+  ignored after upgrading, that is this boundary — trust the workspace to
+  restore it.
+- Trust is managed from the CLI (`rally trust status|grant|revoke`) in
+  this release. A GUI trust
+  prompt is still owed and will follow; the desktop app does not yet ask
+  inline.
+
+### Desktop GUI
+
+- Chat markdown at ChatGPT level: bigger hierarchy, LaTeX rendered as MathML,
+  nested and task lists, RTL-aware tables.
+- Quote Selection chips instead of raw markdown when quoting a selection;
+  shell results render as a collapsed card; worked-for lines deduped.
+- Centered update popup with a progress pill replaces the top banner; voice
+  model install happens inline without a popup interruption; native
+  notification sound playback and audible preview; terminal drawer docks
+  flush to the real sidebar width; settings dropdown design pass and an
+  all-pages design audit; provider logos in the model selector.
+- Paste image and audio attachments fixed, including on Linux/WebKitGTK,
+  with no stray `[Image 1]` token.
+- A built-in design skill ships for UI/UX work: popups only for
+  consequential flows, reversible actions morph inline.
+
+### Software factory
+
+- Factory v1: ticket gates, a board, a run ledger, decision skills and
+  oxlint rules, with a Factory page in the desktop app. It is local-only in
+  this release — it does not spawn agents yet.
+
+### Provider limits
+
+- Free-usage rate limits now surface fast with an error and countdown
+  instead of hanging silently when a provider refuses the request.
+
+### Dependencies
+
+- Large refresh: tokio 1.55, rand 0.10, hmac 0.13 with sha2 0.11,
+  base64 0.23, parking_lot 0.13, similar 3.3, chrono and cookie updates,
+  TypeScript 7.1, vite 8 with @vitejs/plugin-react 6.4, Tauri CLI 2.13.
+- Unused `json5` dependency dropped instead of bumped.
+- `glib`/`cairo-rs` and `tauri-plugin-dialog` are deliberately held at the
+  gtk 0.18 generation (dialog 2.8.x on both the JS and Rust sides) until a
+  coordinated gtk-stack upgrade; piecemeal bumps do not compile.
+
+### Not in this release
+
+- Muse Bots is a mock-transport prototype gated to dev builds only. It is
+  not a shipped feature of 0.5.0.
+
 ## 0.4.1 — 2026-12-31
 
 - Paste image works on Linux/WebKitGTK: screenshot paste with empty `clipboardData` now reads
